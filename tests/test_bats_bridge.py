@@ -826,19 +826,24 @@ def test_filtered_run_matches_a_case_whose_name_carries_an_escaped_quote() -> No
         pytest.skip("bats executable not found")
     bats_file = REPO_ROOT / "tests" / "unit" / "32-report-rows-safety.bats"
     pairs = [
-        (name, raw)
-        for stem, name, raw, _marker, _per_s, _file_s in _INDIVIDUAL_TESTS
+        (name, raw, per_s, file_s)
+        for stem, name, raw, _marker, per_s, file_s in _INDIVIDUAL_TESTS
         if stem == bats_file.stem and "\\" in raw
     ]
     assert pairs, "expected the quoted case to be in the generated table"
-    decoded, raw = pairs[0]
+    decoded, raw, per_test_timeout_s, file_timeout_s = pairs[0]
     assert decoded != raw
 
     _bats_results_cache.pop(bats_file.stem, None)
+    # The budgets come from the SUITE TABLE, never a literal (measured 2026-11-18).  This
+    # call passed `120, 600` while tests/bats-suites.tsv declares `300 900` for
+    # `tests/unit/*.bats`, so the case ran under a budget stricter than the one the repo
+    # gives it and the panel failed at 120s on a busy box while the same case passes in
+    # ~12s alone.  A hardcoded bound here also drifts silently if the table moves.
     results = _run_and_cache_bats(
         bats_file,
-        120,
-        600,
+        per_test_timeout_s,
+        file_timeout_s,
         test_name=decoded,
         run_whole_file=False,
         filter_name=raw,
@@ -948,6 +953,9 @@ def test_filtered_run_gives_the_process_more_budget_than_the_case(
     monkeypatch.setattr("test_bats_bridge._run_bats", _recording_run_bats)
     monkeypatch.setattr("test_bats_bridge.BATS_EXECUTABLE", "/bin/true")
     _bats_results_cache.pop(bats_file.stem, None)
+    # A literal budget on purpose: this case asserts the RELATIONSHIP between the two
+    # numbers, and a fixed input is what makes the arithmetic checkable.  The run it
+    # describes is stubbed, so no suite is actually bounded by it.
     _run_and_cache_bats(bats_file, 120, 600, test_name=decoded, run_whole_file=False, filter_name=decoded)
 
     assert seen, "the filtered path never called _run_bats"
