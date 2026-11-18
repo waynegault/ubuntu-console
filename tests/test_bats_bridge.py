@@ -42,14 +42,25 @@ _GROUP_STOP_GRACE_S = 5.0
 # suites exist or what bounds them.  tests/_bats_suites.py parses it and rejects a
 # malformed row, a suite whose glob matches nothing, and a file matched by two rows.
 #
-# per_test_timeout_s   bounds ONE case.  It is the process timeout for a filtered
-#                      run and BATS_TEST_TIMEOUT for a whole-file run, so a hung
-#                      case is still reported as that case failing and the rest of
-#                      the file still produces results.
+# per_test_timeout_s   bounds ONE case.  It is passed to BATS as BATS_TEST_TIMEOUT, so a
+#                      hung case is reported as that case failing and the rest of the file
+#                      still produces results.  A FILTERED run's OS-process budget is this
+#                      value plus _FILTERED_PROCESS_OVERHEAD_S, so the wrapper's own fixed
+#                      cost (bats startup, setup_file) is never charged to the case.
 # whole_file_timeout_s bounds a whole-file run of every case in the suite, so it is
 #                      a different quantity from the per-test figure and must not be
 #                      compared with it.
 #
+# FILTERED PROCESS HEADROOM.  A filtered run's OS-process budget is the case's own
+# per_test_timeout_s PLUS this, because the process must also pay bats startup and the
+# file's setup_file before the case begins.  Measured 2026-11-18: with the process budget
+# equal to the case budget, the escaped-quote case (120s) failed at 120s on a busy box and
+# passed in 15.9s alone, and two e2e cases (300s) timed out behind a CI suite and a panel
+# session, then passed in one 725.71s run that had queued ~12 minutes first.  120s covers
+# the ~8.8s-per-spawn fixed cost with a wide margin while keeping a genuinely hung case
+# bounded; BATS_TEST_TIMEOUT still bounds the CASE itself, unchanged.
+_FILTERED_PROCESS_OVERHEAD_S = 120
+
 # The suite's marker is resolved by NAME from that same row, which is what makes the
 # table's marker column load-bearing: pytest.ini registers every name it can hold, so
 # a typo is the --strict-markers collection error that names it rather than a silent
@@ -394,7 +405,19 @@ def _run_and_cache_bats(
     # Retry once before giving up so these flakes don't fail the build.
     for _attempt in range(2):
         try:
-            result = _run_bats(bats_file, per_test_timeout_s, filter_pattern=filter_)
+            # The PROCESS budget, not the case budget (measured 2026-11-18).  It was
+            # `per_test_timeout_s`, so the OS timeout equalled the case's own allowance and
+            # anything spent before the case began was charged to it.  Measured: the
+            # escaped-quote case has a 120s budget and failed at 120s while the box was
+            # busy, then passed in 15.9s alone; and two e2e cases with 300s budgets timed
+            # out while a CI suite and a panel session held heavy-job, then passed in one
+            # 725.71s run that had itself queued ~12 minutes.  `_run_bats` adds bats
+            # startup plus the file's setup_file on top of the case, and a filtered launch
+            # from the panel pays that every time, so the process needs its own headroom.
+            # BATS_TEST_TIMEOUT still bounds the CASE exactly as before — this only stops
+            # the wrapper's fixed cost from being charged against the case.
+            _process_timeout_s = per_test_timeout_s + _FILTERED_PROCESS_OVERHEAD_S
+            result = _run_bats(bats_file, _process_timeout_s, filter_pattern=filter_)
         except subprocess.TimeoutExpired:
             # Only the requested case is blamed: the other cases in the file were
             # never asked for, and recording them as failed would turn one hung
@@ -896,3 +919,36 @@ def test_bats_executable_is_resolved_by_absolute_path() -> None:
         pytest.skip("bats executable not found")
     assert os.path.isabs(BATS_EXECUTABLE)
     assert os.access(BATS_EXECUTABLE, os.X_OK)
+
+
+def test_filtered_run_gives_the_process_more_budget_than_the_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A filtered run's OS timeout must EXCEED the case's own allowance.
+
+    Catches: the process budget being the case budget, which charges the wrapper's fixed
+    cost (bats startup plus the file's setup_file) against the case.  Measured 2026-11-18:
+    the escaped-quote case carries a 120s budget and failed at exactly 120s on a busy box
+    while passing in 15.9s alone, and two e2e cases with 300s budgets timed out behind a
+    CI suite and a panel session — then passed in a single 725.71s run that had itself
+    queued roughly twelve minutes before the first case started.
+
+    The expected relationship comes from the wrapper's own contract, not from the code
+    under test: BATS_TEST_TIMEOUT is what bounds the CASE, so the process must be given
+    strictly more or the two are the same quantity by construction.
+    """
+    bats_file = REPO_ROOT / "tests" / "unit" / "32-report-rows-safety.bats"
+    seen: list[int] = []
+    decoded = _parse_bats_tests(bats_file)[0]
+
+    def _recording_run_bats(file: Path, timeout_s: int, **_: object) -> subprocess.CompletedProcess[str]:
+        seen.append(timeout_s)
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=f"1..1\nok 1 {decoded} in 1ms\n", stderr="")
+
+    monkeypatch.setattr("test_bats_bridge._run_bats", _recording_run_bats)
+    monkeypatch.setattr("test_bats_bridge.BATS_EXECUTABLE", "/bin/true")
+    _bats_results_cache.pop(bats_file.stem, None)
+    _run_and_cache_bats(bats_file, 120, 600, test_name=decoded, run_whole_file=False, filter_name=decoded)
+
+    assert seen, "the filtered path never called _run_bats"
+    assert seen[0] > 120, f"the process budget {seen[0]}s does not exceed the case budget 120s"
