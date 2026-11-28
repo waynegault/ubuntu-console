@@ -4107,4 +4107,38 @@ Coverage **2,143 / 2,179 (98.3%)**, uncovered **36** = 35 bash + the
   (`post-edit-check` 8, `gpu-passthrough-check` 6, …): the honest limit of a
   test-reachability metric.
 
+18.14 Field Notes — the last bash gap, and what was NOT invented (2026-11-28, final)
+
+**One** of the 35 was a pure function with a silent failure mode, so it gained a
+suite: `_tac_cuda_lane_units` in `bin/_tac-bin-lib.sh` — primary lane first,
+de-duplicated, non-CUDA tier filtered, and an absent profile printing the primary
+alone. `tests/unit/101-uncovered-pure-helpers.bats`, named in `ci.yml`.
+
+The other **34 stay uncovered on purpose**, in four classes:
+
+- **Side-effecting probes**: `gpu-passthrough-check` (6), `gateway-quiesce` (2),
+  `retune-band-chunk` (3), `qwen-guard-selfheal`, `nas-temp-logger`, `import-windows-env`.
+  Calling them in the test suite would make CI depend on one box's live state.
+- **Interactive-shell-only**: `_direnv_hook`, `ocstat`, `_openclaw_completion`,
+  `__tac_oc_completion_stub`.
+- **Self-unsets on success**: `scripts/load-vault-env.sh` deletes `_lve_cleanup` at the
+  end of its own body, so no caller can reach it — that is by design and no test can
+  observe it from outside.
+- **Process-output helpers**: `collected`, `aggregate_throughput`, `smart_field`,
+  `backup_one`, and the `check_*`/`scan_patterns` set in `post-edit-check` — each needs a
+  fixture of command output rather than an input/output function.
+
+Writing tests that merely execute these would be **coverage inflation**: the metric
+would rise and the code would be no better proved. Measured after the addition: coverage
+**2,144 / 2,179 (98.4%)**, uncovered **35** = 34 bash + the control, and the reason for
+each of the 34 is named below.
+
+One measurement worth keeping: an empty `LLAMA_LANE_SPECS` does **not** yield an empty
+lane list — the profile applier populates it when the lib is sourced, so the empty case
+is a stated behaviour with its own case, not a hidden fallback.
+
+A `tests/unit/*.bats` trap found while writing this: under bats, `${BASH_SOURCE[0]}`
+inside `setup()` is **bats's own runner**, so `dirname "${BASH_SOURCE[0]}"/../..`
+resolves to `/` and a `source` silently no-ops. The repo idiom is `BATS_TEST_FILENAME`.
+
 <!-- end of file -->
