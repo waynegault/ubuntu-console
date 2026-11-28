@@ -13,7 +13,7 @@
 # shellcheck disable=SC2034  # this file's version header is read by people and by
 #                             # git history, never by the file itself — SC2034 is the
 #                             # one diagnostic that cannot describe a header.
-VERSION="1.10"
+VERSION="1.11"
 
 # ==============================================================================
 # SETUP — Source the profile once for all tests
@@ -1417,6 +1417,24 @@ EOF
              "$REPO_ROOT"/tools/run-tests.sh; do
         [[ -f "$f" ]] || continue
         local last
+        last=$(grep -v '^[[:space:]]*$' "$f" | tail -1)
+        echo "$last" | grep -qi 'end of file'
+    done
+}
+
+@test "hygiene: extensionless bin/ shell entry points end with # end of file marker" {
+    # The 2026-11-11 audit found five shipped shell files outside every hygiene
+    # glob: `bin/*.sh` cannot see an entry point with no extension, so
+    # bin/heavy-job, bin/llm-pull and bin/markdownlint went unmarked.  A Python
+    # entry point is not a shell file and is skipped by the shebang test itself.
+    local f first last
+    for f in "$REPO_ROOT"/bin/*; do
+        [[ -f "$f" ]] || continue
+        first=$(head -1 "$f")
+        case "$first" in
+            '#!'*bash*|'#!'*'/sh') ;;
+            *) continue ;;
+        esac
         last=$(grep -v '^[[:space:]]*$' "$f" | tail -1)
         echo "$last" | grep -qi 'end of file'
     done

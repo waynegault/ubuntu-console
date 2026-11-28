@@ -7,10 +7,12 @@
 # This wrapper stages with `hf download --local-dir`, then MOVES each matched file
 # into the destination, so the tree stays flat and the staging area is removed.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-11-28): end-of-file sentinel added, so the repo's hygiene convention
+#   covers this entry point like every other shipped shell file.
 #   v1 (2026-11-05): first cut. Wayne asked for hf downloads to land in
 #   ~/models/active with no further folders inside it.
-VERSION="1.0.0"
+VERSION="1.0.1"
 
 if [[ "${1:-}" == "--version" || "${1:-}" == "-V" ]]; then
     echo "llm-pull $VERSION"
@@ -174,3 +176,5 @@ if [[ -n "$first_shard" ]]; then
 elif [[ ${#found[@]} -eq 1 ]]; then
     printf 'llm-pull: pass:\n  -m %s\n' "$dest_dir/${found[0]##*/}"
 fi
+
+# end of file

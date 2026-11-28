@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 168
+# Module Version: 169
+#   v169 (2026-11-28): the twelve older history entries are `#   vN` lines, not
+#     `# Module Version:` markers; one canonical marker (inspection 13.4.3).
 #   v166 (2026-11-25): define fmt/fmts above the LLAMA_MAX_PROBE_CTX ceiling banner so
 #   bash calls the comma-format helper instead of /usr/bin/fmt.
-# Module Version: 165
 #   v165 (2026-11-25): three fixes from row 4 live autotune (Inkling-2-Mini, 16.4G):
 #   (1) Record boot-monotonic load and witnessed-OOM watermarks (_tac_dxg_record_model_load /
 #       _tac_dxg_record_oom_refusal) across _bench_spawn, bench_once*, and ttft_probe instead
@@ -15,7 +16,6 @@
 #   (3) Wire _bench_ctx_batch_descend + _adopt_batch_win into Phase 1/2 ctx discovery/climb,
 #       probe_upward, and Phase 4 filled-cache floor recovery so a compute-buffer OOM retries
 #       one smaller batch/ubatch pair at the same ctx before dropping context.
-# Module Version: 164
 #   v164 (2026-11-24): a file-layout preflight, and a loader_vintage message that does not
 #   send the operator in a circle.  Two rows failed on load-time tensor checks that the
 #   header decided: Calme-4x7B-MoE (row 1) was a hash-perfect download of a pre-2024
@@ -34,15 +34,12 @@
 #   compare the file's sha256 with the repository's LFS oid BEFORE re-downloading: the
 #   old text called a hash-perfect file "incomplete or misnamed", which is exactly the
 #   loop row 1 was stuck in (three recorded failures, three identical re-fetches).
-# Module Version: 163
 #   v163 (2026-11-24): promote BEST_TPS (and matching P2_TPS) when spec-decode wins, and apply
 #   winning spec flags across threads probe and _meas_pos2 via _apply_win_spec/_clear_bench_spec.
 #   Both helpers are defined above the sweep block: they were first written after it, where bash
 #   had not defined them yet when the threads probe called them (shellcheck SC2218).
-# Module Version: 162
 #   v162 (2026-11-24): refresh stale/unknown quant prefix via __quant_label on save; record and log
 #   per-sample TPS values when sample spread exceeds AUTOTUNE_SPREAD_WARN_PCT.
-# Module Version: 161
 #   v161 (2026-11-23): sample SM clocks/thermals during bench_once_multi load; gate high
 #   meas_spread_pct and always populate __AUTOTUNE_VERDICT_REASON; accept float accept_len in
 #   spec sweep, compare against BEST_TPS, preserve draft-dflash fields/TTFT/n_max=5; enforce
@@ -50,7 +47,6 @@
 #   reasons, guard NGL/KV loops, fix fa_required message; pass compatible --mmproj; keep
 #   gpu_carve=VRAM_TOTAL and persist EFFECTIVE_MMAP/flash_attn; guard pkill block on
 #   TAC_TEST_TMPDIR.
-# Module Version: 160
 #   v160 (2026-11-23): the consecutive-stall chain resets at the start of each ROW.
 #   The counter file is boot-scoped, so a row that ended with its chain full left the next
 #   row refused before its first launch: measured 2026-11-23, the 120B's three readiness
@@ -70,40 +66,34 @@
 #   previously UNREACHABLE: --spec-draft-* was emitted in one branch only (draft-mtp) and
 #   the type list named only ngram/draft-mtp.  The dflash branch never emits
 #   --spec-draft-device none, because no part of a model may run on the CPU.
-# Module Version: 157
 #   v157 (2026-11-23): a remedy rung must SURVIVE to count.  The v156 arm tested
 #   `_launch_server && ! _startup_load_fail`, so a rung that launched, reported no load
 #   failure and then died on `CUDA error: out of memory` inside
 #   ggml_backend_cuda_buffer_set_tensor was credited as working — the caller halved ctx and
 #   the next rung was never earned (the 120B row, measured tonight).  _arm_rung_held requires
 #   the process still to be alive; both arms consult it, and suite 99 pins both.
-# Module Version: 156
 #   v156 (2026-11-23): the measured row-4 failure, fixed.  A remedy inside the `descend` arm
 #   could never be classified by its caller — the arm falls through to
 #   `_launch_or_record_failure || return 1`, which ends the spawn before the failure is read,
 #   so the release fired, still OOMed, and ctx halved for three tests with the ladder never
 #   reached.  Both remedies now relaunch and classify IN PLACE, and the order lives in
 #   __autotune_oom_remedy (top-level, so suite 99 can prove it): release, then experts.
-# Module Version: 155
 #   v155 (2026-11-23): the OOM descent is GPU FIRST.  An explicit -ngl equal to the layer
 #   count pins every layer to the card and disables --fit's adjustment, so the first remedy
 #   releases the pin to 'auto' and lets llama.cpp keep on the GPU every layer that fits.
 #   Only then does an MoE row with no placement take --n-cpu-moe 8/16/32/64/999 — partial
 #   first, because --cpu-moe is all-or-nothing.  Wayne's constraint: the row must keep
 #   working through the GPU, not slide onto the CPU.
-# Module Version: 154
 #   v154 (2026-11-23): an OOM on an MoE row with no expert placement now buys --n-cpu-moe
 #   (8 -> 16 -> 32 -> 64 -> 999) before the context descends, because a weights allocation
 #   is independent of ctx.  Row 4 (73.3 GiB NVFP4) failed cudaMalloc of 72114 MiB while the
 #   pool arithmetic called it a fit; --cpu-moe there would have been all-or-nothing, so the
 #   ladder starts partial.  Dense rows and rows already carrying --cpu-moe are untouched.
-# Module Version: 153
 #   v153 (2026-11-23): _startup_fail_type asks for an OOM witness FIRST.  A failed
 #   cudaMalloc also matches the load-failure signature, so `load_fail` won and the FA
 #   retry ran where a descent belonged; with a quantised V that printed "a quantised V
 #   needs flash-attn; not retrying" (FA was on) and killed row 4, which then read
 #   "unsupported model".  Evidence: /tmp/at-4-c44032-b1024.log, cudaMalloc of 72114 MiB.
-# Module Version: 152
 #   v152 (2026-11-22): the clock term gains its LEVEL half, and both thresholds are calibrated
 #       from this chassis's own clocks.log (3525 loaded samples: util>=50%, pwr>=15W; 30 s
 #       cadence over 18 days).  Steadiness alone passes the Modern Standby clamp, which holds a

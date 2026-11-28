@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 150
+# Module Version: 151
+#   v151 (2026-11-28): history markers normalised — the four older entries that
+#     carried a second `# Module Version:` line now use the `#   vN` form, so the
+#     canonical marker count is ONE again (inspection 13.4.3).
 #   v150 (2026-11-25): `model info` binds and prints moe_placement (col 49) when a row
 #     states one, and the fit preflight WARNS when a row records host experts on a
 #     shared-memory host whose policy forbids them — the row is not launched from that
@@ -23,7 +26,6 @@
 #   fact is now mechanical rather than a comment: every lane unit declares Environment=LLAMA_GPU
 #   and bin/llama-card-assert checks it against the binary the launcher is about to exec.
 #   (Landed as v147 because v111 was already taken on main by the model-shell PID-file note.)
-# Module Version: 146
 #   v146 (2026-11-19): __bench_heavy_lock_acquire opens the lock through its caller's
 #   scope.  Bash's `exec {var}>file` ASSIGNS `var` in the function that runs it, so
 #   `exec {_bench_heavy_fd}>` bound the name in the HELPER's own dynamic scope and left
@@ -88,7 +90,6 @@
 #   already solves: tests/unit/44 mirrors the root and drops its own `bin/gpu-busy.sh`, and no
 #   case anywhere sets the variable, so it was a mechanism with no caller.  One seam, the one
 #   the suite uses.
-# Module Version: 137
 #   v137 (2026-11-14): a rebuilt lane's own servers are sanctioned, and the quiet gate sees the
 #   card.  Two causes from the 14:xx rebuild, one per surface.  In `bin/gpu-busy.sh` a sanctioned
 #   tree's `.prev-<commit>` incarnation now counts as ours, because the lanes keep running from
@@ -96,7 +97,6 @@
 #   suite holding 5768 of 8192 MiB read "free".  `gpu-busy.sh --json` is the third input;
 #   `foreign-app`, `declared:` and `lock:` refuse, our own `util`/`serving` do not, and the
 #   override is `LLAMA_BUILD_ALLOW_CARD` because `LLAMA_BUILD_ALLOW_CI` answers another question.
-# Module Version: 136
 #   v136 (2026-11-14): the watchdog-active probe in __model_info addresses the timer through
 #   LLM_BENCH_WATCHDOG_TIMER instead of the literal llama-watchdog.timer.  A literal is a
 #   second, un-overridable call site: measured by tests/integration/e2e-bench-autotune.bats
@@ -109,7 +109,6 @@
 #   `lock:`) refuses, because a serving lane reads `util`/`serving` and that is a normal time to
 #   rebuild.  It has its own override, `LLAMA_BUILD_ALLOW_CARD` - `LLAMA_BUILD_ALLOW_CI` does not
 #   waive it, since building through a CI job and alongside a GPU tenant are different decisions.
-# Module Version: 134
 #   v134 (2026-11-12): pass --now to wsl-restart.sh so confirmation dialogue appears immediately;
 #     auto-trigger restart mid-bench on rc=3 without interactive prompt.
 #   v133 (2026-11-12): prompt for clean wsl-restart.sh restart on adapter degradation in interactive terminal.

@@ -189,3 +189,5 @@ then
 fi
 
 exec "$REAL_MARKDOWNLINT" "$@"
+
+# end of file

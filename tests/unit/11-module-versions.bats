@@ -116,6 +116,18 @@ teardown() {
             return 1
         }
     done <<< "$output"
+
+    # The canonical list is not the whole risk: a SUB-module (11d/11e, 09a-09f) keeps
+    # the same marker, and the day one joins the list its history lines would be summed.
+    # Measured 2026-11-28: 11d carried 2, 11e 5 and autotune-model 13; all normalised.
+    local f count
+    for f in "$REPO_ROOT"/scripts/*.sh; do
+        count=$(grep -c '^# Module Version:' "$f")
+        [ "$count" -le 1 ] || {
+            echo "${f##*/} carries $count '# Module Version:' lines, expected at most 1"
+            return 1
+        }
+    done
 }
 
 # end of file

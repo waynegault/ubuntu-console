@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 62
+# Module Version: 63
+#   v63 (2026-11-28): v61's history entry no longer carries a second
+#     `# Module Version:` line; one canonical marker per module (inspection 13.4.3).
 #   v62 (2026-11-27): ORDER in __llm_stand_down_cuda_lanes is now selftest, then the
 #     foreign-owner probe, then the TAC_TEST_TMPDIR guard.  v61 put the sandbox guard before
 #     the probe, which made "a foreign owner's card is never evicted" UNREACHABLE — that case
@@ -10,7 +12,6 @@
 #     safety-neutral (it only decides whether to REFUSE), so it may run in a sandbox; what
 #     must stay ahead of one is the stand-down itself.  The case that needs the test branch
 #     now pins the probe instead of depending on live lock state.
-# Module Version: 61
 #   v61 (2026-11-27): __llm_stand_down_cuda_lanes checks the SELFTEST / TAC_TEST_TMPDIR guard
 #     BEFORE the foreign-owner probe.  With a GPU lock held on the box the probe answered
 #     first and returned, so a test run was told "card owned by another run" instead of

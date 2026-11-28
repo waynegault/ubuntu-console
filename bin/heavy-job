@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # heavy-job — serialise the box's HEAVY lane jobs behind ONE exclusive lock.
+# Version: 1.1.1 (2026-11-28: end-of-file sentinel added — the hygiene sweep found
+#          this file was one of five shipped shell files without one.)
 # Version: 1.1.0 (2026-10-01: RE-ENTRANT.  Every heavy entry point in this repo now routes
 #          through this wrapper, and those entry points NEST — the autotune batch calls the
 #          per-model autotuner, the band re-tune calls the batch.  A nested call would try to
@@ -160,3 +162,5 @@ printf 'pid=%s started=%s cmd=%s\n' "$$" "$(date -Is)" "$*" >"$LOCK"
 export HEAVY_JOB_HELD=1
 
 exec "$@"
+
+# end of file

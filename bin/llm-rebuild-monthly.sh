@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-11-28): health_ok's two curls gained --connect-timeout 2 --max-time 5.
+#     A loopback endpoint that accepts but never answers used to hang this function,
+#     and the monthly unit's own timeout was the only bound (inspection 5.2).
 #   v1 (2026-11-14, vendored into ubuntu-console): three repairs so this file obeys the repo it
 #     now lives in, each measured here.
 #     * The shebang was `#!/bin/sh` while the body uses `[[ ]]` throughout.  The systemd unit's
@@ -131,10 +134,12 @@ restore() {
 # health_ok - both lanes answering 200. A failed curl prints 000 through -w and exits non-zero;
 # that is the same answer as "not ready", so the exit status is deliberately not tested.
 health_ok() {
+    local _chat_health="http://127.0.0.1:$CHAT_PORT/health"
+    local _embed_health="http://127.0.0.1:$EMBED_PORT/health"
     # swallow-ok: curl prints 000 through -w and exits non-zero; health_ok reads that as not-ready either way
-    c=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CHAT_PORT/health" 2>/dev/null)
+    c=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 5 "$_chat_health" 2>/dev/null)
     # swallow-ok: as above: 000 is the not-ready answer, not a silent failure
-    e=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$EMBED_PORT/health" 2>/dev/null)
+    e=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 5 "$_embed_health" 2>/dev/null)
     [[ "$c" = "200" ]] && [[ "$e" = "200" ]]
 }
 

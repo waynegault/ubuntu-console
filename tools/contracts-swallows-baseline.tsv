@@ -18,6 +18,12 @@
 # went 49 -> 44 when five state-swallows were given a log); a NEW file, or a RISE, is a
 # deliberate act that has to be re-baselined on purpose.
 #
+# Re-measured 2026-11-28: 781 unclassified site(s) across 40 file(s), and the
+# scripts/09c-oc-core.sh row (8) is REMOVED — that file now has zero unclassified
+# swallows, so its baseline entry had gone STALE.  The population is what
+# `tools/check-contracts.sh swallows --print-baseline` prints; re-run it after any
+# classification pass instead of hand-editing a row.
+#
 unclassified	scripts/01-constants.sh	7
 unclassified	scripts/02-error-handling.sh	28
 unclassified	scripts/04-aliases.sh	8
@@ -26,7 +32,6 @@ unclassified	scripts/06-hooks.sh	4
 unclassified	scripts/07-telemetry.sh	21
 unclassified	scripts/09a-oc-gateway.sh	37
 unclassified	scripts/09b-gog.sh	3
-unclassified	scripts/09c-oc-core.sh	8
 unclassified	scripts/09d-oc-agents.sh	83
 unclassified	scripts/09e-oc-health.sh	27
 unclassified	scripts/09f-oc-misc.sh	15
