@@ -160,20 +160,20 @@ def _scope_of(builder: GraphBuilder, file_id: str) -> str:
     return node.rel_path if node is not None and node.rel_path else ""
 
 
-def _definition_index(builder: GraphBuilder) -> dict[tuple[str, str, str], list[str]]:
-    """(type, language, label) → every definition id carrying that name."""
-    index: dict[tuple[str, str, str], list[str]] = {}
+def _definition_index(builder: GraphBuilder) -> dict[tuple[str, str, str], list[tuple[str, str]]]:
+    """(type, language, label) → every (definition id, defining file) with that name."""
+    index: dict[tuple[str, str, str], list[tuple[str, str]]] = {}
     for node in builder.nodes_list:
         if node.type not in ("function", "class") or not node.label:
             continue
         key = (node.type, node.language or "bash", node.label.strip())
-        index.setdefault(key, []).append(node.id)
+        index.setdefault(key, []).append((node.id, node.file or ""))
     return index
 
 
 def _resolve_definition(
     builder: GraphBuilder,
-    index: dict[tuple[str, str, str], list[str]],
+    index: dict[tuple[str, str, str], list[tuple[str, str]]],
     lang: str,
     name: str,
     scope: str,
@@ -194,7 +194,10 @@ def _resolve_definition(
     (`cd` outside the file that overrides it is the builtin).  ``allow_ambiguous=False``
     keeps the unique-name fallback but refuses to link one name to SEVERAL definitions:
     that is right for a METHOD call (`.get(...)` on an unknown receiver is not every
-    module-level `get`), while a unique `builder.has_edge(...)` still resolves.
+    module-level `get`), while a unique `builder.has_edge(...)` still resolves.  An
+    ambiguous METHOD name is still linked when every candidate lives in ONE file: the
+    receiver is then an instance of one of that module's classes, which is how
+    `obj.to_dict()` reaches `models.py` without guessing at another module's `get`.
     """
     for kind in ("function", "class"):
         own = _symbol_id("func" if kind == "function" else "class", lang, name, scope)
@@ -203,12 +206,14 @@ def _resolve_definition(
     if not allow_cross_file:
         return []
     for kind in ("function", "class"):
-        candidates = index.get((kind, lang, name), [])
-        unique = [cid for cid in candidates if builder.has_node(cid)]
-        if unique:
-            if len(unique) == 1 or allow_ambiguous:
-                return unique
-            return []
+        candidates = [(cid, owner) for cid, owner in index.get((kind, lang, name), []) if builder.has_node(cid)]
+        if not candidates:
+            continue
+        ids = [cid for cid, _owner in candidates]
+        owners = {owner for _cid, owner in candidates}
+        if len(ids) == 1 or len(owners) == 1 or allow_ambiguous:
+            return ids
+        return []
     return []
 
 
@@ -596,6 +601,11 @@ _RUNTIME_NAME_PATTERNS = (
     re.compile(r"^__[a-z][a-z0-9_]*__$"),
     # ast.NodeVisitor dispatches on the node class name: `visit_Call`.
     re.compile(r"^visit_[A-Z]\w*$"),
+    # urllib calls a handler's overrides BY PROTOCOL, never from source: a redirect
+    # handler's `redirect_request` and an error processor's `http_error_*` have no
+    # call site anywhere (measured 2026-11-28: the one isolated callable left).
+    re.compile(r"^redirect_request$"),
+    re.compile(r"^http_error_[0-9a-z_]+$"),
 )
 
 

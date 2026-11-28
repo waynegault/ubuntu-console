@@ -239,6 +239,13 @@ def run_plan(plan: ProbePlan, base_url: str, code: str, timeout: float) -> list[
 
 
 def recall_by_depth(results: list[DepthResult]) -> list[tuple[float, bool, int | None]]:
+    """Project results to (depth, hit, prompt_tokens) for plotting.
+
+    DELIBERATELY uncalled: this is the hand-verified known-dead control in
+    ``tools/kgraph-deadcode-sample.tsv``.  The certification bar needs at least one
+    true positive, so deleting this removes the control rather than cleaning the tree;
+    replace it with another sampled dead function if it ever has to go.
+    """
     return [(r.depth, r.hit, r.prompt_tokens) for r in results]
 
 

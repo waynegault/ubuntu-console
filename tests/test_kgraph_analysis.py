@@ -299,3 +299,14 @@ def test_the_isolated_headline_splits_documentation_from_callables():
     assert "1 callable symbols" in text
     assert "1 documentation-only" in text
     assert "Do it." not in text, "a docstring must not be listed as a callable gap"
+
+
+def test_unresolved_calls_say_which_kind_they_are():
+    """Detects: one 1,427-call number read as one defect; 712 of them are methods,
+    which cannot be attributed without receiver type information."""
+    call = _node("ast_call:python:a-py::get", "get", "call", "a.py")
+    call["role"] = "method"
+    graph = _graph([_node("ast_file:a", "a", "file", "a.py"), call], [])
+    report = build_report(graph)
+    assert report.unresolved[0].role == "method"
+    assert "by kind: method=1" in format_report(report)

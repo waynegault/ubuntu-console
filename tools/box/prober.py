@@ -1,8 +1,14 @@
 """Hardware prober and WSL2 process discovery for box awareness.
 
-Module Version: 1 (2026-11-10)
+Module Version: 2 (2026-11-28)
 Provides dynamic detection of host CPU architecture, unified vs discrete memory pools,
 effective VRAM headroom calculations, and WSL2-compatible `/proc/*/exe` scanning.
+
+v2 (2026-11-28): `discover_wsl2_gpu_processes` applies `executable_filter` to the
+nvidia-smi rows too.  It used to add every compute-app PID unfiltered and filter
+only the `/proc` fallback, so a caller asking for `llama-server` got every GPU
+process on the card (measured: a python bench row returned for a filter that
+matched nothing).  One predicate now serves both paths.
 """
 
 from __future__ import annotations
@@ -217,6 +223,15 @@ def is_pid_systemd_managed(pid: int) -> bool:
     return comm == "systemd"
 
 
+def _matches_executable_filter(exe: str, comm: str, argv: list[str], executable_filter: str) -> bool:
+    """True when this process is the one the caller asked for (empty = all)."""
+    if not executable_filter:
+        return True
+    if executable_filter in os.path.basename(exe) or executable_filter == comm:
+        return True
+    return bool(argv) and executable_filter in os.path.basename(argv[0])
+
+
 def discover_wsl2_gpu_processes(executable_filter: str = "llama-server") -> list[dict[str, Any]]:
     """Discover GPU compute processes with `/proc/*/exe` fallback for WSL2 unified memory."""
     discovered: list[dict[str, Any]] = []
@@ -236,7 +251,17 @@ def discover_wsl2_gpu_processes(executable_filter: str = "llama-server") -> list
                 text = line.strip()
                 if text.isdigit():
                     pid = int(text)
-                    seen_pids.add(pid)
+                    exe = ""
+                    try:
+                        exe = os.readlink(f"/proc/{pid}/exe")
+                    except OSError:
+                        pass
+                    if "build-opencl" in exe or "build-cpu" in exe:
+                        continue
+                    if _matches_executable_filter(
+                        exe, _read_proc_comm(pid), _read_proc_cmdline(pid), executable_filter
+                    ):
+                        seen_pids.add(pid)
     except OSError, subprocess.SubprocessError:
         pass
 
@@ -258,13 +283,7 @@ def discover_wsl2_gpu_processes(executable_filter: str = "llama-server") -> list
             continue
         comm = _read_proc_comm(pid)
         argv = _read_proc_cmdline(pid)
-        matched = False
-        if executable_filter:
-            if executable_filter in os.path.basename(exe) or executable_filter == comm:
-                matched = True
-            elif argv and executable_filter in os.path.basename(argv[0]):
-                matched = True
-        if matched:
+        if _matches_executable_filter(exe, comm, argv, executable_filter):
             seen_pids.add(pid)
 
     for pid in sorted(seen_pids):

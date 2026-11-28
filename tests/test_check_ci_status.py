@@ -782,3 +782,16 @@ class TestRetryBackoff:
         # The stale cap is strictly greater than the network cap (the card's ask).
         assert seen["n"] > mod._NETWORK_ATTEMPTS
         assert sleeps == [mod._RETRY_BACKOFF_S] * (mod._STALE_ATTEMPTS - 1)
+
+
+def test_a_baseline_entry_renders_the_shared_governance_line() -> None:
+    """Detects: a field dropped or reordered in the line the gate and notes share."""
+    entry = mod.BaselineEntry(
+        workflow="ci.yml",
+        owner="wayne",
+        card="CARD-1",
+        expiry=date(2026, 12, 1),
+        reason="known red",
+        lineno=7,
+    )
+    assert entry.as_line() == ("workflow=ci.yml | owner=wayne | card=CARD-1 | expiry=2026-12-01 | known red")

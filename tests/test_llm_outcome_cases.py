@@ -212,3 +212,12 @@ def test_a_response_log_without_a_case_id_is_rejected(tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         llm_outcome_cases._load_response_log(str(log))
     assert "case" in str(excinfo.value)
+
+
+def test_one_recorded_response_is_json_when_it_parses_and_text_otherwise() -> None:
+    """Detects: a recorder that turns a plain-text reply into a broken JSON value."""
+    parse = llm_outcome_cases._response_from_stdin
+    assert parse("  ") == ""
+    assert parse('{"choices": []}') == {"choices": []}
+    assert parse("not json") == "not json"
+    assert parse('{"unterminated"') == '{"unterminated"'

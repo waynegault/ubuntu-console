@@ -4009,4 +4009,43 @@ stays as the sample's known-dead control; it is no longer in the isolated list b
 has an outgoing call (degree 2), which is the analysis's degree rule, not a change of
 verdict — the sample still certifies it as unused.
 
+18.11 Field Notes — working the uncovered set (2026-11-28, later still)
+
+Coverage **2,095 / 2,169 (96.6%)**, uncovered **74** (from 115). **Zero isolated
+callables**: the isolated list is 810 docstrings and nothing else.
+
+- **What closed the gap.** A test importing the Salus tool registry (17 functions, the
+  module-level table is the registration), the VS Code Testing recorder imported with its
+  pure helpers exercised (13), the box quant helpers and `list_profiles` (3), `fsutil`'s
+  byte writer (1), `llm_client.stream_chat` (1), `check_ci_status.as_line` (1), the WSL2
+  GPU-process probe (1), the scheduler's `cancel_task`/`cleanup_old_tasks` (2), and the
+  outcome log's JSON/text adapter (1). `pytest.ini` gained the two module roots rather
+  than a `sys.path` hack.
+- **A REAL defect the probe test found.** `discover_wsl2_gpu_processes` applied its
+  `executable_filter` to the `/proc` fallback only; the nvidia-smi PIDs were added
+  unfiltered, so a caller asking for `llama-server` received EVERY GPU process (measured:
+  a python bench row returned for a filter that matched nothing on the box). Fixed in
+  `prober.py` v2 — one predicate serves both paths — and the test asserts a filter no
+  process can match returns `[]`.
+- **`redirect_request` is no longer a wiring gap.** urllib dispatches handler overrides
+  by protocol, so `redirect_request` / `http_error_*` are runtime-name registrations like
+  `pytest_*` and `do_POST`. It is still not "covered" (no test imports that NAS script),
+  which is the honest split between wiring and coverage.
+- **`recall_by_depth` now says what it is**: a docstring names it the certification
+  sample's hand-verified known-dead control, so a future tidy pass does not delete a true
+  positive.
+- **What is left, and why:**
+  - **69 bash functions in 26 scripts** that a test or hook runs as a PROCESS
+    (`bash tools/qwen-hooks/post-edit-check.sh`). The call graph sees `bash`, not the
+    script's functions. The structural fix is a `runs_script` edge from the invoker to
+    the script's own module-level call chain — not a blanket per-file credit, which would
+    mark a dead helper covered because its sibling ran.
+  - **`wait_and_execute`** (async plus subprocess), **`_get_bearer_token`** and
+    **`_get_fresh_otp`** (live Okta OAuth), **`to_dict`** in `scripts/kgraph/models.py`
+    (a method name also defined in `salus_scheduler.py`, so receiver type is needed), and
+    **`recall_by_depth`** (the control).
+- **Unresolved calls: 1,429 — 698 method, 25 attribute, 706 bare.** The report now prints
+  that split, because a method name with no receiver type is a different fact from a
+  missing function, and one number for both was the misreading this pass set out to end.
+
 <!-- end of file -->

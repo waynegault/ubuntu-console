@@ -24,6 +24,7 @@ from tools.box import (
     compute_effective_vram_mb,
     detect_hardware_profile,
     get_hardware_profile,
+    list_profiles,
 )
 from tools.box.cli import main
 
@@ -259,3 +260,17 @@ def test_lane_sets_match_between_conf_and_python(profile_id: str) -> None:
     from_conf = sorted((line.split("|")[0], int(line.split("|")[1])) for line in raw.splitlines() if "|" in line)
     from_python = sorted((lane.unit_name, lane.port) for lane in profile.lanes)
     assert from_conf == from_python, f"{profile_id}: conf={from_conf} profiles.py={from_python}"
+
+
+def test_quant_policy_helpers_agree_with_the_rating() -> None:
+    """Detects: a helper that inverts or ignores its own rating rules."""
+    policy = ASUS_RTX_SPARK_PROFILE.quant_policy
+    assert policy.is_recommended("Q8_0")
+    assert not policy.is_discouraged("Q8_0")
+    assert policy.is_discouraged("Q3_K_S")
+    assert not policy.is_recommended("Q3_K_S")
+
+
+def test_list_profiles_returns_both_declared_boxes() -> None:
+    """Detects: a profile added to the conf layer but not to the registry."""
+    assert {profile.profile_id for profile in list_profiles()} == set(PROFILES)

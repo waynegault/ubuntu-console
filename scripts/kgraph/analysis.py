@@ -116,6 +116,10 @@ class UnresolvedCall:
     referenced_by: tuple[str, ...]
     in_tests: bool
     external: bool = False
+    # "method"/"attribute"/"bare": WHY it is unresolved.  A method name cannot be
+    # attributed without receiver type information, so the breakdown is the honest
+    # reading of the number (measured 2026-11-28: 712 of 1,427 were method/attribute).
+    role: str = "bare"
 
 
 @dataclass(frozen=True)
@@ -294,6 +298,7 @@ def unresolved_calls(graph: Graph) -> tuple[UnresolvedCall, ...]:
                 referenced_by=referencing_files,
                 in_tests=bool(referencing_files) and all(_is_test_path(p) for p in referencing_files),
                 external=_looks_external(node.label or ""),
+                role=node.role or "bare",
             )
         )
     return tuple(sorted(unresolved, key=lambda u: u.label))
@@ -453,6 +458,10 @@ def format_report(report: DeadcodeReport, *, show_all: bool = False, limit: int 
     )
     lines.append("  a call whose target is not a known function: builtin, external")
     lines.append("  command, or dynamic dispatch. NOT a dead-code claim about the callee")
+    by_role = Counter(u.role for u in unresolved)
+    lines.append(
+        "  by kind: " + ", ".join(f"{role}={count}" for role, count in sorted(by_role.items(), key=lambda kv: -kv[1]))
+    )
     for call in prod if show_all else prod[:limit]:
         lines.append(f"    {call.label}")
 

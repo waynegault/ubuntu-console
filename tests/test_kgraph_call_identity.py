@@ -340,3 +340,29 @@ def test_a_shell_builtin_is_not_linked_to_another_files_override(tmp_path):
         src == "ast_call:bash:b-sh::cd" and dst == "ast_func:bash:a-sh::cd" and label == "calls"
         for src, dst, label in edges
     )
+
+
+def test_a_protocol_override_registers_by_its_runtime_name(tmp_path):
+    """Detects: a urllib override reported as an unwired function — `redirect_request`
+    is called BY the stdlib and has no call site anywhere (the last isolated callable)."""
+    (tmp_path / "h.py").write_text(
+        "import urllib.request\n\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n"
+        "    def redirect_request(self, req, fp, code, msg, headers, newurl):\n        return None\n",
+        encoding="utf-8",
+    )
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    assert ("ast_file:h-py", "ast_func:python:h-py::redirect_request", "registers") in edges
+
+
+def test_an_ambiguous_method_resolves_when_every_candidate_is_in_one_module(tmp_path):
+    """Detects: refusing `obj.render()` because one module defines `render` on two
+    classes.  The receiver is an instance of one of THAT module's classes, so the
+    module is the unit of evidence; a `get` defined in several FILES stays unresolved."""
+    (tmp_path / "models.py").write_text(
+        "class A:\n    def render(self):\n        return {}\n\n\nclass B:\n    def render(self):\n        return {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "use.py").write_text("def f(obj):\n    return obj.render()\n", encoding="utf-8")
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    targets = {dst for src, dst, label in edges if src == "ast_call:python:use-py::render" and label == "calls"}
+    assert targets == {"ast_func:python:models-py::render"}
