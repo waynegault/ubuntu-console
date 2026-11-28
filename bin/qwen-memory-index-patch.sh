@@ -138,7 +138,7 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 21
+# Module Version: 22
 #   v20 (2026-11-28): two strings from v19 wrapped across lines, no behaviour change, so
 #   the §18.3 8.1.8 non-comment >120-column counter returns to its 287 baseline.  v19's
 #   own commit pushed the counter to 289 and refused every later push.
