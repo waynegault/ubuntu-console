@@ -138,7 +138,10 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-11-28): two strings from v19 wrapped across lines, no behaviour change, so
+#   the §18.3 8.1.8 non-comment >120-column counter returns to its 287 baseline.  v19's
+#   own commit pushed the counter to 289 and refused every later push.
 #   v19 (2026-11-28, same hour as v18): three defects, all the same class -- asserting the FORM
 #   of patched text instead of the PROPERTY the patch installs.  (1) The corefilter `applied`
 #   test included `function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){`, but the
@@ -354,7 +357,8 @@ STOCK_TEAM_BUILDER='return assembleIndex(groupTeamDocsByDescription(docs)'
 STOCK_MANAGED_BUILDER_0251='function buildManagedAutoMemoryIndex(docs,_metadata){return assembleIndex('\
 'docs.map(doc=>docIndexLine(doc)))}'
 STOCK_SCANNER_TAIL='body:bodyContent.trim(),mtimeMs}}'
-STOCK_SCANNER_TAIL_029='body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash("sha256").update(content).digest("hex")}:{}}'
+STOCK_SCANNER_TAIL_029='body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash('\
+'"sha256").update(content).digest("hex")}:{}}'
 
 # Hunk 6 lives in a DIFFERENT chunk from the builder (0.26.5/0.26.8: the scanner is
 # chunk-FUBDS3AV.js, the builder is chunk-QAEZSJL6.js), so it is selected and checked in its
@@ -1474,7 +1478,8 @@ src = p.read_text(encoding="utf-8")
 FLAG = 'core:stringValue(parsedFrontmatter["index"])==="core"' + "/*" + marker + "*/"
 tails = [
     "body:bodyContent.trim(),mtimeMs}}",
-    'body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash("sha256").update(content).digest("hex")}:{}}',
+    'body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash('
+    '"sha256").update(content).digest("hex")}:{}}',
 ]
 present = [t for t in tails if src.count(t) == 1]
 if len(present) != 1:
