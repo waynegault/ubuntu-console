@@ -4133,9 +4133,19 @@ would rise and the code would be no better proved. Measured after the addition: 
 **2,144 / 2,179 (98.4%)**, uncovered **35** = 34 bash + the control, and the reason for
 each of the 34 is named below.
 
-One measurement worth keeping: an empty `LLAMA_LANE_SPECS` does **not** yield an empty
-lane list — the profile applier populates it when the lib is sourced, so the empty case
-is a stated behaviour with its own case, not a hidden fallback.
+One measurement worth keeping, **and it corrects the note written earlier in this pass**:
+the first explanation here said "the profile applier repopulates `LLAMA_LANE_SPECS` when
+the lib is sourced". That is FALSE — grep shows `bin/_tac-bin-lib.sh` only READS the
+variable (lines 856 and 870), and with `env -u LLAMA_LANE_SPECS` the lib leaves it unset.
+The real mechanism has two independent halves:
+
+- **The interactive shell exports it.** `scripts/01-constants.sh:783` runs
+  `export LLAMA_LANE_SPECS="${LLAMA_LANE_SPECS:-}"`, so every descendant — an agent shell, a
+  bats runner — starts with the box's lane list already set. A test that assigns `""`
+  must therefore *unset* it to get the empty case; assigning empty is not the same thing.
+- **`LLAMA_CUDA_LANE_UNIT` is populated by the same constants.** So even with an empty
+  spec list the function legitimately prints ONE unit — the primary — which is why the
+  case asserts "the primary alone", not "nothing".
 
 A `tests/unit/*.bats` trap found while writing this: under bats, `${BASH_SOURCE[0]}`
 inside `setup()` is **bats's own runner**, so `dirname "${BASH_SOURCE[0]}"/../..`

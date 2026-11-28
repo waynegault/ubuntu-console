@@ -1,4 +1,4 @@
-# NVIDIA App MCP bridge: silent exit with no listener when the app is closed
+# NVIDIA App MCP bridge: works when the app runs, reports nothing when it does not
 
 **Product:** NVIDIA App 128.4.13.34 (ProductVersion 11.0.9.588)
 **Component:** `NvAppMcpServer.exe` (MCP bridge) and the MCP HTTP endpoints 13508/13509
@@ -8,12 +8,33 @@
 
 ---
 
+## Correction — measured with the app RUNNING (same day, after the first draft)
+
+The first version of this report claimed the bridge was unusable. It is **not**: with
+NVIDIA App running, the stdio relay works end to end.
+
+```text
+initialize   -> {"protocolVersion":"2025-11-25","serverInfo":{"name":"nvidia-app","version":"1.0.0"}}
+tools/list   -> the full nvapp_* tool table (overlay status, capture, driver status, ...)
+```
+
+The user-scoped pipe `nvidia-nvapp-mcp-server-S-1-5-21-...-1001-1` exists while the app
+runs, and NvContainer serves it. The failure is therefore **entirely** a
+diagnosability/lifecycle defect in the closed state, not a broken feature.
+
+**And one finding is my own error, recorded so it is not repeated:** my probe piped a
+single JSON line and closed stdin immediately; the relay answered with 188 bytes in a
+second run that held stdin open for five seconds. A first probe that reports silence is
+not evidence of silence until it has held stdin open.
+
 ## Summary
 
 With NVIDIA App **not running**, the MCP bridge behaves as follows:
 
 1. `NvAppMcpServer.exe` spoken to over stdio **exits 0 with no output at all** — not even a JSON-RPC error.
-2. **Nothing listens on 13508 or 13509** (or anywhere in 11500-13600).
+2. **Nothing listens on 13508 or 13509** — in this state, or with the app running. Measured
+   both ways: the whole 11500-13600 range is empty and the only transport is the named
+   pipe. So an HTTP client has no endpoint at all, ever, in this release.
 3. Relays left behind by earlier attempts are **not reaped**: six `NvAppMcpServer.exe` processes were
    observed resident simultaneously, ~12.6 MB each, with no client attached.
 
@@ -76,7 +97,8 @@ and that unavailability is not reported.
 
 1. **MCP clients cannot distinguish** "NVIDIA App not running" from "feature unsupported", "feature
    broken", or "wrong transport". An agent client reports only a refused connection and gives up.
-2. **WSL makes it worse.** A NAT-mode WSL guest cannot reach Windows `127.0.0.1`; it needs either
+2. **WSL makes it worse** *(inference, not measured: the pipe transport works, so this
+   only applies to a user who tries the HTTP endpoints).* A NAT-mode WSL guest cannot reach Windows `127.0.0.1`; it needs either
    `networkingMode=mirrored` or a port proxy. Neither is mentioned, so a WSL user who follows a
    `127.0.0.1:13508` instruction will fail for a second, unrelated reason.
 3. **Silent success is the worst shape**: exit 0 with no output reads to a supervisor as "the server
@@ -90,8 +112,9 @@ and that unavailability is not reported.
 2. Reap the relay on stdin EOF so orphaned processes do not accumulate.
 3. Document, in the MCP section: the required precondition (app running?), the transport actually
    supported in this release, and that under WSL the endpoint is a Windows loopback endpoint.
-4. If 13508/13509 is not served in this build, say so explicitly rather than leaving it discoverable
-   only by probing.
+4. **Confirmed not served in this build** — measured with the app running. Say so in the
+   docs rather than leaving it discoverable only by probing, and explain that the HTTP
+   transport is a different product mode, not the stdio bridge this binary implements.
 
 ## Notes on this report's scope
 
