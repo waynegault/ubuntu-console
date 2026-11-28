@@ -35,8 +35,12 @@ With NVIDIA App **not running**, the MCP bridge behaves as follows:
 2. **Nothing listens on 13508 or 13509** — in this state, or with the app running. Measured
    both ways: the whole 11500-13600 range is empty and the only transport is the named
    pipe. So an HTTP client has no endpoint at all, ever, in this release.
-3. Relays left behind by earlier attempts are **not reaped**: six `NvAppMcpServer.exe` processes were
-   observed resident simultaneously, ~12.6 MB each, with no client attached.
+3. **One relay leaks per client reload.** Six `NvAppMcpServer.exe` processes were resident at once
+   (~11.5-12.6 MB each) and **all six shared a single parent**: `wsl.exe` running the VS Code WSL
+   server. Their start times fell in three pairs — `14:52:12`/`14:52:14`, `17:18:07`/`17:18:08`,
+   `17:26:01`/`17:26:03` — i.e. **two children per extension-host reload, three reloads**. Each reload
+   started a new relay and never reaped the previous one, so the population grows by two per reload and
+   never falls. This is the strongest defect here because it is reproducible on demand.
 
 The visible symptom to a client is `connect: connection refused` (HTTP) or a silent EOF (stdio), with
 nothing that names NVIDIA App or its NvContainer pipe as the missing dependency.
@@ -76,6 +80,45 @@ Options:
 so the binary itself loads and runs; it is the relay target (the NvContainer pipe) that is unavailable,
 and that unavailability is not reported.
 
+## The leak, measured
+
+A relay that outlives its client is the one defect here that reproduces on every reload, so it is
+measured rather than inferred. Identifying the parent is what turns "six stray processes" into a
+mechanism:
+
+```powershell
+Get-Process NvAppMcpServer |
+  Select-Object Id, StartTime,
+    @{n='Parent';e={(Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").ParentProcessId}} |
+  Format-Table -AutoSize
+```
+
+Observed before the cleanup:
+
+```text
+   Id StartTime           Parent
+   -- ---------           ------
+15824 28/11/2026 14:52:12  33108
+19500 28/11/2026 17:18:08  33108
+26928 28/11/2026 17:26:03  33108
+32964 28/11/2026 14:52:14  33108
+32972 28/11/2026 17:18:07  33108
+35288 28/11/2026 17:26:01  33108
+```
+
+Parent **33108** is:
+
+```text
+wsl.exe -d Ubuntu-26.04 sh -c '"$VSCODE_WSL_EXT_LOCATION/scripts/wslServer.sh" ... code-server ...'
+```
+
+So the client is the VS Code WSL extension host, not a stray shell. **Three reload events, two relays
+each, six resident** — and `0` after `taskkill /F /IM NvAppMcpServer.exe`, with **none respawned** in
+the following minutes, which confirms they were leaked children rather than a supervised pool.
+
+The practical consequence for any client that restarts its MCP servers on reload: the leak is silent
+and unbounded, 12 MB per reload, until the machine is rebooted or the processes are killed by hand.
+
 ## Expected
 
 - Either the bridge answers when the MCP service is independent of the UI, or it **exits non-zero with a
@@ -90,7 +133,7 @@ and that unavailability is not reported.
 |---|---|---|
 | stdio `initialize` with app closed | JSON-RPC error naming the missing pipe, or a working reply | exit 0, **zero bytes** |
 | 13508/13509 listener | present if advertised | **absent** (whole 11500-13600 range empty) |
-| relay lifecycle | exits when stdin closes | **6 processes lingering** |
+| relay lifecycle | exits when its client goes away | **survives the client; +2 per reload, 6 resident** |
 | client-side error | names the precondition | `connection refused` / silent EOF |
 
 ## Impact
@@ -109,7 +152,10 @@ and that unavailability is not reported.
 
 1. When the NvContainer pipe is absent, write one line to stderr (e.g.
    `nvAppMcpServer: NvContainer MCP pipe unavailable — is NVIDIA App running?`) and exit non-zero.
-2. Reap the relay on stdin EOF so orphaned processes do not accumulate.
+2. Reap the relay when its client goes away. Measured: a client reload leaks two relays and nothing
+   ever collects them (six resident from three reloads). The bridge should exit on stdin EOF **and**
+   when the parent that launched it exits — the second is what actually matters here, because the
+   leaked children outlived the pipe they were talking to.
 3. Document, in the MCP section: the required precondition (app running?), the transport actually
    supported in this release, and that under WSL the endpoint is a Windows loopback endpoint.
 4. **Confirmed not served in this build** — measured with the app running. Say so in the
@@ -118,10 +164,10 @@ and that unavailability is not reported.
 
 ## Notes on this report's scope
 
-This is a **diagnosability and lifecycle** report. It does **not** claim the MCP feature is broken when
-NVIDIA App is running — we could not test that state, because starting the app is a desktop action and
-was not performed while gathering this evidence. The claims above are limited to the closed-app state,
-which was measured six times across the session with identical results.
+This is a **diagnosability and lifecycle** report. The app-running state **was** tested later the same
+day (see the correction at the top): the relay answers and lists its tools, so the feature works. The
+claims below the correction are limited to the closed-app state, measured repeatedly across the
+session with identical results, plus the leak, which was measured with the app running.
 
 ---
 
