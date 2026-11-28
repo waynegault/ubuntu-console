@@ -4048,4 +4048,30 @@ callables**: the isolated list is 810 docstrings and nothing else.
   that split, because a method name with no receiver type is a different fact from a
   missing function, and one number for both was the misreading this pass set out to end.
 
+18.12 Field Notes — the `runs_script` edge (2026-11-28, later still)
+
+Coverage **2,132 / 2,172 (98.2%)**, uncovered **40** (from 74; bash 69 → 35). The
+graph carries **265 `runs_script` edges**.
+
+- **What the edge is.** A bash command that executes a repo script — `bash tools/x.sh`,
+  `source scripts/lib.sh`, `./bin/x`, `exec "$REPO_ROOT/bin/x"`, or a file variable
+  (`HOOK="$REPO_ROOT/tools/x.sh"` then `"$HOOK"`) — emits `runs_script` from the
+  invoking file to the script's file node. Coverage then treats the target's module
+  level as executed, so its `main` and everything `main` calls is reached.
+- **What it does NOT do.** It never credits every function in the script. A helper no
+  executed path calls stays uncovered, and the unit case asserts exactly that:
+  `main` and `helper` covered, `dead` uncovered.
+- **The BATS syntax gap.** tree-sitter-bash parses `@test "name" { ... }` as ONE
+  command whose arguments are the whole body, so the pass resolves every path-like
+  argument of `@test`. A path in a `printf` string can therefore add a tolerated
+  false-used edge; it cannot make a dead helper reachable.
+- **Result.** `memory-markdownlint.sh` (11 functions) and `bench-spec-ab.sh` (10) moved
+  to covered through their suites' `HOOK=` / `SCRIPT=` variables.
+- **Remaining 40.** **35 bash functions in 18 scripts that NO test executes**
+  (`post-edit-check.sh` 8, `gpu-passthrough-check.sh` 6, `13-init.sh` 3,
+  `retune-band-chunk.sh` 3, …) — the honest limit of a test-reachability metric, not a
+  missing edge. Plus the same 5 Python: `wait_and_execute` (async + subprocess),
+  `_get_bearer_token` / `_get_fresh_otp` (live OAuth), `to_dict` (receiver type), and
+  `recall_by_depth` (the control).
+
 <!-- end of file -->

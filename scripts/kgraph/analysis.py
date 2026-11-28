@@ -318,7 +318,10 @@ def test_coverage(graph: Graph) -> CoverageReport:
       whose function a test reaches (importing a module runs its module level — this
       is what covers argparse dispatch tables and decorator registrations);
     * `registers` edges target the registered function, so the decorator itself is a
-      use even with no call syntax.
+      use even with no call syntax;
+    * a `runs_script` edge: a test that executes `bash tools/x.sh` reaches that
+      script's own module-level chain (its `main` and what `main` calls), while a
+      helper no path calls stays uncovered.
     The fixpoint then follows `func -> call -> func` and `registers` forward from
     every covered function.
 
@@ -362,6 +365,17 @@ def test_coverage(graph: Graph) -> CoverageReport:
             defining_file = file_of.get(function_id)
             if defining_file and defining_file not in reachable_files:
                 reachable_files.add(defining_file)
+                changed = True
+        # A reached file that RUNS a script executes that script's module level.
+        for edge in graph.edges:
+            if (
+                edge.label == "runs_script"
+                and edge.source in reachable_files
+                and edge.target in nodes
+                and nodes[edge.target].type == "file"
+                and edge.target not in reachable_files
+            ):
+                reachable_files.add(edge.target)
                 changed = True
         # Module-level execution: calls and registrations in a reached file.
         for call_id, edges in inc.items():

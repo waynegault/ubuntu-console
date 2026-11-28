@@ -182,7 +182,7 @@ python	_write_cache	scripts/check_ci_status.py	used	call:python:_write_cache	use
 python	_percentile	tools/llm_benchmark.py	used	call:python:_percentile	used	llm_benchmark.py:495 call
 python	_edge_quality	scripts/kgraph/projection.py	used	call:python:_edge_quality	used	projection.py:187 call
 python	_package_of	scripts/kgraph/wiring.py	used	call:python:_package_of	used	wiring.py:226 call
-python	as_line	scripts/check_ci_status.py	unused		unused	no reference outside its definition
+python	as_line	scripts/check_ci_status.py	used	call:python:as_line	used	tests/test_check_ci_status.py calls entry.as_line() — the 2026-11-28 test makes the old "unused" truth stale
 python	_load_air_sensor_reading	nas/butler/openclaw/salus-it500/salus_client.py	used	call:python:_load_air_sensor_reading	used	salus_client.py:519 attribute/decorator
 python	build_mcp_handler	scripts/kgraph/mcp_server.py	used	call:python:build_mcp_handler	used	mcp_server.py:545 call
 python	read_baseline	tools/ratchet_check.py	used	call:python:read_baseline	used	ratchet_check.py:512 call

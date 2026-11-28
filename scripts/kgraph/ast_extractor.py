@@ -13,6 +13,7 @@ from __future__ import annotations
 import builtins
 import logging
 import os
+import posixpath
 import re
 from pathlib import Path
 from typing import Any
@@ -412,6 +413,21 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
     # ── per-file extraction ──
     parsers: dict[str, Any] = {}
     file_node_ids: dict[str, str] = {}
+    # Every shell script's rel path -> file node id, for the `runs_script` edge.  A
+    # test that runs `bash tools/x.sh` executes that script's own top level; the call
+    # graph sees only `bash` unless the edge is recorded.
+    shell_files = {
+        p.relative_to(root).as_posix(): f"ast_file:{slugify(p.relative_to(root).as_posix())}"
+        for p, lang in source_files
+        if lang == "bash"
+    }
+    basename_counts: dict[str, int] = {}
+    for rel in shell_files:
+        base = posixpath.basename(rel)
+        basename_counts[base] = basename_counts.get(base, 0) + 1
+    shell_by_basename = {
+        posixpath.basename(rel): rel for rel in shell_files if basename_counts[posixpath.basename(rel)] == 1
+    }
 
     for fpath, lang in source_files:
         grammar_lang = _LANGUAGES.get(lang)
@@ -459,7 +475,11 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
             _extract_bash_defs(root_node, code, rel_path, file_id, builder, include_variables, file_source)
 
         _extract_calls(root_node, code, lang, rel_path, file_id, builder, file_source, known_funcs[lang])
-        if lang == "python":
+        if lang == "bash":
+            _extract_script_runs(
+                root_node, code, rel_path, file_id, builder, file_source, shell_files, shell_by_basename
+            )
+        elif lang == "python":
             _collect_string_registrations(
                 root_node, code, file_id, file_source, known_funcs["python"], pending_registers
             )
@@ -1077,6 +1097,122 @@ def _extract_trap_handlers(
                     "source": file_id,
                     "target": nid,
                     "label": "calls",
+                    "confidence": ConfidenceLevel.EXTRACTED,
+                    "sources": [file_source],
+                }
+            )
+
+
+def _resolve_repo_script(
+    raw: str,
+    rel_path: str,
+    scripts: dict[str, str],
+    by_basename: dict[str, str],
+    variables: dict[str, str] | None = None,
+) -> str:
+    """The repo-relative path a shell word names, or "" when it is not one.
+
+    Handles the five shapes this repo uses: a repo-relative path
+    (`tools/x.sh`), a `$REPO_ROOT/...` expansion, a path relative to the
+    invoking file (`./x.sh`), a bare basename unique in the tree, and a
+    variable this file assigned to one of those (`HOOK="$REPO_ROOT/..."; "$HOOK"`).
+    Anything still carrying a different expansion is resolved only by its
+    longest known suffix, so `"$(dirname "$0")/lib.sh"` reaches `lib.sh`.
+    """
+    text = raw.strip().strip("'\"")
+    if variables:
+        variable = re.fullmatch(r"\$\{?([A-Za-z_]\w*)\}?", text)
+        if variable:
+            return variables.get(variable.group(1), "")
+    for prefix in ("${REPO_ROOT}/", "$REPO_ROOT/", "${PWD}/", "$PWD/"):
+        if text.startswith(prefix):
+            text = text[len(prefix) :]
+            break
+    if "$" in text or "`" in text:
+        for known in sorted(scripts, key=len, reverse=True):
+            if text.endswith(known):
+                return known
+        return by_basename.get(posixpath.basename(text.rstrip("\"'")), "")
+    for candidate in (
+        posixpath.normpath(posixpath.join(posixpath.dirname(rel_path), text)),
+        posixpath.normpath(text.lstrip("./")),
+    ):
+        if candidate in scripts:
+            return candidate
+    return by_basename.get(posixpath.basename(text), "")
+
+
+def _script_path_variables(
+    root_node, code: bytes, rel_path: str, scripts: dict[str, str], by_basename: dict[str, str]
+) -> dict[str, str]:
+    """File-wide NAME -> repo script, for `HOOK="$REPO_ROOT/tools/x.sh"`."""
+    variables: dict[str, str] = {}
+    for node in _walk_nodes(root_node):
+        if node.type != "variable_assignment":
+            continue
+        name_node = node.child_by_field_name("name")
+        value_node = node.child_by_field_name("value")
+        if name_node is None or value_node is None:
+            continue
+        resolved = _resolve_repo_script(_node_text(value_node, code), rel_path, scripts, by_basename)
+        if resolved:
+            variables[_node_text(name_node, code).strip()] = resolved
+    return variables
+
+
+def _extract_script_runs(
+    root_node,
+    code: bytes,
+    rel_path: str,
+    file_id: str,
+    builder: GraphBuilder,
+    file_source: str,
+    scripts: dict[str, str],
+    by_basename: dict[str, str],
+) -> None:
+    """Emit `runs_script` from this file to each repo script it executes.
+
+    WHY (2026-11-28).  A test that runs `bash tools/qwen-hooks/post-edit-check.sh`
+    exercises that script's top level and every helper its own `main` reaches, but
+    the call graph saw only `bash`, so all 69 helpers across 26 scripts read as
+    uncovered.  The edge names the SCRIPT, not its functions: coverage then follows
+    the script's own module-level call chain, so a helper no path calls stays
+    uncovered.  A blanket per-file credit would hide exactly the dead helper this
+    is meant to find.
+    """
+    runners = {"bash", "sh", "source", ".", "exec", "nohup"}
+    variables = _script_path_variables(root_node, code, rel_path, scripts, by_basename)
+    for node in _walk_nodes(root_node):
+        if node.type != "command":
+            continue
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            continue
+        name = _node_text(name_node, code).strip().strip("'\"")
+        arguments = [
+            child for index, child in enumerate(node.children) if node.field_name_for_child(index) == "argument"
+        ]
+        targets = []
+        if name == "@test":
+            # tree-sitter-bash does not know BATS syntax: `@test "name" { run bash
+            # x.sh; }` is ONE command whose arguments are the whole body.  Resolving
+            # every path-like argument is the only static route, and a path in a
+            # printf string only adds a tolerated false-used edge.
+            targets = list(arguments)
+        elif name in runners:
+            targets = [a for a in arguments if not _node_text(a, code).strip().startswith("-")]
+        elif "/" in name or name.startswith((".", "$")):
+            # `./bin/x`, `$REPO_ROOT/bin/x`, `tools/x.sh` as the command itself.
+            targets = [name_node]
+        for target in targets:
+            target_rel = _resolve_repo_script(_node_text(target, code), rel_path, scripts, by_basename, variables)
+            if not target_rel or scripts[target_rel] == file_id:
+                continue
+            builder.add_edge(
+                {
+                    "source": file_id,
+                    "target": scripts[target_rel],
+                    "label": "runs_script",
                     "confidence": ConfidenceLevel.EXTRACTED,
                     "sources": [file_source],
                 }

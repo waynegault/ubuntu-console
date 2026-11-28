@@ -310,3 +310,54 @@ def test_unresolved_calls_say_which_kind_they_are():
     report = build_report(graph)
     assert report.unresolved[0].role == "method"
     assert "by kind: method=1" in format_report(report)
+
+
+def test_a_test_that_runs_a_script_covers_its_main_chain_not_its_dead_helpers(tmp_path):
+    """Detects: a script executed by a test counting as one `bash` call (all helpers
+    uncovered), or the opposite cheat of crediting every function in the file."""
+    from kgraph.ast_extractor import extract_repo_graph
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "scripts" / "tool.sh").write_text(
+        "#!/usr/bin/env bash\nhelper() { :; }\ndead() { :; }\nmain() { helper; }\nmain\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_x.bats").write_text(
+        '#!/usr/bin/env bash\n@test "runs the tool" { bash scripts/tool.sh; }\n',
+        encoding="utf-8",
+    )
+    raw = extract_repo_graph(str(tmp_path))
+    assert any(
+        edge["label"] == "runs_script"
+        and edge["source"] == "ast_file:tests-test-x-bats"
+        and edge["target"] == "ast_file:scripts-tool-sh"
+        for edge in raw["edges"]
+    ), "the test runs the script, but the graph did not record it"
+    report = coverage_of(Graph.from_dict(raw))
+    assert "ast_func:bash:scripts-tool-sh::main" in report.covered
+    assert "ast_func:bash:scripts-tool-sh::helper" in report.covered
+    assert "ast_func:bash:scripts-tool-sh::dead" in report.uncovered, (
+        "a helper no executed path calls must stay uncovered"
+    )
+
+
+def test_a_script_run_through_a_file_variable_is_still_an_edge(tmp_path):
+    """Detects: `TOOL="$REPO_ROOT/scripts/x.sh"; bash "$TOOL"` losing the edge —
+    the shape every hook suite in this repo uses."""
+    from kgraph.ast_extractor import extract_repo_graph
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "scripts" / "tool.sh").write_text("#!/usr/bin/env bash\nmain() { :; }\nmain\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_x.bats").write_text(
+        '#!/usr/bin/env bash\nTOOL="$REPO_ROOT/scripts/tool.sh"\n@test "runs" { bash "$TOOL"; }\n',
+        encoding="utf-8",
+    )
+    raw = extract_repo_graph(str(tmp_path))
+    assert any(
+        edge["label"] == "runs_script"
+        and edge["source"] == "ast_file:tests-test-x-bats"
+        and edge["target"] == "ast_file:scripts-tool-sh"
+        for edge in raw["edges"]
+    )
