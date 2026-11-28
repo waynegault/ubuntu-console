@@ -138,7 +138,7 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 20
+# Module Version: 21
 #   v20 (2026-11-28): two strings from v19 wrapped across lines, no behaviour change, so
 #   the §18.3 8.1.8 non-comment >120-column counter returns to its 287 baseline.  v19's
 #   own commit pushed the counter to 289 and refused every later push.
@@ -1829,6 +1829,107 @@ PY
 
     if node --check "$f"; then
         echo "  patched  corefilter ($name; syntax verified)"
+    else
+        echo "  BROKEN   $name - rolling back from ${backup/#$HOME/~}" >&2
+        cp -p "$backup" "$f"
+        rc=1
+    fi
+done
+
+# ------------------------------------------------------------------------------
+# Hunk 9 (hostcap): the HOST bundle's own index caps.
+#
+# `dist/extension.cjs` sits ONE LEVEL ABOVE the chunk dirs the globs above reach, so nothing here
+# ever selected it. Measured 2026-11-28: it carries a SECOND copy of the writer (`cts`/`vdt`) whose
+# caps are hardcoded at n=200 / r=25e3, reached by BOTH routes -- `vdt`'s defaults AND `cts`'s first
+# call `vdt(t,r)`, which passes only `r` and so falls through to those defaults. Patching only the
+# defaults is INERT, because the call site supplies them explicitly.
+#
+# THE ANCHOR IS THE WHOLE FUNCTION, deliberately. Individual strings are not unique in this file:
+# measured on a reconstructed stock copy, `(limit: ${200})` occurs twice, `t.length>200&&` twice,
+# `u>25e3` five times and `slice(0,200)` eighteen. A per-string substitution would corrupt
+# unrelated code. The `cts` function is 1222 bytes and occurs EXACTLY ONCE.
+#
+# The two forms are carried base64-encoded: both contain backslashes, `$` and backticks, which no
+# heredoc or shell literal survives intact.
+# ------------------------------------------------------------------------------
+HOSTCAP_STOCK_B64='ZnVuY3Rpb24gY3RzKHQsZT0iIixuPTAscj0wLG89ITEpe2xldHtjb250ZW50OnMsZHJvcHBlZDphfT12ZHQodCxyKTtpZihhLmxlbmd0aD09PTAmJiFlKXJldHVybiBzO2xldCBsPVtdO3QubGVuZ3RoPjIwMCYmbC5wdXNoKGAke3QubGVuZ3RofSBlbnRyaWVzIChsaW1pdDogJHsyMDB9KWApO2xldCBjPXQuc2xpY2UoMCwyMDApLHU9Yy5qb2luKGAKYCkubGVuZ3RoLGQ9Yy5tYXAoUz0+Uy5zbGljZSgwLDE1MCkpLmpvaW4oYApgKS5sZW5ndGgscD11PjI1ZTMmJmQ8PTI1ZTM7dT4yNTYwMDAmJmwucHVzaChgJHt1fSBVVEYtMTYgY29kZSB1bml0cyAobGltaXQ6ICR7MjVlM30pIFx1MjAxNCAke3A/ImluZGV4IGVudHJpZXMgYXJlIHRvbyBsb25nIjoiY3VtdWxhdGl2ZSBpbmRleCBlbnRyeSBsZW5ndGgifWApO2xldCBmPWwubGVuZ3RoPjA/YCAke2wuam9pbigiOyAiKX0uYDoiIixtPWwubGVuZ3RoPT09MD8iIjpwPyIgT3ZlcmxvbmcgZW50cmllcyBhbHJlYWR5IG9taXQgZGVzY3JpcHRpb25zLiBTaG9ydGVuIHRoZWlyIHRvcGljLWZpbGUgcGF0aHMgb3IgZnJvbnRtYXR0ZXIgbmFtZXMsIG9yIG1lcmdlIHRvcGljIGZpbGVzL3JlbW92ZSBvYnNvbGV0ZSBvbmVzLiBFZGl0aW5nIG9ubHkgdGhlIGdlbmVyYXRlZCBpbmRleCB3aWxsIG5vdCBzdXJ2aXZlIGEgcmVidWlsZC4iOnU+MjVlMz8iIFNob3J0ZW4gdG9waWMtZmlsZSBwYXRocyBvciBmcm9udG1hdHRlciBuYW1lcy9kZXNjcmlwdGlvbnMsIG9yIG1lcmdlL3JlbW92ZSB0b3BpYyBmaWxlcy4gRWRpdGluZyBvbmx5IHRoZSBnZW5lcmF0ZWQgaW5kZXggd2lsbCBub3Qgc3Vydml2ZSBhIHJlYnVpbGQuIjoiIE1lcmdlIHRvcGljIGZpbGVzIG9yIHJlbW92ZSBvYnNvbGV0ZSBvbmVzIHRvIHJlZHVjZSB0aGUgaW5kZXguIEVkaXRpbmcgb25seSB0aGUgZ2VuZXJhdGVkIGluZGV4IHdpbGwgbm90IHN1cnZpdmUgYSByZWJ1aWxkLiIsaD1uPjA/IiBNZXJnZSB0b3BpYyBmaWxlcyBvciByZW1vdmUgb2Jzb2xldGUgb25lcyB0byByZWR1Y2UgdGhlIGZpbGUgY291bnQuIjoiIixnPWwubGVuZ3RoPT09MCYmbj4wP3hybjp3ZHQseT1gJHtlfSR7bX0ke2h9YCxBPWAke2d9JHtmfWAsdz1TPT5gJHtBfSR7YmR0KFMsdC5sZW5ndGgpfSR7eX1gO2lmKCFvKXJldHVybiBzK3coYSk7bGV0IGI9dmR0KHQsciwxOTgsMjVlMy1BLmxlbmd0aC15Lmxlbmd0aC1rcm4pO3JldHVybiBiLmNvbnRlbnQrdyhiLmRyb3BwZWQpfQ=='
+HOSTCAP_PATCHED_B64='LyogTE9DQUwgUEFUQ0ggMjAyNi0xMS0yOCAocXdlbi1tZW1vcnktaW5kZXgtaG9zdGNhcCkgKi9mdW5jdGlvbiBjdHModCxlPSIiLG49MCxyPTAsbz0hMSl7bGV0e2NvbnRlbnQ6cyxkcm9wcGVkOmF9PXZkdCh0LHIsNTAwLDI1NjAwMCk7aWYoYS5sZW5ndGg9PT0wJiYhZSlyZXR1cm4gcztsZXQgbD1bXTt0Lmxlbmd0aD41MDAmJmwucHVzaChgJHt0Lmxlbmd0aH0gZW50cmllcyAobGltaXQ6ICR7NTAwfSlgKTtsZXQgYz10LnNsaWNlKDAsNTAwKSx1PWMuam9pbihgCmApLmxlbmd0aCxkPWMubWFwKFM9PlMuc2xpY2UoMCwxNTApKS5qb2luKGAKYCkubGVuZ3RoLHA9dT4yNTYwMDAmJmQ8PTI1NjAwMDt1PjI1NjAwMCYmbC5wdXNoKGAke3V9IFVURi0xNiBjb2RlIHVuaXRzIChsaW1pdDogJHsyNTYwMDB9KSBcdTIwMTQgJHtwPyJpbmRleCBlbnRyaWVzIGFyZSB0b28gbG9uZyI6ImN1bXVsYXRpdmUgaW5kZXggZW50cnkgbGVuZ3RoIn1gKTtsZXQgZj1sLmxlbmd0aD4wP2AgJHtsLmpvaW4oIjsgIil9LmA6IiIsbT1sLmxlbmd0aD09PTA/IiI6cD8iIE92ZXJsb25nIGVudHJpZXMgYWxyZWFkeSBvbWl0IGRlc2NyaXB0aW9ucy4gU2hvcnRlbiB0aGVpciB0b3BpYy1maWxlIHBhdGhzIG9yIGZyb250bWF0dGVyIG5hbWVzLCBvciBtZXJnZSB0b3BpYyBmaWxlcy9yZW1vdmUgb2Jzb2xldGUgb25lcy4gRWRpdGluZyBvbmx5IHRoZSBnZW5lcmF0ZWQgaW5kZXggd2lsbCBub3Qgc3Vydml2ZSBhIHJlYnVpbGQuIjp1PjI1NjAwMD8iIFNob3J0ZW4gdG9waWMtZmlsZSBwYXRocyBvciBmcm9udG1hdHRlciBuYW1lcy9kZXNjcmlwdGlvbnMsIG9yIG1lcmdlL3JlbW92ZSB0b3BpYyBmaWxlcy4gRWRpdGluZyBvbmx5IHRoZSBnZW5lcmF0ZWQgaW5kZXggd2lsbCBub3Qgc3Vydml2ZSBhIHJlYnVpbGQuIjoiIE1lcmdlIHRvcGljIGZpbGVzIG9yIHJlbW92ZSBvYnNvbGV0ZSBvbmVzIHRvIHJlZHVjZSB0aGUgaW5kZXguIEVkaXRpbmcgb25seSB0aGUgZ2VuZXJhdGVkIGluZGV4IHdpbGwgbm90IHN1cnZpdmUgYSByZWJ1aWxkLiIsaD1uPjA/IiBNZXJnZSB0b3BpYyBmaWxlcyBvciByZW1vdmUgb2Jzb2xldGUgb25lcyB0byByZWR1Y2UgdGhlIGZpbGUgY291bnQuIjoiIixnPWwubGVuZ3RoPT09MCYmbj4wP3hybjp3ZHQseT1gJHtlfSR7bX0ke2h9YCxBPWAke2d9JHtmfWAsdz1TPT5gJHtBfSR7YmR0KFMsdC5sZW5ndGgpfSR7eX1gO2lmKCFvKXJldHVybiBzK3coYSk7bGV0IGI9dmR0KHQsciw0OTgsMjU2MDAwLUEubGVuZ3RoLXkubGVuZ3RoLWtybik7cmV0dXJuIGIuY29udGVudCt3KGIuZHJvcHBlZCl9'
+
+host_files=()
+for d in "${chunk_dirs[@]}"; do
+    # .../dist/qwen-cli/chunks -> .../dist/extension.cjs
+    host="${d%/qwen-cli/chunks}/extension.cjs"
+    [[ -f "$host" ]] && host_files+=("$host")
+done
+
+for f in "${host_files[@]}"; do
+    name="${f/#$HOME/~}"
+
+    # Three states, read from the property rather than the marker alone: the patched call site is
+    # `vdt(t,r,500,256000)`, the stock one is `vdt(t,r)`. A marker without the call site is a
+    # counterfeit receipt -- the exact shape that made the defaults-only patch look applied.
+    st_host="UNKNOWN"
+    if grep -qF 'vdt(t,r,500,256000)' "$f"; then
+        if grep -qF 'vdt(t,r,198,25e3-' "$f"; then
+            st_host="counterfeit"
+        else
+            st_host="applied"
+        fi
+    elif grep -qF 'vdt(t,r,198,25e3-' "$f" || grep -qF 'vdt(t,r)' "$f"; then
+        if grep -qF 'qwen-memory-index-hostcap' "$f"; then
+            st_host="counterfeit"
+        else
+            st_host="stock"
+        fi
+    fi
+
+    if [[ "$st_host" == "UNKNOWN" ]]; then
+        echo "  NEEDS    $name (hostcap: UNKNOWN — neither the stock nor the patched call site is present)" >&2
+        rc=1
+        continue
+    fi
+    if [[ "$st_host" == "applied" ]]; then
+        echo "  ok       $name (hostcap: applied)"
+        continue
+    fi
+    if (( check_only )); then
+        echo "  NEEDS    $name (hostcap: $st_host)" >&2
+        rc=1
+        continue
+    fi
+
+    backup="$f.orig-hostcap"
+    if [[ ! -f "$backup" ]]; then
+        cp -p "$f" "$backup"
+        echo "  backup   ${backup/#$HOME/~}"
+    fi
+
+    if ! env PYTHONPATH= STOCK_B64="$HOSTCAP_STOCK_B64" PATCHED_B64="$HOSTCAP_PATCHED_B64" \
+        python3 - "$f" <<'HOSTCAP'
+import base64, os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+STOCK = base64.b64decode(os.environ["STOCK_B64"]).decode("utf-8")
+PATCHED = base64.b64decode(os.environ["PATCHED_B64"]).decode("utf-8")
+n = src.count(STOCK)
+if n != 1:
+    raise SystemExit(f"the stock cts function occurs {n} times (expected 1)")
+out = src.replace(STOCK, PATCHED, 1)
+if "qwen-memory-index-hostcap" not in out:
+    raise SystemExit("the hostcap marker is absent from the result")
+if "vdt(t,r,198,25e3-" in out:
+    raise SystemExit("a stock cap survived in the result")
+p.write_text(out, encoding="utf-8")
+HOSTCAP
+    then
+        echo "  MISMATCH $name - the host anchor did not match; the bundle is UNCHANGED (backup kept)" >&2
+        rc=1
+        continue
+    fi
+
+    if node --check "$f"; then
+        echo "  patched  hostcap ($name; syntax verified)"
     else
         echo "  BROKEN   $name - rolling back from ${backup/#$HOME/~}" >&2
         cp -p "$backup" "$f"

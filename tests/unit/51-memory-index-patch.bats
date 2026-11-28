@@ -724,4 +724,44 @@ EOPY
     [[ "$output" == *"corefilter: applied"* ]]
 }
 
+@test "index patch (hostcap): the HOST bundle's cts caps are raised, and a re-run is a no-op" {
+    # `dist/extension.cjs` sits one level ABOVE dist/qwen-cli/chunks, which is where every glob in
+    # the patcher stops -- so before 2026-11-28 nothing here ever selected it, and its own copy of
+    # the writer kept hardcoded caps at n=200 / r=25e3. Measured live: with only the chunk patched,
+    # a store of 290 entries / 43,340 units still emitted a truncation notice.
+    #
+    # The caps are reached by TWO routes and patching one is inert: `vdt`'s defaults AND cts's own
+    # first call `vdt(t,r)`, which passes only `r` and so falls through to those defaults. This case
+    # asserts the call site, which is the half that a defaults-only patch would leave behind.
+    command -v node >/dev/null || skip "node is required by the patcher's own syntax check"
+
+    dir="$BATS_TEST_TMPDIR/hostcap"
+    mkdir -p "$dir/qwen-cli/chunks"
+    # a chunk is present so the patcher's own "nothing to do" exit does not fire first
+    cp "$REPO_ROOT/tests/fixtures/memory-index-scancap-chunk.js" "$dir/qwen-cli/chunks/chunk-scan.js"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-hostcap-extension.cjs" "$dir/extension.cjs"
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir/qwen-cli/chunks" bash "$PATCHER" --check
+    [[ "$output" == *"hostcap: stock"* ]]
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"patched  hostcap"* ]]
+
+    # Both routes, not just the defaults.
+    grep -qF 'vdt(t,r,500,256000)' "$dir/extension.cjs"
+    grep -qF 'vdt(t,r,498,256000-' "$dir/extension.cjs"
+    # ...and the stock values are gone from the function that produced them.
+    ! grep -qF 'vdt(t,r,198,25e3-' "$dir/extension.cjs"
+    node --check "$dir/extension.cjs"
+
+    # A second run must not patch again -- the bundle is FOREIGN and this script runs after updates.
+    before="$(md5sum "$dir/extension.cjs" | cut -d" " -f1)"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    # The applied state reports through the shared `ok` line, not a per-hunk "already" word.
+    [[ "$output" == *"hostcap: applied"* ]]
+    [ "$(md5sum "$dir/extension.cjs" | cut -d" " -f1)" = "$before" ]
+}
+
 # end of file
