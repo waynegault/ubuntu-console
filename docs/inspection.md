@@ -3962,4 +3962,51 @@ every count below was re-derived on this tree.
   every gate except the CI verdict, which is red on remote `df5fb8aa` until this
   change-set is pushed and CI re-runs.
 
+18.10 Field Notes — the six graph anomalies, addressed (2026-11-28, later)
+
+The first end-of-project pass measured six structural anomalies on the new graph and
+left them as recommendations. This pass fixes them. The dead-code bar is unchanged:
+`tools/kgraph_deadcode_audit.py --check tools/kgraph-deadcode-sample.tsv` reads
+**197/200, 0 false-unused, PASS**.
+
+1. **Name-only ids merged symbols.** `ast_func:<lang>:<name>` carried no file, so
+   `setup` was ONE node with 121 definitions, `teardown` 64, `main` 46 (`warn` 22), and
+   211 function nodes and 21 class nodes collided. Ids now carry the file
+   (`ast_func:<lang>:<file-slug>::<name>`), and CALL nodes do too for any name the repo
+   defines, so a call resolves against its own file's definition first. After: **0
+   collisions**; a call in `tests/unit/a.bats` no longer credits `setup` in 120 others.
+   A method/attribute call links only to a same-file definition or a UNIQUE name, and a
+   shell/Python builtin is never linked to another file's override — the rules that stop
+   `obj.get()` and `cd` from collecting hundreds of false callers.
+2. **God nodes were unresolved call names.** `get` 459, `main` 329, `len`, `join`,
+   `str`, `printf`, `dirname`. The table now ranks **production modules** over a
+   projected call graph (test files excluded, degree ≥ 2, per-component eigenvector
+   scaled by component share). After: `scripts/kgraph/__init__.py`,
+   `scripts/11e-llm-model.sh`, `tools/vscode-companion-state/…trim.py`, …
+3. **Communities collapsed.** Top 3 of 121 held 7,694 of 9,636 nodes (80%). Detection now
+   runs over the function/class/file projection with calls projected through call nodes,
+   so an unresolved call hub is not a bridge. After: **30 communities**, top 3 hold
+   **26.7%**.
+4. **Coverage was a 83.6% lower bound.** The 326 uncovered concentrated in dispatch.
+   Coverage now seeds from a test file's direct calls, module-level calls and `registers`
+   edges in a test-imported file, and a covered function makes its file import-reachable.
+   After: **94.7% (2,053/2,168)**, 115 remaining, still reported as a lower bound.
+5. **TypedDicts and value-passed classes read isolated.** Classes now join the
+   known-name set, and a bare identifier is recorded as a reference unless it is an
+   attribute's OBJECT or a bound target. After: **0 isolated classes**; the only
+   isolated callable is `redirect_request`, a `urllib` override the stdlib invokes (known
+   residual — keep).
+6. **The headline counted docstrings.** 803 of the 812 "defined but never referenced"
+   symbols were documentation. `format_report` now prints callable symbols and
+   documentation-only separately (`--deadcode-all` lists the docstrings). After:
+   **1 callable, 808 documentation-only** — the same tree, read at the right scale.
+
+Costs, stated: the graph grew to **15,497 nodes / 50,097 edges** (from 9,636 / 39,876)
+because call nodes are per-file for known names and type-annotation references are
+recorded; unresolved call sites rose to **1,427** (from 688) because a method name with
+no type information is now honestly unresolved instead of falsely linked. `recall_by_depth`
+stays as the sample's known-dead control; it is no longer in the isolated list because it
+has an outgoing call (degree 2), which is the analysis's degree rule, not a change of
+verdict — the sample still certifies it as unused.
+
 <!-- end of file -->

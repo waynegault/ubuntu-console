@@ -28,6 +28,7 @@ import importlib
 import logging
 import time
 import warnings
+from pathlib import Path
 from typing import Any
 
 from .constants import COMMUNITY_DIGEST_VERSION
@@ -95,6 +96,83 @@ def _build_nx_graph(graph: Graph) -> Any:
     return G
 
 
+def _is_test_file_path(rel_path: str) -> bool:
+    """A path that is test code: under tests/, named test_*, or a .bats suite."""
+    path = Path(rel_path)
+    return "tests" in path.parts or path.name.startswith("test_") or path.suffix == ".bats"
+
+
+def _build_symbol_nx_graph(
+    graph: Graph, *, include_files: bool = False, exclude_tests: bool = False, files_only: bool = False
+) -> Any:
+    """A symbol graph with CALLS projected through the call nodes.
+
+    WHY (2026-11-28).  The full graph's most central nodes were unresolved EXTERNAL
+    call names — `get` 459, `main` 329, `len`, `join`, `str`, `printf`, `dirname` — and
+    the top three of 121 communities held 7,694 of 9,636 nodes.  A call node with no
+    definition is a hub that bridges everything, so both rankings described the
+    extractor's unresolved names rather than the code's architecture.
+
+    Projection: for every call node, each caller is joined directly to the call's
+    resolved function/class.  Call, docstring and module nodes are not vertices here;
+    nothing is lost from the full graph, only from this view.
+
+    ``files_only`` collapses both ends to the file that owns the symbol, which is the
+    view ``find_god_nodes`` ranks: a file is an unambiguous vertex, while a bare
+    function name can still be a common method name (`split`, `get`) that resolution
+    cannot attribute with certainty.  ``exclude_tests`` drops test files from the file
+    set, so the ranking describes the production modules.
+    """
+    types = {n.id: n.type for n in graph.nodes}
+    owner_file: dict[str, str] = {}
+    for e in graph.edges:
+        if e.label == "defines" and types.get(e.source) == "file":
+            owner_file[e.target] = e.source
+
+    G = nx.Graph()
+    allowed: set[str] = set()
+    for n in graph.nodes:
+        if files_only:
+            if n.type == "file" and not (exclude_tests and _is_test_file_path(n.rel_path or n.path)):
+                allowed.add(n.id)
+        elif n.type in ("function", "class"):
+            allowed.add(n.id)
+        elif include_files and n.type == "file":
+            if exclude_tests and _is_test_file_path(n.rel_path or n.path):
+                continue
+            allowed.add(n.id)
+    G.add_nodes_from(allowed)
+
+    callers: dict[str, set[str]] = {}
+    callees: dict[str, set[str]] = {}
+    for e in graph.edges:
+        if e.label != "calls":
+            continue
+        if types.get(e.target) == "call":
+            callers.setdefault(e.target, set()).add(e.source)
+        if types.get(e.source) == "call" and types.get(e.target) in ("function", "class"):
+            callees.setdefault(e.source, set()).add(e.target)
+    for call_id, caller_ids in callers.items():
+        targets = callees.get(call_id, ())
+        for source in caller_ids:
+            src = owner_file.get(source, source) if files_only else source
+            if src not in allowed:
+                continue
+            for target in targets:
+                dst = owner_file.get(target, target) if files_only else target
+                if dst in allowed and src != dst:
+                    G.add_edge(src, dst, weight=1.0, distance=1.0)
+
+    # Registration and containment are real ties between a file and its symbols.
+    if not files_only:
+        for e in graph.edges:
+            if e.label == "registers" and e.source in allowed and e.target in allowed:
+                G.add_edge(e.source, e.target, weight=1.0, distance=1.0)
+            elif e.label == "defines" and e.source in allowed and e.target in allowed:
+                G.add_edge(e.source, e.target, weight=1.0, distance=1.0)
+    return G
+
+
 def detect_communities(graph: Graph | dict, method: str = "leiden_like", **kwargs) -> Graph:
     """Detect communities in a graph.
 
@@ -113,7 +191,16 @@ def detect_communities(graph: Graph | dict, method: str = "leiden_like", **kwarg
         return graph
 
     min_community_size = kwargs.get("min_community_size", 2)
-    G = _build_nx_graph(graph)
+    # Default is the SYMBOL projection, so a call-name hub cannot bridge every
+    # community.  Pass `symbol_projection=False` to cluster the raw node set.
+    symbol_projection = kwargs.get("symbol_projection", True)
+    G = _build_symbol_nx_graph(graph, include_files=True) if symbol_projection else _build_nx_graph(graph)
+    if symbol_projection and G.number_of_nodes() < 3:
+        # A typed fixture (or a memory-only graph) has no function/class nodes to
+        # project through; clustering the raw node set is the only answer, and it is
+        # still better than reporting "no communities".
+        logger.debug("symbol projection has %d node(s); clustering the full graph", G.number_of_nodes())
+        G = _build_nx_graph(graph)
 
     if G.number_of_nodes() < 3 or G.number_of_edges() < 2:
         logger.debug(
@@ -121,7 +208,7 @@ def detect_communities(graph: Graph | dict, method: str = "leiden_like", **kwarg
         )
         return graph
 
-    node_labels = {n.id: (n.label or n.id) for n in graph.nodes}
+    node_labels = {n.id: ((n.rel_path or n.label) if n.type == "file" else (n.label or n.id)) for n in graph.nodes}
 
     # Louvain on a huge merged graph is what makes builds appear hung: fall
     # back to greedy modularity (still good clusters, far faster) above the
@@ -177,8 +264,13 @@ def detect_communities(graph: Graph | dict, method: str = "leiden_like", **kwarg
     return graph
 
 
-def compute_centrality(graph: Graph | dict) -> dict:
+def compute_centrality(graph: Graph | dict, *, symbol_only: bool = False) -> dict:
     """Compute degree, betweenness, and eigenvector centrality.
+
+    ``symbol_only=True`` ranks the SYMBOL projection (functions and classes, with
+    calls projected through the call nodes) and is what ``find_god_nodes`` uses by
+    default.  The full graph's top nodes are unresolved external call names, which
+    describe the extractor's gaps rather than the code.
 
     Returns a dict mapping node_id -> {degree, betweenness, eigenvector, label}.
     """
@@ -188,12 +280,19 @@ def compute_centrality(graph: Graph | dict) -> dict:
         logger.debug("centrality skipped: networkx unavailable")
         return {}
 
-    G = _build_nx_graph(graph)
+    G = (
+        _build_symbol_nx_graph(graph, include_files=True, exclude_tests=True, files_only=True)
+        if symbol_only
+        else _build_nx_graph(graph)
+    )
+    if symbol_only and G.number_of_nodes() < 3:
+        logger.debug("symbol projection has %d node(s); using the full graph for centrality", G.number_of_nodes())
+        G = _build_nx_graph(graph)
     if G.number_of_nodes() < 2:
         logger.debug("centrality skipped: graph has %d node(s)", G.number_of_nodes())
         return {}
 
-    node_labels = {n.id: (n.label or n.id) for n in graph.nodes}
+    node_labels = {n.id: ((n.rel_path or n.label) if n.type == "file" else (n.label or n.id)) for n in graph.nodes}
     result: dict[str, dict] = {}
 
     degree = dict(G.degree())
@@ -249,6 +348,17 @@ def compute_centrality(graph: Graph | dict) -> dict:
             warning.lineno,
             warning.message,
         )
+    if symbol_only:
+        # Eigenvector centrality is normalised PER COMPONENT, so a small island's
+        # centre scores ~0.7 and outranks a real hub (measured 2026-11-28:
+        # `_main_with`, degree 6, ranked first).  Scale each component by its share of
+        # the largest one, so a 7-node island contributes sqrt(7/N) of its score.
+        components = [len(c) for c in nx.connected_components(G)]
+        largest = max(components, default=1)
+        for component in nx.connected_components(G):
+            factor = (len(component) / largest) ** 0.5
+            for nid in component:
+                eigenvector[nid] = eigenvector.get(nid, 0.0) * factor
 
     for nid in G.nodes():
         result[nid] = {
@@ -294,16 +404,28 @@ def _rank_nodes(centralities: dict) -> list[dict]:
     return scored
 
 
-def find_god_nodes(graph: Graph | dict, top_n: int = 10) -> list[dict]:
+def find_god_nodes(graph: Graph | dict, top_n: int = 10, *, symbol_only: bool = True) -> list[dict]:
     """Identify 'god nodes' — the most central, highly-connected nodes.
 
     Combines degree, betweenness, and eigenvector centrality into a
     composite score.  Returns sorted list with scores.
+
+    ``symbol_only`` defaults True: it ranks PRODUCTION MODULES (files), the one
+    unambiguous vertex, rather than bare function names — on the full graph the top
+    nodes were unresolved external call names (`get`, `len`, `printf`), and on a
+    function projection a common method name (`split`, `get`) still collects false
+    callers that resolution cannot attribute with certainty.
     """
-    centralities = compute_centrality(graph)
+    centralities = compute_centrality(graph, symbol_only=symbol_only)
     if not centralities:
         return []
-    return _rank_nodes(centralities)[:top_n]
+    ranked = _rank_nodes(centralities)
+    if symbol_only:
+        # A degree-1 node in a two-node component scores eigenvector 0.707 and would
+        # top the list on that alone (measured 2026-11-28: `_Output`, `read_holder`).
+        # "Most central" must at least have two neighbours.
+        ranked = [entry for entry in ranked if entry["degree"] >= 2]
+    return ranked[:top_n]
 
 
 # ── Community digest (the article's community report) ──────────────────
@@ -349,7 +471,7 @@ def digest_communities(
     if not graph.meta.communities:
         return graph
 
-    centralities = compute_centrality(graph)
+    centralities = compute_centrality(graph, symbol_only=True)
     if not centralities:
         # networkx unavailable, or fewer than two nodes: membership may still
         # exist (it was cached with the graph), but the digest fields cannot be

@@ -55,13 +55,13 @@ def test_a_docstring_behind_a_shebang_is_found(tmp_path):
         '#!/usr/bin/env python3\n"""Module doc."""\n\n\ndef f():\n    """Do it."""\n    return 1\n'
     )
     assert any(label == "Do it." for _, label in docs)
-    assert any(target == "ast_func:python:f" for _, target, _ in edges)
+    assert any(target == "ast_func:python:a-py::f" for _, target, _ in edges)
 
 
 def test_a_class_docstring_documents_the_class():
     """Detects: classes left undocumented while functions are covered."""
     docs, edges = _docstrings('class C:\n    """A thing."""\n    pass\n')
-    assert any(target == "ast_class:python:C" for _, target, _ in edges)
+    assert any(target == "ast_class:python:a-py::C" for _, target, _ in edges)
 
 
 def test_documents_is_not_counted_as_a_use():

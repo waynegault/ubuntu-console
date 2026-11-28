@@ -165,12 +165,12 @@ class KGraphTests(unittest.TestCase):
                 f.write("undefined_cmd\n")
             g = kgraph.extract_repo_graph(src)
         edges = {(e["source"], e["target"], e.get("label")) for e in g["edges"]}
-        self.assertIn(("ast_call:bash:helper", "ast_func:bash:helper", "calls"), edges)
+        self.assertIn(("ast_call:bash:main-sh::helper", "ast_func:bash:lib-sh::helper", "calls"), edges)
         # calls to names with no definition are not linked.  The id carries the language
         # AND the name verbatim, so this must name `undefined_cmd` exactly — a slugged
         # `undefined-cmd` can no longer be produced, and asserting NotIn on it would
         # pass for the wrong reason.
-        self.assertNotIn(("ast_call:bash:undefined_cmd", "ast_func:bash:undefined_cmd", "calls"), edges)
+        self.assertNotIn(("ast_call:bash:main-sh::undefined_cmd", "ast_func:bash:undefined_cmd", "calls"), edges)
 
     def test_graph_db_round_trip_supports_basename_path(self):
         kgraph = load_kgraph_module()
@@ -1706,8 +1706,8 @@ class TestDispatcherCallEdges(unittest.TestCase):
                 )
             graph = extract_repo_graph(td)
         edges = {(e["source"], e["label"], e["target"]) for e in graph["edges"]}
-        self.assertIn(("ast_file:mod-sh", "calls", "ast_call:bash:__target_fn"), edges)
-        self.assertIn(("ast_call:bash:__target_fn", "calls", "ast_func:bash:__target_fn"), edges)
+        self.assertIn(("ast_file:mod-sh", "calls", "ast_call:bash:mod-sh::__target_fn"), edges)
+        self.assertIn(("ast_call:bash:mod-sh::__target_fn", "calls", "ast_func:bash:mod-sh::__target_fn"), edges)
 
     def test_only_bare_word_arguments_become_calls(self):
         """A quoted or substituted argument is not statically resolvable, so no edge."""
@@ -1749,8 +1749,10 @@ class TestTrapHandlerCallEdges(unittest.TestCase):
                 )
             graph = extract_repo_graph(td)
         edges = {(e["source"], e["label"], e["target"]) for e in graph["edges"]}
-        self.assertIn(("ast_file:mod-sh", "calls", "ast_call:bash:__bench_cleanup"), edges)
-        self.assertIn(("ast_call:bash:__bench_cleanup", "calls", "ast_func:bash:__bench_cleanup"), edges)
+        self.assertIn(("ast_file:mod-sh", "calls", "ast_call:bash:mod-sh::__bench_cleanup"), edges)
+        self.assertIn(
+            ("ast_call:bash:mod-sh::__bench_cleanup", "calls", "ast_func:bash:mod-sh::__bench_cleanup"), edges
+        )
 
     def test_bare_word_handler_is_recorded(self):
         from kgraph.ast_extractor import extract_repo_graph
@@ -1760,7 +1762,7 @@ class TestTrapHandlerCallEdges(unittest.TestCase):
                 f.write("#!/usr/bin/env bash\ncleanup() { :; }\ntrap cleanup EXIT\n")
             graph = extract_repo_graph(td)
         edges = {(e["source"], e["label"], e["target"]) for e in graph["edges"]}
-        self.assertIn(("ast_file:mod-sh", "calls", "ast_call:bash:cleanup"), edges)
+        self.assertIn(("ast_file:mod-sh", "calls", "ast_call:bash:mod-sh::cleanup"), edges)
 
     def test_signal_arguments_are_not_recorded_as_calls(self):
         """Only the handler is a call site — the signal names are arguments."""
@@ -1783,7 +1785,7 @@ class TestTrapHandlerCallEdges(unittest.TestCase):
                 f.write('#!/usr/bin/env bash\nhandler=cleanup_thing\ntrap "$handler" INT\n')
             graph = extract_repo_graph(td)
         targets = {e["target"] for e in graph["edges"] if e["label"] == "calls"}
-        self.assertNotIn("ast_call:bash:cleanup_thing", targets)
+        self.assertNotIn("ast_call:bash:mod-sh::cleanup_thing", targets)
 
 
 class TestSymbolIdsDoNotCollide(unittest.TestCase):
@@ -1809,11 +1811,15 @@ class TestSymbolIdsDoNotCollide(unittest.TestCase):
                 )
             graph = extract_repo_graph(td)
         ids = {n["id"] for n in graph["nodes"]}
-        self.assertIn("ast_func:bash:__model_recommend", ids)
-        self.assertIn("ast_func:bash:model-recommend", ids)
+        self.assertIn("ast_func:bash:mod-sh::__model_recommend", ids)
+        self.assertIn("ast_func:bash:mod-sh::model-recommend", ids)
         edges = {(e["source"], e["label"], e["target"]) for e in graph["edges"]}
-        self.assertIn(("ast_call:bash:__model_recommend", "calls", "ast_func:bash:__model_recommend"), edges)
-        self.assertIn(("ast_call:bash:model-recommend", "calls", "ast_func:bash:model-recommend"), edges)
+        self.assertIn(
+            ("ast_call:bash:mod-sh::__model_recommend", "calls", "ast_func:bash:mod-sh::__model_recommend"), edges
+        )
+        self.assertIn(
+            ("ast_call:bash:mod-sh::model-recommend", "calls", "ast_func:bash:mod-sh::model-recommend"), edges
+        )
 
     def test_case_is_preserved_in_ids(self):
         from kgraph.ast_extractor import extract_repo_graph
@@ -1823,8 +1829,8 @@ class TestSymbolIdsDoNotCollide(unittest.TestCase):
                 f.write("#!/usr/bin/env bash\nLOG_ONE() { :; }\nlog_one() { :; }\n")
             graph = extract_repo_graph(td)
         ids = {n["id"] for n in graph["nodes"]}
-        self.assertIn("ast_func:bash:LOG_ONE", ids)
-        self.assertIn("ast_func:bash:log_one", ids)
+        self.assertIn("ast_func:bash:mod-sh::LOG_ONE", ids)
+        self.assertIn("ast_func:bash:mod-sh::log_one", ids)
 
     def test_unsafe_characters_are_escaped_not_dropped(self):
         """The `:` builtin used to land on the empty id ``ast_call:``."""
@@ -2556,15 +2562,21 @@ class AstSourceLineageTests(unittest.TestCase):
 
         nodes = {n["id"]: n for n in graph["nodes"]}
         self.assertEqual(nodes["ast_file:lib-sh"]["sources"], ["file:lib.sh"])
-        self.assertEqual(nodes["ast_func:bash:helper"]["sources"], ["file:lib.sh"])
+        self.assertEqual(nodes["ast_func:bash:lib-sh::helper"]["sources"], ["file:lib.sh"])
         # A name-keyed call node aggregates every caller, so it carries no source.
-        self.assertEqual(nodes["ast_call:bash:helper"]["sources"], [])
+        self.assertEqual(nodes["ast_call:bash:main-sh::helper"]["sources"], [])
 
         edges = {(e["source"], e["target"], e.get("label")): e for e in graph["edges"]}
-        self.assertEqual(edges[("ast_file:lib-sh", "ast_func:bash:helper", "defines")]["sources"], ["file:lib.sh"])
-        self.assertEqual(edges[("ast_file:main-sh", "ast_call:bash:helper", "calls")]["sources"], ["file:main.sh"])
+        self.assertEqual(
+            edges[("ast_file:lib-sh", "ast_func:bash:lib-sh::helper", "defines")]["sources"], ["file:lib.sh"]
+        )
+        self.assertEqual(
+            edges[("ast_file:main-sh", "ast_call:bash:main-sh::helper", "calls")]["sources"], ["file:main.sh"]
+        )
         # Derived by name resolution, not asserted by a document.
-        self.assertEqual(edges[("ast_call:bash:helper", "ast_func:bash:helper", "calls")]["sources"], [])
+        self.assertEqual(
+            edges[("ast_call:bash:main-sh::helper", "ast_func:bash:lib-sh::helper", "calls")]["sources"], []
+        )
 
     def test_ast_source_key_is_repo_relative_not_absolute(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2721,3 +2733,66 @@ class AsGraphTests(unittest.TestCase):
         bad: Any = "not a graph"
         with self.assertRaises(Exception):
             as_graph(bad)
+
+
+class GodNodeProjectionTests(unittest.TestCase):
+    """God nodes rank production MODULES, not unresolved call names.
+
+    Measured 2026-11-28: the full graph's top nodes were `get` (459), `main` (329),
+    `len`, `printf` — call nodes and builtins — so the table described the extractor's
+    gaps, not the architecture.  A common method name (`split`, `get`) still collects
+    false callers even on a function projection, which is why the ranking is by FILE.
+    """
+
+    def test_god_nodes_rank_production_files_not_call_names(self):
+        """Detects: a call name, a test file, or a function ranking as a god node."""
+        graph = {
+            "nodes": [
+                {"id": "ast_file:scripts-a-py", "label": "a.py", "type": "file", "rel_path": "scripts/a.py"},
+                {"id": "ast_file:scripts-c-py", "label": "c.py", "type": "file", "rel_path": "scripts/c.py"},
+                {"id": "ast_file:tools-b-py", "label": "b.py", "type": "file", "rel_path": "tools/b.py"},
+                {
+                    "id": "ast_file:tests-test-a-py",
+                    "label": "test_a.py",
+                    "type": "file",
+                    "rel_path": "tests/test_a.py",
+                },
+                {"id": "ast_func:python:scripts-a-py::one", "label": "one", "type": "function", "file": "scripts/a.py"},
+                {
+                    "id": "ast_func:python:scripts-c-py::three",
+                    "label": "three",
+                    "type": "function",
+                    "file": "scripts/c.py",
+                },
+                {"id": "ast_func:python:tools-b-py::two", "label": "two", "type": "function", "file": "tools/b.py"},
+                {"id": "ast_call:python:scripts-a-py::two", "label": "two", "type": "call", "file": "scripts/a.py"},
+                {"id": "ast_call:python:scripts-c-py::two", "label": "two", "type": "call", "file": "scripts/c.py"},
+            ],
+            "edges": [
+                {"source": "ast_file:scripts-a-py", "target": "ast_func:python:scripts-a-py::one", "label": "defines"},
+                {
+                    "source": "ast_file:scripts-c-py",
+                    "target": "ast_func:python:scripts-c-py::three",
+                    "label": "defines",
+                },
+                {"source": "ast_file:tools-b-py", "target": "ast_func:python:tools-b-py::two", "label": "defines"},
+                {"source": "ast_file:scripts-a-py", "target": "ast_call:python:scripts-a-py::two", "label": "calls"},
+                {"source": "ast_file:scripts-c-py", "target": "ast_call:python:scripts-c-py::two", "label": "calls"},
+                {
+                    "source": "ast_call:python:scripts-a-py::two",
+                    "target": "ast_func:python:tools-b-py::two",
+                    "label": "calls",
+                },
+                {
+                    "source": "ast_call:python:scripts-c-py::two",
+                    "target": "ast_func:python:tools-b-py::two",
+                    "label": "calls",
+                },
+                {"source": "ast_file:tests-test-a-py", "target": "ast_call:python:scripts-a-py::two", "label": "calls"},
+            ],
+        }
+        gods = kgraph.find_god_nodes(graph)
+        self.assertTrue(gods, "the projection must rank at least the module both callers reach")
+        self.assertTrue(all(entry["id"].startswith("ast_file:") for entry in gods), gods)
+        self.assertNotIn("tests/test_a.py", {entry["label"] for entry in gods})
+        self.assertEqual(gods[0]["label"], "tools/b.py")

@@ -307,39 +307,84 @@ def test_coverage(graph: Graph) -> CoverageReport:
     covered even though no test names it. A direct-only reading reported 261/1963
     (13.3%) on this tree, which is not what the question means.
 
-    Seeds are the functions a test file calls directly; the fixpoint follows
-    `func -> call -> func` edges forward from every covered function.
+    Seeds are what EXECUTES when a test imports a module:
+    * a call a test file makes directly;
+    * a module-level call or `registers` edge in a file a test imports, or in a file
+      whose function a test reaches (importing a module runs its module level — this
+      is what covers argparse dispatch tables and decorator registrations);
+    * `registers` edges target the registered function, so the decorator itself is a
+      use even with no call syntax.
+    The fixpoint then follows `func -> call -> func` and `registers` forward from
+    every covered function.
+
+    Still a LOWER bound: dispatch the extractor cannot see (a string built at
+    runtime, an external command) reads uncovered, which is a fact about the
+    extractor and never a dead-code claim.
     """
     nodes, out, inc = _index(graph)
     functions = {nid for nid, n in nodes.items() if n.type == "function" and _is_production(n)}
+    # file that DEFINES a symbol, for the import-executes-module-level rule.
+    file_of = {
+        e.target: e.source
+        for e in graph.edges
+        if e.label == "defines" and nodes.get(e.source) is not None and nodes[e.source].type == "file"
+    }
+    reachable_files = {nid for nid, n in nodes.items() if n.type == "file" and _is_test_path(_node_path(n))}
 
     def callees_of(call_id: str) -> set[str]:
         return {edge.target for edge in out.get(call_id, ()) if edge.label == "calls" and edge.target in functions}
 
     covered: set[str] = set()
-    for call_id, edges in inc.items():
-        call_node = nodes.get(call_id)
-        if call_node is None or call_node.type != "call":
-            continue
-        test_reachable = any(
-            _is_test_path(_node_path(source))
-            for e in edges
-            if (source := nodes.get(e.source)) is not None and source.type == "file"
-        )
-        if test_reachable:
-            covered |= callees_of(call_id)
-
-    frontier = list(covered)
-    while frontier:
-        current = frontier.pop()
-        for edge in out.get(current, ()):
-            target_node = nodes.get(edge.target)
-            if target_node is None or target_node.type != "call":
+    changed = True
+    while changed:
+        changed = False
+        # Import closure: a reached file's imports resolve to more reached files.
+        for file_id in list(reachable_files):
+            for edge in out.get(file_id, ()):
+                if edge.label != "imports":
+                    continue
+                for resolved in out.get(edge.target, ()):
+                    if (
+                        resolved.label == "resolves_to"
+                        and resolved.target in nodes
+                        and nodes[resolved.target].type == "file"
+                        and resolved.target not in reachable_files
+                    ):
+                        reachable_files.add(resolved.target)
+                        changed = True
+        # A covered function proves its module was imported and its module level ran.
+        for function_id in covered:
+            defining_file = file_of.get(function_id)
+            if defining_file and defining_file not in reachable_files:
+                reachable_files.add(defining_file)
+                changed = True
+        # Module-level execution: calls and registrations in a reached file.
+        for call_id, edges in inc.items():
+            call_node = nodes.get(call_id)
+            if call_node is None or call_node.type != "call":
                 continue
-            for callee in callees_of(edge.target):
-                if callee not in covered:
+            if not any(edge.source in reachable_files for edge in edges):
+                continue
+            for callee in callees_of(call_id) - covered:
+                covered.add(callee)
+                changed = True
+        for edge in graph.edges:
+            if (
+                edge.label == "registers"
+                and edge.source in reachable_files
+                and edge.target in functions
+                and edge.target not in covered
+            ):
+                covered.add(edge.target)
+                changed = True
+        # Function-level calls from every covered function.
+        for function_id in list(covered):
+            for edge in out.get(function_id, ()):
+                if edge.label != "calls":
+                    continue
+                for callee in callees_of(edge.target) - covered:
                     covered.add(callee)
-                    frontier.append(callee)
+                    changed = True
 
     uncovered = functions - covered
     return CoverageReport(
@@ -373,17 +418,30 @@ def format_report(report: DeadcodeReport, *, show_all: bool = False, limit: int 
     isolated = report.isolated
     unwired = [s for s in isolated if not s.defined_only]
     defined_only = [s for s in isolated if s.defined_only]
-    lines.append(f"ISOLATED SYMBOLS  ({len(unwired)} with no edge, {len(defined_only)} defined but never referenced)")
+    # A docstring is a node too: 803 of 812 isolated symbols were documentation in the
+    # 2026-11-28 measurement, so one headline number read as 812 dead symbols.  Keep
+    # the two populations apart; the actionable figure is the callable one.
+    documentation = [s for s in defined_only if s.node_type == "docstring"]
+    callables = [s for s in defined_only if s.node_type != "docstring"]
+    lines.append(
+        f"ISOLATED SYMBOLS  ({len(unwired)} with no edge, {len(callables)} callable symbols "
+        f"defined but never referenced, {len(documentation)} documentation-only)"
+    )
     lines.append("  a WIRING GAP signal, not dead code: entry points (main, a systemd")
     lines.append("  ExecStart target, a function a user types) legitimately have degree <= 1")
     if report.isolated_by_type:
         lines.append("  by node type: " + ", ".join(f"{k}={v}" for k, v in report.isolated_by_type.items()))
     if report.by_language:
         lines.append("  by language: " + ", ".join(f"{k}={v}" for k, v in report.by_language.items()))
-    for symbol in isolated if show_all else unwired[:limit]:
+    actionable = unwired + callables
+    for symbol in actionable[: None if show_all else limit]:
         lines.append(f"    {symbol.label}  [{symbol.node_type}] {symbol.file}")
-    if not show_all and len(unwired) > limit:
-        lines.append(f"    ... {len(unwired) - limit} more with no edge (--deadcode-all)")
+    if not show_all and len(actionable) > limit:
+        lines.append(f"    ... {len(actionable) - limit} more callable symbols (--deadcode-all)")
+    if show_all and documentation:
+        lines.append(f"    documentation-only ({len(documentation)}):")
+        for symbol in documentation:
+            lines.append(f"    {symbol.label}  [docstring] {symbol.file}")
 
     unresolved = report.unresolved
     external = [u for u in unresolved if u.external]

@@ -49,10 +49,10 @@ def test_bash_caller_is_the_enclosing_function(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert ("ast_func:bash:caller", "ast_call:bash:helper", "calls") in edges, (
+    assert ("ast_func:bash:a-sh::caller", "ast_call:bash:a-sh::helper", "calls") in edges, (
         "the enclosing function must be recorded as the caller"
     )
-    assert ("ast_call:bash:helper", "ast_func:bash:helper", "calls") in edges
+    assert ("ast_call:bash:a-sh::helper", "ast_func:bash:a-sh::helper", "calls") in edges
 
 
 def test_bash_function_passed_as_an_argument_is_a_call(tmp_path):
@@ -68,8 +68,8 @@ def test_bash_function_passed_as_an_argument_is_a_call(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert ("ast_func:bash:main", "ast_call:bash:callback", "calls") in edges
-    assert ("ast_call:bash:callback", "ast_func:bash:callback", "calls") in edges
+    assert ("ast_func:bash:a-sh::main", "ast_call:bash:a-sh::callback", "calls") in edges
+    assert ("ast_call:bash:a-sh::callback", "ast_func:bash:a-sh::callback", "calls") in edges
 
 
 def test_an_argument_that_is_not_a_known_function_is_not_a_call(tmp_path):
@@ -85,10 +85,10 @@ def test_an_argument_that_is_not_a_known_function_is_not_a_call(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert not any(dst == "ast_call:bash:callback" for _, dst, _ in edges), (
+    assert not any(dst == "ast_call:bash:a-sh::callback" for _, dst, _ in edges), (
         "no real call site exists, so no call node may be created"
     )
-    assert ("ast_func:bash:main", "ast_call:bash:callback", "calls") not in edges
+    assert ("ast_func:bash:a-sh::main", "ast_call:bash:a-sh::callback", "calls") not in edges
 
 
 def test_python_caller_is_the_enclosing_function(tmp_path):
@@ -106,7 +106,7 @@ def test_python_caller_is_the_enclosing_function(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert ("ast_func:python:caller", "ast_call:python:helper", "calls") in edges
+    assert ("ast_func:python:m-py::caller", "ast_call:python:m-py::helper", "calls") in edges
 
 
 @pytest.mark.parametrize("lang_file", ["a.sh"])
@@ -122,7 +122,7 @@ def test_file_level_edges_are_retained(tmp_path, lang_file):
         """,
     )
     edges = _edges(g)
-    assert any(src.startswith("ast_file:") and dst == "ast_call:bash:helper" for src, dst, _ in edges), (
+    assert any(src.startswith("ast_file:") and dst == "ast_call:bash:a-sh::helper" for src, dst, _ in edges), (
         "the file -> call edge must survive; consumers count callers by file"
     )
 
@@ -146,8 +146,8 @@ def test_python_function_used_as_a_table_value_is_a_call(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert ("ast_call:python:cmd_benchmark", "ast_func:python:cmd_benchmark", "calls") in edges
-    assert any(dst == "ast_call:python:cmd_benchmark" for _, dst, _ in edges), (
+    assert ("ast_call:python:cli-py::cmd_benchmark", "ast_func:python:cli-py::cmd_benchmark", "calls") in edges
+    assert any(dst == "ast_call:python:cli-py::cmd_benchmark" for _, dst, _ in edges), (
         "the file that names it must be recorded as a caller"
     )
 
@@ -163,7 +163,7 @@ def test_a_definition_name_is_not_a_reference(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert not any(src == "ast_call:python:lonely" for src, _, _ in edges), (
+    assert not any(src == "ast_call:python:m-py::lonely" for src, _, _ in edges), (
         "the definition name must not create a call node"
     )
 
@@ -184,7 +184,7 @@ def test_a_registration_decorator_makes_the_function_used(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert ("ast_file:tools-py", "ast_func:python:retrieval_coverage", "registers") in edges
+    assert ("ast_file:tools-py", "ast_func:python:tools-py::retrieval_coverage", "registers") in edges
 
 
 def test_a_non_registration_decorator_does_not_register(tmp_path):
@@ -220,7 +220,7 @@ def test_a_function_named_only_inside_a_string_is_registered(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert ("ast_file:srv-py", "ast_func:python:_tool_path", "registers") in edges
+    assert ("ast_file:srv-py", "ast_func:python:srv-py::_tool_path", "registers") in edges
 
 
 def test_a_docstring_mentioning_a_name_is_not_a_registration(tmp_path):
@@ -259,7 +259,7 @@ def test_a_pydantic_validator_registers(tmp_path):
         """,
     )
     edges = _edges(g)
-    assert ("ast_file:m-py", "ast_func:python:validate_invariants", "registers") in edges
+    assert ("ast_file:m-py", "ast_func:python:m-py::validate_invariants", "registers") in edges
 
 
 def test_runtime_name_patterns_register_without_a_decorator(tmp_path):
@@ -279,5 +279,64 @@ def test_runtime_name_patterns_register_without_a_decorator(tmp_path):
         """,
     )
     targets = {dst for _, dst, label in _edges(g) if label == "registers"}
-    assert "ast_func:python:pytest_runtest_logreport" in targets
-    assert "ast_func:python:do_POST" in targets
+    assert "ast_func:python:h-py::pytest_runtest_logreport" in targets
+    assert "ast_func:python:h-py::do_POST" in targets
+
+
+def test_same_name_functions_in_two_files_are_two_nodes_and_resolve_by_file(tmp_path):
+    """Detects: `setup` in two suites merging into one node, so a call in one file
+    credits the other — the name-only id that made "who calls this" file-blind."""
+    (tmp_path / "a.py").write_text(
+        "def setup():\n    return 1\n\ndef caller():\n    return setup()\n", encoding="utf-8"
+    )
+    (tmp_path / "b.py").write_text(
+        "def setup():\n    return 2\n\ndef caller():\n    return setup()\n", encoding="utf-8"
+    )
+    g = extract_repo_graph(str(tmp_path))
+    ids = {n["id"] for n in g["nodes"]}
+    assert "ast_func:python:a-py::setup" in ids
+    assert "ast_func:python:b-py::setup" in ids
+    edges = _edges(g)
+    assert ("ast_call:python:a-py::setup", "ast_func:python:a-py::setup", "calls") in edges
+    assert ("ast_call:python:b-py::setup", "ast_func:python:b-py::setup", "calls") in edges
+    assert ("ast_call:python:a-py::setup", "ast_func:python:b-py::setup", "calls") not in edges
+
+
+def test_an_ambiguous_method_name_does_not_link_to_every_definition(tmp_path):
+    """Detects: `obj.get()` crediting every module-level `get` — the false-used flood
+    that made `get` a god node (degree 479 in the 2026-11-28 measurement)."""
+    (tmp_path / "one.py").write_text("def get():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "two.py").write_text("def get():\n    return 2\n", encoding="utf-8")
+    (tmp_path / "use.py").write_text("def f(obj):\n    return obj.get()\n", encoding="utf-8")
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    assert not any(
+        src == "ast_call:python:use-py::get" and label == "calls" and dst.startswith("ast_func:")
+        for src, dst, label in edges
+    )
+
+
+def test_a_unique_method_name_still_resolves(tmp_path):
+    """Detects: refusing every method call, which reports `builder.has_edge(...)` as
+    unused — a false-unused on the certified sample (measured 2026-11-28)."""
+    (tmp_path / "models.py").write_text(
+        "class Builder:\n    def has_edge(self):\n        return True\n", encoding="utf-8"
+    )
+    (tmp_path / "use.py").write_text("def f(builder):\n    return builder.has_edge()\n", encoding="utf-8")
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    assert (
+        "ast_call:python:use-py::has_edge",
+        "ast_func:python:models-py::has_edge",
+        "calls",
+    ) in edges
+
+
+def test_a_shell_builtin_is_not_linked_to_another_files_override(tmp_path):
+    """Detects: every `cd` in the repo crediting a custom `cd` in one script — the
+    degree-303 god node measured 2026-11-28."""
+    (tmp_path / "a.sh").write_text("#!/usr/bin/env bash\ncd() { :; }\n", encoding="utf-8")
+    (tmp_path / "b.sh").write_text("#!/usr/bin/env bash\ncd /tmp\n", encoding="utf-8")
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    assert not any(
+        src == "ast_call:bash:b-sh::cd" and dst == "ast_func:bash:a-sh::cd" and label == "calls"
+        for src, dst, label in edges
+    )

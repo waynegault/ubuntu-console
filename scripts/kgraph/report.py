@@ -59,8 +59,10 @@ def generate_report(graph: Graph | dict, **kwargs) -> str:
         edge_labels[lbl] = edge_labels.get(lbl, 0) + 1
 
     # ── Centrality / god nodes ──
+    # Over the SYMBOL projection: on the full graph the top nodes are unresolved
+    # external call names (`get`, `len`, `printf`), not the code's architecture.
     god_nodes = find_god_nodes(graph, top_n=15)
-    centralities = compute_centrality(graph)
+    centralities = compute_centrality(graph, symbol_only=True)
 
     # ── Communities ──
     # Prefer the digest cached with the graph (written by `kgraph update`) and
@@ -91,10 +93,16 @@ def generate_report(graph: Graph | dict, **kwargs) -> str:
     lines.append(f"- **Concepts (non-file):** {concept_count}")
     lines.append(f"- **Node types:** {len(node_types)} types")
     lines.append(f"- **Communities detected:** {len(communities)}")
+    lines.append(
+        "- **Rankings:** god nodes rank PRODUCTION modules (files), with calls "
+        "projected through call nodes; communities are computed over the "
+        "function/class/file projection. Unresolved external call names are "
+        "vertices in neither view"
+    )
     lines.append("")
 
     # ── God nodes ──
-    lines.append("## God Nodes (Most Central)")
+    lines.append("## God Nodes (Most Central Production Modules)")
     lines.append("")
     lines.append("| Rank | Node | Composite | Degree | Betweenness | Eigenvector |")
     lines.append("|------|------|-----------|--------|-------------|-------------|")

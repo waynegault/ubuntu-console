@@ -164,7 +164,7 @@ class TestCliMainModes(_CliHarness):
                 (["explain", "--explain", "a"], ["Node: Alpha (a)", "Connections: 1 (1 out, 0 in)"]),
                 (["confidence"], ["Edge confidence:", "INFERRED:  2 (100.0%)"]),
                 (["communities"], ["1 communities (detected now):", "Alpha · Beta · Gamma — 3 members"]),
-                (["god-nodes", "--top-god-nodes", "2"], ["Top 2 god nodes:", "Beta"]),
+                (["god-nodes", "--top-god-nodes", "2"], ["Top 1 god nodes:", "Beta"]),
                 (["call-flow"], ["```mermaid"]),
                 (["call-flow", "--output", html], [f"Written to {html}"]),
                 (["benchmark", "--output", bench], ["Benchmark written to", "Token-Reduction Benchmark"]),
@@ -341,7 +341,7 @@ class TestCliMainModes(_CliHarness):
             with open(os.path.join(td, "other.py"), "w", encoding="utf-8") as f:
                 f.write("def other():\n    pass\n")
             _, out, _ = self._run(["kgraph", "ast", "--repo", td])
-            self.assertIn('"ast_func:python:hello"', out)
+            self.assertIn('"ast_func:python:parser-mod-py::hello"', out)
             target = os.path.join(td, "ast.json")
             _, out, _ = self._run(
                 [
@@ -361,8 +361,8 @@ class TestCliMainModes(_CliHarness):
             self.assertIn(f"Saved to {target}", out)
             with open(target, encoding="utf-8") as f:
                 ids = {n["id"] for n in json.load(f)["nodes"]}
-        self.assertIn("ast_func:python:hello", ids)
-        self.assertNotIn("ast_func:python:other", ids)  # --ast-subdirs restricted the scan
+        self.assertIn("ast_func:python:parser-mod-py::hello", ids)
+        self.assertNotIn("ast_func:python:other-py::other", ids)  # --ast-subdirs restricted the scan
 
     def test_wiring_errors_summary_and_show_all(self):
         from kgraph import wiring

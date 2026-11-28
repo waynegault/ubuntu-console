@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from kgraph.ast_extractor import extract_repo_graph
+from kgraph.models import slugify
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = REPO_ROOT / "tools" / "kgraph-deadcode-sample.tsv"
@@ -60,7 +61,7 @@ def test_no_false_unused_against_a_fresh_graph():
         lang, name, defined_in, _kgraph, _callers, truth = cells[0], cells[1], cells[2], cells[3], cells[4], cells[5]
         if truth != "used":
             continue
-        node_id = f"ast_func:{lang}:{name}"
+        node_id = f"ast_func:{lang}:{slugify(defined_in)}::{name}"
         if node_id not in functions:
             missed.append(f"{name} ({defined_in}) — not in the graph at all")
         elif node_id not in called:

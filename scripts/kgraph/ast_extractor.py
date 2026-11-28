@@ -10,6 +10,7 @@ suitable for merging into the main kgraph via ``GraphBuilder``.
 
 from __future__ import annotations
 
+import builtins
 import logging
 import os
 import re
@@ -126,8 +127,8 @@ def _symbol_slug(name: str) -> str:
     return f"~{body}"
 
 
-def _symbol_id(kind: str, lang: str, name: str) -> str:
-    """``ast_<kind>:<language>:<injective slug>`` — the id for a named symbol.
+def _symbol_id(kind: str, lang: str, name: str, scope: str = "") -> str:
+    """``ast_<kind>:<language>[:<file-scope>]::<injective slug>`` — a symbol id.
 
     The language is part of the id because the graph is otherwise keyed by the bare
     name: `main` alone merged SIX definitions across bash and Python into one
@@ -136,10 +137,79 @@ def _symbol_id(kind: str, lang: str, name: str) -> str:
     With the language in the id, a call can only resolve to a definition in its own
     language, which is what "who calls this" has always meant here.
 
+    A DEFINITION also carries its file.  Without it every `setup` in 121 BATS suites
+    was ONE node: a call in any of them read as a call of all, so "who calls this" was
+    file-blind and the god-node/community rankings inherited the merge (measured
+    2026-11-28).  ``scope`` is the repo-relative path; it is slugified exactly as the
+    file node's is, so `ast_func:python:<file-slug>::<name>` names one definition.
+    Calls carry a scope too: a call site belongs to one file, and only a per-file call
+    node can be resolved against that file's own definition.
+
     File ids keep `ast_file:<slug>`: a repo path is unique and the readable form is the
     useful one.
     """
-    return f"ast_{kind}:{lang}:{_symbol_slug(name)}"
+    slug = _symbol_slug(name)
+    if scope:
+        return f"ast_{kind}:{lang}:{slugify(scope)}::{slug}"
+    return f"ast_{kind}:{lang}:{slug}"
+
+
+def _scope_of(builder: GraphBuilder, file_id: str) -> str:
+    """The repo-relative path a file node stands for ("" when it is not a file node)."""
+    node = builder.get_node(file_id)
+    return node.rel_path if node is not None and node.rel_path else ""
+
+
+def _definition_index(builder: GraphBuilder) -> dict[tuple[str, str, str], list[str]]:
+    """(type, language, label) → every definition id carrying that name."""
+    index: dict[tuple[str, str, str], list[str]] = {}
+    for node in builder.nodes_list:
+        if node.type not in ("function", "class") or not node.label:
+            continue
+        key = (node.type, node.language or "bash", node.label.strip())
+        index.setdefault(key, []).append(node.id)
+    return index
+
+
+def _resolve_definition(
+    builder: GraphBuilder,
+    index: dict[tuple[str, str, str], list[str]],
+    lang: str,
+    name: str,
+    scope: str,
+    *,
+    allow_cross_file: bool = True,
+    allow_ambiguous: bool = True,
+) -> list[str]:
+    """The definition(s) a reference in ``scope`` resolves to, best-first.
+
+    1. The file's own function, then its own class — the same rule the languages use.
+    2. Otherwise a name defined in exactly ONE other file: the cross-file helper case
+       (a BATS case calling into a sourced script), which is unambiguous.
+    3. Otherwise EVERY function of that name.  Linking all of them keeps the old,
+       tolerated error direction: an extra caller makes dead code look alive, while
+       dropping the edge would report live code as dead.
+
+    ``allow_cross_file=False`` stops after step 1.  That is right for a shell BUILTIN
+    (`cd` outside the file that overrides it is the builtin).  ``allow_ambiguous=False``
+    keeps the unique-name fallback but refuses to link one name to SEVERAL definitions:
+    that is right for a METHOD call (`.get(...)` on an unknown receiver is not every
+    module-level `get`), while a unique `builder.has_edge(...)` still resolves.
+    """
+    for kind in ("function", "class"):
+        own = _symbol_id("func" if kind == "function" else "class", lang, name, scope)
+        if builder.has_node(own):
+            return [own]
+    if not allow_cross_file:
+        return []
+    for kind in ("function", "class"):
+        candidates = index.get((kind, lang, name), [])
+        unique = [cid for cid in candidates if builder.has_node(cid)]
+        if unique:
+            if len(unique) == 1 or allow_ambiguous:
+                return unique
+            return []
+    return []
 
 
 def _shebang_lang(path: Path) -> str | None:
@@ -323,6 +393,12 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
             known_funcs["python"].update(
                 re.findall(r"^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)", text, re.MULTILINE)
             )
+            # CLASSES too.  A class used as a VALUE (`return _ConfiguredHandler`) or
+            # only in an annotation (a TypedDict field) has no call syntax, so the
+            # reference pass must know the name to record the use — otherwise an
+            # instantiated-and-returned handler reads as isolated (measured
+            # 2026-11-28: 21 such classes).
+            known_funcs["python"].update(re.findall(r"^[ \t]*class[ \t]+([A-Za-z_]\w*)", text, re.MULTILINE))
         elif lang == "bash":
             known_funcs["bash"].update(
                 re.findall(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][\w-]*)[ \t]*\(\)", text, re.MULTILINE)
@@ -421,7 +497,7 @@ def _extract_bash_defs(
             name = _node_text(node, code)
             if not name or not name.strip():
                 continue
-            nid = _symbol_id("func", "bash", name)
+            nid = _symbol_id("func", "bash", name, rel_path)
             builder.add_node(
                 {
                     "id": nid,
@@ -671,7 +747,7 @@ def _extract_python_defs(
             name = _node_text(node, code)
             if not name or not name.strip():
                 continue
-            nid = _symbol_id("func", "python", name)
+            nid = _symbol_id("func", "python", name, rel_path)
             parent = node.parent
             is_async = (
                 parent and parent.type == "function_definition" and any(c.type == "async" for c in parent.children)
@@ -726,7 +802,7 @@ def _extract_python_defs(
             name = _node_text(node, code)
             if not name or not name.strip():
                 continue
-            nid = _symbol_id("class", "python", name)
+            nid = _symbol_id("class", "python", name, rel_path)
             builder.add_node(
                 {
                     "id": nid,
@@ -803,6 +879,7 @@ def _extract_dispatched_calls(
     captured once by `_extract_calls`: each consumer used to re-run this same query, which
     recompiled it as well.
     """
+    scope = _scope_of(builder, file_id)
     for node in command_nodes:
         dispatcher = _node_text(node, code).strip()
         if dispatcher not in _BASH_DISPATCHERS or node.parent is None:
@@ -821,13 +898,14 @@ def _extract_dispatched_calls(
             if any(ch in name for ch in "$`|;&<>()'\" "):
                 continue
             seen_calls.add(name)
-            nid = _symbol_id("call", "bash", name)
+            nid = _symbol_id("call", "bash", name, scope)
             builder.add_node(
                 {
                     "id": nid,
                     "label": name,
                     "type": "call",
                     "language": "bash",
+                    "file": scope,
                     "source": "ast",
                     "confidence": ConfidenceLevel.EXTRACTED,
                 }
@@ -843,7 +921,7 @@ def _extract_dispatched_calls(
             )
 
 
-# A trap handler is shell code held in a STRING, so the `command_name` capture never
+# A trap handler is shell code held in a STRING, so the `command_name` capture never so the `command_name` capture never
 # saw the commands inside it.  scripts/11e-llm-model.sh's __bench_cleanup is the case
 # that surfaced: it is defined inside another function and invoked ONLY from
 # `trap '...; __bench_cleanup; ...' INT|TERM`, so it read as a call-orphan with no
@@ -852,6 +930,57 @@ def _extract_dispatched_calls(
 # binds them with no extra machinery.
 _TRAP_STRING_NODES = {"raw_string", "string"}
 _BASH_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+# A Python name that is a BUILTIN (`open`, `len`, `str`) called in another module is
+# the builtin, not a same-named helper in some test file.  Same-file calls still
+# resolve, so a module's own override is not lost.
+_PYTHON_BUILTINS = frozenset(dir(builtins))
+# Names that are shell BUILTINS (or close enough): a call outside the file that
+# overrides one is the builtin, not that file's function.  Without this, a custom
+# `cd` in scripts/06-hooks.sh collected every `cd` in the repo and ranked as a god
+# node (measured 2026-11-28: degree 303).
+_BASH_BUILTINS = frozenset(
+    {
+        "alias",
+        "break",
+        "builtin",
+        "cd",
+        "command",
+        "continue",
+        "declare",
+        "dirs",
+        "echo",
+        "eval",
+        "exec",
+        "exit",
+        "export",
+        "false",
+        "getopts",
+        "hash",
+        "jobs",
+        "kill",
+        "let",
+        "local",
+        "popd",
+        "printf",
+        "pushd",
+        "pwd",
+        "read",
+        "return",
+        "set",
+        "shift",
+        "source",
+        "test",
+        "trap",
+        "true",
+        "type",
+        "typeset",
+        "ulimit",
+        "umask",
+        "unalias",
+        "unset",
+        "wait",
+    }
+)
 
 
 def _trap_handler_node(command):
@@ -896,6 +1025,7 @@ def _extract_trap_handlers(
 
     `command_nodes` is the file's `command_name` words, captured once by `_extract_calls`.
     """
+    scope = _scope_of(builder, file_id)
     for node in command_nodes:
         if _node_text(node, code).strip() != "trap" or node.parent is None:
             continue
@@ -920,13 +1050,14 @@ def _extract_trap_handlers(
             if name in seen_calls or not _BASH_NAME_RE.match(name):
                 continue
             seen_calls.add(name)
-            nid = _symbol_id("call", "bash", name)
+            nid = _symbol_id("call", "bash", name, scope)
             builder.add_node(
                 {
                     "id": nid,
                     "label": name,
                     "type": "call",
                     "language": "bash",
+                    "file": scope,
                     "source": "ast",
                     "confidence": ConfidenceLevel.EXTRACTED,
                 }
@@ -1013,21 +1144,26 @@ def _extract_calls(
             if not name or not name.strip() or name.strip() in seen_calls:
                 continue
             seen_calls.add(name.strip())
-            nid = _symbol_id("call", lang, name)
+            # File-scope ONLY a name the repo defines: an external command (`echo`,
+            # `printf`) cannot resolve to a definition, so sharing one node for it is
+            # both correct and what keeps the graph from growing per-caller.  A known
+            # function name is scoped so `setup` in 121 BATS files is 121 nodes.
+            call_scope = rel_path if name.strip() in known else ""
+            nid = _symbol_id("call", lang, name, call_scope)
             builder.add_node(
                 {
                     "id": nid,
                     "label": name.strip(),
                     "type": "call",
                     "language": lang,
+                    "file": call_scope,
+                    "role": "method" if node.parent is not None and node.parent.type == "attribute" else "",
                     "source": "ast",
                     "confidence": ConfidenceLevel.EXTRACTED,
-                    # Deliberately no ``sources``: an ast_call node is keyed by NAME
-                    # only (language + name, no file), so it aggregates every file
-                    # that calls that name.  Attaching a source here would make one
-                    # node's array grow with the corpus — the article's array-size
-                    # warning — and would misattribute a call to one file.  The
-                    # file -> call EDGE below carries the asserting file instead.
+                    # A call node is keyed by (language, file, name) when the name is a
+                    # definition, so two files calling `setup` are two nodes, each
+                    # resolvable against its OWN file's definition.  The file -> call
+                    # edge below still carries the asserting file.
                 }
             )
             builder.add_edge(
@@ -1046,7 +1182,7 @@ def _extract_calls(
             caller = _enclosing_function(node, code)
             if caller and (caller, nid) not in seen_caller_edges:
                 seen_caller_edges.add((caller, nid))
-                caller_id = _symbol_id("func", lang, caller)
+                caller_id = _symbol_id("func", lang, caller, rel_path)
                 if caller_id != nid and builder.has_node(caller_id):
                     builder.add_edge(
                         {
@@ -1117,6 +1253,7 @@ def _extract_bash_string_calls(
     INFERRED: the string may never be evaluated.  Same bias as the other passes — an
     extra edge hides dead code, a missing one kills live code.
     """
+    scope = _scope_of(builder, file_id)
     for node in _walk_nodes(root_node):
         if node.type not in ("string", "raw_string", "ansii_c_string", "string_content"):
             continue
@@ -1124,7 +1261,7 @@ def _extract_bash_string_calls(
         for token in re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", text):
             if token not in known:
                 continue
-            call_id = _symbol_id("call", "bash", token)
+            call_id = _symbol_id("call", "bash", token, scope)
             if call_id not in seen_calls:
                 seen_calls.add(token)
                 builder.add_node(
@@ -1133,6 +1270,7 @@ def _extract_bash_string_calls(
                         "label": token,
                         "type": "call",
                         "language": "bash",
+                        "file": scope,
                         "source": "ast",
                         "confidence": ConfidenceLevel.INFERRED,
                     }
@@ -1140,7 +1278,7 @@ def _extract_bash_string_calls(
             caller = _enclosing_function(node, code)
             caller_id = file_id
             if caller:
-                resolved = _symbol_id("func", "bash", caller)
+                resolved = _symbol_id("func", "bash", caller, scope)
                 if builder.has_node(resolved):
                     caller_id = resolved
             for source_id in dict.fromkeys((file_id, caller_id)):
@@ -1187,6 +1325,7 @@ def _extract_python_references(
     Definition names and attribute parts are skipped — they are not values — and an
     identifier that is also a call's function is already covered by the call pass.
     """
+    scope = _scope_of(builder, file_id)
     names = _query_captures(lang, PYTHON_QUERIES["reference"], root)
     for node, tag in names:
         if tag != "ref":
@@ -1211,7 +1350,24 @@ def _extract_python_references(
             "parameters",
         ):
             continue
-        call_id = _symbol_id("call", "python", name)
+        if parent is not None:
+            # Not a VALUE: the OBJECT of an attribute is a module/instance name
+            # (`json.loads`, `builder.has_edge`), and a bound TARGET is a variable.
+            # Without these, a module named `json` and every local named `name` read as
+            # callers of same-named test helpers (measured 2026-11-28: degrees 307/251).
+            if parent.type == "attribute" and parent.child_by_field_name("object") == node:
+                continue
+            if parent.type in ("assignment", "augmented_assignment", "named_expression") and (
+                parent.child_by_field_name("left") == node
+            ):
+                continue
+            if parent.type == "for_statement" and parent.child_by_field_name("left") == node:
+                continue
+            if parent.type == "with_item" and parent.child_by_field_name("alias") == node:
+                continue
+            if parent.type == "pair" and parent.child_by_field_name("key") == node:
+                continue
+        call_id = _symbol_id("call", "python", name, scope)
         if call_id not in seen_calls:
             seen_calls.add(name)
             builder.add_node(
@@ -1220,6 +1376,8 @@ def _extract_python_references(
                     "label": name,
                     "type": "call",
                     "language": "python",
+                    "file": scope,
+                    "role": "attribute" if node.parent is not None and node.parent.type == "attribute" else "",
                     "source": "ast",
                     "confidence": ConfidenceLevel.INFERRED,
                 }
@@ -1227,7 +1385,7 @@ def _extract_python_references(
         caller = _enclosing_function(node, code)
         caller_id = file_id
         if caller:
-            resolved = _symbol_id("func", "python", caller)
+            resolved = _symbol_id("func", "python", caller, scope)
             if builder.has_node(resolved):
                 caller_id = resolved
         for source_id in dict.fromkeys((file_id, caller_id)):
@@ -1268,6 +1426,7 @@ def _extract_argument_calls(
     makes dead code look alive (tolerated), while a missing one reports live code as
     dead (the one error a dead-code verdict must not make).
     """
+    scope = _scope_of(builder, file_id)
     for command_name in command_nodes:
         # The query capture is the `word` INSIDE `command_name`, so the enclosing
         # `command` is two levels up: word -> command_name -> command.  Using
@@ -1293,7 +1452,7 @@ def _extract_argument_calls(
                 continue
             if raw not in known:
                 continue
-            call_id = _symbol_id("call", "bash", raw)
+            call_id = _symbol_id("call", "bash", raw, scope)
             if call_id not in seen_calls:
                 seen_calls.add(raw)
                 builder.add_node(
@@ -1302,6 +1461,7 @@ def _extract_argument_calls(
                         "label": raw,
                         "type": "call",
                         "language": "bash",
+                        "file": scope,
                         "source": "ast",
                         "confidence": ConfidenceLevel.EXTRACTED,
                     }
@@ -1309,7 +1469,7 @@ def _extract_argument_calls(
             caller = _enclosing_function(command, code)
             caller_id = file_id
             if caller:
-                resolved = _symbol_id("func", "bash", caller)
+                resolved = _symbol_id("func", "bash", caller, scope)
                 if builder.has_node(resolved):
                     caller_id = resolved
             # BOTH edges, because they answer different questions and existing
@@ -1388,20 +1548,25 @@ def _collect_string_registrations(
 
 
 def _link_string_registrations(builder: GraphBuilder, pending: list[tuple[str, str, str, str]]) -> None:
-    """Emit `registers` edges for string-dispatched functions that now exist."""
+    """Emit `registers` edges for string-dispatched functions that now exist.
+
+    Resolution is file-aware: the registering file's own definition wins, then the
+    functions of that name.  A string in one module naming a helper in another is the
+    normal case, so the fallback is not optional.
+    """
+    index = _definition_index(builder)
     for file_id, lang, name, file_source in pending:
-        func_id = _symbol_id("func", lang, name)
-        if not builder.has_node(func_id):
-            continue
-        builder.add_edge(
-            {
-                "source": file_id,
-                "target": func_id,
-                "label": "registers",
-                "confidence": ConfidenceLevel.INFERRED,
-                "sources": [file_source],
-            }
-        )
+        scope = _scope_of(builder, file_id)
+        for target_id in _resolve_definition(builder, index, lang, name, scope):
+            builder.add_edge(
+                {
+                    "source": file_id,
+                    "target": target_id,
+                    "label": "registers",
+                    "confidence": ConfidenceLevel.INFERRED,
+                    "sources": [file_source],
+                }
+            )
 
 
 def _link_call_defs(builder: GraphBuilder) -> None:
@@ -1426,6 +1591,7 @@ def _link_call_defs(builder: GraphBuilder) -> None:
     document — the file -> call edges that produced the call node carry the
     asserting files, and the definition node carries its file.
     """
+    index = _definition_index(builder)
     for node in builder.nodes_list:
         if node.type != "call":
             continue
@@ -1433,9 +1599,25 @@ def _link_call_defs(builder: GraphBuilder) -> None:
         if not name:
             continue
         lang = node.language or "bash"
-        func_id = _symbol_id("func", lang, name)
-        target_id = func_id if builder.has_node(func_id) else _symbol_id("class", lang, name)
-        if builder.has_node(target_id):
+        allow_cross_file = True
+        allow_ambiguous = True
+        if node.role in ("method", "attribute"):
+            # A method/attribute name is not a module-level name: only a UNIQUE
+            # definition is evidence enough to link it.
+            allow_ambiguous = False
+        if lang == "python" and name in _PYTHON_BUILTINS:
+            allow_cross_file = False
+        if lang == "bash" and name in _BASH_BUILTINS:
+            allow_cross_file = False
+        for target_id in _resolve_definition(
+            builder,
+            index,
+            lang,
+            name,
+            node.file or "",
+            allow_cross_file=allow_cross_file,
+            allow_ambiguous=allow_ambiguous,
+        ):
             builder.add_edge(
                 {
                     "source": node.id,

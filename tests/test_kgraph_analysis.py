@@ -214,8 +214,8 @@ def test_coverage_against_the_real_extractor_scopes_to_production(tmp_path):
     report = coverage_of(graph)
 
     assert report.total == 2, "both PRODUCTION functions, and only those"
-    assert "ast_func:python:helper" in report.covered, "a function called from tests/ is covered"
-    assert "ast_func:python:lonely" in report.uncovered, "nothing reaches it"
+    assert "ast_func:python:scripts-a-py::helper" in report.covered, "a function called from tests/ is covered"
+    assert "ast_func:python:scripts-a-py::lonely" in report.uncovered, "nothing reaches it"
     assert not any("test_it" in nid for nid in report.covered + report.uncovered), (
         "a pytest function is collected by name, not called, so it is not a denominator"
     )
@@ -243,3 +243,59 @@ def test_isolated_report_names_the_population_by_type():
     assert report.isolated_by_type == {"class": 1, "function": 1}
     assert sum(report.isolated_by_type.values()) == len(report.isolated)
     assert "by node type: class=1, function=1" in format_report(report)
+
+
+def test_a_class_used_only_in_an_annotation_is_not_isolated(tmp_path):
+    """Detects: a TypedDict used as a type reading as an unwired class — 5 of the 7
+    isolated classes in the 2026-11-28 measurement were exactly this."""
+    from kgraph.ast_extractor import extract_repo_graph
+
+    (tmp_path / "a.py").write_text(
+        "from typing import TypedDict\n\n\nclass Rec(TypedDict):\n    x: int\n\n\n"
+        "def f(r: Rec) -> Rec:\n    return r\n",
+        encoding="utf-8",
+    )
+    graph = Graph.from_dict(extract_repo_graph(str(tmp_path)))
+    assert "Rec" not in {symbol.label for symbol in isolated_symbols(graph)}
+
+
+def test_coverage_counts_a_module_level_registration(tmp_path):
+    """Detects: an argparse/dispatch table counting as uncovered because nothing
+    CALLS the handler in source — importing the module registers it."""
+    from kgraph.ast_extractor import extract_repo_graph
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "scripts" / "a.py").write_text(
+        "def cmd_one():\n    return 1\n\n\nCOMMANDS = {'one': cmd_one}\n\n\n"
+        "def main():\n    return COMMANDS['one']()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_a.py").write_text(
+        "from scripts.a import main\n\n\ndef test_it():\n    main()\n",
+        encoding="utf-8",
+    )
+    graph = Graph.from_dict(extract_repo_graph(str(tmp_path)))
+    report = coverage_of(graph)
+    assert "ast_func:python:scripts-a-py::cmd_one" in report.covered
+
+
+def test_the_isolated_headline_splits_documentation_from_callables():
+    """Detects: one number read as "N dead symbols" when 98.9% were docstrings."""
+    graph = _graph(
+        [
+            _node("ast_file:a", "a", "file", "a.py"),
+            _node("ast_docstring:python:a.py:1:Do it.", "Do it.", "docstring", "a.py"),
+            _node("ast_func:python:a-py::lonely", "lonely", "function", "a.py"),
+            _node("ast_func:python:a-py::documented", "documented", "function", "a.py"),
+        ],
+        [
+            _edge("ast_file:a", "ast_func:python:a-py::lonely", "defines"),
+            _edge("ast_file:a", "ast_func:python:a-py::documented", "defines"),
+            _edge("ast_docstring:python:a.py:1:Do it.", "ast_func:python:a-py::documented", "documents"),
+        ],
+    )
+    text = format_report(build_report(graph))
+    assert "1 callable symbols" in text
+    assert "1 documentation-only" in text
+    assert "Do it." not in text, "a docstring must not be listed as a callable gap"
