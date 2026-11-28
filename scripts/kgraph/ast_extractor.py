@@ -385,10 +385,16 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
     # reads it as an attribute).  Linking still happens in `_link_call_defs`, so this
     # set only decides whether a reference is worth recording.
     known_funcs: dict[str, set[str]] = {"python": set(), "bash": set()}
+    known_classes: set[str] = set()
     # (file_id, lang, name, file_source) collected while parsing and resolved AFTER
     # every file is read: a string-dispatched target may be defined in a file that has
     # not been reached yet.
     pending_registers: list[tuple[str, str, str, str]] = []
+    # (call_node_id, receiver type, method, caller id, file scope, source) for a
+    # method/attribute whose receiver type was inferred; resolved after every class
+    # and its members exist.
+    pending_typed: list[tuple[str, str, str, str, str, str]] = []
+    typed_call_ids: set[str] = set()
     for fpath, lang in source_files:
         try:
             text = fpath.read_text(encoding="utf-8", errors="replace")
@@ -405,6 +411,7 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
             # instantiated-and-returned handler reads as isolated (measured
             # 2026-11-28: 21 such classes).
             known_funcs["python"].update(re.findall(r"^[ \t]*class[ \t]+([A-Za-z_]\w*)", text, re.MULTILINE))
+            known_classes.update(re.findall(r"^[ \t]*class[ \t]+([A-Za-z_]\w*)", text, re.MULTILINE))
         elif lang == "bash":
             known_funcs["bash"].update(
                 re.findall(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][\w-]*)[ \t]*\(\)", text, re.MULTILINE)
@@ -474,7 +481,19 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
         elif lang == "bash":
             _extract_bash_defs(root_node, code, rel_path, file_id, builder, include_variables, file_source)
 
-        _extract_calls(root_node, code, lang, rel_path, file_id, builder, file_source, known_funcs[lang])
+        _extract_calls(
+            root_node,
+            code,
+            lang,
+            rel_path,
+            file_id,
+            builder,
+            file_source,
+            known_funcs[lang],
+            known_classes if lang == "python" else set(),
+            pending_typed,
+            typed_call_ids,
+        )
         if lang == "bash":
             _extract_script_runs(
                 root_node, code, rel_path, file_id, builder, file_source, shell_files, shell_by_basename
@@ -487,7 +506,8 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
     # ── inter-file refs from imports ──
     graph = builder.build()
     _resolve_import_edges(file_node_ids, graph, builder)
-    _link_call_defs(builder)
+    _link_call_defs(builder, typed_call_ids)
+    _link_typed_methods(builder, pending_typed)
     _link_string_registrations(builder, pending_registers)
     graph = builder.build()
 
@@ -772,6 +792,8 @@ def _extract_python_defs(
     if not lang:
         return
 
+    pending_members: list[tuple[str, str]] = []
+    pending_bases: list[tuple[str, str]] = []
     for node, tag in _query_captures(lang, PYTHON_QUERIES["function_def"], root_node):
         if tag == "name":
             name = _node_text(node, code)
@@ -805,6 +827,9 @@ def _extract_python_defs(
                 }
             )
             _add_docstring_edge(builder, node, code, rel_path, nid, file_source)
+            enclosing_class = _enclosing_class_name(node, code)
+            if enclosing_class:
+                pending_members.append((enclosing_class, nid))
             # DECORATOR REGISTRATION. `@mcp.tool()` (and `@app.route`, `@celery.task`,
             # `@pytest.fixture`, …) registers the function BY NAME into a runtime table,
             # so nothing in the source ever names it.  Measured 2026-11-26: investigator's
@@ -855,6 +880,47 @@ def _extract_python_defs(
                 }
             )
             _add_docstring_edge(builder, node, code, rel_path, nid, file_source)
+            class_ast = node.parent
+            superclasses = (
+                class_ast.child_by_field_name("superclasses")
+                if class_ast is not None and class_ast.type == "class_definition"
+                else None
+            )
+            if superclasses is not None:
+                for child in superclasses.children:
+                    if child.type == "identifier":
+                        pending_bases.append((name.strip(), _node_text(child, code).strip()))
+                    elif child.type == "attribute":
+                        last = child.child_by_field_name("attribute")
+                        if last is not None:
+                            pending_bases.append((name.strip(), _node_text(last, code).strip()))
+
+    for class_name, base_name in pending_bases:
+        class_id = _symbol_id("class", "python", class_name, rel_path)
+        base_id = _symbol_id("class", "python", base_name, rel_path)
+        if builder.has_node(class_id) and builder.has_node(base_id):
+            builder.add_edge(
+                {
+                    "source": class_id,
+                    "target": base_id,
+                    "label": "inherits",
+                    "confidence": ConfidenceLevel.EXTRACTED,
+                    "sources": [file_source],
+                }
+            )
+
+    for enclosing_class, function_id in pending_members:
+        class_id = _symbol_id("class", "python", enclosing_class, rel_path)
+        if builder.has_node(class_id) and builder.has_node(function_id):
+            builder.add_edge(
+                {
+                    "source": class_id,
+                    "target": function_id,
+                    "label": "defines",
+                    "confidence": ConfidenceLevel.EXTRACTED,
+                    "sources": [file_source],
+                }
+            )
 
     for query_key in ("import", "import_from"):
         for node, tag in _query_captures(lang, PYTHON_QUERIES[query_key], root_node):
@@ -1252,6 +1318,116 @@ def _enclosing_function(node, code: bytes) -> str:
     return ""
 
 
+def _enclosing_class_name(node, code: bytes) -> str:
+    """The name of the class a method/assignment sits inside, or "" at module scope."""
+    parent = node.parent
+    while parent is not None:
+        if parent.type == "class_definition":
+            named = parent.child_by_field_name("name")
+            return _node_text(named, code).strip() if named is not None else ""
+        parent = parent.parent
+    return ""
+
+
+def _type_name(node, code: bytes, known_classes: set[str]) -> str:
+    """The known class a type expression names (`Foo`, `"Foo"`, `Optional[Foo]`)."""
+    if node is None:
+        return ""
+    text = _node_text(node, code).strip().strip("'\"")
+    if text in known_classes:
+        return text
+    for child in _walk_nodes(node):
+        if child.type == "identifier":
+            name = _node_text(child, code).strip()
+            if name in known_classes:
+                return name
+    return ""
+
+
+def _constructor_type(node, code: bytes, known_classes: set[str]) -> str:
+    """The known class a `Foo(...)` constructor call names, else ""."""
+    if node is None or node.type != "call":
+        return ""
+    function = node.child_by_field_name("function")
+    if function is None:
+        return ""
+    name = _node_text(function, code).strip().rsplit(".", 1)[-1]
+    return name if name in known_classes else ""
+
+
+def _python_type_bindings(
+    root_node, code: bytes, known_classes: set[str]
+) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
+    """Infer `name -> class` from annotations and constructors.
+
+    Returns ``(locals, self_attrs)``: locals keyed by (enclosing function, name),
+    attributes keyed by (enclosing class, attribute).  Sources, in order of
+    reliability: a parameter annotation, an annotated assignment, a constructor
+    assignment (`x = Foo()`), and `self.attr = Foo()` / `self.attr: Foo`.
+    """
+    locals_: dict[tuple[str, str], str] = {}
+    self_attrs: dict[tuple[str, str], str] = {}
+    for node in _walk_nodes(root_node):
+        function = _enclosing_function(node, code)
+        klass = _enclosing_class_name(node, code)
+        if node.type in ("typed_parameter", "typed_default_parameter"):
+            name_node = next((child for child in node.children if child.type == "identifier"), None)
+            type_name = _type_name(node.child_by_field_name("type"), code, known_classes)
+            if name_node is not None and type_name:
+                locals_[(function, _node_text(name_node, code).strip())] = type_name
+        elif node.type in ("assignment", "annotated_assignment"):
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            type_node = node.child_by_field_name("type")
+            type_name = (
+                _type_name(type_node, code, known_classes)
+                if type_node is not None
+                else _constructor_type(right, code, known_classes)
+            )
+            if not type_name or left is None:
+                continue
+            if left.type == "identifier":
+                locals_[(function, _node_text(left, code).strip())] = type_name
+            elif left.type == "attribute":
+                obj = left.child_by_field_name("object")
+                attr = left.child_by_field_name("attribute")
+                if obj is not None and attr is not None and _node_text(obj, code).strip() == "self":
+                    self_attrs[(klass, _node_text(attr, code).strip())] = type_name
+    return locals_, self_attrs
+
+
+def _receiver_type(
+    node,
+    code: bytes,
+    locals_: dict[tuple[str, str], str],
+    self_attrs: dict[tuple[str, str], str],
+) -> str:
+    """The class a method call's receiver is known to be, or "".
+
+    `self.method()` is the enclosing class, `self.attr.method()` is the type
+    assigned to that attribute, and `x.method()` is the annotation/constructor
+    binding for x in the enclosing function.
+    """
+    if node.type == "call":
+        function = node.child_by_field_name("function")
+        if function is None or function.type != "attribute":
+            return ""
+        receiver = function.child_by_field_name("object")
+    elif node.type == "attribute":
+        receiver = node.child_by_field_name("object")
+    else:
+        return ""
+    if receiver is None:
+        return ""
+    text = _node_text(receiver, code).strip()
+    klass = _enclosing_class_name(node, code)
+    if text == "self":
+        return klass
+    if text.startswith("self."):
+        return self_attrs.get((klass, text[len("self.") :]), "")
+    return locals_.get((_enclosing_function(node, code), text), "")
+
+
 def _extract_calls(
     root_node,
     code: bytes,
@@ -1261,12 +1437,20 @@ def _extract_calls(
     builder: GraphBuilder,
     file_source: str,
     known: set[str] | None = None,
+    known_classes: set[str] | None = None,
+    typed_hints: list[tuple[str, str, str, str, str, str]] | None = None,
+    typed_call_ids: set[str] | None = None,
 ) -> None:
     """Extract function/method call references."""
     grammar_lang = _LANGUAGES.get(lang)
     if not grammar_lang:
         return
     known = known if known is not None else set()
+    known_classes = known_classes if known_classes is not None else set()
+    locals_, self_attrs = _python_type_bindings(root_node, code, known_classes) if lang == "python" else ({}, {})
+    seen_typed: set[tuple[str, str]] = set()
+    hints = typed_hints if typed_hints is not None else []
+    typed_ids = typed_call_ids if typed_call_ids is not None else set()
 
     if lang == "python":
         queries = [PYTHON_QUERIES["function_call"], PYTHON_QUERIES["method_call"]]
@@ -1287,7 +1471,62 @@ def _extract_calls(
                 continue
             command_nodes.append(node)
             name = _node_text(node, code)
-            if not name or not name.strip() or name.strip() in seen_calls:
+            if not name or not name.strip():
+                continue
+            receiver_type = (
+                _receiver_type(node.parent, code, locals_, self_attrs)
+                if lang == "python" and node.parent is not None
+                else ""
+            )
+            if receiver_type:
+                key = (name.strip(), receiver_type)
+                if key in seen_typed:
+                    continue
+                seen_typed.add(key)
+                nid = _symbol_id("call", "python", f"{receiver_type}.{name.strip()}", rel_path)
+                caller = _enclosing_function(node, code)
+                caller_id = file_id
+                if caller:
+                    resolved = _symbol_id("func", "python", caller, rel_path)
+                    if builder.has_node(resolved):
+                        caller_id = resolved
+                builder.add_node(
+                    {
+                        "id": nid,
+                        "label": name.strip(),
+                        "type": "call",
+                        "language": "python",
+                        "file": rel_path,
+                        "role": "method",
+                        "source": "ast",
+                        "confidence": ConfidenceLevel.EXTRACTED,
+                    }
+                )
+                builder.add_edge(
+                    {
+                        "source": file_id,
+                        "target": nid,
+                        "label": "calls",
+                        "confidence": ConfidenceLevel.EXTRACTED,
+                        "sources": [file_source],
+                    }
+                )
+                if caller and (caller, nid) not in seen_caller_edges:
+                    seen_caller_edges.add((caller, nid))
+                    if caller_id != nid:
+                        builder.add_edge(
+                            {
+                                "source": caller_id,
+                                "target": nid,
+                                "label": "calls",
+                                "confidence": ConfidenceLevel.EXTRACTED,
+                                "sources": [file_source],
+                            }
+                        )
+                hints.append((nid, receiver_type, name.strip(), caller_id, rel_path, file_source))
+                typed_ids.add(nid)
+                continue
+            if name.strip() in seen_calls:
                 continue
             seen_calls.add(name.strip())
             # File-scope ONLY a name the repo defines: an external command (`echo`,
@@ -1351,6 +1590,11 @@ def _extract_calls(
             seen_caller_edges,
             file_source,
             known,
+            locals_,
+            self_attrs,
+            seen_typed,
+            hints,
+            typed_ids,
         )
 
     if lang == "bash":
@@ -1459,6 +1703,11 @@ def _extract_python_references(
     seen_caller_edges: set[tuple[str, str]],
     file_source: str,
     known: set[str],
+    locals_: dict[tuple[str, str], str],
+    self_attrs: dict[tuple[str, str], str],
+    seen_typed: set[tuple[str, str]],
+    hints: list[tuple[str, str, str, str, str, str]],
+    typed_ids: set[str],
 ) -> None:
     """Record a function used as a VALUE (registry entry, table value, callback).
 
@@ -1513,6 +1762,44 @@ def _extract_python_references(
                 continue
             if parent.type == "pair" and parent.child_by_field_name("key") == node:
                 continue
+        attribute = parent if parent is not None and parent.type == "attribute" else None
+        receiver_type = _receiver_type(attribute, code, locals_, self_attrs) if attribute is not None else ""
+        if receiver_type:
+            key = (name, receiver_type)
+            if key not in seen_typed:
+                seen_typed.add(key)
+                call_id = _symbol_id("call", "python", f"{receiver_type}.{name}", scope)
+                caller = _enclosing_function(node, code)
+                caller_id = file_id
+                if caller:
+                    resolved = _symbol_id("func", "python", caller, scope)
+                    if builder.has_node(resolved):
+                        caller_id = resolved
+                builder.add_node(
+                    {
+                        "id": call_id,
+                        "label": name,
+                        "type": "call",
+                        "language": "python",
+                        "file": scope,
+                        "role": "attribute",
+                        "source": "ast",
+                        "confidence": ConfidenceLevel.INFERRED,
+                    }
+                )
+                if caller_id != call_id:
+                    builder.add_edge(
+                        {
+                            "source": caller_id,
+                            "target": call_id,
+                            "label": "calls",
+                            "confidence": ConfidenceLevel.INFERRED,
+                            "sources": [file_source],
+                        }
+                    )
+                hints.append((call_id, receiver_type, name, caller_id, scope, file_source))
+                typed_ids.add(call_id)
+            continue
         call_id = _symbol_id("call", "python", name, scope)
         if call_id not in seen_calls:
             seen_calls.add(name)
@@ -1715,7 +2002,7 @@ def _link_string_registrations(builder: GraphBuilder, pending: list[tuple[str, s
             )
 
 
-def _link_call_defs(builder: GraphBuilder) -> None:
+def _link_call_defs(builder: GraphBuilder, skip_ids: set[str] | None = None) -> None:
     """Link each ``ast_call:<lang>:X`` node to the symbol X defines.
 
     ``_extract_calls`` records which files call a name but never connects the
@@ -1740,6 +2027,10 @@ def _link_call_defs(builder: GraphBuilder) -> None:
     index = _definition_index(builder)
     for node in builder.nodes_list:
         if node.type != "call":
+            continue
+        if skip_ids and node.id in skip_ids:
+            # A typed call is resolved by `_link_typed_methods` against its receiver
+            # type; the generic name fallback here would only guess past that.
             continue
         name = (node.label or "").strip()
         if not name:
@@ -1772,3 +2063,66 @@ def _link_call_defs(builder: GraphBuilder) -> None:
                     "confidence": ConfidenceLevel.INFERRED,
                 }
             )
+
+
+def _link_typed_methods(builder: GraphBuilder, hints: list[tuple[str, str, str, str, str, str]]) -> None:
+    """Resolve a typed `obj.method()` / `obj.attr` to the receiver class's member.
+
+    WHY (2026-11-28).  A method name alone cannot be attributed: `.get()` is a
+    different method on every class, and the generic fallback either guesses at one
+    same-named definition or refuses.  When the receiver's type is known from an
+    annotation or a constructor assignment, the class's OWN member is evidence, so
+    the call node gets a `calls` edge and the enclosing caller gets one too (coverage
+    follows the caller chain).  Membership is an EXTRACTED `class -> method` edge, so
+    a same-named module-level function is never mistaken for the member.
+    """
+    index = _definition_index(builder)
+    classes: dict[str, list[Any]] = {}
+    for node in builder.nodes_list:
+        if node.type == "class":
+            classes.setdefault(node.label, []).append(node)
+    inherits: dict[str, set[str]] = {}
+    for edge in builder.build().edges:
+        if edge.label == "inherits":
+            inherits.setdefault(edge.source, set()).add(edge.target)
+
+    def member_ids(class_id: str, method: str, visited: set[str]) -> list[str]:
+        """This class's member, then its bases' — inheritance is a real resolution."""
+        if class_id in visited:
+            return []
+        visited.add(class_id)
+        class_node = builder.get_node(class_id)
+        if class_node is None:
+            return []
+        found = [
+            candidate_id
+            for candidate_id, owner in index.get(("function", "python", method), [])
+            if owner == class_node.file
+            and builder.has_node(candidate_id)
+            and builder.has_edge(class_id, candidate_id, "defines")
+        ]
+        for base in inherits.get(class_id, ()):
+            found.extend(member_ids(base, method, visited))
+        return found
+
+    linked: set[tuple[str, str]] = set()
+    for call_id, type_name, method, caller_id, scope, file_source in hints:
+        own = _symbol_id("class", "python", type_name, scope)
+        candidates = [builder.get_node(own)] if builder.has_node(own) else classes.get(type_name, [])
+        for class_node in candidates:
+            if class_node is None:
+                continue
+            for candidate_id in member_ids(class_node.id, method, set()):
+                for source in (call_id, caller_id):
+                    if not source or source == candidate_id or (source, candidate_id) in linked:
+                        continue
+                    linked.add((source, candidate_id))
+                    builder.add_edge(
+                        {
+                            "source": source,
+                            "target": candidate_id,
+                            "label": "calls",
+                            "confidence": ConfidenceLevel.INFERRED,
+                            "sources": [file_source],
+                        }
+                    )

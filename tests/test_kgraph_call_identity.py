@@ -366,3 +366,93 @@ def test_an_ambiguous_method_resolves_when_every_candidate_is_in_one_module(tmp_
     edges = _edges(extract_repo_graph(str(tmp_path)))
     targets = {dst for src, dst, label in edges if src == "ast_call:python:use-py::render" and label == "calls"}
     assert targets == {"ast_func:python:models-py::render"}
+
+
+def test_an_annotated_receiver_resolves_to_its_classes_method(tmp_path):
+    """Detects: `x: Foo; x.bar()` staying unresolved because `bar` is only a method."""
+    (tmp_path / "foo.py").write_text("class Foo:\n    def bar(self):\n        return 1\n", encoding="utf-8")
+    (tmp_path / "use.py").write_text("from foo import Foo\n\n\ndef f(x: Foo):\n    return x.bar()\n", encoding="utf-8")
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    assert (
+        "ast_class:python:foo-py::Foo",
+        "ast_func:python:foo-py::bar",
+        "defines",
+    ) in edges, "the class must own its method"
+    assert (
+        "ast_call:python:use-py::Foo.bar",
+        "ast_func:python:foo-py::bar",
+        "calls",
+    ) in edges
+    assert (
+        "ast_func:python:use-py::f",
+        "ast_func:python:foo-py::bar",
+        "calls",
+    ) in edges, "coverage follows the caller, not only the call node"
+
+
+def test_a_constructor_binding_resolves_and_does_not_pick_another_files_to_dict(tmp_path):
+    """Detects: `g = Graph(); g.to_dict()` crediting `salus_scheduler.to_dict`
+    because the name is the same — the real unresolved row in this repo."""
+    (tmp_path / "models.py").write_text("class Graph:\n    def to_dict(self):\n        return {}\n", encoding="utf-8")
+    (tmp_path / "scheduler.py").write_text(
+        "class Scheduler:\n    def to_dict(self):\n        return {}\n", encoding="utf-8"
+    )
+    (tmp_path / "use.py").write_text(
+        "from models import Graph\n\n\ndef f():\n    g = Graph()\n    return g.to_dict()\n",
+        encoding="utf-8",
+    )
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    targets = {dst for src, dst, label in edges if src == "ast_call:python:use-py::Graph.to_dict" and label == "calls"}
+    assert targets == {"ast_func:python:models-py::to_dict"}
+
+
+def test_a_self_attribute_assignment_resolves_a_cross_file_type(tmp_path):
+    """Detects: `self.h = Helper(); self.h.run()` unresolved — the attribute's type
+    is only visible in another method."""
+    (tmp_path / "helpers.py").write_text("class Helper:\n    def run(self):\n        return 1\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        "from helpers import Helper\n\n\n"
+        "class Main:\n"
+        "    def __init__(self):\n"
+        "        self.h = Helper()\n\n"
+        "    def go(self):\n"
+        "        return self.h.run()\n",
+        encoding="utf-8",
+    )
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    assert (
+        "ast_call:python:main-py::Helper.run",
+        "ast_func:python:helpers-py::run",
+        "calls",
+    ) in edges
+    assert (
+        "ast_func:python:main-py::go",
+        "ast_func:python:helpers-py::run",
+        "calls",
+    ) in edges
+
+
+def test_an_inherited_method_resolves_through_the_base_class(tmp_path):
+    """Detects: `c.run()` on a subclass losing its caller because `run` is defined on
+    the base — the `bound_sources` shape in scripts/kgraph/models.py."""
+    (tmp_path / "shapes.py").write_text(
+        "class Base:\n"
+        "    def run(self):\n"
+        "        return 1\n\n\n"
+        "class Child(Base):\n"
+        "    pass\n\n\n"
+        "def f(c: Child):\n"
+        "    return c.run()\n",
+        encoding="utf-8",
+    )
+    edges = _edges(extract_repo_graph(str(tmp_path)))
+    assert (
+        "ast_class:python:shapes-py::Child",
+        "ast_class:python:shapes-py::Base",
+        "inherits",
+    ) in edges
+    assert (
+        "ast_call:python:shapes-py::Child.run",
+        "ast_func:python:shapes-py::run",
+        "calls",
+    ) in edges

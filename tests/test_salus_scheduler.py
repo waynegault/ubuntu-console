@@ -7,6 +7,7 @@ future test can pin without a wall clock or a subprocess.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta
 
@@ -48,3 +49,27 @@ def test_cleanup_removes_only_finished_tasks_older_than_the_cutoff(tmp_path) -> 
 
     assert scheduler.cleanup_old_tasks(older_than_days=7) == 1
     assert set(scheduler.tasks) == {"pending", "recent"}
+
+
+def test_wait_and_execute_runs_a_past_due_task_and_reports_a_missing_one(tmp_path, monkeypatch) -> None:
+    """Detects: a past-due task that never reaches the executor, or a missing id that
+    reports success.  The executor is stubbed, so no subprocess and no secrets file."""
+    scheduler = SalusScheduler(state_file=tmp_path / "state.json")
+    scheduler.tasks["a"] = ScheduledTask(
+        task_id="a",
+        scheduled_time=(datetime.now() - timedelta(seconds=1)).isoformat(),
+        command=["get-state"],
+        description="",
+        created_at=datetime.now().isoformat(),
+    )
+    ran: list[str] = []
+
+    async def fake_execute(task: ScheduledTask) -> None:
+        ran.append(task.task_id)
+        task.status = "completed"
+
+    monkeypatch.setattr(scheduler, "_execute_task", fake_execute)
+    assert asyncio.run(scheduler.wait_and_execute("a")) is True
+    assert ran == ["a"]
+    assert scheduler.tasks["a"].status == "completed"
+    assert asyncio.run(scheduler.wait_and_execute("missing")) is False

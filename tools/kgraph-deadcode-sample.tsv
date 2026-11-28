@@ -120,7 +120,7 @@ python	cmd_wiring	scripts/kgraph/cli.py	used	call:python:cmd_wiring	used	cli.py:
 python	cmd_query	scripts/kgraph/cli.py	used	call:python:cmd_query	used	cli.py:686 value
 python	_node_visibility	scripts/kgraph/projection.py	used	call:python:_node_visibility	used	projection.py:168 call
 python	to_dict	nas/butler/openclaw/salus-it500/salus_scheduler.py	used	call:python:to_dict	used	mcp_server.py:268 attribute/decorator
-python	max_ctx_size	tools/box/models.py	used	call:python:max_ctx_size	used	test_tier1_feature_coverage.py:93 attribute/decorator
+python	max_ctx_size	tools/box/models.py	unused		unused	no in-repo caller: the e2e class defines its own max_ctx_size, which receiver-type inference now attributes to that class (2026-11-28)
 python	ensure_parent_dir	scripts/kgraph/html.py	used	call:python:ensure_parent_dir	used	graph_db.py:57 call
 python	_extract_python_defs	scripts/kgraph/ast_extractor.py	used	call:python:_extract_python_defs	used	ast_extractor.py:372 call
 python	_ensure_access_token	nas/butler/scripts/read-myair-otp-graph-oauth.py	used	call:python:_ensure_access_token	used	read-myair-otp-graph-oauth.py:305 call
@@ -156,7 +156,7 @@ python	result	tools/llm_benchmark.py	used	call:python:result	used	bench-openai-e
 python	community_view	scripts/kgraph/community.py	used	call:python:community_view	used	mcp_server.py:482 call
 python	freelist_bytes	tools/vscode-companion-state/vscode-companion-state-trim.py	used	call:python:freelist_bytes	used	vscode-companion-state-trim.py:214 call
 python	recall_by_depth	scripts/kv-recall-probe.py	unused		unused	no reference outside its definition
-python	default_ctx_size	tools/box/models.py	used	call:python:default_ctx_size	used	test_tier1_feature_coverage.py:93 attribute/decorator
+python	default_ctx_size	tools/box/models.py	unused		unused	no in-repo caller: the e2e class defines its own default_ctx_size, which receiver-type inference now attributes to that class (2026-11-28)
 python	add_edge	scripts/kgraph/memory_import.py	used	call:python:add_edge	used	memory_import.py:450 attribute/decorator
 python	bats_test_nodes	tools/contracts_checkers/continuity.py	used	call:python:bats_test_nodes	used	continuity.py:550 call
 python	_add_chunk_semantic_summary	scripts/kgraph/memory_import.py	used	call:python:_add_chunk_semantic_summary	used	memory_import.py:1260 attribute/decorator

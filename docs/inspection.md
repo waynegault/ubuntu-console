@@ -4074,4 +4074,37 @@ graph carries **265 `runs_script` edges**.
   `_get_bearer_token` / `_get_fresh_otp` (live OAuth), `to_dict` (receiver type), and
   `recall_by_depth` (the control).
 
+18.13 Field Notes — receiver-type inference (2026-11-28, last)
+
+Coverage **2,143 / 2,179 (98.3%)**, uncovered **36** = 35 bash + the
+`recall_by_depth` control. **Python uncovered: 1** (from 5).
+
+- **What is inferred.** A parameter annotation (`x: Foo`), an annotated local
+  (`x: Foo = …`), a constructor (`x = Foo()`), and `self.attr = Foo()` /
+  `self.attr: Foo` (class-wide). A method/attribute call then resolves to the
+  receiver class's OWN member, and the class's bases are followed via `inherits`
+  edges — so `SourceLineage.bound_sources` is reached through `GraphNode` and
+  `GraphEdge`, which no name-based pass could do.
+- **Effect.** 709 typed call nodes, **292 resolved** to a repository member.
+  `Graph.to_dict()` now resolves to `scripts/kgraph/models.py`, not to
+  `salus_scheduler.to_dict`; `bound_sources` moved from uncovered to covered.
+- **The unresolved count rose 1,429 → 1,835** (method 702 → 1,082). That is the
+  precision effect: a typed call to a Pydantic, stdlib or externally-inherited
+  method has NO repository definition, so it is reported unresolved instead of
+  being guessed onto a same-named function. It is a measure of the dispatch
+  surface, not of broken code.
+- **Two sample truths corrected, and that is a finding.** `ServingParameters.max_ctx_size`
+  and `.default_ctx_size` were marked "used" because the e2e suite's OWN class
+  defines the same property names; the typed pass attributes those reads to that
+  class, so the production properties have **no in-repo caller**. They are public
+  API; leaving them is a deliberate choice, not a missed deletion.
+- **The last Python gap is the control.** `wait_and_execute`, `_get_fresh_otp` and
+  `_get_bearer_token` gained tests. The OAuth pair are called by name from a test
+  that loads the hyphen-named script by path, which is enough for coverage (the
+  names are unique) even though kGraph cannot record an import edge for a file it
+  cannot name as a module.
+- **Remaining 35 bash** functions belong to 17 scripts no test executes
+  (`post-edit-check` 8, `gpu-passthrough-check` 6, …): the honest limit of a
+  test-reachability metric.
+
 <!-- end of file -->
