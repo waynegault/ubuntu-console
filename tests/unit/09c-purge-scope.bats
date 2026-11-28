@@ -622,6 +622,7 @@ stub_timeout() {
     # 14 healthy agents.  The batch is only sent for keys the store holds and the classifier
     # kept, so silence is the not_found shape; the store is the witness that decides between
     # "deleted" and "invisible".  A non-zero exit is still a refusal -- that is the next test.
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
     export HOME="$TAC_TEST_TMPDIR"
     mkdir -p "$HOME/.openclaw/agents/hal/agent"
     OC_AGENTS="$HOME/.openclaw/agents"
@@ -640,6 +641,7 @@ stub_timeout() {
 }
 
 @test "delete: a CLI that EXITS NON-ZERO is a refusal however silent it is" {
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
     export HOME="$TAC_TEST_TMPDIR"
     mkdir -p "$HOME/.openclaw/agents/sarah/agent"
     OC_AGENTS="$HOME/.openclaw/agents"
@@ -661,6 +663,7 @@ stub_timeout() {
     # entry_valid is -1, `sessions.describe` answers {"session":null}, and the roster lists
     # none of them.  The read-back counted those same rows as surviving sessions and failed
     # every run -- an unfixable red.  The verdict is INVISIBLE and the run stays green.
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
     export HOME="$TAC_TEST_TMPDIR"
     mkdir -p "$HOME/.openclaw/agents/sarah/agent"
     OC_AGENTS="$HOME/.openclaw/agents"

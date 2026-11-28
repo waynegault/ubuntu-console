@@ -1,9 +1,8 @@
 """Structural diff between two kgraph snapshots — the `diff_report` capability.
 
-WHY (2026-11-27).  graphify ships a graph-to-graph delta; kgraph regenerates its graph on
-every commit and had no way to say what a change DID to the wiring.  This answers the
-question a commit cannot: which edges appeared, which disappeared, and which functions
-lost their last caller.
+WHY (2026-11-27).  A commit changes the wiring, but the regenerated graph alone
+cannot say WHAT changed: which edges appeared, which disappeared, and which functions
+lost their last caller.  This answers the question a commit cannot.
 
 INPUT.  Two JSON documents in kgraph's `Graph.to_dict()` shape.  `--before` may also be
 a store path (a sqlite `graph_nodes`/`graph_edges` DB) so a commit can be compared with
@@ -99,8 +98,8 @@ def format_report(r: DiffReport) -> str:
     for side, counter in (("added", r.added), ("removed", r.removed)):
         total = sum(counter.values())
         lines.append(f"- edges {side}: {total}")
-        for label, n in sorted(counter.items(), key=lambda kv: -kv[1]):
-            lines.append(f"    {label}: {n}")
+        for label, count in sorted(counter.items(), key=lambda kv: -kv[1]):
+            lines.append(f"    {label}: {count}")
     lines.append("")
     lines.append(f"## Functions that GAINED a caller ({len(r.gained_caller)})")
     for n in r.gained_caller[:25]:

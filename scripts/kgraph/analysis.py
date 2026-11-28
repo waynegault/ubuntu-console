@@ -1,19 +1,19 @@
-"""Per-call code-health analyses — the capability ported from investigator's graphify suite.
+"""Per-call code-health analyses — kgraph's own port of a graph-health suite.
 
-WHY THIS MODULE EXISTS (Wayne, 2026-11-26).  investigator's `graphify_analysis/`
-carries four analyses kgraph did not: `isolated_nodes`, `unused_call_edges`,
-`call_frequency` and `test_coverage`.  Porting them here is what "kgraph can do at
-least what graphify does" means in practice.  The SEMANTICS follow graphify's
-scripts (read, not assumed); the MECHANISM does not, because kgraph's graph is
-typed and already carries caller identity — graphify reconstructs a Claude-shaped
-graph from JSON, kgraph reads its own.
+WHY THIS MODULE EXISTS (Wayne, 2026-11-26).  Four analyses kgraph lacked:
+`isolated_nodes`, `unused_call_edges`, `call_frequency` and `test_coverage` were
+defined by the graph tool this repo used before; porting them here is what "kgraph
+can do at least what the previous tool does" means in practice.  The SEMANTICS
+follow the earlier implementation (read, not assumed); the MECHANISM does not,
+because kgraph's graph is typed and already carries caller identity — the earlier
+tool reconstructed a Claude-shaped graph from JSON, kgraph reads its own.
 
 WHAT IS PORTED.  All four: `isolated_symbols`, `unresolved_calls`, `test_coverage`
 and `call_frequency`.  The first three read the graph.  `call_frequency` cannot —
 kgraph emits ONE edge per (caller, callee) on purpose, so a traversal is not
 inflated, and the count is therefore an overlay computed from source, exactly as
-graphify's own `call_frequency` does it.  It needs the source root and is the only
-function here that touches files.
+the earlier overlay did it.  It needs the source root and is the only function
+here that touches files.
 
 THE HONESTY CONSTRAINT (sharpened by three failed text oracles the same day): these
 functions never decide that code is DEAD.  They report measurements a human reads — a
@@ -36,8 +36,8 @@ from typing import Any
 from .models import Graph
 
 # Node types that describe a DOCUMENT or a CONCEPT rather than a callable symbol.
-# graphify excluded these from its isolated-symbol count for the same reason: a file
-# node's degree says nothing about whether a function is wired.
+# The earlier graph tool excluded these from its isolated-symbol count for the same
+# reason: a file node's degree says nothing about whether a function is wired.
 _NON_SYMBOL_TYPES = frozenset({"file", "module", "concept", "rationale", "chunk", "cluster", "memory", "life_index"})
 
 
@@ -155,16 +155,16 @@ class DeadcodeReport:
 def isolated_symbols(graph: Graph) -> tuple[IsolatedSymbol, ...]:
     """Symbols whose total degree is ≤ 1, excluding files and concepts.
 
-    Ported from graphify's `isolated_nodes` (degree ≤ 1, no file node, no bare
-    `name()` stub, no concept).  A `.name()` label is a method stub in graphify's
+    Semantics follow the earlier `isolated_nodes` check (degree ≤ 1, no file node,
+    no bare `name()` stub, no concept).  A `.name()` label is a method stub in that
     graph; kgraph does not emit that shape, so the check is kept only for labels
     that literally look like it, to stay faithful if such a node ever appears.
     """
     nodes, out, inc = _index(graph)
     found: list[IsolatedSymbol] = []
     for node_id, node in nodes.items():
-        # A call SITE is not a symbol: graphify models calls as edges, so its
-        # isolated set holds functions and classes only.  Counting call nodes put
+        # A call SITE is not a symbol: the earlier tool modelled calls as edges, so
+        # its isolated set held functions and classes only.  Counting call nodes put
         # /usr/bin/smbd and `bats` in the list on the first run.
         if node.type in _NON_SYMBOL_TYPES or node.type == "call" or not _is_code_node(node):
             continue
@@ -257,13 +257,15 @@ def _looks_external(name: str) -> bool:
 
 
 def unresolved_calls(graph: Graph) -> tuple[UnresolvedCall, ...]:
-    """Call sites with no edge to a function definition.
+    """Call sites with no edge to a function or class definition.
 
-    Ported from graphify's `classify_unused_call_edges`, reduced to the part kgraph
-    can state truthfully: a call node that no `calls` edge reaches a FUNCTION is
-    unresolved — typically a builtin, an external command, or dynamic dispatch.  The
-    test/production split is reported so the reader can ignore the first, which is
-    how graphify's report buckets them.
+    Semantics follow the earlier `classify_unused_call_edges`, reduced to the part
+    kgraph can state truthfully: a call node that no `calls` edge reaches a FUNCTION
+    or CLASS is unresolved — typically a builtin, an external command, or dynamic
+    dispatch.  A class constructor is a known target: `Foo(...)` resolves to
+    `ast_class:python:Foo` since 2026-11-28, so counting it unresolved would report a
+    resolved call as a gap.  The test/production split is reported so the reader can
+    ignore the first, which is how the earlier report bucketed them.
     """
     nodes, out, inc = _index(graph)
     unresolved: list[UnresolvedCall] = []
@@ -271,7 +273,9 @@ def unresolved_calls(graph: Graph) -> tuple[UnresolvedCall, ...]:
         if node.type != "call" or not _is_code_node(node):
             continue
         resolved = any(
-            edge.label == "calls" and (target := nodes.get(edge.target)) and target.type == "function"
+            edge.label == "calls"
+            and (target := nodes.get(edge.target)) is not None
+            and target.type in ("function", "class")
             for edge in out.get(node_id, ())
         )
         if resolved:
@@ -298,8 +302,8 @@ def unresolved_calls(graph: Graph) -> tuple[UnresolvedCall, ...]:
 def test_coverage(graph: Graph) -> CoverageReport:
     """Production functions REACHABLE from a test file, transitively.
 
-    Ported from graphify's `test_coverage`, which asks whether a test REACHES a
-    module. Reachability is transitive: a helper called by a tested function is
+    Semantics follow the earlier `test_coverage`, which asks whether a test REACHES
+    a module. Reachability is transitive: a helper called by a tested function is
     covered even though no test names it. A direct-only reading reported 261/1963
     (13.3%) on this tree, which is not what the question means.
 
@@ -318,9 +322,9 @@ def test_coverage(graph: Graph) -> CoverageReport:
         if call_node is None or call_node.type != "call":
             continue
         test_reachable = any(
-            _is_test_path(_node_path(nodes.get(e.source)))
+            _is_test_path(_node_path(source))
             for e in edges
-            if nodes.get(e.source) is not None and nodes.get(e.source).type == "file"
+            if (source := nodes.get(e.source)) is not None and source.type == "file"
         )
         if test_reachable:
             covered |= callees_of(call_id)
@@ -351,7 +355,7 @@ def build_report(graph: Graph, source_root: Path | None = None) -> DeadcodeRepor
     by_language: Counter[str] = Counter()
     nodes, _, _ = _index(graph)
     for symbol in isolated:
-        node = nodes.get(symbol.node_id)
+        node = nodes[symbol.node_id]
         by_language[node.language or "?"] += 1
     return DeadcodeReport(
         isolated_by_type=dict(sorted(Counter(s.node_type for s in isolated).items())),
@@ -516,8 +520,8 @@ def call_frequency(graph: Graph, source_root: Path) -> CallFrequency:
         candidate = Path(raw) if Path(raw).is_absolute() else source_root / raw
         if candidate.is_file():
             files.add(candidate)
-    # Only pairs whose CALLEE is a function the graph knows: graphify's overlay
-    # weights existing edges, and a command like `grep` has no node to weight. The
+    # Only pairs whose CALLEE is a function the graph knows: the earlier overlay
+    # weighted existing edges, and a command like `grep` has no node to weight. The
     # first run listed `grep x63` and `printf x65`, which no analysis can act on.
     known = {n.label for n in graph.nodes if n.type == "function"}
     totals: Counter[tuple[str, str]] = Counter()

@@ -203,6 +203,31 @@ class TestAstExtractorWithoutParser(unittest.TestCase):
         ast_extractor._link_call_defs(builder)
         self.assertFalse(builder.has_edge("ast_call:x", "ast_func:", "calls"))
 
+    def test_link_call_defs_resolves_a_class_constructor(self):
+        # The wrong outcome this detects: `Foo(...)` linking to nothing, so an
+        # instantiated class carries only its `defines` edge and reads as isolated.
+        # Measured 2026-11-28: 21 classes were reported that way.
+        from kgraph import ast_extractor
+        from kgraph.models import GraphBuilder
+
+        builder = GraphBuilder()
+        builder.add_node({"id": "ast_class:python:Greeter", "label": "Greeter", "type": "class", "language": "python"})
+        builder.add_node({"id": "ast_call:python:Greeter", "label": "Greeter", "type": "call", "language": "python"})
+        ast_extractor._link_call_defs(builder)
+        self.assertTrue(builder.has_edge("ast_call:python:Greeter", "ast_class:python:Greeter", "calls"))
+
+    def test_link_call_defs_prefers_a_function_over_a_class_of_the_same_name(self):
+        from kgraph import ast_extractor
+        from kgraph.models import GraphBuilder
+
+        builder = GraphBuilder()
+        builder.add_node({"id": "ast_func:python:Run", "label": "Run", "type": "function", "language": "python"})
+        builder.add_node({"id": "ast_class:python:Run", "label": "Run", "type": "class", "language": "python"})
+        builder.add_node({"id": "ast_call:python:Run", "label": "Run", "type": "call", "language": "python"})
+        ast_extractor._link_call_defs(builder)
+        self.assertTrue(builder.has_edge("ast_call:python:Run", "ast_func:python:Run", "calls"))
+        self.assertFalse(builder.has_edge("ast_call:python:Run", "ast_class:python:Run", "calls"))
+
 
 if __name__ == "__main__":
     unittest.main()

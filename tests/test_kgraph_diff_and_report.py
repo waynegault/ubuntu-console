@@ -1,4 +1,4 @@
-"""Tests for the two capabilities added from graphify's set: report-in-HTML and the diff.
+"""Tests for the two graph-tool capabilities added together: report-in-HTML and the diff.
 
 Each case names the wrong outcome it detects:
 

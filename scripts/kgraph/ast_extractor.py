@@ -566,10 +566,11 @@ def _docstring_of(func_node, code: bytes) -> tuple[str, int] | None:
             if sub.type in ("string", "concatenated_string"):
                 raw = _node_text(sub, code)
                 text = _strip_quotes(raw)
-                # No minimum length: graphify skips docstrings <=20 chars, and copying
-                # that dropped "Do it." and "A thing." entirely (measured 2026-11-27, two
-                # tests red).  The first-sentence rule and the cap are the noise control;
-                # length is not a reason to lose the only description a symbol has.
+                # No minimum length: the earlier extractor skipped docstrings <=20
+                # chars, and copying that dropped "Do it." and "A thing." entirely
+                # (measured 2026-11-27, two tests red).  The first-sentence rule and
+                # the cap are the noise control; length is not a reason to lose the
+                # only description a symbol has.
                 if not text.strip():
                     return None
                 return _first_sentence(text), sub.start_point[0] + 1
@@ -582,12 +583,12 @@ def _add_docstring_edge(
 ) -> None:
     """A `documents` edge from a docstring node to the function/class it describes.
 
-    DELIBERATELY NOT called `rationale_for`, and deliberately NOT a USE edge.  graphify
-    names this relation `rationale_for`, which oversells a one-line docstring, and a name
-    promising "why" invites exactly the misreading made on 2026-11-27.  It must never
-    count toward caller coverage: documenting an uncalled function does not make it
-    called, and counting it would let documentation mask the dead code the whole
-    certification bar exists to find.
+    DELIBERATELY NOT called `rationale_for`, and deliberately NOT a USE edge.  The
+    earlier tool names this relation `rationale_for`, which oversells a one-line
+    docstring, and a name promising "why" invites exactly the misreading made on
+    2026-11-27.  It must never count toward caller coverage: documenting an uncalled
+    function does not make it called, and counting it would let documentation mask
+    the dead code the whole certification bar exists to find.
     """
     # The query captures the NAME identifier, not the definition: resolving the
     # definition here is what makes the body reachable (measured 2026-11-27 — the
@@ -954,10 +955,10 @@ def _enclosing_function(node, code: bytes) -> str:
     WHY THIS EXISTS (2026-11-26).  Every call edge used to originate at the FILE
     (`ast_file:X -> ast_call:name`), so the graph could say "somewhere in this file
     something calls X" but never "FUNCTION Y calls X".  Two things follow from that
-    gap: a call made only by dead code keeps its target looking live, and graphify's
-    per-call analyses (unused call edges, call frequency) have no caller to attribute
-    a frequency to.  Walking the tree-sitter parents is exact — no text matching — so
-    the caller recorded here is the enclosing definition, not a guess.
+    gap: a call made only by dead code keeps its target looking live, and the
+    earlier per-call analyses (unused call edges, call frequency) have no caller to
+    attribute a frequency to.  Walking the tree-sitter parents is exact — no text
+    matching — so the caller recorded here is the enclosing definition, not a guess.
     """
     parent = node.parent
     while parent is not None:
@@ -1404,7 +1405,7 @@ def _link_string_registrations(builder: GraphBuilder, pending: list[tuple[str, s
 
 
 def _link_call_defs(builder: GraphBuilder) -> None:
-    """Link each ``ast_call:<lang>:X`` node to its ``ast_func:<lang>:X`` definition.
+    """Link each ``ast_call:<lang>:X`` node to the symbol X defines.
 
     ``_extract_calls`` records which files call a name but never connects the
     call node to the function it resolves to, so "who calls X" is
@@ -1413,6 +1414,13 @@ def _link_call_defs(builder: GraphBuilder) -> None:
     SAME language — a bash call never resolves to a Python definition, which is what
     the language segment in the id is for.  Calls to external commands / undefined
     names are left unlinked.
+
+    A CLASS CONSTRUCTOR is a call too.  ``Foo(...)`` produced
+    ``ast_call:python:Foo`` with no edge to ``ast_class:python:Foo``, so every
+    instantiated dataclass looked isolated and its call counted as unresolved
+    (measured 2026-11-28: 21 classes, including two defined and used in this
+    package).  A function of the same name wins, because that is the callable a
+    bare ``Foo()`` means when both exist.
 
     No ``sources``: the link is DERIVED by name resolution, not asserted by any
     document — the file -> call edges that produced the call node carry the
@@ -1424,12 +1432,14 @@ def _link_call_defs(builder: GraphBuilder) -> None:
         name = (node.label or "").strip()
         if not name:
             continue
-        func_id = _symbol_id("func", node.language or "bash", name)
-        if builder.has_node(func_id):
+        lang = node.language or "bash"
+        func_id = _symbol_id("func", lang, name)
+        target_id = func_id if builder.has_node(func_id) else _symbol_id("class", lang, name)
+        if builder.has_node(target_id):
             builder.add_edge(
                 {
                     "source": node.id,
-                    "target": func_id,
+                    "target": target_id,
                     "label": "calls",
                     "confidence": ConfidenceLevel.INFERRED,
                 }

@@ -1,4 +1,4 @@
-"""Tests for scripts/kgraph/analysis.py — the capability ported from graphify.
+"""Tests for scripts/kgraph/analysis.py — the ported graph-health capabilities.
 
 Each case names the wrong outcome it detects:
 
@@ -86,6 +86,18 @@ def test_resolved_call_is_not_reported_unresolved():
             _node("ast_func:python:helper", "helper", "function", "scripts/a.py"),
         ],
         [_edge("ast_call:python:helper", "ast_func:python:helper")],
+    )
+    assert unresolved_calls(graph) == ()
+
+
+def test_class_constructor_is_a_resolved_call():
+    """Detects: an instantiated class counted as a call with no known target."""
+    graph = _graph(
+        [
+            _node("ast_call:python:Thing", "Thing", "call", "scripts/a.py"),
+            _node("ast_class:python:Thing", "Thing", "class", "scripts/a.py"),
+        ],
+        [_edge("ast_call:python:Thing", "ast_class:python:Thing")],
     )
     assert unresolved_calls(graph) == ()
 
