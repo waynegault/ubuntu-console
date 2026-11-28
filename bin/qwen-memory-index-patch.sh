@@ -138,7 +138,15 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-11-28): 0.29.0 widened both index-builder signatures and replaced the inline
+#   MAX_INDEX_LINES/MAX_INDEX_CHARS with parameters, so three anchors that encoded the old
+#   spelling refused a bundle that was newer and correct.  The definition assertion no longer
+#   counts builders (it requires `function assembleIndex(` to EXIST — both shipped bundles carry
+#   two, so "expected 1" was never true of a release, and the later src.replace only needs the
+#   body to be there); the linebudget anchor accepts either spelling per cap slot.  This is the
+#   third shape assertion on this builder in ten days, so the comment names the class rather than
+#   just the fix.
 #   v17 (2026-11-18): STOCK_MANAGED_BUILDER_0251 is written as two adjacent single-quoted
 #   fragments joined by a continuation, so the line fits the §18.3 120-column bound.  The
 #   VALUE is unchanged (108 chars, verified by digest) — 0.25.1's builder text is compared
@@ -1080,14 +1088,25 @@ if ("var MAX_INDEX_BYTES = 25e3;" in src or "var MAX_INDEX_BYTES=25e3;" in src
 # bundle that was newer and better, which is the same defect as a marker assertion in --check:
 # it tests the form of the fix rather than the fix.  What must hold is that exactly one definition
 # exists and that the stock cap is gone (asserted above).
-_asm = re.findall(
-    r"function (?:assembleIndex|trimIndexToBudgetDetailed)\(lines(?:,\s*priorityPrefixLength\s*=\s*0)?\)",
-    src,
-)
-if len(_asm) != 1:
+# 2026-11-28, 0.29.0: BOTH signatures widened again --
+# `assembleIndex(lines,scanNotice="",scanOmitted=0,priorityPrefixLength=0,includeNoticeInBudget=false)`
+# and `trimIndexToBudgetDetailed(lines,priorityPrefixLength=0,maxLines=MAX_INDEX_LINES,maxChars=MAX_INDEX_CHARS)`.
+# That is THREE shape assertions on this one builder in ten days (0.25.1's one-arg form, 0.26.1's
+# added `priorityPrefixLength`, now the scan-notice form), and each one refused a bundle that was
+# NEWER and correct.  The count-of-one assertion was itself a provisional tightening of an older
+# `"function assembleIndex(lines)"` literal (line 250 above says so), so the failure was already
+# documented as this exact class and the fix had only moved the goalposts.
+#
+# What the code below actually needs is not a count: it needs `assembleIndex` to EXIST as a
+# definition, because a later `src.replace()` targets its body.  A second definition is harmless to
+# that operation -- and the last TWO released bundles (0.28.6 on the Windows side and 0.29.0 here)
+# both carry two, so "expected 1" was never true of a shipped copy.  Assert the property the code
+# depends on, and name the count in the error so a genuinely missing builder is still loud.
+if not re.search(r"function assembleIndex\(", src):
     raise SystemExit(
-        f"refusing to patch: the index-builder definition count is {len(_asm)}, expected 1 "
-        "(looked for assembleIndex and trimIndexToBudgetDetailed)"
+        "refusing to patch: no `function assembleIndex(` definition in this chunk, so the "
+        "index builder is not here to patch (a builder that EXISTS is all this code needs; the "
+        "count is not asserted -- see the comment above)"
     )
 if UPSTREAM:
     if "function truncateIndexField(" not in src:
@@ -1313,12 +1332,21 @@ src = p.read_text(encoding="utf-8")
 # The anchor is the stock EARLY RETURN, matched as a SHAPE not a literal: the minifier's variable
 # names and spacing are build-specific, the structure is not.
 # TWO shapes, one hole. Detailed (0.26.x) returns an object; plain (0.25.1) returns a string.
+# 0.29.0 (2026-11-28) moved the caps from module CONSTANTS into PARAMETERS: it slices by `maxLines`
+# and compares `raw.length<=maxChars`, where 0.26.x said `MAX_INDEX_LINES`/`MAX_INDEX_CHARS`
+# inline.  Naming the constant was a literal in the structure's clothing, so the anchor stopped
+# matching and the tick reported "no stock trimIndexToBudget early return (UNKNOWN shape)" -- a
+# true alarm about an anchor, a false one about the patch.  Accept either spelling per slot: the
+# shape is "slice by the line cap, then early-return when the joined length is within the char cap",
+# and which of the two spellings upstream chose is not part of it.
+_LINES_CAP = r"(?:MAX_INDEX_LINES|maxLines)"
+_CHARS_CAP = r"(?:MAX_INDEX_CHARS|maxChars)"
 pat_detailed = re.compile(
     r"(function trimIndexToBudgetDetailed\([^)]*\)\{"
-    r"const entries=lines\.slice\(0,MAX_INDEX_LINES\);"
-    r"const overLineCap=lines\.slice\(MAX_INDEX_LINES\);)"
+    r"const entries=lines\.slice\(0," + _LINES_CAP + r"\);"
+    r"const overLineCap=lines\.slice\(" + _LINES_CAP + r"\);)"
     r"const raw=entries\.join\(\"\\n\"\);"
-    r"if\(raw\.length<=MAX_INDEX_CHARS\)\{return\{content:raw,dropped:overLineCap\}\}"
+    r"if\(raw\.length<=" + _CHARS_CAP + r"\)\{return\{content:raw,dropped:overLineCap\}\}"
 )
 pat_plain = re.compile(
     r"(function trimIndexToBudget\([^)]*\)\{"
