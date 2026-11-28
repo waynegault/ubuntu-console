@@ -20,11 +20,12 @@ The following file classes are in-scope for every audit pass:
 - `scripts/09b-gog.sh` — a profile module with a non-numeric name, listed in the same
   canonical list
 - `tools/*.sh` — utility scripts. Enumerated by the DIRECTORY, not by a hand-list: the
-  hand-list that used to sit here had drifted (21 named against **27** on disk, re-derived
-  2026-11-21). Read `ls tools/*.sh` for the current set; the ones an audit pass is most
-  likely to need are `lint.sh`, `run-tests.sh`, `check-contracts.sh` (which dispatches to
-  `tools/contracts_check.py`), `check-module-versions.sh`, `count-ratchet.sh`,
-  `docs-sync-check.sh`, `check-swallows-staged.sh` and `check-repo-boundaries.sh`.
+  hand-list that used to sit here had drifted (21 named against **28** on disk, re-derived
+  2026-11-28; it was 27 on 2026-11-21). Read `ls tools/*.sh` for the current set; the ones
+  an audit pass is most likely to need are `lint.sh`, `run-tests.sh`, `check-contracts.sh`
+  (which dispatches to `tools/contracts_check.py`), `check-module-versions.sh`,
+  `count-ratchet.sh`, `docs-sync-check.sh`, `check-swallows-staged.sh` and
+  `check-repo-boundaries.sh`.
 - `tools/hooks/*` — the repo's git hooks (`pre-commit`, `pre-push`, `post-commit`,
   `post-merge`, `_kgraph-auto-rebuild`). Tracked here, NOT in `.git/hooks/`
   (which holds only git's own samples); activated via `core.hooksPath`
@@ -52,10 +53,12 @@ The following file classes are in-scope for every audit pass:
 - `tests/test_<module>.py` — per-module kgraph tests (call_flow, update, life_index, benchmark, mcp_server, pr_dashboard, validate, server, report, cli, memory_import, projection, ast_extractor, source_import), split out of the former `test_untested_modules.py` (card 842f2b93); `tests/_kgraph_fixtures.py` holds the shared graph fixtures
 - `tests/conftest.py` — Pytest fixtures (BATS serialization via flock)
 
-Inventory re-derived 2026-11-21: 66 `tests/*.py` files (plus 4 `tests/e2e/test_*.py`),
-3 root `.bats`, 112 `tests/unit/*.bats` and 6 `tests/integration/*.bats`. The per-file list
+Inventory re-derived 2026-11-28: 59 `tests/*.py` files (plus 7 `tests/e2e/test_*.py`),
+3 root `.bats`, 116 `tests/unit/*.bats` and 6 `tests/integration/*.bats`. The per-file list
 above is illustrative, not exhaustive — a new suite in any of those directories
-joins the audit even when it is not named here.
+joins the audit even when it is not named here. (The 2026-11-21 figures — 66 Python
+files, 4 e2e, 112 unit — are superseded; the unit count rose because suites were split,
+not because coverage moved.)
 
 - `pytest.ini` — Pytest configuration (markers, testpaths)
 - `scripts/kgraph/models.py` — Pydantic models (GraphNode, GraphEdge, Graph, GraphBuilder, ConfidenceLevel)
@@ -86,11 +89,26 @@ joins the audit even when it is not named here.
   because `.git/hooks/` is not version-controlled — a hook inlined there drifted
   from `tools/lint.sh` on 2026-09-15 when only one copy of its shellcheck flags
   was updated. Keep persistent checks in `tools/`, never inline in a hook.
-- `systemd/*` — systemd unit files
+- `systemd/*` — systemd unit files. These are per-box LANE declarations, not shared
+  code: a unit names one model, one port and one card, so its absence on the other box
+  is not an orphan. §14 audits the declaration, not a repo-wide lane set.
+- `tools/box/**` — the single source of truth for hardware profiles: `models.py`
+  (typed profile, `compute_effective_vram_mb`), `profiles.py` (the two declared boxes),
+  `conf_facts.py` (reads `config/hosts.d/<id>.conf`), `prober.py` (detection) and
+  `cli.py` (`python -m tools.box detect|query|export-env`). §14 audits it.
+- `tools/host-profile.sh` — the shell resolver: picks the box's profile (override, then
+  `~/.llm/host-profile`, then detection) and exports its facts. `config/hosts.d/*.conf`
+  — the per-box declarations it selects; the `TAC_HOST_PROFILE_*` lines are matching
+  metadata, everything else a value the console reads. §14 audits both.
+- `tests/test_box_awareness.py` — the parity gate for BOTH profiles' declared facts
+  (arch, memory model, VRAM, serving shape, ports). Run it after any conf change.
+- `config/kv-recall-baseline.tsv` and `config/wslconfig` — machine-local MEASUREMENTS,
+  gitignored by design. Audit their ignore status (§14.9), never their contents.
 
-Files excluded by `.gitignore` are out of scope. Companion config files
-(`config/quant-guide.conf`, `*.json`) are reviewed for correctness but not subject
-to shell-specific checks.
+Files excluded by `.gitignore` are out of scope — with the box-local exception above: a
+machine-local file that becomes TRACKED is the defect §14.9 exists to catch. Companion
+config files (`config/quant-guide.conf`, `*.json`) are reviewed for correctness but not
+subject to shell-specific checks.
 
 Usage: Work through each section top-to-bottom. Mark items [x] as you
 go. Items marked 🔧 require code changes; items marked 🔍 are read-only checks.
@@ -150,6 +168,13 @@ These are instructions for an agent running this checklist, not historical notes
   When a probe returns zero or thousands, reduce the pattern and show both forms return the same
   thing; that is what proved §6.1 blind.
 
+**Added 2026-11-28 — record the BOX, not just the commit.** The repo serves two machines
+with one tree (`asus-n1n-rtx-spark`: aarch64, one 128 GiB unified-memory GPU; `intel-xe-cuda`:
+x86_64, an Intel Xe iGPU plus a 4 GiB RTX 3050 Ti). Run
+`.venv/bin/python3 -m tools.box detect` before the pass and cite the id beside every
+measurement. A GPU-count, VRAM or lane finding is a fact about the box it ran on until
+re-measured on the other; §14 is the item set for that difference.
+
 Table of Contents
 
 Pre-Flight
@@ -177,6 +202,8 @@ Testing & CI — Low
 llama.cpp Integration — Medium
 
 Cross-Script Consistency — Medium
+
+Box Awareness — High
 
 AI Agent Access — High
 
@@ -326,7 +353,8 @@ last happened to write.
 
 **WITHDRAWN as an arrangement, 2026-11-20 — the substitution described below no
 longer exists on this box, and the audit that recorded it is wrong about the state.**
-The 2026-11-11 audit (`docs/inspection-audit-2026-11-11.md` §1.13) already measured
+The 2026-11-11 audit (§1.13 of the audit record, removed from the tree as a stale
+record on 2026-11-28 — it remains in git history at `df5fb8aa`) already measured
 "no symlink, no `.distrib`, no diversion" on `asus-n1n-rtx-spark`; re-measured
 2026-11-20 at `27a6b32c`: `dpkg -S /usr/bin/bash` answers `bash: /usr/bin/bash`,
 `ls /usr/bin/bash.distrib` is absent, `dpkg-divert --list | grep usr/bin/bash` is
@@ -2375,11 +2403,15 @@ Build version or commit hash stored/displayed so a regression can be traced to a
 
 12.1.2
 
-🔍 Build flags validated
+🔍 Build flags validated, per box
 
-Inspect build/compilation notes
+`grep -rnE 'CMAKE_CUDA_ARCHITECTURES|sm_121a|sm_86|GGML_CUDA|AVX' scripts/ bin/ tools/ config/`
 
-CUDA build uses -DGGML_CUDA=ON; AVX2/AVX512 detected and used where available
+CUDA build uses `-DGGML_CUDA=ON`, and the CUDA arch is read from the box's profile
+(`LLAMA_CUDA_ARCH`): `sm_121a` on `asus-n1n-rtx-spark`, `sm_86` on `intel-xe-cuda`.
+AVX2/AVX512 is an x86_64 question only — the aarch64 ASUS has neither, so a zero AVX
+hit there is CORRECT, not a missing feature (§14.7). A hardcoded arch in shared code is
+the defect; see §14.2.
 
 12.1.3
 
@@ -2463,6 +2495,12 @@ to 448 MiB and the kernel OOM killer fired 8 times in three minutes; the same mo
 `ngl=999` held 64 GiB of the pool and measured 39-40 tps. So the audit question on a
 shared-memory profile is the opposite: `-ngl 999` is the SAFE value, and any partial
 offload needs a stated reason.
+
+Measured 2026-11-28 against the declared profiles: `gpu_layers=999` on
+`asus-n1n-rtx-spark` and `24` on `intel-xe-cuda`
+(`.venv/bin/python3 -m tools.box query serving.gpu_layers`). The two boxes therefore sit
+on OPPOSITE sides of this item, which is why the profile — not a repo-wide default —
+owns the value (§14.4).
 
 12.2.5
 
@@ -2893,6 +2931,15 @@ the loader sums EVERY match, so a changelog heading that repeats the prefix infl
 `TACTICAL_PROFILE_VERSION` silently — measured 2026-10-25 it read **10.538** against a
 correct **411** until the duplicate lines were removed.
 
+**RECURRED and re-fixed 2026-11-28.** Three files carried the same shape again:
+`scripts/11d-llm-gpu.sh` 2 markers, `scripts/11e-llm-model.sh` 5, and
+`scripts/autotune-model.sh` 13. The 16 canonical modules were clean, so
+`TACTICAL_PROFILE_VERSION` was NOT inflated on this occasion — 11d/11e are sub-modules and
+autotune-model is standalone — but the guard only looked at the canonical list. All three
+now carry one marker, and `tests/unit/11-module-versions.bats` sweeps every `scripts/*.sh`
+that carries the marker, not only the 16. The canonical sum is unchanged; the trap is
+closed for the day a sub-module joins the list.
+
 13.4.4
 
 🔍 Profile version reflects module versions
@@ -2916,6 +2963,90 @@ cross-module SC2034/SC2154 class is now resolved by analysing the module graph i
 `tools/lint.sh`, so a module no longer needs a disable to describe an interface its
 consumers use. Never "fix" a module by ADDING a disable to match this item. Measured
 2026-09-16: 6 of 17 files carry no file-wide disable, deliberately.
+
+14. Box Awareness — High
+
+**Added 2026-11-28.** This repository is the SAME CODE on two machines, and the machines
+do not share a single tuning default. A check that assumes one box's GPU count, VRAM size,
+architecture or lane set is wrong on the other — silently, because the code still runs.
+The governing rule (Wayne, 2026-11-18): *"keep commonality shared; each box supplies its
+own facts."* Shared logic lives in `tools/box/` and `tools/host-profile.sh`; the facts live
+in `config/hosts.d/<id>.conf`; `~/.llm/host-profile` (machine-local, never committed)
+records which profile this box chose.
+
+The two DECLARED profiles are `config/hosts.d/asus-n1n-rtx-spark.conf` and
+`config/hosts.d/intel-xe-cuda.conf`:
+
+| id | ARCH | GPU devices | memory model | serving shape | primary lane |
+|---|---|---|---|---|---|
+| `asus-n1n-rtx-spark` | `aarch64`, 20 logical CPUs (10 Cortex-X925 + 10 Cortex-A725) | ONE NVIDIA GB10 / RTX Spark N1X (`sm_121a`) | 128 GiB unified LPDDR5X, split as a GPU pool; `TAC_HOST_PROFILE_SHARED_MEMORY=1`, host reserve 12288 MiB | `gpu_layers=999`, `parallel_slots=4`, `threads_base=10`, `thread_cap=0` | `llama-cuda-qwen3coder-30b-chat.service`, port 18087 |
+| `intel-xe-cuda` | `x86_64`, i9-12900HK hybrid P/E cores | TWO: an Intel Iris Xe iGPU (uses system RAM, `TAC_HOST_PROFILE_XE=1`) and an NVIDIA RTX 3050 Ti (`sm_86`) | 4 GiB DISCRETE CUDA VRAM; `TAC_HOST_PROFILE_SHARED_MEMORY=0` | `gpu_layers=24`, `parallel_slots=1`, `threads_base=6`, `thread_cap=6` | `llama-xe-minicpm5-1b-chat.service`, port 18081 |
+
+A measurement is only meaningful with the box it was taken on. Record the profile id
+(`.venv/bin/python3 -m tools.box detect`) beside any count or verdict in this document.
+A figure with no box is a figure for whichever box last ran the probe — the 2026-11-11
+audit's CUDA figures were taken on `asus-n1n-rtx-spark` and must not be read as XPS facts.
+
+#
+
+Check
+Command
+Expected
+
+14.1
+🔍 Identify the box before any probe
+`.venv/bin/python3 -m tools.box detect` and `source tools/host-profile.sh; tac_host_profile_apply; echo "$TAC_HOST_PROFILE_ID"`
+Exactly one id from `PROFILES`. Resolution REFUSES an unknown override, no match, or two matches, and prints the machine's own `ARCH`/`CUDA`/`RENDER` facts — never a silently chosen neighbour. That refusal is the feature: a 4 GiB box served with 128 GiB defaults fails only when a model does not fit.
+
+14.2
+🔍 No box's literal in shared code
+`grep -rnE '18087|18081|sm_121a|sm_86' scripts/ bin/ tools/ | grep -vE '^tools/(box|host-profile)|:[0-9]+: *#'`
+Ideally ZERO. Measured 2026-11-28 at `df5fb8aa`, six uncommented sites remain — `scripts/01-constants.sh:768` (`LLM_SERVICE_PORT:-18081`), `scripts/09a-oc-gateway.sh:372,1041`, `scripts/11c-llm-server.sh:268`, `tools/clean-orphans.sh:218` and `bin/llm-rebuild-monthly.sh:82` (`CHAT_PORT:=18087`). Each is a profile-less fallback; the 18087 one is an ASUS-only monthly script. A box literal belongs in `config/hosts.d/*.conf` (the declaration) or `tools/box` (shared defaults); a fallback is permitted only where a profile genuinely cannot be applied, and then it must say so at the site.
+
+14.3
+🔍 Both GPU devices are NAMED, not guessed
+On the XPS: `nvidia-smi -L` and `ls /dev/dri/renderD*`; then `nvidia-smi --query-gpu=name,memory.total --format=csv`
+The CUDA card is named (RTX 3050 Ti, 4096 MiB) and the Intel iGPU is a separate render node. A probe that sees two devices and cannot say which one a lane uses must REFUSE with both names; "first device wins" is how a lane gets sized against the iGPU or the wrong card. The ASUS has ONE device, so its probe must not require two.
+
+14.4
+🔍 VRAM sizing uses the box's memory model
+`.venv/bin/python3 -m tools.box query total_memory_mb`; `… query serving.gpu_layers`; `… query serving.parallel_slots`
+131072 / 999 / 4 on the ASUS; 4096 / 24 / 1 on the XPS. `compute_effective_vram_mb` subtracts the declared host reserve on a unified box and uses the card's own total on a discrete one. A partial-offload ladder is a HOST-RAM amplifier on a split unified pool (§12.2.4), so the safe direction reverses.
+
+14.5
+🔍 Thread counts respect the core topology
+`.venv/bin/python3 -m tools.box query serving.threads_base`; `… query serving.thread_cap`
+10 / 0 (no ceiling) on the homogeneous 20-core ASUS; 6 / 6 on the hybrid XPS, so decode never spills onto E-cores. `nproc` is wrong on both boxes as a decode-thread answer.
+
+14.6
+🔍 Serving flags are read from the profile, not restated
+`grep -nE 'gpu_layers|parallel_slots|threads_base|thread_cap' scripts/11e-llm-model.sh scripts/01-constants.sh`
+Every value is consumed from the profile. A second literal copy is drift waiting to happen: the ASUS lane would get 24 layers, or the XPS 999. `tests/test_box_awareness.py` pins the declared facts of BOTH profiles and is the parity gate for a conf edit.
+
+14.7
+🔍 Build flags are per box, including the CUDA arch
+`grep -rnE 'CMAKE_CUDA_ARCHITECTURES|sm_121a|sm_86|GGML_CUDA' scripts/ bin/ tools/ config/`
+`sm_121a` on the ASUS, `sm_86` on the XPS, read from the box's conf (`LLAMA_CUDA_ARCH`). AVX2/AVX512 is an x86_64 question only: the aarch64 box has neither, so a bare `grep AVX` returning zero there is CORRECT, not a missing feature.
+
+14.8
+🔍 A lane is a box's declaration, not a repo-wide fact
+`grep -c '^# install-dropin:' systemd/*.conf`; `grep -rn '^ExecStart' systemd/*.service`; `tools/check-hooks-path.sh`
+Every `.conf` names its own destinations and every service names one lane. Do not delete a lane because it is not installed on the box you are sitting at — the other box may serve it. A unit that exists on only one box is still reviewed text for that box.
+
+14.9
+🔍 Machine-local measurements are never committed
+`git check-ignore -v config/wslconfig config/kv-recall-baseline.tsv`; `ls ~/.llm/host-profile`
+All three are box-local: this box's WSL memory/CPU shape, the KV-quant rows measured on THIS card at THIS ctx, and which profile the box picked. A committed copy makes one box's facts the other box's default. `config/hosts.d/*.conf` and `systemd/*` ARE tracked — they are declarations, not measurements.
+
+14.10
+🔍 Both boxes can run the changed path
+`.venv/bin/python3 -m pytest -W error tests/test_box_awareness.py -q`; `tools/ci-boxes.sh`
+The parity suite passes for both declared profiles, and the CI matrix is DERIVED from the confs (`TAC_HOST_CI_BOX`/`ENABLED`), not written as a literal `[ARM64, X64]` list. A change to shared code is not done until it has run on both boxes; a test that needs the local box must declare or skip, never assume.
+
+14.11
+🔍 Record the box with the measurement
+`.venv/bin/python3 -m tools.box detect` in the same shell as any probe; cite the id in the audit row
+A FAIL recorded on one box is a fact about that box until re-measured on the other. Two of the six measured box-literal sites above are ASUS-only tooling; calling them defects without naming the box would be the same mistake this section exists to prevent.
 
 15. AI Agent Access — High
 
@@ -3114,11 +3245,13 @@ Commands produce expected output; no errors on stderr
 
 16.5
 
-🔍 Watchdog timer fires correctly
+🔍 Watchdog timer fires correctly (on the active box)
 
-systemctl --user status llama-watchdog.timer
+`systemctl --user list-timers '*watchdog*' --no-pager`
 
-Timer is active and last trigger time is recent
+The active box's watchdog unit is active and its last trigger is recent. Check the BOX
+first (§14.1): a timer that exists on one box is not evidence for the other, and a box
+with no resident CUDA lane has nothing for the CUDA watchdog to watch.
 
 16.6
 
@@ -3150,7 +3283,23 @@ ls scripts/[0-9][0-9]-*.sh | wc -l
 
 Review audit todo list
 
-All findings from this inspection documented with severity, location, and remediation plan
+All findings from this inspection documented with severity, location, and remediation plan. Each measurement names the box it was taken on (`python -m tools.box detect`); a finding without one is a fact about the box that last ran the probe.
+
+16.10
+
+🔍 Both boxes can run the changed path
+
+`.venv/bin/python3 -m tools.box detect`; `tools/ci-boxes.sh`; `.venv/bin/python3 -m pytest -W error tests/test_box_awareness.py -q`
+
+The active profile id and CI arm are printed, the parity suite passes for both declared profiles, and a shared-code change has been run on BOTH boxes (or the hand-back says plainly which box it was not run on). A test that reads the local GPU/arch must declare or skip, never assume.
+
+16.11
+
+🔍 The full gates, not only the new test
+
+`tools/lint.sh`; `.venv/bin/python3 -m pytest -W error -m "not bats" --ignore=tests/e2e -q`; `.venv/bin/python3 tests/e2e/runner.py -q`
+
+A new case passing says nothing about the cross-cutting guards it interacts with. Run the repo's own gates, and report which ran and which did not.
 
 17. New Insights & Standards (2026-09-12)
 
@@ -3734,7 +3883,8 @@ in §6.2 with its replacement and was deliberately not folded into this document
 
 18.8 Field Notes — the 2026-11-21 pass
 
-Re-derived against `docs/inspection.md` and `docs/inspection-audit-2026-11-11.md`:
+Re-derived against `docs/inspection.md` and the 2026-11-11 audit record (since removed
+from the tree; it remains readable at `git show df5fb8aa:docs/inspection-audit-2026-11-11.md`):
 
 - **§1.6 & §1.11 (`tools/hooks/` shellcheck & EOF sentinels)**: Added `# shellcheck shell=bash` and `# end of file` to `tools/hooks/_kgraph-auto-rebuild`, and `# end of file` to `tools/hooks/pre-push` (preserving its `GATE_TOTAL=2` structure).
 - **§8.2.1 (per-file function-declaration consistency)**: Normalised `scripts/01-constants.sh` (Module Version 60), `scripts/11b-llm-autotune.sh` (Module Version 49), and `scripts/11d-llm-gpu.sh` (Module Version 58) so 100% of functions in each use `function name() {`. Normalised `tests/tactical-console.bats` (VERSION 1.8), `tests/unit/{01-refresh-keys,17-startup-notice-hold,22-contracts-state,25-claimed-success-witness}.bats`, and `tests/integration/{01-maintenance,05-refresh-keys}.bats` so 100% of shell helpers in each use `name() {`. Zero files in the repo now mix the two forms.
@@ -3742,5 +3892,74 @@ Re-derived against `docs/inspection.md` and `docs/inspection-audit-2026-11-11.md
 - **§11.10 (Pydantic v2 runtime wiring)**: Wired previously disconnected Pydantic v2 models (`ChatCompletionRequest`, `ChatCompletionResponse`, `UsageInfo`, `ProjectedGraph`, `LifeIndexRecord`, `JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`, `WorkloadSpec`, `ManifestWorkloadSpec`, `WorkloadResultRow`) directly into their runtime validation boundaries, and consolidated atomic file persistence on `tools.fsutil.atomic_write_text`.
 - **§17.1 (suppression directive reduction)**: Replaced 8 `# type: ignore` attribute mutations in `tests/` and `tests/e2e/` with `setattr(...)`, leaving 0 `# noqa` lines and only 2 `# type: ignore[arg-type]` lines (`tests/test_heavy_job_gate.py:328,347`) across the repository.
 - **§17.2 & §17.16 (docs-sync & kgraph wiring)**: Updated `scripts/kgraph/wiring.py` (`DEFAULT_ENTRY_DIRS`) to support multi-segment `pythonpath` roots (`scripts`, `tools`, `nas/butler/scripts`, `nas/butler/openclaw/salus-it500`), eliminating the 3 false-positive orphans and 1 false-positive unused facade (`nas/butler/scripts/lib/__init__.py`). Re-synced `README.md` test counts via `tools/docs-sync-check.sh --fix`.
+
+18.9 Field Notes — the 2026-11-28 end-of-project pass
+
+Box: **`asus-n1n-rtx-spark`** (`.venv/bin/python3 -m tools.box detect`), aarch64, one
+128 GiB unified-memory GPU. HEAD `df5fb8aa`. The repo's own gates were the instrument;
+every count below was re-derived on this tree.
+
+- **NEW §14 (Box Awareness) and the edits it forced.** Added eleven items covering profile
+  resolution, the two device sets, VRAM/thread/batch shape, per-box CUDA arch, lane
+  declarations, box-local measurements and two-box validation. Scope now names
+  `tools/box/**`, `tools/host-profile.sh`, `config/hosts.d/*.conf`,
+  `tests/test_box_awareness.py` and the two gitignored measurement files; §12.1.2
+  (AVX is x86_64-only), §12.2.4 (999 vs 24 layers), §16.5 (watchdog on the active box)
+  and §16.9–16.11 were corrected to match. **Known gap, recorded not hidden:** six
+  uncommented box literals remain (`LLM_SERVICE_PORT`'s 18081 fallback in four files and
+  `CHAT_PORT:=18087` in `bin/llm-rebuild-monthly.sh`); §14.2 names each one.
+- **CI was red at HEAD, and both causes are fixed.** `Python Lint & Tests` failed on four
+  mypy errors (`scripts/kgraph/diff_report.py:106,113` reused `n` as `int` then `str`;
+  `scripts/kgraph/analysis.py:323` and `:355` read an optional node). `Behavioral BATS
+  (ARM64)` failed four cases: three sqlite3 cases in `tests/unit/09c-purge-scope.bats`
+  lacked the `command -v sqlite3 || skip` guard every sibling case has, and test 164 in
+  `tests/unit/10-clean-orphans.bats` waited for `/proc` to be READABLE (the forked bash's
+  cmdline is readable before `exec -a /init` lands) and raced on the loaded runner. Both
+  fixed and the two suites pass locally.
+- **§13.4.3 recurred; normalised and the guard widened.** `11d-llm-gpu.sh` carried 2
+  `# Module Version:` markers, `11e-llm-model.sh` 5, `autotune-model.sh` 13. Versions
+  bumped (63 / 151 / 169). `tests/unit/11-module-versions.bats` now sweeps every
+  `scripts/*.sh` with a marker, not only the canonical 16.
+- **§1.11 coverage gap closed.** Four shipped shell files had no `# end of file`
+  (`.agents/hooks/agent-quality-gate.sh`, `bin/heavy-job`, `bin/llm-pull`,
+  `bin/markdownlint`); `tests/tactical-console.bats` now checks extensionless `bin/`
+  entries whose shebang is bash/sh, so the former `bin/*.sh` blind spot cannot reopen.
+  `tests/*.bats` (80 files) remain outside the item's stated scope, as §1.11 records.
+- **§5.2 one real gap fixed.** `bin/llm-rebuild-monthly.sh`'s two loopback health curls
+  carried no timeout; they now carry `--connect-timeout 2 -m 5` (Module Version 2).
+- **§18.3 stale record fixed.** `tools/contracts-swallows-baseline.tsv` still carried
+  `scripts/09c-oc-core.sh 8` after that file reached zero unclassified swallows (the gate
+  printed `STALE`). Row removed; header re-measured to 781 sites / 40 files.
+- **Retired graph tool removed.** Its cache directory, the stale `GRAPH_REPORT.md`, the
+  `.gitignore` block, the `.gitleaks.toml` allowlist entry, four `*-mcp-*` drop-in
+  declarations in `systemd/cpu-affinity-0-7.conf`, the two
+  `71-systemd-dropin-install.bats` assertions and every source/docstring mention were
+  removed. The retired drop-in symlinks in `~/.config/systemd/user/*-mcp-*.service.d/`
+  were deleted too. kgraph is the graph.
+- **kgraph: a class constructor is now a call.** `Foo(...)` created
+  `ast_call:python:Foo` with no edge to `ast_class:python:Foo`, so every instantiated
+  class read as isolated and its call as unresolved. `_link_call_defs` now resolves to
+  the class when no function of that name exists; `unresolved_calls` accepts a class as
+  a known target. Rebuilt graph: **9,636 nodes / 39,876 edges**, isolated symbols
+  **826 → 812** (zero classes; the residual 7 classes are TypedDicts used only as
+  annotations and two HTTP handler classes used as values), unresolved calls
+  **802 → 688**. Two regression tests pin the class path and function precedence.
+- **Stale audit record removed.** `docs/inspection-audit-2026-11-11.md` was a point-in-time
+  record at superseded commits; its two references now cite the git object
+  (`git show df5fb8aa:docs/...`) instead of a path that no longer exists.
+- **Measured, holding:** `gitleaks git` (2,394 commits, 115.9 MB) found no leaks; 0 BOM,
+  0 CR, 0 missing final newlines, 0 `set -x`, 0 absolute-interpreter shebangs, 0
+  trailing whitespace, 0 tab indentation, 4 TODO-shaped strings all inside data/config
+  (no shipped TODO tag), no `chmod 777` code site (one regex literal in the post-edit
+  hook), and the one unscoped `pkill` is `-P "$GATE_PID"` (its own children).
+- **Gates run:** `ruff` PASS (all checks); `mypy` PASS (159 files); `check-contracts.sh`
+  PASS; `count-ratchet.sh` PASS (10 counters); `check-repo-boundaries.sh` PASS;
+  `check-module-versions.sh` PASS; `docs-sync-check.sh` PASS after `--fix`;
+  `pytest -W error -m "not bats"` PASS (1,048 tests, 27 subtests); e2e PASS (333);
+  the two edited BATS suites and the hygiene/module-version cases PASS. **Not run in
+  this pass:** the full 252-item sweep (§5.4/5.11/6.x/8.1.1/10.x remain sampled or
+  reported, not re-derived) and the full 402-test BATS suite. `tools/lint.sh` passes
+  every gate except the CI verdict, which is red on remote `df5fb8aa` until this
+  change-set is pushed and CI re-runs.
 
 <!-- end of file -->
