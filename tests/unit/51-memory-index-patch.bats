@@ -661,4 +661,67 @@ for(const [label,extra] of [["core","index: core\n"],["archive","index: archive\
     [[ "$output" != *"corefilter: applied"* ]]
 }
 
+@test "index patch: a marker on the TEAM builder over a STOCK managed builder reads counterfeit" {
+    # The state 0.29.0 actually shipped, and the one that cost a day (2026-11-28).
+    #
+    # `memoryCoreSplit` and the corefilter marker are DEFINED ONCE, beside whichever builder was
+    # patched first. So "marker present AND memoryCoreSplit defined" is true when only the TEAM
+    # builder is patched, and the hunk read `applied` while `buildManagedAutoMemoryIndex` --
+    # the builder that writes the user index and every project index -- still enumerated every
+    # note. Measured in the live stores: 184 of 320 entries non-core after a reload, and the
+    # project index at 51 of 219. The marker was real; the property was absent from one builder.
+    #
+    # This case pins the state between "nothing applied" and "fully applied", which the existing
+    # forged-marker case cannot reach: there BOTH builders are stock.
+    command -v node >/dev/null || skip "node is required by the patcher's own syntax check"
+    setup_core_chunks
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+
+    # Now revert ONLY the managed builder to its stock 0.29 body, keeping the team builder
+    # patched and every helper in place. This is byte-for-byte the shape that read applied.
+    python3 - "$COREBUILD" <<'EOPY'
+import re, sys, pathlib
+p = pathlib.Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+start = src.index("function buildManagedAutoMemoryIndex(")
+end = src.index('__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex")', start)
+end = src.index(";", end)
+stock = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+p.write_text(src[:start] + stock + src[end + 1:], encoding="utf-8")
+EOPY
+
+    # The half-patched chunk must still parse, and must still carry the marker and the helper --
+    # otherwise the case would be proving something weaker than it claims.
+    node --check "$COREBUILD"
+    grep -q 'LOCAL PATCH 2026-11-09 (qwen-memory-index-corefilter)' "$COREBUILD"
+    grep -q 'function memoryCoreSplit(' "$COREBUILD"
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER" --check
+    [ "$status" -eq 1 ]
+    # The finding, not a pass: a stock builder survives under a real marker.
+    [[ "$output" == *"corefilter: counterfeit"* ]]
+    [[ "$output" != *"corefilter: applied"* ]]
+
+    # And the apply completes the pair rather than refusing (v19's early exit refused here,
+    # so no number of runs could ever finish a chunk in this state).
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"patched  corefilter"* ]]
+    grep -q 'const{core,hidden,fallback}=memoryCoreSplit(docs)' "$COREBUILD"
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER" --check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"corefilter: applied"* ]]
+}
+
 # end of file
