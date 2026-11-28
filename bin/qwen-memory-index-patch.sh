@@ -138,7 +138,18 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-11-28, same hour as v18): three defects, all the same class -- asserting the FORM
+#   of patched text instead of the PROPERTY the patch installs.  (1) The corefilter `applied`
+#   test included `function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){`, but the
+#   patch PRESERVES the signature and rewrites the BODY, so every correctly patched chunk read
+#   `counterfeit`; removed (stock is identified by the stock BODY, already tested).  (2) The
+#   STOCK_MANAGED_029 anchor was missing its `__name(...)` trailer, so it matched nothing and the
+#   half-patched 0.29.0 chunk could never be completed.  (3) HELPERS were inserted
+#   unconditionally, so a chunk that already had them (0.29.0 ships the team builder patched and
+#   the managed builder stock) got a SECOND `function memoryCoreSplit(` and was refused by its own
+#   post-condition -- unsatisfiable on every retry.  Net effect measured at 15:47: the self-heal
+#   unit exited 1 on three fully-patched bundles.
 #   v18 (2026-11-28): 0.29.0 widened both index-builder signatures and replaced the inline
 #   MAX_INDEX_LINES/MAX_INDEX_CHARS with parameters, so three anchors that encoded the old
 #   spelling refused a bundle that was newer and correct.  The definition assertion no longer
@@ -343,6 +354,7 @@ STOCK_TEAM_BUILDER='return assembleIndex(groupTeamDocsByDescription(docs)'
 STOCK_MANAGED_BUILDER_0251='function buildManagedAutoMemoryIndex(docs,_metadata){return assembleIndex('\
 'docs.map(doc=>docIndexLine(doc)))}'
 STOCK_SCANNER_TAIL='body:bodyContent.trim(),mtimeMs}}'
+STOCK_SCANNER_TAIL_029='body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash("sha256").update(content).digest("hex")}:{}}'
 
 # Hunk 6 lives in a DIFFERENT chunk from the builder (0.26.5/0.26.8: the scanner is
 # chunk-FUBDS3AV.js, the builder is chunk-QAEZSJL6.js), so it is selected and checked in its
@@ -1424,7 +1436,9 @@ for f in "${scan_files[@]}"; do
     st_coreflag="UNKNOWN"
     if grep -qF 'parsedFrontmatter["index"]' "$f"; then st_coreflag="applied"
     elif grep -qF "$MARKER_COREFLAG" "$f"; then st_coreflag="counterfeit"
-    elif grep -qF "$STOCK_SCANNER_TAIL" "$f"; then st_coreflag="stock"; fi
+    elif grep -qF "$STOCK_SCANNER_TAIL" "$f" || grep -qF "$STOCK_SCANNER_TAIL_029" "$f"; then
+        st_coreflag="stock"
+    fi
 
     if [[ "$st_coreflag" == "UNKNOWN" ]]; then
         echo "  skip     $name (coreflag: no parseAutoMemoryTopicDocument tail in this chunk)"
@@ -1455,16 +1469,21 @@ src = p.read_text(encoding="utf-8")
 
 # The anchor is the parser's RETURN OBJECT TAIL, matched exactly once. It is the last field of the
 # returned literal, so the flag is appended beside `mtimeMs` rather than replacing anything.
-stock = "body:bodyContent.trim(),mtimeMs}}"
-if src.count(stock) != 1:
+# Two tails: the original `…,mtimeMs}}` and 0.29.0's `…,mtimeMs,...scope==="project"?{sourceHash…}:{}}`.
+# Exactly one must be present; the flag is inserted BEFORE the spread so it lands on the object.
+FLAG = 'core:stringValue(parsedFrontmatter["index"])==="core"' + "/*" + marker + "*/"
+tails = [
+    "body:bodyContent.trim(),mtimeMs}}",
+    'body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash("sha256").update(content).digest("hex")}:{}}',
+]
+present = [t for t in tails if src.count(t) == 1]
+if len(present) != 1:
     raise SystemExit(
-        f"refusing to patch: the parser return tail occurs {src.count(stock)} times (expected 1)"
+        "refusing to patch: expected exactly one known parser tail, found "
+        + str([(t[:40], src.count(t)) for t in tails])
     )
-new = (
-    'body:bodyContent.trim(),mtimeMs,'
-    'core:stringValue(parsedFrontmatter["index"])==="core"'
-    "/*" + marker + "*/}}"
-)
+stock = present[0]
+new = stock.replace("body:bodyContent.trim(),mtimeMs", "body:bodyContent.trim(),mtimeMs," + FLAG, 1)
 out = src.replace(stock, new)
 
 # Post-conditions: the flag is present exactly once, the stock tail is gone, and the parser still
@@ -1523,7 +1542,25 @@ for f in "${files[@]}"; do
     st_core="UNKNOWN"
     # A RECEIPT IS NOT EVIDENCE (the 2026-10-25 lesson): marker present with the property absent
     # is `counterfeit`, and it must read as a failure rather than as `applied`.
-    if grep -qF 'memoryCoreSplit' "$f"; then st_core="applied"
+    # `memoryCoreSplit` is DEFINED once beside whichever builder was patched first, so its presence
+    # proves only that SOME builder was patched. 0.29.0 shipped the team builder patched and the
+    # managed builder stock, and this line called that `applied` — measured 2026-11-28: the managed
+    # builder writes the user and project indexes, so 184 of 320 entries stayed non-core after a
+    # reload. The state is now read from the property: a chunk counts as applied only when no
+    # known stock builder body survives in it.
+    #
+    # 2026-11-28, second fix in the same hour: the fourth condition tested the SIGNATURE
+    # (`function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){`), but the patch
+    # PRESERVES the signature and rewrites the BODY -- so every correctly patched chunk still
+    # carried that literal and read `counterfeit`, which is why the 15:47 self-heal exited 1 on
+    # three fully-patched bundles. Stock is identified by the stock BODY (`STOCK_MANAGED_BUILDER`
+    # et al, tested in the `stock` branch below); the signature proves nothing either way.
+    # This is the same defect as the 13:26 builder-shape fix: asserting the FORM of the patched
+    # text instead of the PROPERTY the patch installs.
+    if grep -qF 'memoryCoreSplit' "$f" \
+        && ! grep -qF 'includeNoticeInBudget=false){const ordered=[...docs]' "$f" \
+        && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex' "$f"; then
+        st_core="applied"
     elif grep -qF "$MARKER_CORE" "$f"; then st_core="counterfeit"
     elif grep -qF "$STOCK_MANAGED_BUILDER" "$f" || grep -qF "$STOCK_TEAM_BUILDER" "$f" \
         || grep -qF "$STOCK_MANAGED_BUILDER_0251" "$f"; then
@@ -1562,7 +1599,16 @@ src = p.read_text(encoding="utf-8")
 # applied once and never re-verified, and a run that had already succeeded reported a failure.
 # The marker alone is not trusted: the property is checked below, and a marker with no
 # memoryCoreSplit is still refused.
-if marker in src:
+# A stock builder body that survives the substitution below is the real test, so the early exit
+# only reports success when NOTHING stock is left. It cannot refuse on a stock body either: that
+# state is exactly what the anchors below are for. Measured 2026-11-28 — a chunk carrying the team
+# builder patched and the managed builder stock reported `applied` and kept enumerating.
+_STOCK_BODIES = (
+    "includeNoticeInBudget=false){const ordered=[...docs]",
+    "function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex",
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){",
+)
+if marker in src and not any(b in src for b in _STOCK_BODIES):
     if src.count("function memoryCoreSplit(") == 1:
         print("  already  corefilter")
         raise SystemExit(0)
@@ -1586,6 +1632,23 @@ STOCK_TEAM = (
     "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
     "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length)}"
     '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
+# 0.29.0 (measured 2026-11-28) added a FIFTH parameter, `includeNoticeInBudget`, to the managed
+# builder. The 0.26.8 anchor above then matched nothing, `hits` stayed 0 for it, and — because the
+# team anchor still matched — the hunk reported `applied` while the managed builder, which writes
+# the user and project indexes, kept enumerating every note. Measured: memories/MEMORY.md listed
+# 184 of 320 non-core entries AFTER the coreflag fix and a reload. Same class as the skipped
+# coreflag hunk: an anchor that drifted, reported as success.
+STOCK_MANAGED_029 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
 )
 
 # CLI 0.25.1's builders, byte-for-byte. A DIFFERENT SHAPE, not a variant of the above: 0.25.1
@@ -1633,8 +1696,8 @@ NEW_MANAGED = (
     "/*" + marker + "*/"
     "const{core,hidden,fallback}=memoryCoreSplit(docs);"
     "const emit=fallback?docs:core;"
-    "const ordered=[...emit].sort((a,b2)=>Number(isImportedMemoryDocument(a))"
-    "-Number(isImportedMemoryDocument(b2)));"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
     "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
     "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
     "describeScanOmissions(docs,omitted),omitted.length,"
@@ -1671,6 +1734,22 @@ NEW_MANAGED_0251 = (
     "const more=hidden.length;"
     "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
 )
+NEW_MANAGED_029 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
 NEW_TEAM_0251 = (
     "function buildTeamAutoMemoryIndex(docs){"
     "/*" + marker + "*/"
@@ -1684,7 +1763,8 @@ NEW_TEAM_0251 = (
 )
 
 hits = 0
-for stock, new in ((STOCK_MANAGED, NEW_MANAGED), (STOCK_TEAM, NEW_TEAM),
+for stock, new in ((STOCK_MANAGED_029, NEW_MANAGED_029),
+                   (STOCK_MANAGED, NEW_MANAGED), (STOCK_TEAM, NEW_TEAM),
                    (STOCK_MANAGED_0251, NEW_MANAGED_0251), (STOCK_TEAM_0251, NEW_TEAM_0251)):
     n = src.count(stock)
     if n == 0:
@@ -1704,10 +1784,16 @@ if hits == 0:
 first = src.find("/*" + marker + "*/")
 if first < 0:
     raise SystemExit("refusing to patch: the patched builders are not found in the result")
-first = src.rfind("function build", 0, first)
-if first < 0:
-    raise SystemExit("refusing to patch: the patched builder's function head is not found")
-src = src[:first] + HELPERS + src[first:]
+# THE HELPERS MAY ALREADY BE HERE.  A half-patched chunk (0.29.0 ships the team builder
+# patched and the managed builder stock) has them from the earlier patch, and inserting them
+# again produced TWO `function memoryCoreSplit(` definitions -- which the post-condition below
+# then refused, so the chunk could never be completed by any number of runs.  Measured
+# 2026-11-28: the 15:47 self-heal failed on exactly this file for exactly this reason.
+if "function memoryCoreSplit(" not in src:
+    first = src.rfind("function build", 0, first)
+    if first < 0:
+        raise SystemExit("refusing to patch: the patched builder's function head is not found")
+    src = src[:first] + HELPERS + src[first:]
 
 # Post-conditions: the property, not the marker. Both builders must route through
 # memoryCoreSplit; the helper set must exist exactly once; the stock enumeration must be gone from
@@ -1719,7 +1805,8 @@ if src.count("function memoryCoreSplit(") != 1:
 # two, so a fixed `>= 3` refused a correct patch — measured 2026-11-17.
 if src.count("memoryCorePointerLine(") < hits + 1:
     raise SystemExit("refusing to patch: the pointer line is not wired into every patched builder")
-for stock in (STOCK_MANAGED, STOCK_TEAM, STOCK_MANAGED_0251, STOCK_TEAM_0251):
+for stock in (STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
+              STOCK_MANAGED_0251, STOCK_TEAM_0251):
     if stock in src:
         raise SystemExit("refusing to patch: a stock builder body is still present in the result")
 if src.count("function docIndexLine") != 1:
