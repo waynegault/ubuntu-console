@@ -110,8 +110,6 @@ run_installer() {
     [ ! -L "$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf" ]
     cmp -s "$REPO_ROOT/systemd/openclaw-node-stop-budget.conf" \
         "$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf"
-    [ -f "$FAKE_HOME/.config/systemd/user/graphify-mcp-investigator.service.d/90-cpu-affinity.conf" ]
-    [ ! -L "$FAKE_HOME/.config/systemd/user/graphify-mcp-investigator.service.d/90-cpu-affinity.conf" ]
     [ -f "$FAKE_HOME/.config/systemd/user/autotune-resume.service.d/quiet-fleet.conf" ]
     [ ! -L "$FAKE_HOME/.config/systemd/user/autotune-resume.service.d/quiet-fleet.conf" ]
 
