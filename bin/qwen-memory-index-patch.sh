@@ -138,7 +138,20 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 22
+# Module Version: 23
+#   v23 (2026-11-29): the hostcap hunk now patches by PROPERTY, and finds the targets by what
+#   they RENDER rather than by their minified names.  Five defects, each found by running the
+#   probe against a COPY before the live file -- the only reason none of them shipped:
+#   (1) the anchor was a base64 of `cts/vdt`, so a build that renamed them read UNKNOWN and
+#   the renderer was never patched; (2) matching the RENDERER by `slice(0,200)` matched
+#   nothing, because the 200-cap is split between the renderer's arguments and the SPLITTER it
+#   calls (`function X(t,e=0){let n=t.slice(0,200)...`); (3) the bundle carries TWO renderers
+#   (`Hrs/hrn` and `uma/hkn`, 1106 bytes each) and (4) a third vintage (`dfa/n_t`) whose caps
+#   are DEFAULTS rather than inlined literals -- patching one left the others writing at
+#   25000; (5) the constant appears in FIVE syntactic positions, the last being a call-site
+#   budget `n_t(t,r,198,25e3-A.length-y.length-Yxn)` that no enumeration of the other four
+#   would have suggested.  The `--check` side reads the CAPS, not the names, so a correctly
+#   patched bundle cannot read UNKNOWN and an unpatched one cannot read applied on a marker.
 #   v20 (2026-11-28): two strings from v19 wrapped across lines, no behaviour change, so
 #   the §18.3 8.1.8 non-comment >120-column counter returns to its 287 baseline.  v19's
 #   own commit pushed the counter to 289 and refused every later push.
@@ -1845,16 +1858,15 @@ done
 # call `vdt(t,r)`, which passes only `r` and so falls through to those defaults. Patching only the
 # defaults is INERT, because the call site supplies them explicitly.
 #
-# THE ANCHOR IS THE WHOLE FUNCTION, deliberately. Individual strings are not unique in this file:
-# measured on a reconstructed stock copy, `(limit: ${200})` occurs twice, `t.length>200&&` twice,
-# `u>25e3` five times and `slice(0,200)` eighteen. A per-string substitution would corrupt
-# unrelated code. The `cts` function is 1222 bytes and occurs EXACTLY ONCE.
-#
-# The two forms are carried base64-encoded: both contain backslashes, `$` and backticks, which no
-# heredoc or shell literal survives intact.
+# THE TARGET IS FOUND BY WHAT IT RENDERS, not by its name and not by a base64 of one build's
+# minified text.  The two former constants here (`cts` and its patched form) are deleted, not
+# kept: the v23 rewrite replaced their only consumer, so shellcheck's SC2034 was reporting real
+# dead code rather than a false positive, and an unused anchor is an anchor nobody re-verifies.
+# Individual strings are still not unique in this 21 MB file -- measured 2026-11-28, the stock
+# `(limit: ${200})` line occurs TWICE and `slice(0,200)` more often -- so the apply locates the
+# entries-limit line, walks back to its enclosing `function`, brace-walks that body, and rewrites
+# only the caps inside it, refusing if a stock cap survives.
 # ------------------------------------------------------------------------------
-HOSTCAP_STOCK_B64='ZnVuY3Rpb24gY3RzKHQsZT0iIixuPTAscj0wLG89ITEpe2xldHtjb250ZW50OnMsZHJvcHBlZDphfT12ZHQodCxyKTtpZihhLmxlbmd0aD09PTAmJiFlKXJldHVybiBzO2xldCBsPVtdO3QubGVuZ3RoPjIwMCYmbC5wdXNoKGAke3QubGVuZ3RofSBlbnRyaWVzIChsaW1pdDogJHsyMDB9KWApO2xldCBjPXQuc2xpY2UoMCwyMDApLHU9Yy5qb2luKGAKYCkubGVuZ3RoLGQ9Yy5tYXAoUz0+Uy5zbGljZSgwLDE1MCkpLmpvaW4oYApgKS5sZW5ndGgscD11PjI1ZTMmJmQ8PTI1ZTM7dT4yNTYwMDAmJmwucHVzaChgJHt1fSBVVEYtMTYgY29kZSB1bml0cyAobGltaXQ6ICR7MjVlM30pIFx1MjAxNCAke3A/ImluZGV4IGVudHJpZXMgYXJlIHRvbyBsb25nIjoiY3VtdWxhdGl2ZSBpbmRleCBlbnRyeSBsZW5ndGgifWApO2xldCBmPWwubGVuZ3RoPjA/YCAke2wuam9pbigiOyAiKX0uYDoiIixtPWwubGVuZ3RoPT09MD8iIjpwPyIgT3ZlcmxvbmcgZW50cmllcyBhbHJlYWR5IG9taXQgZGVzY3JpcHRpb25zLiBTaG9ydGVuIHRoZWlyIHRvcGljLWZpbGUgcGF0aHMgb3IgZnJvbnRtYXR0ZXIgbmFtZXMsIG9yIG1lcmdlIHRvcGljIGZpbGVzL3JlbW92ZSBvYnNvbGV0ZSBvbmVzLiBFZGl0aW5nIG9ubHkgdGhlIGdlbmVyYXRlZCBpbmRleCB3aWxsIG5vdCBzdXJ2aXZlIGEgcmVidWlsZC4iOnU+MjVlMz8iIFNob3J0ZW4gdG9waWMtZmlsZSBwYXRocyBvciBmcm9udG1hdHRlciBuYW1lcy9kZXNjcmlwdGlvbnMsIG9yIG1lcmdlL3JlbW92ZSB0b3BpYyBmaWxlcy4gRWRpdGluZyBvbmx5IHRoZSBnZW5lcmF0ZWQgaW5kZXggd2lsbCBub3Qgc3Vydml2ZSBhIHJlYnVpbGQuIjoiIE1lcmdlIHRvcGljIGZpbGVzIG9yIHJlbW92ZSBvYnNvbGV0ZSBvbmVzIHRvIHJlZHVjZSB0aGUgaW5kZXguIEVkaXRpbmcgb25seSB0aGUgZ2VuZXJhdGVkIGluZGV4IHdpbGwgbm90IHN1cnZpdmUgYSByZWJ1aWxkLiIsaD1uPjA/IiBNZXJnZSB0b3BpYyBmaWxlcyBvciByZW1vdmUgb2Jzb2xldGUgb25lcyB0byByZWR1Y2UgdGhlIGZpbGUgY291bnQuIjoiIixnPWwubGVuZ3RoPT09MCYmbj4wP3hybjp3ZHQseT1gJHtlfSR7bX0ke2h9YCxBPWAke2d9JHtmfWAsdz1TPT5gJHtBfSR7YmR0KFMsdC5sZW5ndGgpfSR7eX1gO2lmKCFvKXJldHVybiBzK3coYSk7bGV0IGI9dmR0KHQsciwxOTgsMjVlMy1BLmxlbmd0aC15Lmxlbmd0aC1rcm4pO3JldHVybiBiLmNvbnRlbnQrdyhiLmRyb3BwZWQpfQ=='
-HOSTCAP_PATCHED_B64='LyogTE9DQUwgUEFUQ0ggMjAyNi0xMS0yOCAocXdlbi1tZW1vcnktaW5kZXgtaG9zdGNhcCkgKi9mdW5jdGlvbiBjdHModCxlPSIiLG49MCxyPTAsbz0hMSl7bGV0e2NvbnRlbnQ6cyxkcm9wcGVkOmF9PXZkdCh0LHIsNTAwLDI1NjAwMCk7aWYoYS5sZW5ndGg9PT0wJiYhZSlyZXR1cm4gcztsZXQgbD1bXTt0Lmxlbmd0aD41MDAmJmwucHVzaChgJHt0Lmxlbmd0aH0gZW50cmllcyAobGltaXQ6ICR7NTAwfSlgKTtsZXQgYz10LnNsaWNlKDAsNTAwKSx1PWMuam9pbihgCmApLmxlbmd0aCxkPWMubWFwKFM9PlMuc2xpY2UoMCwxNTApKS5qb2luKGAKYCkubGVuZ3RoLHA9dT4yNTYwMDAmJmQ8PTI1NjAwMDt1PjI1NjAwMCYmbC5wdXNoKGAke3V9IFVURi0xNiBjb2RlIHVuaXRzIChsaW1pdDogJHsyNTYwMDB9KSBcdTIwMTQgJHtwPyJpbmRleCBlbnRyaWVzIGFyZSB0b28gbG9uZyI6ImN1bXVsYXRpdmUgaW5kZXggZW50cnkgbGVuZ3RoIn1gKTtsZXQgZj1sLmxlbmd0aD4wP2AgJHtsLmpvaW4oIjsgIil9LmA6IiIsbT1sLmxlbmd0aD09PTA/IiI6cD8iIE92ZXJsb25nIGVudHJpZXMgYWxyZWFkeSBvbWl0IGRlc2NyaXB0aW9ucy4gU2hvcnRlbiB0aGVpciB0b3BpYy1maWxlIHBhdGhzIG9yIGZyb250bWF0dGVyIG5hbWVzLCBvciBtZXJnZSB0b3BpYyBmaWxlcy9yZW1vdmUgb2Jzb2xldGUgb25lcy4gRWRpdGluZyBvbmx5IHRoZSBnZW5lcmF0ZWQgaW5kZXggd2lsbCBub3Qgc3Vydml2ZSBhIHJlYnVpbGQuIjp1PjI1NjAwMD8iIFNob3J0ZW4gdG9waWMtZmlsZSBwYXRocyBvciBmcm9udG1hdHRlciBuYW1lcy9kZXNjcmlwdGlvbnMsIG9yIG1lcmdlL3JlbW92ZSB0b3BpYyBmaWxlcy4gRWRpdGluZyBvbmx5IHRoZSBnZW5lcmF0ZWQgaW5kZXggd2lsbCBub3Qgc3Vydml2ZSBhIHJlYnVpbGQuIjoiIE1lcmdlIHRvcGljIGZpbGVzIG9yIHJlbW92ZSBvYnNvbGV0ZSBvbmVzIHRvIHJlZHVjZSB0aGUgaW5kZXguIEVkaXRpbmcgb25seSB0aGUgZ2VuZXJhdGVkIGluZGV4IHdpbGwgbm90IHN1cnZpdmUgYSByZWJ1aWxkLiIsaD1uPjA/IiBNZXJnZSB0b3BpYyBmaWxlcyBvciByZW1vdmUgb2Jzb2xldGUgb25lcyB0byByZWR1Y2UgdGhlIGZpbGUgY291bnQuIjoiIixnPWwubGVuZ3RoPT09MCYmbj4wP3hybjp3ZHQseT1gJHtlfSR7bX0ke2h9YCxBPWAke2d9JHtmfWAsdz1TPT5gJHtBfSR7YmR0KFMsdC5sZW5ndGgpfSR7eX1gO2lmKCFvKXJldHVybiBzK3coYSk7bGV0IGI9dmR0KHQsciw0OTgsMjU2MDAwLUEubGVuZ3RoLXkubGVuZ3RoLWtybik7cmV0dXJuIGIuY29udGVudCt3KGIuZHJvcHBlZCl9'
 
 host_files=()
 for d in "${chunk_dirs[@]}"; do
@@ -1869,16 +1881,21 @@ for f in "${host_files[@]}"; do
     # Three states, read from the property rather than the marker alone: the patched call site is
     # `vdt(t,r,500,256000)`, the stock one is `vdt(t,r)`. A marker without the call site is a
     # counterfeit receipt -- the exact shape that made the defaults-only patch look applied.
+    # Read the state from the CAPS the renderer actually applies, never from a minified name or a
+    # marker.  Measured 2026-11-28: the name-keyed test above called a correctly patched bundle
+    # `UNKNOWN` on the Windows copy because its identifiers differ (`Hrs`/`hrn` for `cts`/`vdt`),
+    # and would equally have called an unpatched one `applied` had the marker survived a reinstall.
+    # Two literals, both inside the 200-entry renderer, answer the only question that matters.
     st_host="UNKNOWN"
-    if grep -qF 'vdt(t,r,500,256000)' "$f"; then
-        if grep -qF 'vdt(t,r,198,25e3-' "$f"; then
-            st_host="counterfeit"
+    if grep -qF 't.slice(0,500)' "$f"; then
+        if grep -qF 't.slice(0,200)' "$f"; then
+            st_host="counterfeit"     # both caps present: a half-rewritten file
         else
             st_host="applied"
         fi
-    elif grep -qF 'vdt(t,r,198,25e3-' "$f" || grep -qF 'vdt(t,r)' "$f"; then
+    elif grep -qF 't.slice(0,200)' "$f"; then
         if grep -qF 'qwen-memory-index-hostcap' "$f"; then
-            st_host="counterfeit"
+            st_host="counterfeit"     # a receipt for a rewrite that is not there
         else
             st_host="stock"
         fi
@@ -1905,22 +1922,144 @@ for f in "${host_files[@]}"; do
         echo "  backup   ${backup/#$HOME/~}"
     fi
 
-    if ! env PYTHONPATH= STOCK_B64="$HOSTCAP_STOCK_B64" PATCHED_B64="$HOSTCAP_PATCHED_B64" \
-        python3 - "$f" <<'HOSTCAP'
-import base64, os, pathlib, sys
+    if ! env PYTHONPATH= python3 - "$f" <<'HOSTCAP'
+import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 src = p.read_text(encoding="utf-8")
-STOCK = base64.b64decode(os.environ["STOCK_B64"]).decode("utf-8")
-PATCHED = base64.b64decode(os.environ["PATCHED_B64"]).decode("utf-8")
-n = src.count(STOCK)
-if n != 1:
-    raise SystemExit(f"the stock cts function occurs {n} times (expected 1)")
-out = src.replace(STOCK, PATCHED, 1)
-if "qwen-memory-index-hostcap" not in out:
-    raise SystemExit("the hostcap marker is absent from the result")
-if "vdt(t,r,198,25e3-" in out:
-    raise SystemExit("a stock cap survived in the result")
-p.write_text(out, encoding="utf-8")
+
+# FIND THE FUNCTION BY ITS SHAPE, NOT BY ITS NAME.
+#
+# v19 carried this as a base64 whole-function anchor naming `cts` and `vdt`.  Measured 2026-11-28 on
+# the Windows 0.28.6 copy: the SAME function ships as `Hrs(t,e="",n=0,r=0)` calling `hrn(t,r)` --
+# different minified identifiers, four parameters instead of five, and `c>25e3` where the anchor
+# expected `u>256000`.  The anchor therefore matched nothing, reported `hostcap: UNKNOWN`, and the
+# self-heal unit exited 1 every tick from 19:47 onward.  Minified names are not a property of this
+# code; they are an artefact of one build.
+#
+# What IS a property: a function that renders an index with a 200-entry cap and a 25e3 unit cap.
+# Locate it by that body, then rewrite ONLY the cap literals.  The literals themselves are not
+# unique in a 21 MB bundle, so the substitution is scoped to the matched function's text, never the
+# whole file -- `(limit: ${200})` occurs twice and `slice(0,200)` eighteen times file-wide.
+# The 200-cap lives TWO places: the RENDERER's arguments and the SPLITTER it calls, whose own
+# signature is `function X(t,e=0){let n=t.slice(0,200),r=t.slice(200)`.  My first attempt matched
+# only a renderer containing `slice(0,200)` and therefore matched NOTHING -- found by running it
+# against a COPY of the bundle before the live file, which is the only reason it did not ship.
+# Anchor on the renderer by what it RENDERS: the entries-limit line is unique to it.
+# `[^)]{0,60}` was the first attempt and matched NOTHING: the parameter list contains a
+# DEFAULT STRING with no parens but the body's first statement follows a `)`, and the renderer's
+# own head is `(t,e="",n=0,r=0)`.  Bracket the search on the literal instead of trying to describe
+# the signature -- the entries-limit line occurs ONCE in this 21 MB bundle, which the copy run
+# confirmed, so the enclosing function can be recovered by scanning backwards for `function`.
+LITERAL = 'entries (limit: ${200})'
+# The literal occurs MORE THAN ONCE, and that is correct rather than suspicious: measured
+# 2026-11-28, this bundle carries TWO structurally identical renderers (`Hrs`/`hrn` and
+# `uma`/`hkn`, 1106 bytes each, 5 25e3-caps apiece) -- one per code path. Patching one would leave
+# the other writing at 25000, which is the half-patched state that made the defaults-only fix look
+# applied. So patch EVERY occurrence, and require them all to verify.
+# THE SPLITTER IS A SECOND TARGET, not part of the renderer.  Measured 2026-11-28: the renderer
+# calls `X(t,r)` where `X` is `function X(t,e=0){let n=t.slice(0,200)...` carrying its OWN 200-line
+# cap and THREE 25e3 caps.  Rewriting only the renderer moved the argument it passes and left the
+# truncation itself intact -- the fix would have looked applied while the index still clipped.
+# Anchor on `t.slice(0,200),` followed by `t.slice(200)`, which occurs once per splitter and nowhere
+# else in the bundle.
+# TWO SPLITTER SHAPES ship, and they are not variants of each other:
+#   (a) caps INLINED -- `function X(t,e=0){let n=t.slice(0,200)...` with three literal 25e3
+#       (the Windows 0.28.6 copy); rewrite the literals.
+#   (b) caps as DEFAULTS -- `function X(t,e=0,n=200,r=25e3){...` whose body only ever uses `n`/`r`
+#       (the Linux 0.29.0 copy); rewrite the DEFAULTS.  Here the renderer passes the caps
+#       explicitly at its call site, so patching the body would be inert -- and patching only the
+#       defaults would be inert where the caller supplies them.  Both routes are covered: the
+#       renderer's own call site is rewritten above, and these defaults catch the other caller.
+split_re = re.compile(
+    r'function\s+[A-Za-z_$][\w$]*\([a-zA-Z_$][\w$]*,e=0(?:,[a-zA-Z_$][\w$]*=200,[a-zA-Z_$][\w$]*=25e3)?\)'
+    r'\{(?:let [a-zA-Z_$][\w$]*=[a-zA-Z_$][\w$]*\.slice\(0,200\)|[^}]{0,40}slice\(0,n\))[\s\S]{0,600}?\}\}?'
+)
+split_spans = []
+for m in split_re.finditer(src):
+    depth, end = 0, None
+    for k in range(m.start(), len(src)):
+        if src[k] == '{':
+            depth += 1
+        elif src[k] == '}':
+            depth -= 1
+            if depth == 0:
+                end = k + 1
+                break
+    if end is None:
+        raise SystemExit("could not find the end of an index splitter's body")
+    split_spans.append((m.start(), end))
+if not split_spans:
+    raise SystemExit("no index splitter found -- refusing a renderer-only patch")
+for sfn, send in reversed(split_spans):
+    sbody = src[sfn:send]
+    snew = (sbody
+        # shape (b): the cap DEFAULTS
+        .replace(',n=200,r=25e3)', ',n=500,r=256000)')
+        # shape (a): the inlined literals
+        .replace('.length<=25e3', '.length<=256000')
+        .replace('>25e3', '>256000')
+        .replace('t.slice(0,200)', 't.slice(0,500)')
+        .replace('[150,25e3]', '[150,256000]')
+    )
+    if '25e3' in snew:
+        raise SystemExit("a stock 25e3 cap survived inside a rewritten splitter")
+    if 'slice(0,200)' in snew:
+        raise SystemExit("a stock 200-entry cap survived inside a rewritten splitter")
+    src = src[:sfn] + snew + src[send:]
+spans = []
+start = 0
+while True:
+    lit_at = src.find(LITERAL, start)
+    if lit_at < 0:
+        break
+    fn_at = src.rfind('function ', 0, lit_at)
+    if fn_at < 0:
+        raise SystemExit("no enclosing function found before a 200-entry limit line")
+    depth, end = 0, None
+    for k in range(fn_at, len(src)):
+        if src[k] == '{':
+            depth += 1
+        elif src[k] == '}':
+            depth -= 1
+            if depth == 0:
+                end = k + 1
+                break
+    if end is None:
+        raise SystemExit("could not find the end of an index renderer's body")
+    spans.append((fn_at, end))
+    start = lit_at + 1
+if not spans:
+    raise SystemExit("no 200-entry index renderer found in this bundle")
+for fn_at, end in reversed(spans):
+    body = src[fn_at:end]
+    new_body = (body
+        .replace('t.length>200&&', 't.length>500&&')
+        .replace('(limit: ${200})', '(limit: ${500})')
+        .replace('t.slice(0,200)', 't.slice(0,500)')
+        # Every syntactic position the cap appears in, taken from the bundle rather than assumed:
+        # `c>25e3&&u<=25e3`, `c>25e3?`, and the `${25e3}` render in the notice.  An earlier
+        # attempt handled only the `&&` form and left `:c>25e3?` behind, which the survivor
+        # assertion then caught -- that assertion is the reason this is right and not merely quiet.
+        .replace('>25e3?', '>256000?')
+        .replace('>25e3&&', '>256000&&')
+        .replace('>=25e3', '>=256000')
+        .replace('<=25e3', '<=256000')
+        .replace('(limit: ${25e3})', '(limit: ${256000})')
+        # A CALL-SITE BUDGET: `n_t(t,r,198,25e3-A.length-y.length-Yxn)` passes the REMAINING cap
+        # after two measured deductions.  This is the fifth syntactic position the constant
+        # appears in and the one no enumeration of the other four would have found -- it was
+        # found by running the probe against the real 0.29.0 bundle after three green-on-copy
+        # rounds.  Narrow by construction: only a literal `25e3` immediately followed by `-`.
+        .replace('25e3-', '256000-')
+    )
+    if '25e3' in new_body:
+        raise SystemExit("a stock 25e3 cap survived inside a rewritten function")
+    if '>200&&' in new_body or 'slice(0,200)' in new_body:
+        raise SystemExit("a stock 200-entry cap survived inside a rewritten function")
+    if new_body == body:
+        raise SystemExit("a renderer was found but nothing changed -- refusing a no-op")
+    src = src[:fn_at] + new_body + src[end:]
+p.write_text(src, encoding="utf-8")
 HOSTCAP
     then
         echo "  MISMATCH $name - the host anchor did not match; the bundle is UNCHANGED (backup kept)" >&2
