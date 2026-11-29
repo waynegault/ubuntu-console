@@ -364,6 +364,49 @@ class TestCliMainModes(_CliHarness):
         self.assertIn("ast_func:python:parser-mod-py::hello", ids)
         self.assertNotIn("ast_func:python:other-py::other", ids)  # --ast-subdirs restricted the scan
 
+    def test_ast_subdirs_accepts_commas_and_refuses_a_filter_that_selects_nothing(self):
+        # 2026-11-29, investigator: `--ast-subdirs pipeline,scripts` reached the
+        # extractor as the single literal "pipeline,scripts", matched no file, and the
+        # CLI still printed "0 nodes, 0 edges" at exit 0.  This case drives the real
+        # parser (the test above passes one dir and cannot see the list spelling).
+        with tempfile.TemporaryDirectory() as td:
+            for sub, name, func in (("alpha", "a.py", "a1"), ("beta", "b.py", "b1"), ("alpha2", "c.py", "c1")):
+                os.makedirs(os.path.join(td, sub))
+                with open(os.path.join(td, sub, name), "w", encoding="utf-8") as f:
+                    f.write(f"def {func}():\n    pass\n")
+            with open(os.path.join(td, "top.py"), "w", encoding="utf-8") as f:
+                f.write("def top():\n    pass\n")
+
+            def node_ids(*subdirs):
+                code, out, err = self._run(["kgraph", "ast", "--repo", td, "--ast-subdirs", *subdirs])
+                self.assertEqual(code, 0, err)
+                nodes = json.loads(out[out.index("{") :])["nodes"]
+                return {n["id"] for n in nodes if n["id"].startswith("ast_func:")}
+
+            both = {"ast_func:python:alpha-a-py::a1", "ast_func:python:beta-b-py::b1"}
+            self.assertEqual(node_ids("alpha,beta"), both)
+            self.assertEqual(node_ids("alpha", "beta"), both)
+            only_alpha = node_ids("alpha")
+            self.assertIn("ast_func:python:alpha-a-py::a1", only_alpha)
+            self.assertNotIn("ast_func:python:alpha2-c-py::c1", only_alpha)  # a subdir prefix stops at "/"
+            self.assertNotIn("ast_func:python:top-py::top", only_alpha)
+
+            code, out, err = self._run(["kgraph", "ast", "--repo", td, "--ast-subdirs", "missing"])
+            self.assertEqual((code, "not found" in err, "AST extraction:" in out), (2, True, False))
+
+            code, _, err = self._run(["kgraph", "ast", "--repo", td, "--ast-subdirs"])
+            self.assertEqual((code, "at least one directory" in err), (2, True))
+
+            os.makedirs(os.path.join(td, "notes"))
+            with open(os.path.join(td, "notes", "readme.md"), "w", encoding="utf-8") as f:
+                f.write("# no source here\n")
+            code, _, err = self._run(["kgraph", "ast", "--repo", td, "--ast-subdirs", "notes"])
+            self.assertEqual((code, "no parseable source files" in err), (2, True))
+
+        with tempfile.TemporaryDirectory() as empty:
+            code, _, err = self._run(["kgraph", "ast", "--repo", empty])
+        self.assertEqual((code, "found no parseable source files" in err), (1, True))
+
     def test_wiring_errors_summary_and_show_all(self):
         from kgraph import wiring
 

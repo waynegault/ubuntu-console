@@ -522,9 +522,14 @@ Deterministic, zero API calls. 26+ language grammars available.
 
 ```bash
 kgraph ast --repo /path/to/repo --ast-subdirs scripts --output ast-graph.json
+kgraph ast --repo /path/to/repo --ast-subdirs pipeline,scripts --output ast-graph.json
 kgraph confidence --graph ast-graph.json
 kgraph god-nodes --graph ast-graph.json
 ```
+
+`--ast-subdirs` takes one or more directories — comma- or space-separated, relative
+to `--repo`. A directory that matches no source file is an error (exit 2) rather
+than an empty graph, and a top-level extraction that parses nothing exits 1.
 
 ### Community Detection (`kgraph communities`)
 

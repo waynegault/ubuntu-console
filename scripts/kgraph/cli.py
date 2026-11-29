@@ -200,7 +200,12 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", help="Repository root for AST extraction")
     parser.add_argument("--ast-vars", action="store_true", help="Include variable nodes")
     parser.add_argument("--ast-max-files", type=int, default=0, help="Max source files to parse (0=unlimited)")
-    parser.add_argument("--ast-subdirs", nargs="*", help="Subdirs to scan (default: all)")
+    parser.add_argument(
+        "--ast-subdirs",
+        nargs="*",
+        metavar="DIR",
+        help="Subdirs to scan, comma- or space-separated and relative to --repo (default: all)",
+    )
 
     # Analysis
     parser.add_argument("--report-path", default="GRAPH_REPORT.md", help="Report output path")
@@ -255,13 +260,22 @@ def cmd_ast(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-    raw = extract_repo_graph(
-        args.repo, include_variables=args.ast_vars, max_files=args.ast_max_files, subdirs=args.ast_subdirs
-    )
+    try:
+        raw = extract_repo_graph(
+            args.repo, include_variables=args.ast_vars, max_files=args.ast_max_files, subdirs=args.ast_subdirs
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
     g = tag_confidence(raw)
     s = confidence_stats(g)
     node_count = len(g.nodes)
     edge_count = len(g.edges)
+    if not node_count:
+        # Reporting 0 nodes and exiting 0 makes "nothing parsed" look like success —
+        # the same shape as the 2026-11-29 `--ast-subdirs pipeline,scripts` run.
+        print(f"Error: AST extraction found no parseable source files under {args.repo}", file=sys.stderr)
+        sys.exit(1)
     print(f"AST extraction: {node_count} nodes, {edge_count} edges")
     print(f"Confidence: {s['extracted']} EXTRACTED, {s['inferred']} INFERRED, {s['ambiguous']} AMBIGUOUS")
     out_data = g.to_dict()
@@ -721,9 +735,25 @@ _DISPATCH: dict[str, Callable[[argparse.Namespace], None]] = {
 }
 
 
+def _normalise_ast_subdirs(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Flatten ``--ast-subdirs a,b`` and ``--ast-subdirs a b`` to one directory list.
+
+    argparse keeps ``--ast-subdirs a,b`` as the single string ``"a,b"``, which no
+    directory can ever equal, so the filter selected nothing and the run printed
+    "0 nodes, 0 edges" at exit 0 (measured 2026-11-29 in investigator).
+    """
+    if args.ast_subdirs is None:
+        return
+    dirs = [part.strip() for token in args.ast_subdirs for part in token.split(",") if part.strip()]
+    if not dirs:
+        parser.error("--ast-subdirs needs at least one directory (comma- or space-separated)")
+    args.ast_subdirs = dirs
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = _build_subcommand_parser()
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    _normalise_ast_subdirs(parser, args)
     _DISPATCH[args.command](args)
 
 

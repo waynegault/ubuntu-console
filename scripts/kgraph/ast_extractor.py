@@ -345,6 +345,25 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
     max_files = kwargs.get("max_files", 0)
     scan_subdirs = kwargs.get("subdirs")
 
+    root = Path(repo_root).resolve()
+    if scan_subdirs:
+        selected: list[str] = []
+        for raw_subdir in scan_subdirs:
+            norm = posixpath.normpath(raw_subdir.strip())
+            if posixpath.isabs(norm) or norm == ".." or norm.startswith("../"):
+                raise ValueError(f"subdirs are relative to {root}: {raw_subdir!r}")
+            if norm == ".":
+                raise ValueError("subdir '.' selects the whole repo; omit the subdir filter instead")
+            selected.append(norm)
+        scan_subdirs = selected
+        missing = [s for s in selected if not (root / s).exists()]
+        if missing:
+            # A filter naming a directory that does not exist selects nothing, and a
+            # run reporting 0 nodes at exit 0 is indistinguishable from a repo with no
+            # code.  Measured 2026-11-29 in investigator: `--ast-subdirs
+            # pipeline,scripts` reached here as the single literal "pipeline,scripts".
+            raise ValueError(f"subdir(s) not found under {root}: {', '.join(sorted(missing))}")
+
     builder = GraphBuilder()
 
     # ── file discovery: ONE pruned walk ──
@@ -355,7 +374,6 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
     # os.walk prunes the skipped directories so they are never entered at all, and the
     # sorted names make the discovered order deterministic (glob order is
     # filesystem-defined, so two checkouts could differ).
-    root = Path(repo_root).resolve()
     source_files: list[tuple[Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS)
@@ -370,9 +388,18 @@ def extract_repo_graph(repo_root: str, **kwargs) -> dict:
                 lang = _shebang_lang(fpath)
                 if lang is None:
                     continue
-            if scan_subdirs and not any(fpath.relative_to(root).as_posix().startswith(s) for s in scan_subdirs):
+            rel = fpath.relative_to(root).as_posix()
+            # `rel == subdir or rel.startswith(subdir + "/")`, not a bare
+            # startswith: that let `scripts-old/x.py` in for `scripts`.
+            if scan_subdirs and not any(rel == s or rel.startswith(s + "/") for s in scan_subdirs):
                 continue
             source_files.append((fpath, lang))
+
+    if scan_subdirs and not source_files:
+        raise ValueError(
+            f"no parseable source files under {', '.join(scan_subdirs)} in {root} "
+            f"(grammars: {', '.join(sorted(set(EXT_LANG.values())))})"
+        )
 
     if max_files and len(source_files) > max_files:
         source_files = source_files[:max_files]
