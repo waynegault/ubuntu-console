@@ -138,7 +138,17 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 23
+# Module Version: 24
+#   v24 (2026-11-30): three defects, all found because the hostcap case was red on main and the
+#   alarm about it was about something else.  The hunk rewrote the byte cap at its call site
+#   (`25e3-`) and LEFT THE PAIRED ENTRY CAP at its stock 198 -- a rewrite v22 carried inside its
+#   base64 literal and v23 dropped when it replaced that literal with per-constant replaces.  So
+#   every bundle v23 marked `applied` still clips the second route at 198 entries: measured on
+#   both 0.29.1 copies, 2 x `,198,256000-`, while `--check` read green because it tested only the
+#   byte cap.  The 198 -> 498 rewrite is restored and asserted, and the check now reads BOTH caps.
+#   A SECOND-RUN refusal: the rewrite replaces the very string it anchors on, so a re-run found no
+#   renderer at all.  Both spellings are now searched.  The case that would have caught either is
+#   in the same commit.
 #   v23 (2026-11-29): the hostcap hunk now patches by PROPERTY, and finds the targets by what
 #   they RENDER rather than by their minified names.  Five defects, each found by running the
 #   probe against a COPY before the live file -- the only reason none of them shipped:
@@ -1890,6 +1900,14 @@ for f in "${host_files[@]}"; do
     if grep -qF 't.slice(0,500)' "$f"; then
         if grep -qF 't.slice(0,200)' "$f"; then
             st_host="counterfeit"     # both caps present: a half-rewritten file
+        elif grep -qF ',198,256000-' "$f"; then
+            # The byte cap moved and the ENTRY cap did not: v23 dropped that rewrite, so every
+            # bundle it marked `applied` shipped in exactly this state (measured 2026-11-30 on
+            # both 0.29.1 copies).  Reading that as `applied` is why nothing ever revisited them.
+            st_host="counterfeit"
+        elif grep -qF ',198,25e3-' "$f"; then
+            # Byte cap still stock on this route: the earliest half-patch, and the one v23 fixed.
+            st_host="counterfeit"
         else
             st_host="applied"
         fi
@@ -1950,7 +1968,13 @@ src = p.read_text(encoding="utf-8")
 # own head is `(t,e="",n=0,r=0)`.  Bracket the search on the literal instead of trying to describe
 # the signature -- the entries-limit line occurs ONCE in this 21 MB bundle, which the copy run
 # confirmed, so the enclosing function can be recovered by scanning backwards for `function`.
-LITERAL = 'entries (limit: ${200})'
+# Both spellings, because the anchor must survive its own work: the rewrite below replaces this
+# exact string with the 500 form, so a SECOND run found zero renderers and refused `a renderer was
+# found but nothing changed` -- or, before that guard existed, raised `no 200-entry index renderer
+# found in this bundle`.  The patcher is documented as re-runnable and a --check self-heal cron
+# calls it after every CLI update, so "idempotent" is a property it needs, not a nicety.  The
+# stock form is tried first so the 200-only assertion below still reflects the STOCK input.
+LITERALS = ('entries (limit: ${200})', 'entries (limit: ${500})')
 # The literal occurs MORE THAN ONCE, and that is correct rather than suspicious: measured
 # 2026-11-28, this bundle carries TWO structurally identical renderers (`Hrs`/`hrn` and
 # `uma`/`hkn`, 1106 bytes each, 5 25e3-caps apiece) -- one per code path. Patching one would leave
@@ -2007,27 +2031,33 @@ for sfn, send in reversed(split_spans):
         raise SystemExit("a stock 200-entry cap survived inside a rewritten splitter")
     src = src[:sfn] + snew + src[send:]
 spans = []
-start = 0
-while True:
-    lit_at = src.find(LITERAL, start)
-    if lit_at < 0:
-        break
-    fn_at = src.rfind('function ', 0, lit_at)
-    if fn_at < 0:
-        raise SystemExit("no enclosing function found before a 200-entry limit line")
-    depth, end = 0, None
-    for k in range(fn_at, len(src)):
-        if src[k] == '{':
-            depth += 1
-        elif src[k] == '}':
-            depth -= 1
-            if depth == 0:
-                end = k + 1
-                break
-    if end is None:
-        raise SystemExit("could not find the end of an index renderer's body")
-    spans.append((fn_at, end))
-    start = lit_at + 1
+seen_fn = set()
+for literal in LITERALS:
+    start = 0
+    while True:
+        lit_at = src.find(literal, start)
+        if lit_at < 0:
+            break
+        fn_at = src.rfind('function ', 0, lit_at)
+        if fn_at < 0:
+            raise SystemExit("no enclosing function found before an entries-limit line")
+        depth, end = 0, None
+        for k in range(fn_at, len(src)):
+            if src[k] == '{':
+                depth += 1
+            elif src[k] == '}':
+                depth -= 1
+                if depth == 0:
+                    end = k + 1
+                    break
+        if end is None:
+            raise SystemExit("could not find the end of an index renderer's body")
+        # De-duplicated by the function's start offset: both spellings must resolve to the SAME
+        # renderers, and a span collected twice would be spliced twice.
+        if fn_at not in seen_fn:
+            seen_fn.add(fn_at)
+            spans.append((fn_at, end))
+        start = lit_at + 1
 if not spans:
     raise SystemExit("no 200-entry index renderer found in this bundle")
 for fn_at, end in reversed(spans):
@@ -2050,12 +2080,31 @@ for fn_at, end in reversed(spans):
         # appears in and the one no enumeration of the other four would have found -- it was
         # found by running the probe against the real 0.29.0 bundle after three green-on-copy
         # rounds.  Narrow by construction: only a literal `25e3` immediately followed by `-`.
+        #
+        # THE PAIRED ENTRY CAP IN THAT SAME CALL, and the reason it is rewritten FIRST: the third
+        # argument is an ENTRY cap of 198 (the 200-line cap less the two the caller already
+        # accounted for), so raising only the byte budget leaves the second route writing 198
+        # lines -- patched by every marker this script writes, and still clipping.  v22 carried
+        # this mapping inside a base64 whole-function literal; v23 replaced the literal with
+        # per-constant rewrites and dropped it, so every bundle this script has since marked
+        # `applied` (measured 2026-11-30 on 0.29.1: 2 x `,198,256000-`) clips at 198 while the
+        # check reads green.  BOTH spellings of the following byte cap are matched, because a
+        # bundle that already carries the raised byte cap and the stock ENTRY cap is exactly the
+        # population v23 shipped (0.29.1); matching only the stock spelling would refuse those
+        # files with "a stock 198-entry call-site cap survived", which is how this half was found.
+        .replace(',198,25e3-', ',498,25e3-')
+        .replace(',198,256000-', ',498,256000-')
         .replace('25e3-', '256000-')
     )
     if '25e3' in new_body:
         raise SystemExit("a stock 25e3 cap survived inside a rewritten function")
     if '>200&&' in new_body or 'slice(0,200)' in new_body:
         raise SystemExit("a stock 200-entry cap survived inside a rewritten function")
+    # The second route's budget call, after both substitutions above.  A rewritten renderer that
+    # still carries the stock 198 here is the half-patch this hunk exists to prevent, and it
+    # would otherwise be reported as `patched` -- the byte cap moved, the entry cap did not.
+    if ',198,' in new_body:
+        raise SystemExit("a stock 198-entry call-site cap survived inside a rewritten function")
     if new_body == body:
         raise SystemExit("a renderer was found but nothing changed -- refusing a no-op")
     src = src[:fn_at] + new_body + src[end:]

@@ -748,11 +748,23 @@ EOPY
     [ "$status" -eq 0 ]
     [[ "$output" == *"patched  hostcap"* ]]
 
-    # Both routes, not just the defaults.
-    grep -qF 'vdt(t,r,500,256000)' "$dir/extension.cjs"
-    grep -qF 'vdt(t,r,498,256000-' "$dir/extension.cjs"
-    # ...and the stock values are gone from the function that produced them.
-    ! grep -qF 'vdt(t,r,198,25e3-' "$dir/extension.cjs"
+    # Assert the CAPPED VALUES, not one route's spelling of them.  v23 raises the splitter's
+    # DEFAULTS, so the renderer's `vdt(t,r)` call site keeps its stock text and falls through to
+    # the raised `n`/`r`; that is the mechanism both live bundles rely on (measured 2026-11-30:
+    # 0.29.1 routes through `b8a(t,r)`, `Hdt(t,r)` and `x_t(t,r)`, one occurrence each).  The
+    # earlier form-assertion `grep -qF 'vdt(t,r,500,256000)'` pinned v22's call-site rewrite,
+    # which v23 deleted -- so it failed on a correct patch.
+    #
+    # The DEFAULT the renderer falls through to:
+    grep -qF 'function vdt(t,e=0,n=500,r=256000)' "$dir/extension.cjs"
+    # The second route's own explicit budget: BOTH caps, not just the byte cap.
+    grep -qF 'vdt(t,r,498,256000-A.length-y.length-krn)' "$dir/extension.cjs"
+    # No stock entry cap left anywhere, in either route's spelling.  A bundle carrying
+    # `vdt(t,r,198,256000-` is the half-patch v23 shipped: the byte budget moved and the entry
+    # limit did not, so that route still writes 198 lines with every marker saying `applied`.
+    ! grep -qF ',198,' "$dir/extension.cjs"
+    # ...and the stock byte cap is gone from the function that produced it.
+    ! grep -qF '25e3' "$dir/extension.cjs"
     node --check "$dir/extension.cjs"
 
     # A second run must not patch again -- the bundle is FOREIGN and this script runs after updates.
@@ -762,6 +774,26 @@ EOPY
     # The applied state reports through the shared `ok` line, not a per-hunk "already" word.
     [[ "$output" == *"hostcap: applied"* ]]
     [ "$(md5sum "$dir/extension.cjs" | cut -d" " -f1)" = "$before" ]
+
+    # A bundle that ALREADY carries the v23 half-patch (byte cap raised, entry cap still 198)
+    # must read counterfeit and be completed, not read `applied` and be left clipping.  This is
+    # the population the defect actually shipped to: both live 0.29.1 copies.
+    dir2="$BATS_TEST_TMPDIR/hostcap-half"
+    mkdir -p "$dir2/qwen-cli/chunks"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-scancap-chunk.js" "$dir2/qwen-cli/chunks/chunk-scan.js"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-hostcap-extension.cjs" "$dir2/extension.cjs"
+    sed -i 's/,198,25e3-/,198,256000-/' "$dir2/extension.cjs"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir2/qwen-cli/chunks" bash "$PATCHER" --check
+    [ "$status" -ne 0 ]
+    # Either verdict is honest -- `stock` when no cap moved at all, `counterfeit` when the byte
+    # cap did and the entry cap did not.  What must never appear is `applied`.
+    [[ "$output" != *"hostcap: applied"* ]]
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir2/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    ! grep -qF ',198,' "$dir2/extension.cjs"
+    grep -qF ',498,256000-' "$dir2/extension.cjs"
+    node --check "$dir2/extension.cjs"
 }
 
 # end of file

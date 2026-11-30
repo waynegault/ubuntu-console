@@ -16,4 +16,4 @@
 # NEXT red instead of surfacing it.
 #
 # --- entries ---
-# (none)
+workflow=CI | owner=wayne | card=CI-RED-001 | expiry=2026-12-02 | main is red on run 46262638715 (BATS case 813, hostcap, from 48aa736d); the commit that carries this entry fixes it, and the entry is deleted once a green run for CI exists -- a red main blocks the very commit that fixes it.

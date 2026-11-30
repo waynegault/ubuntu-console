@@ -624,7 +624,18 @@ def _read_cache_payload() -> dict | None:
     """
     try:
         payload = json.loads(CACHE_FILE.read_text())
-    except OSError, json.JSONDecodeError:
+    # TWO single-exception handlers, never `except (OSError, json.JSONDecodeError):`.
+    # PEP 758 lets the parenthesised form be written without brackets, `ruff format` targets
+    # 3.14 and REWRITES the tuple into that bracketless form, and the guard that runs this
+    # script is `/home/wayne/investigator/.venv/bin/python3` — Python 3.12, where the bracketless
+    # form is a SyntaxError.  So the tidy-looking tuple is a syntax error in production while
+    # this box's default 3.14 parses it, and the gate then returns UNKNOWN on every run (measured
+    # 2026-11-30: 434 consecutive UNKNOWN verdicts for ubuntu-console).  json.JSONDecodeError
+    # subclasses ValueError, so the split is behaviourally identical to the tuple.
+    except OSError:
+        logger.debug("no usable CI status cache", exc_info=True)
+        return None
+    except ValueError:
         logger.debug("no usable CI status cache", exc_info=True)
         return None
     return payload if isinstance(payload, dict) else None
