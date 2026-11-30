@@ -138,7 +138,7 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 24
+# Module Version: 25
 #   v24 (2026-11-30): three defects, all found because the hostcap case was red on main and the
 #   alarm about it was about something else.  The hunk rewrote the byte cap at its call site
 #   (`25e3-`) and LEFT THE PAIRED ENTRY CAP at its stock 198 -- a rewrite v22 carried inside its
@@ -149,6 +149,12 @@
 #   A SECOND-RUN refusal: the rewrite replaces the very string it anchors on, so a re-run found no
 #   renderer at all.  Both spellings are now searched.  The case that would have caught either is
 #   in the same commit.
+#   A THIRD, found on the live repair run: the SPLITTER regex matched only the STOCK defaults
+#   (`n=200,r=25e3`) and `slice(0,200)`, so once a tick had patched the splitter every later tick
+#   found none and refused `no index splitter found -- refusing a renderer-only patch` -- the one
+#   target whose absence is a refusal.  Measured 11:19Z: all four 0.29.x bundles were refused and
+#   left half-patched while `--check` (now reading the entry cap) correctly said STILL-NEEDS.  The
+#   regex accepts both spellings and the case repairs a bundle whose splitter is already patched.
 #   v23 (2026-11-29): the hostcap hunk now patches by PROPERTY, and finds the targets by what
 #   they RENDER rather than by their minified names.  Five defects, each found by running the
 #   probe against a COPY before the live file -- the only reason none of them shipped:
@@ -1994,9 +2000,19 @@ LITERALS = ('entries (limit: ${200})', 'entries (limit: ${500})')
 #       explicitly at its call site, so patching the body would be inert -- and patching only the
 #       defaults would be inert where the caller supplies them.  Both routes are covered: the
 #       renderer's own call site is rewritten above, and these defaults catch the other caller.
+# The STOCK and PATCHED spellings both have to match, for the same reason LITERALS carries both:
+# the rewrite below turns `,n=200,r=25e3` into `,n=500,r=256000` and `slice(0,200)` into
+# `slice(0,500)`, so a pattern naming only the stock form cannot see a splitter that is ALREADY
+# patched.  That is not hypothetical -- measured 2026-11-30, the self-heal run that repaired the
+# 0.29.1 bundles refused all four with `no index splitter found -- refusing a renderer-only
+# patch`, because its own earlier tick had rewritten the very shape it searches for.  The
+# splitter is the one target whose absence is a refusal, so this made the repair path one-shot:
+# the first tick patched, every later tick refused, and the bundle was left half-patched.
+_CAPS = r'(?:,[a-zA-Z_$][\w$]*=(?:200|500),[a-zA-Z_$][\w$]*=(?:25e3|256000))?'
+_BODY = r'\{(?:let [a-zA-Z_$][\w$]*=[a-zA-Z_$][\w$]*\.slice\(0,(?:200|500)\)|[^}]{0,40}slice\(0,n\))'
 split_re = re.compile(
-    r'function\s+[A-Za-z_$][\w$]*\([a-zA-Z_$][\w$]*,e=0(?:,[a-zA-Z_$][\w$]*=200,[a-zA-Z_$][\w$]*=25e3)?\)'
-    r'\{(?:let [a-zA-Z_$][\w$]*=[a-zA-Z_$][\w$]*\.slice\(0,200\)|[^}]{0,40}slice\(0,n\))[\s\S]{0,600}?\}\}?'
+    r'function\s+[A-Za-z_$][\w$]*\([a-zA-Z_$][\w$]*,e=0' + _CAPS + r'\)'
+    + _BODY + r'[\s\S]{0,600}?\}\}?'
 )
 split_spans = []
 for m in split_re.finditer(src):

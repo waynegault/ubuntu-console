@@ -794,6 +794,26 @@ EOPY
     ! grep -qF ',198,' "$dir2/extension.cjs"
     grep -qF ',498,256000-' "$dir2/extension.cjs"
     node --check "$dir2/extension.cjs"
+
+    # THE REPAIR PATH, which is the one that actually runs twice: a bundle whose SPLITTER is
+    # already patched and whose call site is not.  Both anchors have to survive their own
+    # rewrite -- the renderer anchor by accepting (limit: ${500}), the splitter regex by
+    # accepting n=500,r=256000 -- or the second tick refuses `no index splitter found` and the
+    # bundle is stranded half-patched.  Measured 2026-11-30: the self-heal run that repaired
+    # the live 0.29.1 bundles refused all four exactly that way.
+    dir3="$BATS_TEST_TMPDIR/hostcap-repair"
+    mkdir -p "$dir3/qwen-cli/chunks"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-scancap-chunk.js" "$dir3/qwen-cli/chunks/chunk-scan.js"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-hostcap-extension.cjs" "$dir3/extension.cjs"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir3/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    # Now undo ONLY the call site, leaving the splitter defaults patched, and repair it.
+    sed -i 's/,498,256000-/,198,256000-/' "$dir3/extension.cjs"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir3/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"no index splitter found"* ]]
+    ! grep -qF ',198,' "$dir3/extension.cjs"
+    node --check "$dir3/extension.cjs"
 }
 
 # end of file

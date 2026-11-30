@@ -16,7 +16,17 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 39
+# Module Version: 40
+#   v40 (2026-11-30): the clean-room runner hold checks whether a JOB IS IN FLIGHT before
+#     stopping a runner.  `is-active` is true whenever the listener is up, so the hold killed
+#     CI mid-run: measured 11:22:51, the sweep took wsl-console-arm64 down 1s into its job and
+#     GitHub recorded the run as `failure` (exit 143, "The runner has received a shutdown
+#     signal") with 514 BATS cases passed and NONE failed -- a killed job is indistinguishable
+#     from a broken commit to every reader of the run icon.  The same sweep at 10:36:34 stopped
+#     all three runners mid-flight.  Each job writes `_diag/Worker_<ts>-utc.log`, so a Worker log
+#     with an mtime inside two minutes means hold-off; a contended reading is a cost, a killed CI
+#     run is a false red on main.
+#   v39 (2026-11-25): _tac_dxg_health_check tracks ephemeral autotune model-load and
 #   v39 (2026-11-25): _tac_dxg_health_check tracks ephemeral autotune model-load and
 #     witnessed allocation-OOM monotonic watermarks (_tac_dxg_record_model_load /
 #     _tac_dxg_record_oom_refusal).  An in-sweep candidate OOM (e.g. row 4 beam search
@@ -1521,6 +1531,46 @@ _tac_cleanroom_stops_allowed() {
 # clean-room measurement.  Switches fleet model off the primary lane, holds watchdogs,
 # stops declared census tenants, holds actions.runner.* CI services, reaps unsupervised
 # CUDA servers, stops the primary lane, and waits for VRAM to drain.
+# _tac_cleanroom_runner_busy <unit> — is a GitHub Actions job running in this runner right now?
+#
+# A RUNNING JOB IS NOT A FREE UNIT.  `is-active` is true whenever the listener is up, including
+# while it is executing a job, so the clean-room hold that tested only that killed CI mid-run:
+# measured 2026-11-30, the sweep at 11:22:51 took wsl-console-arm64 down 1s into its job and
+# GitHub recorded the run as `failure` (exit 143, "The runner has received a shutdown signal")
+# with 514 BATS cases passed and none failed -- a killed job is indistinguishable from a broken
+# commit to every reader of the run icon.  The same sweep at 10:36:34 stopped all three runners
+# mid-flight.
+#
+# The runner's own diagnostics answer the only question that matters.  Each job writes
+# `_diag/Worker_<YYYYMMDD-HHMMSS>-utc.log` (measured 2026-11-30; the name carries no agent), the
+# file is appended to while the job runs, and it stops being written when the job ends.  An mtime
+# inside the last two minutes therefore means a job is in flight or has only just finished --
+# both are reasons not to stop the unit, and the bias is deliberately toward leaving CI alone:
+# a contended reading is a cost, a killed CI run is a false red on main.
+#
+# Returns 0 when a job is in flight (caller must NOT stop), 1 otherwise.
+_tac_cleanroom_runner_busy() {
+    local _unit="$1" _dir="" _dg="" _work=""
+    [[ -n "$_unit" ]] || return 1
+    # `if !` rather than `|| _dir=""`: the assignment's status is the substitution's, so this
+    # reads a failed probe without a swallow operator and stays safe under `set -e` in any caller.
+    # swallow-ok: a unit with no WorkingDirectory yields empty, handled by the -d test below
+    if ! _dir="$(systemctl --user show "$_unit" -p WorkingDirectory --value 2>/dev/null)"; then
+        _dir=""
+    fi
+    [[ -n "$_dir" && -d "$_dir/_diag" ]] || return 1
+    _dg="$_dir/_diag"
+    # swallow-ok: an unreadable _diag yields nothing, so the runner is NOT reported busy
+    if ! _work="$(find "$_dg" -name 'Worker_*-utc.log' -mmin -2 2>/dev/null | head -1)"; then
+        _work=""
+    fi
+    [[ -n "$_work" ]]
+}
+
+# _tac_cleanroom_enter [lane] — take the box exclusive for a measurement sweep.  Stops the
+# clean-room set (watchdogs, census tenants, CI runner holds, unsupervised CUDA servers, the
+# lane), records every stop for restore(), and journals each hold so a killed sweep is
+# recoverable by bin/ci-runner-guard.sh.  Returns 0 on entry, 1 when the box could not be cleared.
 _tac_cleanroom_enter() {
     local _default_repo
     _default_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -1586,6 +1636,13 @@ _tac_cleanroom_enter() {
             [[ -n "$_r" ]] || continue
             # swallow-ok: inactive runner units have nothing to hold
             systemctl --user is-active --quiet "$_r" 2>/dev/null || continue
+            # A job in flight is not a free unit -- see _tac_cleanroom_runner_busy below, which
+            # owns the whole finding (v40) and keeps this function inside its 100-line counter.
+            if _tac_cleanroom_runner_busy "$_r"; then
+                _tac_cleanroom_msg \
+                    "clean-room: NOT holding $_r - a job is IN FLIGHT; killing it would mark CI red"
+                continue
+            fi
             # Journal the REQUEST to start it back before taking it down (v38).  A hard
             # kill of the sweep (SIGKILL, OOM, `wsl --shutdown`) skips restore() entirely,
             # and the stop above is lost with the stopped-list that held it — measured
