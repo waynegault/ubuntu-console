@@ -258,4 +258,72 @@ _line_of() {
     [[ "$output" == $'STARTUP_GUARD=1\n\nAFTER_RESET' ]]
 }
 
+# __drive_prompt — run <feed> through an interactive bash that sources the real
+# 06-hooks under a pty, and echo the terminal transcript.
+# The badge is built by PROMPT_COMMAND and the DEBUG trap, so neither exists in
+# a non-interactive shell: a pty (script(1)) is the only way to observe it.
+__drive_prompt() {
+    local feed="$1"
+    local rc="$BATS_TEST_TMPDIR/prompt-badge.rc"
+    cat > "$rc" <<EOF
+PS1='TACPROMPT\$ '
+export HISTCONTROL=ignoreboth
+export HISTFILE="$BATS_TEST_TMPDIR/prompt-badge.hist"
+fail_twice() { return 1; }
+source "$REPO_ROOT/scripts/06-hooks.sh"
+EOF
+    script -qec "bash --rcfile '$rc' -i" /dev/null < "$feed"
+}
+
+@test "prompt badge: a REPEATED failing command still shows the cross" {
+    # The badge must not read ✓ for a failure. 06-hooks used the history number
+    # alone to tell "no command ran" from "a command ran", and HISTCONTROL=
+    # ignoreboth (01-constants) suppresses a duplicate: the number did not move,
+    # so the badge was cleared to ✓. Measured 2026-12-01 — `oc purge` refused
+    # with rc=1 twice in a row and the second prompt said ✓.
+    local feed="$BATS_TEST_TMPDIR/dup.feed"
+    cat > "$feed" <<'FEED'
+fail_twice
+fail_twice
+printf 'BADGE=%s\n' "$([[ "$PS1" == *"$CROSS_MARK"* ]] && echo CROSS || echo CHECK)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"BADGE=CROSS"* ]]
+}
+
+@test "prompt badge: a failing subshell still shows the cross" {
+    # `( … )` forks before the DEBUG trap runs, so the trap's guard stays clear
+    # for it. The history number is the signal that survives there; without it
+    # this failure would read ✓ while the bad command really ran.
+    local feed="$BATS_TEST_TMPDIR/subshell.feed"
+    cat > "$feed" <<'FEED'
+( exit 1 )
+printf 'BADGE=%s\n' "$([[ "$PS1" == *"$CROSS_MARK"* ]] && echo CROSS || echo CHECK)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"BADGE=CROSS"* ]]
+}
+
+@test "prompt badge: an empty Enter clears the cross" {
+    # The other direction: Enter with no command must not keep ✗ on screen.
+    # If "a command ran" is over-detected, the stale cross follows every prompt.
+    local feed="$BATS_TEST_TMPDIR/empty.feed"
+    cat > "$feed" <<'FEED'
+fail_twice
+
+printf 'BADGE=%s\n' "$([[ "$PS1" == *"$CROSS_MARK"* ]] && echo CROSS || echo CHECK)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"BADGE=CHECK"* ]]
+}
+
 # end of file

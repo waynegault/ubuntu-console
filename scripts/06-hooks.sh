@@ -2,7 +2,11 @@
 # ─── Module: 06-hooks ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-01): the error badge decides "no command ran" from the DEBUG
+#   trap's guard instead of the history number.  HISTORY duplication suppression
+#   left the number unchanged for a command that DID run, so a repeated failing
+#   command (`oc purge` refused twice) showed ✓.
 #   v13 (2026-10-30): start __tac_preexec_fired at 1 so the preexec blank line does
 #   not fire during startup module sourcing — it was held and replayed after the
 #   banner, leaving a double blank line between the header and the first prompt.
@@ -107,22 +111,34 @@ fi
 # custom_prompt_command — PROMPT_COMMAND handler: updates PS1, history, error badge.
 function custom_prompt_command() {
     local lastExit=$?
+    # Did a command actually run since the last prompt? Two signals, because
+    # neither is enough alone:
+    #   * the DEBUG trap at the end of this module sets the guard for a simple
+    #     command in THIS shell, but a compound run in a subshell (`( … )`)
+    #     forks before the trap, so the guard stays clear;
+    #   * the history number advances even for that subshell, but HISTCONTROL=
+    #     ignoreboth (set in 01-constants) and HISTIGNORE drop a command that
+    #     DID run. Measured 2026-12-01: `oc purge` refused with rc=1, the
+    #     identical second run was suppressed as a duplicate, and the prompt
+    #     showed ✓ for the failure.
+    # Only when NEITHER signal moves did the user press Enter on an empty line.
+    local _cmd_ran=${__tac_preexec_fired:-0}
     __tac_preexec_fired=0
     # Guard HISTFILE: when it is unset there is no file to append to, and
     # `history -a` fails with "HISTFILE: parameter null or not set" on every
     # prompt.
     [[ -n "${HISTFILE:-}" ]] && history -a
-
-    # If history number hasn't changed, user pressed Enter with no command —
-    # clear the error badge so × doesn't persist across empty prompts.
     local -a _hist_arr=()
     read -ra _hist_arr <<< "$(history 1 2>/dev/null)"
-    local hist_num="${_hist_arr[0]}"
-    if [[ "$hist_num" == "${__tac_last_hist_num:-}" ]]
+    if [[ "${_hist_arr[0]:-}" != "${__tac_last_hist_num:-}" ]]
     then
-        lastExit=0
+        _cmd_ran=1
     fi
-    __tac_last_hist_num="$hist_num"
+    __tac_last_hist_num="${_hist_arr[0]:-}"
+
+    # An empty Enter runs no command — clear the badge so ✗ doesn't persist
+    # across empty prompts. Any command that ran keeps its real status.
+    (( _cmd_ran )) || lastExit=0
 
     local ps1_user="\[${C_Highlight}\]\u\[${C_Reset}\]"
     local exit_badge=" \[${C_Error}\]${CROSS_MARK}\[${C_Reset}\] "
