@@ -736,11 +736,29 @@ PROFILE
         TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
         bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
     [ "$status" -eq 0 ]
-    [ "$output" = "262144" ]
+    [ "$output" = "1048576" ]
 
     run env LLM_HOST_PROFILE="intel-xe-cuda" LLAMA_MAX_PROBE_CTX="262144" \
         TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
         bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
     [ "$status" -eq 0 ]
     [ "$output" = "65536" ]
+}
+
+@test "each profile exports its own LLAMA_CTX_WINDOW and LLAMA_MAX_CTX_SIZE and clears inherited values" {
+    # Catches: a serving-window fact left out of the cleared/exported set, so a parent
+    # shell's window (or the other box's) silently wins over the profile's own.
+    run env LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
+        LLAMA_CTX_WINDOW="4096" LLAMA_MAX_CTX_SIZE="8192" \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s|%s\" \"\${LLAMA_CTX_WINDOW:-}\" \"\${LLAMA_MAX_CTX_SIZE:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "131072|1048576" ]
+
+    run env LLM_HOST_PROFILE="intel-xe-cuda" \
+        LLAMA_CTX_WINDOW="131072" LLAMA_MAX_CTX_SIZE="262144" \
+        TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s|%s\" \"\${LLAMA_CTX_WINDOW:-}\" \"\${LLAMA_MAX_CTX_SIZE:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "20480|65536" ]
 }

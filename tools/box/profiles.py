@@ -1,10 +1,28 @@
 """Target hardware profile definitions for the repository.
 
-Module Version: 6 (2026-11-25)
+Module Version: 9 (2026-11-30)
 Declares profile definitions for:
 - Asus ProArt P16 / RTX Spark N1X (128GB unified memory)
 - Dell XPS 15 (Intel i9 / 4GB discrete CUDA)
 
+v9 (2026-11-30): the ASUS probe ceiling rises to 1048576 alongside the serving max.  262144
+    was an artefact of one batch-1024 compute-buffer allocation; the same 1M window served
+    28.80 tps at 512/128, and a compute-buffer OOM now retries a smaller batch at the same
+    ctx (2026-11-25), so the window is no longer refused for a batch's failure.  Served
+    capability and certification ceiling are one number on this box.
+v8 (2026-11-30): the ASUS max serving window is 1048576, its measured capability, not
+    the 262144 autotune probe ceiling.  Row 4 served at 1,048,576 (28.80 tps, batch
+    512/128); the 101,566 MiB compute-buffer death was batch 1024, not the window
+    (scripts/autotune-model.sh:2501-2502).  LLAMA_MAX_PROBE_CTX stays 262144 by the
+    2026-11-25 ruling, so the certification ceiling and the serving capability are
+    declared as the two different numbers they are.
+v7 (2026-11-30): context_window and max_context_window are conf facts, not literals.
+    LLAMA_CTX_WINDOW (131072 ASUS, 20480 XPS) and LLAMA_MAX_CTX_SIZE (262144 ASUS,
+    65536 XPS) are declared in each box's own conf.  The max is one fact shared with
+    the registration first-guess in scripts/11d-llm-gpu.sh and the autotune start
+    estimate in scripts/11b-llm-autotune.sh, which previously carried their own
+    copies; the XPS max moves 21504 -> 65536 because that box's Xe primary lane
+    serves 65536.
 v6 (2026-11-25): sync autotune_max_probe_ctx (LLAMA_MAX_PROBE_CTX: 262144 on ASUS, 65536 on XPS)
     from config/hosts.d/*.conf.
 v5 (2026-11-21): resolve_profile() delegates to prober.detect_hardware_profile() when no
@@ -114,8 +132,8 @@ ASUS_RTX_SPARK_PROFILE = HardwareProfile(
     model_store_is_mount=False,
     serving=ServingParameters(
         gpu_layers=_num(_ASUS, "LLAMA_GPU_LAYERS", 999),
-        context_window=131072,
-        max_context_window=262144,
+        context_window=_num(_ASUS, "LLAMA_CTX_WINDOW", 131072),
+        max_context_window=_num(_ASUS, "LLAMA_MAX_CTX_SIZE", 1048576),
         parallel_slots=4,
         batch_size=2048,
         ubatch_size=512,
@@ -220,7 +238,7 @@ ASUS_RTX_SPARK_PROFILE = HardwareProfile(
     autotune_census_max_mib=_num(_ASUS, "LLM_AUTOTUNE_CENSUS_MAX_MIB", 6144),
     autotune_baseline_gap_max=_num(_ASUS, "LLM_AUTOTUNE_BASELINE_GAP_MAX", 3500),
     gpu_free_threshold_mib=_num(_ASUS, "LLAMA_GPU_FREE_THRESHOLD_MIB", 3500),
-    autotune_max_probe_ctx=_num(_ASUS, "LLAMA_MAX_PROBE_CTX", 262144),
+    autotune_max_probe_ctx=_num(_ASUS, "LLAMA_MAX_PROBE_CTX", 1048576),
     model_dir=_txt(_ASUS, "LLAMA_MODEL_DIR", "$HOME/models/active"),
     archive_dir=_txt(_ASUS, "LLAMA_ARCHIVE_DIR", "$HOME/models/archived"),
     hf_home=_txt(_ASUS, "HF_HOME", "$HOME/models/active"),
@@ -246,8 +264,8 @@ DELL_XPS_PROFILE = HardwareProfile(
     model_store_is_mount=True,
     serving=ServingParameters(
         gpu_layers=_num(_XPS, "LLAMA_GPU_LAYERS", 24),
-        context_window=20480,
-        max_context_window=21504,
+        context_window=_num(_XPS, "LLAMA_CTX_WINDOW", 20480),
+        max_context_window=_num(_XPS, "LLAMA_MAX_CTX_SIZE", 65536),
         parallel_slots=1,
         batch_size=512,
         ubatch_size=256,

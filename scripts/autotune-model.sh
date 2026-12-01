@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 169
+# Module Version: 170
+#   v170 (2026-11-30): the ceiling comment no longer calls 262,144 the box's max — that
+#     figure was a batch-1024 compute-buffer allocation, not a window limit; the ASUS
+#     profile now declares 1,048,576 (Wayne: "dont artificially limit LLAMA_MAX_PROBE_CTX").
 #   v169 (2026-11-28): the twelve older history entries are `#   vN` lines, not
 #     `# Module Version:` markers; one canonical marker (inspection 13.4.3).
 #   v166 (2026-11-25): define fmt/fmts above the LLAMA_MAX_PROBE_CTX ceiling banner so
@@ -1191,15 +1194,20 @@ fmt() { printf "%'d" "$1"; }
 # fmts — comma-format each "batch:ubatch" combo passed as args.
 fmts() { local _c _out=""; for _c in "$@"; do _out+="$(printf "%'d:%'d " "${_c%%:*}" "${_c##*:}")"; done; printf '%s' "${_out% }"; }
 
-# ── THE BOX'S SERVING CEILING (2026-11-25, Wayne) ─────────────────────────────
+# ── THE BOX'S SERVING CEILING (2026-11-30, Wayne) ─────────────────────────────
 # The KV math above asks "how much window fits in the pool", and on a unified-memory
-# host that answer is enormous: row 4 (Inkling-2-Mini, 16.4G) priced 57 GiB of pool
-# against 50.88 MiB/1k and probed at 1,048,576 tokens — four times this box's 262,144
-# max_context_window.  The probe measured 28.92 tps there, then 1024/512 died allocating
-# 101,566 MiB of compute buffer (measured 2026-11-25 00:14-00:19).
+# host that answer can exceed what a single allocation survives.  Row 4
+# (Inkling-2-Mini, 16.4G) served 1,048,576 tokens at 28.80 tps with batch 512/128; the
+# same window at 1024/512 asked cudaMalloc for a 101,566 MiB compute buffer and died —
+# the batch was too large, not the window (measured 2026-11-25 00:14-00:19).  The
+# 262,144 declared from 2026-11-25 was that allocation read as a limit on the window;
+# Wayne lifted it on 2026-11-30 ("dont artificially limit LLAMA_MAX_PROBE_CTX").  A
+# compute-buffer OOM now retries one smaller batch at the same ctx
+# (_bench_ctx_batch_descend), so a batch failure cannot refuse a window.
 #
-# LLAMA_MAX_PROBE_CTX is a HOST PROFILE fact declared in config/hosts.d/*.conf (262144 on
-# asus-n1n-rtx-spark, 65536 on intel-xe-cuda).  Empty or 0 means no declared ceiling.
+# LLAMA_MAX_PROBE_CTX is a HOST PROFILE fact declared in config/hosts.d/*.conf
+# (1048576 on asus-n1n-rtx-spark, 65536 on intel-xe-cuda).  Empty or 0 means no
+# declared ceiling.
 _MAX_PROBE_CTX="${LLAMA_MAX_PROBE_CTX:-}"
 if [[ "$_MAX_PROBE_CTX" =~ ^[0-9]+$ ]] && (( _MAX_PROBE_CTX > 0 )); then
     if (( START_CTX > _MAX_PROBE_CTX )); then

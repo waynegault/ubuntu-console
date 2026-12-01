@@ -37,7 +37,7 @@ def test_hardware_profiles_registry_contains_target_boxes() -> None:
     assert ASUS_RTX_SPARK_PROFILE.serving.gpu_layers == 999
     assert ASUS_RTX_SPARK_PROFILE.serving.parallel_slots == 4
     assert ASUS_RTX_SPARK_PROFILE.serving.primary_port == 18087
-    assert ASUS_RTX_SPARK_PROFILE.autotune_max_probe_ctx == 262144
+    assert ASUS_RTX_SPARK_PROFILE.autotune_max_probe_ctx == 1048576
     assert DELL_XPS_PROFILE.memory_arch == MemoryArchitecture.DISCRETE
     assert DELL_XPS_PROFILE.total_memory_mb == 4096
     assert DELL_XPS_PROFILE.serving.gpu_layers == 24
@@ -215,6 +215,8 @@ SHARED_FACTS: dict[str, Callable[[HardwareProfile], object]] = {
     "LLM_AUTOTUNE_CENSUS": lambda p: p.autotune_census,
     "LLM_AUTOTUNE_CENSUS_MAX_MIB": lambda p: p.autotune_census_max_mib,
     "LLAMA_MAX_PROBE_CTX": lambda p: p.autotune_max_probe_ctx,
+    "LLAMA_CTX_WINDOW": lambda p: p.serving.context_window,
+    "LLAMA_MAX_CTX_SIZE": lambda p: p.serving.max_context_window,
 }
 
 # Facts a conf deliberately does not declare.  The XPS derives its store from
