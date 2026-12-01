@@ -2,7 +2,12 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 24
+# Module Version: 25
+#   v25 (2026-12-01): carries the qwen lane PATH marker a machine-local installer appended
+#   (bin/install-qwen-lane-marker.sh, which is not in this repo), moved ABOVE the end marker
+#   so the file still ends on "# end of file marker" — the installer had appended it after
+#   that line, which the nightly hygiene case reads as the last line of every script here.
+#   The block is inert where ~/.openclaw/agents/qwen/bin does not exist.
 #   v24 (2026-11-05): the Windows credential bridge is called with `--async` (09d v68), so the
 #   shell start sources the cached values and forks the refresh instead of waiting for pwsh.exe.
 #   The blocking call is what made the FIRST shell after a boot slow — the /dev/shm cache is
@@ -349,6 +354,17 @@ _tac_prev_exit_trap=$(trap -p EXIT | sed "s/trap -- '//;s/' EXIT//")
 trap '__tac_exit_cleanup; '"${_tac_prev_exit_trap:-}" EXIT
 unset _tac_prev_exit_trap
 
+
+# end of file
+
+# >>> qwen lane marker (bin/install-qwen-lane-marker.sh) >>>
+# Written by a machine-local installer.  Kept ABOVE the end marker: this file, like every
+# script here, must end on "# end of file marker" (the nightly hygiene case reads the last
+# line), and the installer appended the block after that line.
+if [[ -d "/home/wayne/.openclaw/agents/qwen/bin" && ":$PATH:" != *":/home/wayne/.openclaw/agents/qwen/bin:"* ]]; then
+  export PATH="/home/wayne/.openclaw/agents/qwen/bin:$PATH"
+fi
+# <<< qwen lane marker <<<
 
 # end of file
 
