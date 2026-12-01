@@ -1015,6 +1015,7 @@ EOS
     cat > "$TAC_TEST_TMPDIR/footer-probe.sh" <<'EOS'
 set -uo pipefail
 source "$1"
+export TAC_RESUME_PLAN="$4"
 case "$2" in
     failures) MODEL_ARRAY=(5 7 18 27); COUNT=2; TOTAL=4; TUNED_COUNT=0; FAILED_ROWS=(5 7) ;;
     clean)    MODEL_ARRAY=(1 5);       COUNT=1; TOTAL=2; TUNED_COUNT=1; FAILED_ROWS=() ;;
@@ -1022,23 +1023,23 @@ case "$2" in
     budget)   MODEL_ARRAY=(5 7);       COUNT=1; TOTAL=2; TUNED_COUNT=0; FAILED_ROWS=(5); HALT_EXIT=4 ;;
     stall)    MODEL_ARRAY=(5 7);       COUNT=1; TOTAL=2; TUNED_COUNT=0; FAILED_ROWS=(5); HALT_EXIT=3 ;;
 esac
-__rab_footer "halt" 0
+__rab_footer "halt" "${3:-0}"
 echo "RC=$?"
 echo "REMAINING=${REMAINING[*]:-}"
 EOS
 
     # Both failed rows are owed a run, and they must come back in the resume list.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" failures
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" failures 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"REMAINING=5 7 18 27"* ]]
     [[ "$output" == *"RC=1"* ]]
 
     # A chunk-cap halt after one good row is a clean exit.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" clean
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" clean 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"REMAINING=5"* ]]
     [[ "$output" == *"RC=0"* ]]
 
     # Every row failed: non-zero, and nothing is dropped from the resume list.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" allfail
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" allfail 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"REMAINING=5 7"* ]]
     [[ "$output" == *"RC=1"* ]]
 
@@ -1048,12 +1049,27 @@ EOS
     # states both as a contract shared with autotune-model.sh.  They were ONE code
     # until 2026-10-15, which is why the boot re-arm could not tell "carry on" from
     # "stop and look", and read the designed halt as a failure.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" budget
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" budget 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"RC=4"* ]]
     [[ "$output" == *"REMAINING=5 7"* ]]
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" stall
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" stall 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"RC=3"* ]]
     [[ "$output" == *"REMAINING=5 7"* ]]
+
+    # A halt that ARMS A RESTART must leave the boot something to claim.  Until v37 the footer
+    # only printed the resume line, and the armed restart woke the resume service with no plan
+    # ("nothing to resume"), so the halted row left the campaign silently (measured 2026-11-30).
+    rm -f "$TAC_TEST_TMPDIR/resume.rows"
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" budget 1 "$TAC_TEST_TMPDIR/resume.rows"
+    [[ "$output" == *"resume plan: $TAC_TEST_TMPDIR/resume.rows"* ]]
+    [ -f "$TAC_TEST_TMPDIR/resume.rows" ]
+    [ "$(cat "$TAC_TEST_TMPDIR/resume.rows")" = $'5\n7' ]
+
+    # A halt that does NOT restart leaves no plan: an adapter stall wants a person to look, and
+    # a plan here would make the next boot replay a row nobody asked it to re-run.
+    rm -f "$TAC_TEST_TMPDIR/resume.rows"
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" stall 0 "$TAC_TEST_TMPDIR/resume.rows"
+    [ ! -e "$TAC_TEST_TMPDIR/resume.rows" ]
 }
 
 # The two codes above only mean something if the batch ASSIGNS them where it can, so

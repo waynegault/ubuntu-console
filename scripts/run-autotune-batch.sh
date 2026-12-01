@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 36
+# Module Version: 37
+#   v37 (2026-12-01): a halt that arms a restart now WRITES the resume plan, not only prints it.
+#       The footer computed REMAINING and the arm path rebooted, so autotune-resume.service woke
+#       with no plan and answered "nothing to resume" — the halted row left the campaign silently
+#       (measured 2026-11-30: Flint NVFP4, cycle budget spent one test in, nothing written).
+#       The plan carries the same REMAINING the footer prints, FAILED rows first.
 #   v36 (2026-11-24): read classification= from LLM_AUTOTUNE_RESULT_FILE on any non-zero exit so
 #       deterministic per-model incompatibilities (loader_vintage, unsupported_arch, host RAM/staging)
 #       do not increment CONSECUTIVE_FAILURES or falsely halt a batch for "adapter degradation".
@@ -530,7 +535,7 @@ echo ""
 # contract can be exercised without a GPU (see tests/unit/12-gpu-exclusivity.bats).
 # ---------------------------------------------------------------------------
 __rab_footer() {
-    local _halt_reason="$1" _needs_restart="$2"
+    local _halt_reason="$1" _needs_restart="$2" _plan=""
     # Failed rows FIRST: they are owed a run.
     REMAINING=("${FAILED_ROWS[@]}" "${MODEL_ARRAY[@]:COUNT}")
 
@@ -553,8 +558,26 @@ __rab_footer() {
         echo "  (through the WRAPPER, never this batch alone: only the wrapper takes the"
         echo "   box lock and holds the CUDA lane down, so the card is free enough for a"
         echo "   row to pass its VRAM baseline; a bare batch launch refuses on VRAM)"
-        echo "  (after a restart autotune-resume.service re-derives the remainder and"
-        echo "   arms the next restart by itself when a budget halt made progress)"
+        echo "  (after a restart autotune-resume.service claims the resume plan written"
+        echo "   below, and arms the next restart when a budget halt made progress)"
+    fi
+
+    # A restart is a REBOOT, and a reboot forgets the remainder.  Until v37 this footer only
+    # PRINTED the resume line, so the armed restart woke autotune-resume.service with no plan
+    # and it answered "no plan … nothing to resume" while the halted row dropped out of the
+    # campaign silently (measured 2026-11-30: Flint NVFP4 halted on the cycle budget, one test
+    # in, and nothing was written for the next boot to claim).  The row a halt cut off is
+    # already in FAILED_ROWS, so writing the same REMAINING the footer prints carries it too.
+    # A batch that ends cleanly leaves any existing plan alone: deleting the campaign's plan
+    # from here could discard rows this batch was never asked to run.
+    _plan="${TAC_RESUME_PLAN:-${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}/autotune-resume.rows}"
+    if [[ "$_needs_restart" == 1 && ${#REMAINING[@]} -gt 0 ]]; then
+        # swallow-ok: an unwritable state dir is reported by the WARN below, not hidden
+        if mkdir -p "$(dirname "$_plan")" 2>/dev/null && printf '%s\n' "${REMAINING[@]}" > "$_plan"; then
+            echo "  resume plan: ${_plan} (${#REMAINING[@]} row(s) for the next boot)"
+        else
+            echo "  WARN: could not write the resume plan ${_plan} — the next boot has nothing to claim"
+        fi
     fi
 
     if [[ "${HALT_EXIT:-0}" != "0" ]]; then
