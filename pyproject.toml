@@ -28,8 +28,12 @@ files = [
 ]
 # nas collectors import the shared lib as `lib.butler_common` (card 974f99ff); tests and
 # tools import `kgraph` from `scripts/kgraph` via pytest's pythonpath, so mirror both
-# on mypy_path for standalone and IDE mypy runs.
-mypy_path = ["scripts", "stubs", "nas/butler/scripts"]
+# on mypy_path for standalone and IDE mypy runs.  `tests/test_salus_scheduler.py` imports
+# `salus_scheduler`, which lives beside the salus-it500 deployment and is on pytest.ini's
+# pythonpath for the same reason: nothing puts it on a plain interpreter's path, so a
+# standalone mypy (and the IDE's) reported import-not-found for a module both the suite and
+# the deployment use.  Mirroring the path is the fix; an import ignore would hide the import.
+mypy_path = ["scripts", "stubs", "nas/butler/scripts", "nas/butler/openclaw/salus-it500"]
 warn_unused_configs = true
 show_error_codes = true
 # Check the bodies of functions that carry no annotations.  Left off by default,
