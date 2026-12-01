@@ -560,7 +560,7 @@ stub_timeout() {
     [[ "$output" == "0 1 0 2 0 2" ]]
 }
 
-@test "delete: a MIXED batch is still a refusal, because part of it could have landed" {
+@test "delete: a MIXED batch with a REAL refusal is still a refusal" {
     source "$REPO_ROOT/scripts/09c-oc-core.sh"
     __tac_info() { :; }
     stub_timeout
@@ -575,6 +575,35 @@ stub_timeout() {
     [ "$status" -eq 1 ]
     # the body is echoed to the report on a refusal, so match the final line only
     [[ "${lines[-1]}" == "0 0 0 2 1 0" ]]
+}
+
+@test "delete: a MIXED batch whose only failures are ABSENT keys is not a refusal" {
+    # Measured 2026-12-01 in a real purge: four batches answered ok:false holding four
+    # `not_found` results and one `ok:true` — the CLI fails a batch when ANY key it was handed
+    # is absent — and the run reported "at least one agent's delete batch was REFUSED" and
+    # exited 1, while every one of those keys had already gone before the run began.
+    # Catches: scoring the batch on ok:false alone, which re-labels an already-absent key as an
+    # agent's refusal and hides the real deletions that landed beside it.
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { :; }
+    stub_timeout
+    __oc_purge_session_keys() {
+        printf '%s\n' agent:sarah:cron:j1:run:r1 agent:sarah:cron:j1:run:r2 agent:sarah:cron:j1:run:r3
+    }
+    # r1 is gone from the store (so it counts DELETED), r2 is still held (INVISIBLE),
+    # r3 answered ok:true.  The store is the witness, exactly as in the empty-body arm.
+    __oc_purge_store_still_holds() { [[ "$1" == agent:sarah:cron:j1:run:r1 ]] && return 1; return 0; }
+    openclaw() {
+        printf '%s\n' '{"ok":false,"error":{"type":"cli_error"},"results":['
+        printf '%s\n' '{"key":"agent:sarah:cron:j1:run:r1","ok":false,"status":"not_found"},'
+        printf '%s\n' '{"key":"agent:sarah:cron:j1:run:r2","ok":false,"status":"not_found"},'
+        printf '%s\n' '{"key":"agent:sarah:cron:j1:run:r3","ok":true,"status":"deleted"}]}'
+        return 0
+    }
+    run __oc_purge_delete_sessions
+    [ "$status" -eq 0 ]
+    # deleted (r3 + r1) 2 | mains 0 | cron jobs 0 | runs 3 | failures 0 | invisible (r2) 1
+    [[ "${lines[-1]}" == "2 0 0 3 0 1" ]]
 }
 
 @test "flush: [secrets] chatter ahead of the JSON must not make a healthy body unreadable" {

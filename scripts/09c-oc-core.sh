@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 57
+# Module Version: 58
+#   v58 (2026-12-01): a MIXED delete batch whose only failures are `not_found` is no longer
+#       counted as a refusal. Measured in a real purge: four batches answered ok:false with four
+#       `not_found` results and one `ok:true` (the CLI fails a batch when ANY key is absent), and
+#       the run reported "at least one agent's delete batch was REFUSED" and exited 1 while every
+#       one of those keys was already gone. A `not_found` key is now resolved against the STORE
+#       — gone counts deleted, still held counts invisible, unreadable counts a failure — and a
+#       result refusing for any other reason, or a non-zero exit, still takes the refusal arm.
+#       The self-agent refusal's second line now names both runnable forms.
 #   v55 (2026-11-26): classify ten swallow sites v54 left unclassified. The §18.3 gate read
 #       10 against a baseline of 8 and refused the push. Four of the ten already carried a
 #       `# swallow-ok:` line — but above the FIRST line of a two-line construct, while the
@@ -1377,7 +1385,7 @@ function __oc_purge_delete_sessions() {
     # run printed "1 FAILED" and every cron-run transcript stayed in its store.  A fleet-wide
     # batch makes one unlisted key everyone's problem; per agent, a refusal is that agent's
     # failure and the other thirteen still land.  A refusal counts as a failure, never a skip.
-    local _deleted=0 _dfail=0 _invisible=0 _agent _batch
+    local _deleted=0 _dfail=0 _invisible=0 _agent _batch _gone=0 _unread=0
     local -a _batch_keys=()
     local -A _seen=()
     for _key in "${_keys[@]}"
@@ -1426,6 +1434,9 @@ function __oc_purge_delete_sessions() {
             # swallow-ok: a failed parse reads 0 on the next line (nothing was invisible)
             _nf=$(printf '%s' "$_out" | jq -r '[.results[]? | select(.status=="not_found")] | length' 2>/dev/null)
             [[ "$_nf" =~ ^[0-9]+$ ]] || _nf=0
+            # swallow-ok: a failed parse reads 0 on the next line (no key was deleted)
+            _okdel=$(printf '%s' "$_out" | jq -r '[.results[]? | select(.status=="deleted")] | length' 2>/dev/null)
+            [[ "$_okdel" =~ ^[0-9]+$ ]] || _okdel=0
             # AN UNPARSEABLE BODY IS NOT EVIDENCE OF A REFUSAL (v51).  The batch is only sent
             # for keys the store holds AND the classifier did not keep, so the CLI's `not_found`
             # answer is the shape a key it cannot describe takes.  When the body says nothing at
@@ -1468,6 +1479,25 @@ function __oc_purge_delete_sessions() {
             if (( _nf == ${#_batch_keys[@]} ))
             then
                 _invisible=$(( _invisible + _nf ))
+            elif (( _nf > 0 )) && (( _nf + _okdel == ${#_batch_keys[@]} ))
+            then
+                # A MIXED BATCH WITH NO REAL REFUSAL IS NOT A REFUSAL (v58).  Measured
+                # 2026-12-01 in a real purge: four batches answered `ok:false` holding four
+                # `not_found` results and one `ok:true` — the CLI fails a batch when ANY key it
+                # was handed is absent — and the run reported "at least one agent's delete batch
+                # was REFUSED" and exited 1, though every one of those keys had gone before it
+                # began.  The absent keys are resolved against the STORE (see
+                # __oc_purge_absent_counts): gone counts deleted, still held counts invisible,
+                # unreadable counts a failure.  A result refusing for any OTHER reason, or a
+                # non-zero exit, still takes the refusal arm below, so a real partial failure is
+                # not laundered by this.
+                # swallow-ok: two integers from a helper of this same file; an empty read is 0 0
+                read -r _gone _unread <<< "$(__oc_purge_absent_counts "$_out")"
+                _deleted=$(( _deleted + _okdel + _gone ))
+                _dfail=$(( _dfail + _unread ))
+                _invisible=$(( _invisible + _nf - _gone - _unread ))
+                (( _unread == 0 )) || __tac_info "Sessions" \
+                    "[$_agent: ${_unread} absent key(s) could not be read back from the store]" "$C_Warning"
             else
                 _dfail=$(( _dfail + 1 ))
                 __tac_info "Sessions" \
@@ -1574,6 +1604,33 @@ function __oc_purge_store_still_holds() {
     [[ "$_n" =~ ^[0-9]+$ ]] || return 2
     (( _n > 0 )) && return 0
     return 1
+}
+
+# __oc_purge_absent_counts <body> — echo "<gone> <unread>" for a batch whose only failures
+# were `not_found`.
+#
+# A `not_found` key is resolved against the STORE, the witness the empty-body arm already uses:
+# gone from `session_windows` counts a deletion that did land, still held counts invisible (the
+# roster the CLI reads cannot see a row its own store holds), and an unreadable store counts a
+# failure rather than either answer.  Split out of __oc_purge_delete_sessions so that function
+# stays under the §18.3 100-line bound.
+function __oc_purge_absent_counts() {
+    local _body="$1"
+    local _q='.results[]? | select(.status=="not_found") | .key'
+    local _raw="" _key _gone=0 _unread=0
+    # swallow-ok: a failed parse leaves no keys, and no keys is the honest answer here
+    _raw=$(printf '%s' "$_body" | jq -r "$_q" 2>/dev/null)
+    while IFS= read -r _key
+    do
+        [[ -n "$_key" ]] || continue
+        __oc_purge_store_still_holds "$_key"
+        case "$?" in
+            1) _gone=$(( _gone + 1 )) ;;
+            2) _unread=$(( _unread + 1 )) ;;
+            *) : ;;
+        esac
+    done <<< "$_raw"
+    printf '%s %s\n' "$_gone" "$_unread"
 }
 
 # __oc_purge_store_left_keys — the leftover keys themselves.
@@ -2165,7 +2222,7 @@ function oc-purge() {
                 "[REFUSED - OC_PURGE_SELF_AGENT is unset: this run cannot tell whether it would reset its own driver]" \
                 "$C_Error"
             __tac_info "Purge" \
-                "[name the lane: OC_PURGE_SELF_AGENT=hal. EMPTY for a terminal/detached run." \
+                "[set the lane (OC_PURGE_SELF_AGENT=hal oc purge), or OC_PURGE_SELF_AGENT= to declare none]" \
                 "$C_Dim"
             return 1
         fi
