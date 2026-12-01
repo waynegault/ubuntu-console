@@ -1402,6 +1402,54 @@ EOF
     [[ -z "$output" ]] || { echo "a non-numeric figure must yield no drift (got '$output')"; return 1; }
 }
 
+@test "1a: each drift position waits for the card to reach the clock floor" {
+    # Catches: a position taken on a COLD card.  Measured 2026-12-01 — Calme p1 26.30 against
+    # p2 44.48 (40.87% drift) on a box at load 2.04 with the CI runner quiet, which stamped
+    # INDICATIVE for a warm-up defect rather than for the model.  The 8/64-token warm-up in the
+    # launch path ends long before the certification sample is taken.
+    local dir="$BATS_TEST_TMPDIR/warm" bin="$BATS_TEST_TMPDIR/warm/bin"
+    mkdir -p "$bin"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+n=0; [[ -f "$WARM_COUNT" ]] && n=$(cat "$WARM_COUNT")
+n=$((n + 1)); printf '%s\n' "$n" > "$WARM_COUNT"
+if [[ "${WARM_UNREADABLE:-0}" == 1 ]]; then echo "N/A, N/A"; exit 0; fi
+if (( n == 1 )); then echo "650, 3003"; else echo "2700, 3003"; fi
+EOS
+    cat > "$bin/curl" <<'EOS'
+#!/usr/bin/env bash
+printf 'warm\n' >> "$WARM_CURL"
+exit 0
+EOS
+    chmod +x "$bin/nvidia-smi" "$bin/curl"
+    eval "$(sed -n '/^__autotune_warm_card()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_warm_card >/dev/null
+
+    # A cold first read must be followed by a warm-up request and a second read at the floor.
+    run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
+        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p1"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"SM clock 2700/3003 MHz (89%)"* ]] || { echo "must report the level it reached (got '$output')"; return 1; }
+    [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "must send one warm-up request before the second read"; return 1; }
+
+    # A card that never reaches the floor is reported as such, and the helper answers 1 so the
+    # drift stamp that follows can name a clock rather than an unstable model.
+    rm -f "$dir/count" "$dir/curl"
+    run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MAX_SECONDS=0 \
+        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p2"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"WARNING: warm-up p2 stopped at 650/3003 MHz (21%)"* ]] || { echo "a floor that is never reached must be named (got '$output')"; return 1; }
+
+    # An unreadable clock must not block the measurement (a box that cannot report clocks is not
+    # made worse), and must say so rather than silently sampling a cold card.
+    run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" WARM_UNREADABLE=1 \
+        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p1"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"clocks unreadable"* ]] || { echo "an unreadable clock must be named (got '$output')"; return 1; }
+}
+
 @test "1a: the certification measures a SECOND position and stamps indicative above 25%" {
     # Catches the helper-only blind spot plus both halves of the policy: the verdict that
     # the write branch really RE-MEASURES the winner config (a second bench_ctx, AFTER the

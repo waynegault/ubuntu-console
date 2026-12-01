@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 170
+# Module Version: 171
+#   v171 (2026-12-01): each drift position is taken only on a card at the clock floor
+#     (__autotune_warm_card, LLM_AUTOTUNE_WARM_FLOOR_PCT 80 of clocks.max.sm, bounded at 60 s).
+#     Measured Calme p1 26.30 against p2 44.48 (40.87%) twice, on a box at load 2.04 with CI
+#     quiet, so the 25% drift bound was judging a cold first position rather than the model.
 #   v170 (2026-11-30): the ceiling comment no longer calls 262,144 the box's max — that
 #     figure was a batch-1024 compute-buffer allocation, not a window limit; the ASUS
 #     profile now declares 1,048,576 (Wayne: "dont artificially limit LLAMA_MAX_PROBE_CTX").
@@ -441,6 +445,11 @@ _POST_CERT_RESERVE="${LLM_AUTOTUNE_POST_CERT_RESERVE:-4}"
 [[ "$_POST_CERT_RESERVE" =~ ^[0-9]+$ ]] || _POST_CERT_RESERVE=4
 # Maximum allowed cumulative VRAM baseline drift (MiB) before halting due to VA fragmentation.
 LLM_AUTOTUNE_MAX_DRIFT_MIB="${LLM_AUTOTUNE_MAX_DRIFT_MIB:-1536}"
+# Drift positions are taken only on a card at or above this share of clocks.max.sm, and the
+# warm-up that gets it there is bounded (see __autotune_warm_card).  Measured 2026-12-01:
+# p1 26.30 vs p2 44.48 on an otherwise idle box, which is a cold first position, not a model.
+LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-80}"
+LLM_AUTOTUNE_WARM_MAX_SECONDS="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
 # Consecutive launches that stall (health never ready, process still alive, no
 CUDA_DEGRADE_CONSECUTIVE_STALLS="${CUDA_DEGRADE_CONSECUTIVE_STALLS:-2}"
 
@@ -1355,6 +1364,54 @@ __autotune_position_drift() {
         }'
     fi
     return 0
+}
+
+# __autotune_warm_card <label> — hold the card at boost before a drift position.
+#
+# Measured 2026-11-30/12-01: Calme's p1 read 25.47 and 26.30 while p2 read 39.59 and 44.48, so
+# the position-drift guard stamped INDICATIVE at 35.67% and 40.87% on a box whose own log said
+# "load 2.04 was under 20 cores" (and, on the second run, three clean CI-quiet checks before it
+# started).  The warm-up in the launch path sends 8 tokens, or 64 when the card is not yet at
+# P0: it ends, the card cools through the ctx walk, and the certification sample is then taken
+# on a low SM clock while the p2 sample, arriving minutes later, is taken warm.  A drift bound
+# cannot judge two positions measured at different clocks, so each position is now taken only
+# after clocks.sm has reached LLM_AUTOTUNE_WARM_FLOOR_PCT of clocks.max.sm.
+#
+# Returns 0 when the card is at the floor, or when the clock is unreadable (a box that cannot
+# report clocks is not made worse by this), and 1 when the floor was never reached inside the
+# bounded window — printing the level it stopped at, so the drift stamp that follows has its
+# cause on the same line rather than being read as an unstable model.
+__autotune_warm_card() {
+    local label="${1:-warm}"
+    local floor_pct="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-80}"
+    local max_s="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
+    local url="${_BENCH_HEALTH_URL:-http://127.0.0.1:${AUTOTUNE_PORT:-18082}}"
+    local _endpoint="$url/v1/chat/completions"
+    local _payload='{"messages":[{"role":"user","content":"Warmup"}],"max_tokens":96,"temperature":0}'
+    local sm="" max="" pct=0 waited=0
+    while :; do
+        IFS=',' read -r sm max < <(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
+            # swallow-ok: an unreadable clocks field is handled by the "clocks unreadable" branch below
+            nvidia-smi --query-gpu=clocks.sm,clocks.max.sm --format=csv,noheader,nounits 2>/dev/null \
+            | head -1 | tr -d ' ')
+        if ! [[ "$sm" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || (( max <= 0 )); then
+            echo "  warm-up ${label}: clocks unreadable — measuring without a clock floor"
+            return 0
+        fi
+        pct=$(( sm * 100 / max ))
+        if (( pct >= floor_pct )); then
+            echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%)"
+            return 0
+        fi
+        if (( waited >= max_s )); then
+            echo "  WARNING: warm-up ${label} stopped at ${sm}/${max} MHz (${pct}%) after ${waited}s — this position was measured below the clock floor"
+            return 1
+        fi
+        # swallow-ok: a failed warm-up request is retried next turn; the WARNING below names a cold card
+        curl -sS --max-time 20 "$_endpoint" -H 'Content-Type: application/json' -d "$_payload" >/dev/null 2>&1 || true
+        sleep 2
+        waited=$(( waited + 2 ))
+    done
 }
 
 # ── 1b: the clock-plateau term ───────────────────────────────────────────────
@@ -3421,6 +3478,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
 
     # Final certification: multi-sample (median) at the winner for the
     _FAST_REJECT=0
+    __autotune_warm_card "p1"
     : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
     _cert=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _cert=""
     # The ctx the server ACTUALLY served, captured by bench_ctx from its live server.
@@ -3553,6 +3611,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $P2_CTX -gt 0 ]]; then
             P2_TPS=$BEST_TPS; P2_PREFILL=$BEST_PREFILL
         else
             echo "  certifying profile 2 (interactive) at ctx=$(fmt "$P2_CTX")  $(fmt "$P2_B")/$(fmt "$P2_U")"
+            __autotune_warm_card "p2"
             # 3 samples (2026-09-14, was 1).  The old "one sample keeps churn to a
             _p2t=$(bench_ctx "$P2_CTX" "$P2_B" "$P2_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _p2t=""
             if [[ -n $_p2t ]] && [[ $(echo "$_p2t > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
