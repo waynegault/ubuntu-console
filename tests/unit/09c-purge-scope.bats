@@ -808,31 +808,63 @@ stub_timeout() {
     grep -q "driving lane's own main KEPT" "$_out"
 }
 
-@test "an undeclared caller aborts BEFORE phase 1, so it spends no flush and no delete" {
-    # HOW THE REFUSAL IS MEASURED.  `run oc-purge` cannot read this rc: sourcing the console
-    # installs `set -E; trap '__tac_err_handler' ERR`, so a non-zero return inside a command
-    # substitution trips the ERR trap inside the caller and bats reports a FUNCTION FAILURE
-    # rather than an exit status (measured in this suite on the first version of this case).
-    # `run` under errexit folds the whole call into that. So the rc is taken where the caller
-    # takes it -- on the helper's own line -- and the refusal's effects are asserted from the
-    # files the phases would have written.
-    export __TAC_OPENCLAW_OK=1
+@test "a live re-probe that contradicts the cache refreshes it, so the warning stops" {
+    # Catches: the same "cached probe said NOT INSTALLED" warning on every command until the
+    # 300 s TTL expires.  Measured 2026-12-01 in a real purge: the live probe answered OK and
+    # the run continued, but the cache that said 0 was left in place, so the next command
+    # repeated the warning.  The cache is refreshed through __tac_probe_ok's own atomic write.
+    local cache="$BATS_TEST_TMPDIR/cache" bin="$BATS_TEST_TMPDIR/bin" old_path="$PATH"
+    mkdir -p "$cache" "$bin" "$BATS_TEST_TMPDIR/agents"
+    # A REAL executable, not a shell function: the probe runs `timeout … openclaw --version`,
+    # and timeout execs a file — a function stub would silently take the "not installed" arm.
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$bin/openclaw"
+    chmod +x "$bin/openclaw"
+    PATH="$bin:$PATH"
+    printf '0' > "$cache/tac_openclaw_ok"
+    export TAC_CACHE_DIR="$cache" OC_AGENTS="$BATS_TEST_TMPDIR/agents"
+    # The cache helper lives in 01-constants.sh, which a real shell has already sourced. Pull the
+    # REAL function in (same extraction the other suites use) rather than stubbing it, so this
+    # case exercises the atomic write it is asserting.
+    eval "$(sed -n '/^function __tac_probe_ok()/,/^}/p' "$REPO_ROOT/scripts/01-constants.sh")"
+    declare -f __tac_probe_ok >/dev/null
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __TAC_OPENCLAW_OK=0
+    __tac_info() { :; }
+    __oc_purge_store_census() { return 1; }
+    oc-purge >/dev/null 2>&1 || true
+    PATH="$old_path"
+    [ "$(cat "$cache/tac_openclaw_ok")" = "1" ]
+}
+
+@test "an undeclared caller aborts BEFORE the session delete, not after it" {
+    # CATCHES THE ORDER, which the previous version of this case could not: it called
+    # __oc_purge_self_agent itself, so `[ ! -s touched ]` passed because nothing had invoked
+    # oc-purge at all -- a gate that could not fail.  Measured 2026-12-01 22:31 in a real run:
+    # the session phase ran first ("0 session key(s) deleted") and REFUSED was printed last.
+    # The run is made in a CHILD bash because sourcing the console installs
+    # `set -E; trap '__tac_err_handler' ERR`, and a non-zero return inside a function then trips
+    # that trap in the caller (bats reports a FUNCTION FAILURE, not a status).  The trap is
+    # cleared after sourcing so oc-purge's own `return 1` is a clean status here.
+    export __TAC_OPENCLAW_OK=1 OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+    mkdir -p "$OC_AGENTS"
     unset OC_PURGE_RESET_MAIN OC_PURGE_SELF_AGENT OC_PURGE_ALLOW_SELF_RESET
-    local _out="$TAC_TEST_TMPDIR/run-refuse.out" _touched="$TAC_TEST_TMPDIR/touched"
-    : > "$_touched"
-    __tac_info() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$_out"; }
-    __oc_purge_store_census() { return 0; }
-    __oc_purge_session_keys() { printf '%s\n' agent:hal:main agent:finn:main; }
-    __oc_purge_broken_tombstones() { :; }
-    __oc_purge_memory_flush() { echo flush >> "$_touched"; return 0; }
-    __oc_purge_delete_sessions() { echo delete >> "$_touched"; printf '%s' "0"; }
-    __oc_purge_prune_orphans() { echo prune >> "$_touched"; printf '%s' "0"; }
-    # The refusal's DECISION, at the point the run makes it. Read as a substitution so the
-    # non-zero return is a value here rather than a failing simple command (see above).
-    local _rc=""
-    _rc="$(__oc_purge_self_agent; printf ' rc=%s' "$?")"
-    [[ "$_rc" == *"rc=1"* ]]
-    [ ! -s "$_touched" ]
+    local touched="$TAC_TEST_TMPDIR/touched" script="$TAC_TEST_TMPDIR/refuse.sh"
+    : > "$touched"
+    cat > "$script" <<EOS
+source "$REPO_ROOT/scripts/09c-oc-core.sh"
+set +E; set +e; trap - ERR 2>/dev/null
+__tac_info() { :; }
+__oc_purge_store_census() { return 0; }
+__oc_purge_session_keys() { printf '%s\n' agent:hal:main; }
+__oc_purge_delete_sessions() { echo delete >> "$touched"; printf '0 1 0 0 0 0'; }
+__oc_purge_memory_flush() { echo flush >> "$touched"; return 0; }
+oc-purge
+printf 'rc=%s\n' "\$?"
+EOS
+    run bash "$script"
+    [[ "$output" == *"rc=1"* ]] || { echo "the guard must refuse (got '$output')"; return 1; }
+    # The refusal must land BEFORE the delete: no phase may have touched the marker.
+    [ ! -s "$touched" ] || { echo "a refused run still ran a phase: $(cat "$touched")"; return 1; }
 }
 
 # ---------------------------------------------------------------------------

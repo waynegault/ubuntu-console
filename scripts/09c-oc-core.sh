@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 58
+# Module Version: 59
+#   v59 (2026-12-01): three improvements found in a real purge run. (1) The self-agent guard now
+#       runs BEFORE the session phase: measured 22:31, the run deleted sessions and printed
+#       REFUSED last, so a refused run had already acted. It now refuses first and says nothing
+#       was deleted or flushed. (2) A live re-probe that contradicts the cached "NOT INSTALLED"
+#       now REFRESHES the cache (ttl 0 through __tac_probe_ok's atomic write) instead of
+#       repeating the warning until the 300 s TTL expires. (3) The invisible-row line says why
+#       those rows survive -- the CLI cannot see rows its own store holds -- instead of only
+#       that they are still there.
 #   v58 (2026-12-01): a MIXED delete batch whose only failures are `not_found` is no longer
 #       counted as a refusal. Measured in a real purge: four batches answered ok:false with four
 #       `not_found` results and one `ok:true` (the CLI fails a batch when ANY key is absent), and
@@ -1968,6 +1976,12 @@ function oc-purge() {
         then
             __tac_info "OpenClaw" "[cached probe said NOT INSTALLED; live re-probe OK - continuing]" "$C_Warning"
             __TAC_OPENCLAW_OK=1
+            # REFRESH THE CACHE THAT WAS WRONG.  The warning above recurs on every command until
+            # the 300 s TTL expires, so a transient failure keeps announcing itself after the
+            # box is healthy again.  ttl 0 forces __tac_probe_ok's own probe and its atomic
+            # write, so the next command and the next shell see the truth.
+            # swallow-ok: the cache is a shortcut; a failed refresh only costs a future re-probe
+            __tac_probe_ok tac_openclaw_ok 0 openclaw --version || true
         else
             __tac_info "OpenClaw" "[NOT INSTALLED - cannot purge sessions]" "$C_Error"
             __tac_info "OpenClaw" "[re-probed live: openclaw --version also failed - the refusal is real]" "$C_Dim"
@@ -2125,6 +2139,43 @@ function oc-purge() {
     # swallow-ok: as above — an absent cache file is already the desired end state
     rm -f "$TAC_CACHE_DIR/oc_agent_stats.tsv" 2>/dev/null
 
+    # THE DRIVER GUARD RUNS BEFORE ANY MUTATION (v59).  It used to sit after the session
+    # delete, so a run that would be REFUSED at the reset phase had already deleted sessions:
+    # measured 2026-12-01 22:31 — the report read "0 session key(s) deleted" and then REFUSED,
+    # meaning every line above the refusal had already been acted on.  Refusing here makes
+    # REFUSED mean that nothing ran.
+    #
+    # An undeclared caller aborts the destructive phases (v54, D6).  Measured 2026-11-26
+    # 14:47-14:51: the run reset the five alphabetically-first mains and then stopped, because
+    # the fifth was the main whose turn owned the exec running the loop.  A destructive run must
+    # not be able to kill its driver, and it must not guess which lane that is: detection is
+    # impossible from inside a tool shell (no OPENCLAW_AGENT_ID in the environment, no lane name
+    # in the /proc ancestry, no run state in `sessions list`), so OC_PURGE_SELF_AGENT declares
+    # it and an unset value REFUSES.
+    local _self="" _self_rc=0 _self_out=""
+    if [[ "${OC_PURGE_ALLOW_SELF_RESET:-0}" != "1" ]]
+    then
+        # The status must be read from the substitution's own line: wrapping the call in an
+        # `if` makes a non-zero return the BRANCH condition, and a `return 1` inside a braced
+        # group there ends the whole command -- measured in the suite, where the refusal's
+        # `return 1` propagated out of oc-purge and bats reported a function failure at this
+        # line instead of a clean exit status.
+        _self_out=$(__oc_purge_self_agent)
+        _self_rc=$?
+        _self="$_self_out"
+        if (( _self_rc != 0 ))
+        then
+            __tac_info "Purge" \
+                "[REFUSED - OC_PURGE_SELF_AGENT is unset: this run cannot tell whether it would reset its own driver]" \
+                "$C_Error"
+            __tac_info "Purge" \
+                "[set the lane (OC_PURGE_SELF_AGENT=hal oc purge), or OC_PURGE_SELF_AGENT= to declare none]" \
+                "$C_Dim"
+            __tac_info "Purge" "[nothing was deleted and no session was flushed]" "$C_Dim"
+            return 1
+        fi
+    fi
+
     # 3. Delete every stored session EXCEPT each agent's main and cron sessions.  The CLI
     #    refuses to delete a main ("Cannot delete the main session", measured 2026-10-18),
     #    and one refused key fails the whole batch; cron is automation state this command
@@ -2153,8 +2204,10 @@ function oc-purge() {
         __tac_info "Sessions" "[$_deleted session key(s) deleted]" "$C_Dim"
         if (( _invisible > 0 ))
         then
-            __tac_info "Sessions" \
-                "[$_invisible run row(s) INVISIBLE to sessions delete - still in the stores]" "$C_Warning"
+            # Two statements because the message is over the 120-column ratchet as one line.
+            local _inv_msg="[$_invisible run row(s) INVISIBLE to sessions delete - rows the CLI"
+            _inv_msg+=" cannot see in its own store; they survive this run]"
+            __tac_info "Sessions" "$_inv_msg" "$C_Warning"
         fi
         # NOT "of those": `_runs` counts the cron-run keys that were SENT, and `_invisible`
         # counts the ones the CLI could not see.  Stacking the two readings is true only when
@@ -2196,37 +2249,8 @@ function oc-purge() {
     # function was right and its caller's variable was not.
     local _reset_scope=""
     _reset_scope=$(__oc_purge_reset_scope)
-    # THE DRIVER'S OWN MAIN IS EXCLUDED, AND AN UNDECLARED CALLER ABORTS THE DESTRUCTIVE PHASES
-    # (v54, D6). Measured 2026-11-26 14:47-14:51: the run reset the five alphabetically-first
-    # mains and then stopped, because the fifth was the main whose turn owned the exec running
-    # the loop. A destructive run must not be able to kill its driver, and it must not guess
-    # which lane that is: detection is impossible from inside a tool shell (no
-    # OPENCLAW_AGENT_ID in the environment, no lane name in the /proc ancestry, no run state in
-    # `sessions list`), so OC_PURGE_SELF_AGENT declares it and an unset value REFUSES. The
-    # refusal happens BEFORE phase 1, so a mistyped run costs no flushes and no deletes.
-    local _self="" _self_rc=0
-    local _self_out=""
-    if [[ "${OC_PURGE_ALLOW_SELF_RESET:-0}" != "1" ]]
-    then
-        # The status must be read from the substitution's own line: wrapping the call in an
-        # `if` makes a non-zero return the BRANCH condition, and a `return 1` inside a braced
-        # group there ends the whole command -- measured in the suite, where the refusal's
-        # `return 1` propagated out of oc-purge and bats reported a function failure at this
-        # line instead of a clean exit status.
-        _self_out=$(__oc_purge_self_agent)
-        _self_rc=$?
-        _self="$_self_out"
-        if (( _self_rc != 0 ))
-        then
-            __tac_info "Purge" \
-                "[REFUSED - OC_PURGE_SELF_AGENT is unset: this run cannot tell whether it would reset its own driver]" \
-                "$C_Error"
-            __tac_info "Purge" \
-                "[set the lane (OC_PURGE_SELF_AGENT=hal oc purge), or OC_PURGE_SELF_AGENT= to declare none]" \
-                "$C_Dim"
-            return 1
-        fi
-    fi
+    # The guard itself ran before the session phase (see "THE DRIVER GUARD RUNS BEFORE ANY
+    # MUTATION"); what is left here is its effect on the reset scope.
     if [[ -n "$_self" && "$_reset_scope" == "all" ]]
     then
         __tac_info "Sessions" \
