@@ -13,7 +13,7 @@
 # AI INSTRUCTION: Increment version on significant changes.
 # shellcheck disable=SC2034  # version header, as in tactical-console.bats: read by
 #                             # people and by git history, not by the file.
-VERSION="1.2"
+VERSION="1.3"
 
 # ==============================================================================
 # SETUP — File-level constants only
@@ -426,7 +426,12 @@ __require_population() {
         [[ -f "$f" ]] || continue
         local last
         last=$(grep -v '^[[:space:]]*$' "$f" | tail -1)
-        echo "$last" | grep -qi 'end of file'
+        # Name the file BEFORE asserting. A loop that ends in a bare `grep` reports only "it
+        # failed" at the last iteration, so 2026-12-01 an operator had to re-run this case's
+        # whole file list by hand to find the one script missing its marker. The assertion's
+        # own message carries the path, so a red names the defect directly.
+        echo "$last" | grep -qi 'end of file' \
+            || { echo "missing '# end of file' marker: ${f#"$REPO_ROOT"/} ends on: $last" >&3; return 1; }
     done
 }
 
@@ -508,16 +513,16 @@ __require_population() {
 
 @test "hygiene: all modules have a Module Version comment" {
     __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
-    local missing=0
+    local missing_count=0
     local f
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh "$REPO_ROOT"/scripts/09b-gog.sh; do
         [[ -f "$f" ]] || continue
         if ! grep -q '^# Module Version:' "$f"; then
             echo "MISSING version in $f" >&3
-            missing=$((missing + 1))
+            missing_count=$((missing_count + 1))
         fi
     done
-    [[ "$missing" -eq 0 ]]
+    [[ "$missing_count" -eq 0 ]]
 }
 
 @test "hygiene: module versions follow # Module Version: N pattern" {
@@ -850,16 +855,16 @@ __require_population() {
         }
         END { flush() }
     '
-    local referenced missing="" f rel
+    local referenced unreferenced="" f rel
     referenced="$(awk "$argscan" "$REPO_ROOT"/.github/workflows/*.yml)"
     for f in "$REPO_ROOT"/tests/unit/*.bats "$REPO_ROOT"/tests/integration/*.bats; do
         [[ -f "$f" ]] || continue
         rel="tests/${f#"$REPO_ROOT"/tests/}"
-        printf '%s\n' "$referenced" | grep -qxF "$rel" || missing="$missing $rel"
+        printf '%s\n' "$referenced" | grep -qxF "$rel" || unreferenced="$unreferenced $rel"
     done
-    if [[ -n "$missing" ]]
+    if [[ -n "$unreferenced" ]]
     then
-        echo "these suites are not run by a workflow as a bats ARGUMENT:$missing"
+        echo "these suites are not run by a workflow as a bats ARGUMENT:$unreferenced"
         return 1
     fi
 
