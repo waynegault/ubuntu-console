@@ -10,6 +10,19 @@
 # `bash -n` parse it; it runs under the bash named in the shebang.
 #
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 13
+#   v13 (2026-12-01): the guard's messages go to STDOUT, not fd 2.  §18.3 item 10.7 counts
+#   hand-written `>&2` on echo/printf, and the guard raised it by 2; this hook already prints its
+#   findings to stdout, so matching that fixes the rise at source instead of re-baselining a counter
+#   that exists to catch exactly this.  No baseline row was touched.
+# Module Version: 12
+#   v12 (2026-12-01): refuse a note whose '## ' count fell below its committed count.  Clause (9) of
+#   the extractor payload asks a model not to compact a note and was measured to fail twice the same
+#   day (v9: 24 sections -> 18; v10 with a countable self-check: 24 -> 0 under a size-carrying request,
+#   while the same note under a request without one stayed 24 -> 24).  A rule the model can trade away
+#   is now a rule the hook enforces: the count is compared against HEAD for every changed note, before
+#   the lint, because a compacted note lints clean.  MEMORY_ALLOW_HEADING_LOSS='<why>' is the recorded
+#   bypass.
 # Module Version: 11
 #   v11 (2026-11-23): pass `-S` to python3 in fix_name_budget() so an active project `.venv`'s
 #   `.pth` regular `tools` package cannot shadow `$QWEN_DIR/tools` (PEP 420 namespace package).
@@ -511,6 +524,50 @@ collect_changed() {
         -not -path '*/.git/*' -not -path '*/node_modules/*' -newer "$STAMP"
 }
 
+# A FOLD IS REFUSED, NOT REPAIRED.  The extractor payload's clause (9) forbids compacting an existing
+# note, and it was measured to FAIL on 2026-12-01 in both wordings: v9 returned a real 24-section note
+# as 18 sections, and v10 — which adds a countable "count the '## ' lines; if the count went DOWN,
+# REFUSE" self-check — returned the same note as 0 sections and 1,813 B under a request that carried a
+# size target, while the SAME note updated by a request with no size target came back 24 -> 24.  The
+# instruction cannot hold against a competing goal, so the rule is enforced where no model can trade it
+# away: each changed note's section count is compared with its committed version.
+#
+# This runs BEFORE the lint because a compacted note is perfectly clean markdown — no lint rule can
+# fire on a note that simply says less.
+#
+# BYPASS: MEMORY_ALLOW_HEADING_LOSS='<why>' — printed, so an override is a recorded decision.
+refuse_heading_loss() {
+    local note rel before after lost=0
+    while IFS= read -r note; do
+        [[ -n "$note" ]] || continue
+        rel="${note#./}"
+        # ls-tree prints NOTHING for a path HEAD does not hold and still exits 0, so a new note needs
+        # no error suppression here: cat-file -e would print "fatal: path ... does not exist" for the
+        # ordinary case of a note written this turn.
+        [[ -n "$(git -C "$QWEN_DIR" ls-tree -r --name-only HEAD -- "$rel")" ]] || continue
+        before="$(git -C "$QWEN_DIR" show "HEAD:$rel" | grep -c '^## ')"
+        after="$(grep -c '^## ' "$note")"
+        [[ "$before" -gt 0 ]] || continue
+        [[ "$after" -lt "$before" ]] || continue
+        lost=$((lost + 1))
+        printf 'memory-markdownlint: HEADING LOSS in %s — %s section(s) at HEAD, %s now.\n' \
+            "$rel" "$before" "$after"
+        printf '  %s heading(s) dropped by a rewrite. Keep every existing section and add yours\n' \
+            "$((before - after))"
+        printf '  beside them; a note that is genuinely too long is REPORTED, never folded.\n'
+        printf '  To restore: git -C %s checkout -- %s\n' "$QWEN_DIR" "$rel"
+    done < "$LIST.keep"
+    if [[ "$lost" -gt 0 ]]; then
+        if [[ -n "${MEMORY_ALLOW_HEADING_LOSS:-}" ]]; then
+            printf 'memory-markdownlint: heading loss ALLOWED on %s note(s): %s\n' \
+                "$lost" "$MEMORY_ALLOW_HEADING_LOSS"
+            return 0
+        fi
+        return 1
+    fi
+    return 0
+}
+
 if [[ -f "$STAMP" ]]; then
     # swallow-ok: find may hit an unreadable subdir; the hook must not abort on one — an empty list exits early below
     collect_changed > "$LIST" 2>/dev/null
@@ -542,6 +599,10 @@ fi
 # Before the lint, not after it: MD041 takes its H1 from the frontmatter name, so a name shortened
 # after the shape fixers ran would leave an H1 built from the old one.
 fix_name_budget
+
+# Refuse a fold before the lint: a note that lost a heading is still valid markdown, so nothing below
+# would report it.
+refuse_heading_loss || { rm -f "$LIST.keep"; exit 1; }
 
 report="$(xargs -d '\n' -a "$LIST.keep" "$LINTER" --config "$CONFIG" 2>&1)"
 status=$?
