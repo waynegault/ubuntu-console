@@ -606,6 +606,50 @@ stub_timeout() {
     [[ "${lines[-1]}" == "2 0 0 3 0 1" ]]
 }
 
+@test "phase 2: the 'nothing qualified' line is ONE message, never a fragment as colour" {
+    # Measured 2026-12-01 in a real purge, the phase-2 line printed:
+    #   "Memory  of 14 - below threshold, not an error][MEMORY.md promote: 0 written, 14
+    #    nothing qualified"
+    # because the message was split across two literals before the colour, so the SECOND
+    # fragment became the colour — and __tac_info prints the colour BEFORE the message.
+    # Catches: any arm that passes (title, fragment1, fragment2, colour) to a 3-argument helper.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/workspace-hal"
+    printf 'unchanged\n' > "$HOME/.openclaw/workspace-hal/MEMORY.md"
+    local cap="$TAC_TEST_TMPDIR/info.cap" bin="$TAC_TEST_TMPDIR/bin" old_path="$PATH"
+    : > "$cap"
+    mkdir -p "$bin"
+    # A REAL executable: the promote pass runs `timeout … openclaw memory promote`, and timeout
+    # execs a file, so a shell-function stub would silently reach the installed CLI instead.
+    cat > "$bin/openclaw" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' '{"workspaceDir":"/w","audit":{},"candidates":[{"x":1}]}'
+exit 0
+EOS
+    chmod +x "$bin/openclaw"
+    PATH="$bin:$PATH"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$cap"; }
+    # A well-formed promote body that changes no file: the write is the proof, so this is
+    # "nothing qualified" and _none increments.
+    __oc_purge_promote_possible() { return 0; }
+    __oc_purge_offline_window() { local fn="$1"; "$fn"; }
+    __oc_purge_memory_promote_all hal
+    PATH="$old_path"
+    local _t="" _m="" _c="" _found=0
+    while IFS='|' read -r _t _m _c
+    do
+        [[ "$_t" == "Memory" ]] || continue
+        [[ "$_m" == *"MEMORY.md promote: 0 written"* ]] && _found=1
+        if [[ "$_m" == *"nothing qualified"* ]]
+        then
+            [[ "$_m" == *"]" ]] || { echo "message must end its bracket (got '$_m')"; return 1; }
+            [[ "$_c" != *"of 1"* ]] || { echo "the fragment leaked into the colour: '$_c'"; return 1; }
+        fi
+    done < "$cap"
+    [ "$_found" -eq 1 ] || { echo "no phase-2 promote line was reported"; return 1; }
+}
+
 @test "flush: [secrets] chatter ahead of the JSON must not make a healthy body unreadable" {
     # THE DEFECT THAT SURVIVED THE .ok FIX (measured 2026-11-26). The module captures the
     # backfill with `2>&1`, and the CLI writes `[secrets] ...` lines to stderr BEFORE the JSON.

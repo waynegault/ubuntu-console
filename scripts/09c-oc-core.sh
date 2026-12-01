@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 59
+# Module Version: 60
+#   v60 (2026-12-01): three report defects from a live purge. (1) Three __tac_info calls passed
+#       FOUR arguments — a message split across two literals before the colour — so the second
+#       fragment became the colour and printed BEFORE the message: "Memory  of 14 - below
+#       threshold, not an error][MEMORY.md promote: 0 written, 14 nothing qualified". Each
+#       message is now built as one string. (2) The banner said "14 flushed and promoted" on a
+#       run whose phase 2 read "0 written"; the promote counts are published and the banner now
+#       says "0 promoted (below threshold)". (3) The run-key arithmetic is checked: when no
+#       per-agent failure owns a key and run keys outnumber deleted+invisible, the gap is named
+#       (measured 22 sent / 21 invisible / 0 deleted) instead of left to the reader.
 #   v59 (2026-12-01): three improvements found in a real purge run. (1) The self-agent guard now
 #       runs BEFORE the session phase: measured 22:31, the run deleted sessions and printed
 #       REFUSED last, so a refused run had already acted. It now refuses first and says nothing
@@ -1056,20 +1065,29 @@ function __oc_purge_memory_promote_all() {
                 _none=$(( _none + 1 ))
             fi
         done
+        # THE BANNER NEEDS THE OUTCOME, NOT JUST "the pass ran" (v60).  _promote_ok is 1 when the
+        # offline pass executed, so the old banner said "14 flushed and promoted" on a run whose
+        # own phase-2 line read "0 written, 14 nothing qualified" (measured 2026-12-01) — the
+        # summary claiming a write that did not happen.  Only the written count is published,
+        # because it is the one the banner reads; a published-but-unread variable is SC2034.
+        OC_PURGE_PROMOTE_WRITTEN=$_ok
         if (( _bad > 0 ))
         then
-            __tac_info "Memory" \
-                "[MEMORY.md promote: $_ok written, $_none nothing qualified," \
-                " $_bad FAILED of ${#_agents[@]} - body+sha]" \
-                "$C_Error"
+            # ONE ARGUMENT PER MESSAGE.  __tac_info takes (title, message, colour); a message
+            # split across two literals before the colour makes the SECOND fragment the colour,
+            # and the formatter prints the colour BEFORE the message — measured 2026-12-01:
+            # "Memory  of 14 - below threshold, not an error][MEMORY.md promote: 0 written, 14
+            # nothing qualified".  The counts were right and the line was unreadable.
+            local _bad_msg="[MEMORY.md promote: $_ok written, $_none nothing qualified,"
+            _bad_msg+=" $_bad FAILED of ${#_agents[@]} - body+sha]"
+            __tac_info "Memory" "$_bad_msg" "$C_Error"
             return 1
         fi
         if (( _none > 0 ))
         then
-            __tac_info "Memory" \
-                "[MEMORY.md promote: $_ok written, $_none nothing qualified" \
-                " of ${#_agents[@]} - below threshold, not an error]" \
-                "$C_Warning"
+            local _none_msg="[MEMORY.md promote: $_ok written, $_none nothing qualified"
+            _none_msg+=" of ${#_agents[@]} - below threshold, not an error]"
+            __tac_info "Memory" "$_none_msg" "$C_Warning"
             return 0
         fi
         __tac_info "Memory" \
@@ -1089,9 +1107,9 @@ function __oc_purge_memory_promote_all() {
     _oc_promote_pass_with_probe() {
         if ! __oc_purge_promote_possible "${_agents[0]}"
         then
-            __tac_info "Memory" \
-                "[promote DID NOT RUN - memory.cli is offline-only and its secret did not resolve" \
-                " locally inside the window; MEMORY.md unchanged]" "$C_Error"
+            local _did_msg="[promote DID NOT RUN - memory.cli is offline-only and its secret"
+            _did_msg+=" did not resolve locally inside the window; MEMORY.md unchanged]"
+            __tac_info "Memory" "$_did_msg" "$C_Error"
             return 1
         fi
         # THE STATUS MUST BE RETURNED EXPLICITLY. A bare `_oc_promote_pass` as the last
@@ -2217,6 +2235,16 @@ function oc-purge() {
         then
             __tac_info "Sessions" "[$_runs cron RUN transcript(s) were in the delete set]" "$C_Dim"
         fi
+        # THE THREE NUMBERS MUST ACCOUNT FOR EACH OTHER (v60).  Measured 2026-12-01: 22 run keys
+        # were sent, 21 were invisible and 0 deleted — one key unaccounted for, and nothing in
+        # the report said so; the previous run's 21/21/0 did reconcile.  With no per-agent
+        # failure (which would own its own key) the gap is reportable, not inferable.
+        if (( _dfail == 0 )) && (( _runs > _invisible + _deleted ))
+        then
+            local _gap_msg="[$_runs run key(s) sent, but only $(( _invisible + _deleted ))"
+            _gap_msg+=" accounted for - one or more keys reached no outcome]"
+            __tac_info "Sessions" "$_gap_msg" "$C_Warning"
+        fi
         if (( _mains > 0 ))
         then
             __tac_info "Sessions" "[$_mains main session(s) KEPT - the CLI refuses to delete main]" "$C_Dim"
@@ -2543,7 +2571,12 @@ function oc-purge() {
     then
         if (( _promote_ok == 1 ))
         then
-            _extra+=", memory: ${#_flush_ok[@]} flushed and promoted"
+            if (( ${OC_PURGE_PROMOTE_WRITTEN:-0} > 0 ))
+            then
+                _extra+=", memory: ${#_flush_ok[@]} flushed, ${OC_PURGE_PROMOTE_WRITTEN} promoted"
+            else
+                _extra+=", memory: ${#_flush_ok[@]} flushed, 0 promoted (below threshold)"
+            fi
         else
             _extra+=", memory: ${#_flush_ok[@]} flushed, PROMOTE DID NOT RUN"
         fi
