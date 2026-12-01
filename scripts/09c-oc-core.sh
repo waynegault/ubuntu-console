@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 60
+# Module Version: 61
+#   v61 (2026-12-01): the self-agent refusal names the read-only preview. A run that cannot say
+#       which lane drives it can still show its blast radius: `oc purge --dry-run` returns before
+#       the guard and deletes nothing (verified rc 0 with the variable unset), so the refusal
+#       now says so instead of leaving the operator to guess.
 #   v60 (2026-12-01): three report defects from a live purge. (1) Three __tac_info calls passed
 #       FOUR arguments — a message split across two literals before the colour — so the second
 #       fragment became the colour and printed BEFORE the message: "Memory  of 14 - below
@@ -2190,6 +2194,9 @@ function oc-purge() {
                 "[set the lane (OC_PURGE_SELF_AGENT=hal oc purge), or OC_PURGE_SELF_AGENT= to declare none]" \
                 "$C_Dim"
             __tac_info "Purge" "[nothing was deleted and no session was flushed]" "$C_Dim"
+            # The preview is read-only and needs no declaration, so the refusal names it: a run
+            # that cannot say which lane drives it can still show its blast radius safely.
+            __tac_info "Purge" "[preview it read-only with: oc purge --dry-run]" "$C_Dim"
             return 1
         fi
     fi
