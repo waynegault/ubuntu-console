@@ -79,7 +79,7 @@ def _line_count(path: Path) -> int:
     try:
         with path.open(encoding="utf-8") as f:
             return sum(1 for _ in f)
-    except OSError, UnicodeDecodeError:
+    except (OSError, UnicodeDecodeError):
         return 0
 
 
@@ -491,7 +491,7 @@ def _collect_defined_in(scan: _SourceScan) -> dict[str, set[str]]:
             continue
         try:
             tree = ast.parse(p.read_text(encoding="utf-8"))
-        except OSError, SyntaxError, UnicodeDecodeError:
+        except (OSError, SyntaxError, UnicodeDecodeError):
             continue
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -508,7 +508,7 @@ def _collect_calls_from(scan: _SourceScan) -> dict[str, set[str]]:
             continue
         try:
             tree = ast.parse(p.read_text(encoding="utf-8"))
-        except OSError, SyntaxError, UnicodeDecodeError:
+        except (OSError, SyntaxError, UnicodeDecodeError):
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

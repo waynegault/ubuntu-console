@@ -113,9 +113,19 @@ stubPath = "stubs"
 # here does NOT change what `ruff check` reports; it gives `ruff format` the repo's
 # real limit instead of ruff's 88 default.
 line-length = 120
-# mypy and pyright both target 3.14 (python_version / pythonVersion above); ruff formats
-# and upgrades toward the same interpreter.
-target-version = "py314"
+# mypy and pyright target 3.14 (python_version / pythonVersion above), and the venv and CI
+# RUN 3.14 — but the FORMAT target stays py313, deliberately (measured 2026-12-01).
+#
+# At py314, `ruff format` rewrites `except (A, B):` into PEP 758's `except A, B:`, which
+# only 3.14 can parse.  Every `#!/usr/bin/env python3` script in this repo therefore became
+# 3.14-only the moment it was formatted, and on a box whose PATH `python3` is the system
+# 3.12 they died with "SyntaxError: multiple exception types must be parenthesized" before
+# running a line — `bin/autotune-resume-quiet-gate.py` refused a live autotune sweep that
+# way, reporting it as a busy fleet.  py313 reproduces every other 3.14 formatting rule and
+# leaves the parens alone, so the corpus parses on 3.12 AND 3.14 and no longer depends on
+# which interpreter wins PATH.  Drop this to py314 only once every entry point reaches its
+# interpreter through tools/python-runtime.sh / TAC_PYTHON rather than a bare shebang.
+target-version = "py313"
 
 [tool.ruff.format]
 # A WHOLE-REPO `ruff format --check .` is deliberately NOT a CI gate: most of the repo's

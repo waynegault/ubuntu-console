@@ -110,7 +110,7 @@ def _ppid(pid: int) -> int:
             for line in fh:
                 if line.startswith("PPid:"):
                     return int(line.split()[1])
-    except OSError, ValueError, IndexError:
+    except (OSError, ValueError, IndexError):
         return 0
     return 0
 

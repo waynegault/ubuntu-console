@@ -119,7 +119,7 @@ def _load_cached_token() -> str | None:
             expiry = datetime.fromisoformat(valid_to.replace("Z", "+00:00"))
             if datetime.now(timezone.utc) < expiry - timedelta(hours=1):
                 return token
-    except json.JSONDecodeError, KeyError, ValueError:
+    except (json.JSONDecodeError, KeyError, ValueError):
         # A corrupt/expired token cache is expected on first run; re-auth follows.
         logger.debug("cached Glowmarkt token unusable; re-authenticating", exc_info=True)
     return None
@@ -313,7 +313,7 @@ def collect_once() -> dict[str, Any]:
             continue  # Skip zero readings (no consumption in that interval)
         try:
             val = float(val)
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             continue
         iso_ts = datetime.fromtimestamp(ts_unix, tz=timezone.utc).isoformat()
         tags = f"source=glowmarkt,resource={resource_id},meter={METER_ID}"

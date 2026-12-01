@@ -772,7 +772,7 @@ def _hooks_path_from_config(repo_root: str) -> str | None:
             timeout=5,
             check=False,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         logger.debug("core.hooksPath probe failed for %s", repo_root, exc_info=True)
         return None
     configured = result.stdout.strip()

@@ -77,7 +77,7 @@ def resolve_total_vram_mb(profile_id: str | None = None) -> int:
         from tools.box import get_hardware_profile
 
         return get_hardware_profile(active_id).total_memory_mb
-    except ImportError, ValueError, OSError:
+    except (ImportError, ValueError, OSError):
         return TOTAL_VRAM_MB
 
 
@@ -96,7 +96,7 @@ def gpu_used_mb() -> int | None:
             check=False,
             timeout=30,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         logger.debug("nvidia-smi unavailable", exc_info=True)
         return None
     text = (proc.stdout or "").strip().splitlines()

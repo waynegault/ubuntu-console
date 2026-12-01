@@ -182,7 +182,7 @@ def _gpu_metadata(gpu_index: int) -> tuple[str | None, str | None]:
             text=True,
             timeout=3,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         return None, None
     first_line = result.stdout.splitlines()[0] if result.stdout.splitlines() else ""
     name, separator, driver = first_line.partition(",")
@@ -284,7 +284,7 @@ def _read_system_memory() -> tuple[int | None, int | None]:
         total = values.get("MemTotal")
         available = values.get("MemAvailable")
         return (total - available, total) if total is not None and available is not None else (None, total)
-    except OSError, ValueError, IndexError:
+    except (OSError, ValueError, IndexError):
         return None, None
 
 
@@ -297,7 +297,7 @@ def _read_cpu_counters() -> tuple[int, int] | None:
         total = sum(counters)
         idle = counters[3] + (counters[4] if len(counters) > 4 else 0)
         return total, idle
-    except OSError, ValueError, IndexError:
+    except (OSError, ValueError, IndexError):
         return None
 
 
@@ -316,7 +316,7 @@ def _read_gpu_sample(gpu_index: int) -> tuple[int | None, int | None]:
             text=True,
             timeout=2,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         return None, None
     first_line = result.stdout.splitlines()[0] if result.stdout.splitlines() else ""
     fields = [part.strip() for part in first_line.split(",")]
@@ -1013,7 +1013,7 @@ def _default_concurrency() -> int:
             from tools.box import get_hardware_profile
 
             return max(1, get_hardware_profile(active_id).serving.parallel_slots)
-        except ImportError, ValueError, OSError:
+        except (ImportError, ValueError, OSError):
             return 1
     return 1
 

@@ -511,7 +511,7 @@ def _load_durations() -> dict[str, list[float]]:
         import json
 
         return json.loads(path.read_text(encoding="utf-8"))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return {}
 
 

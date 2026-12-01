@@ -55,7 +55,7 @@ def _agent_name(db_path: str) -> str:
     parts = db_path.split(os.sep)
     try:
         return parts[parts.index("agents") + 1]
-    except ValueError, IndexError:
+    except (ValueError, IndexError):
         return "?"
 
 

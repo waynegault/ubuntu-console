@@ -518,7 +518,7 @@ def _python_pairs(path: Path) -> Counter[tuple[str, str]]:
     """(caller, callee) counts for one Python file, by real call occurrences."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-    except SyntaxError, OSError:
+    except (SyntaxError, OSError):
         return Counter()
 
     pairs: Counter[tuple[str, str]] = Counter()

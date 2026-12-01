@@ -1,8 +1,14 @@
 """Hardware prober and WSL2 process discovery for box awareness.
 
-Module Version: 2 (2026-11-28)
+Module Version: 3 (2026-12-01)
 Provides dynamic detection of host CPU architecture, unified vs discrete memory pools,
 effective VRAM headroom calculations, and WSL2-compatible `/proc/*/exe` scanning.
+
+v3 (2026-12-01): `except OSError, subprocess.SubprocessError:` is parenthesised.  PEP 758
+unparenthesised tuples parse on 3.14 only, and this file's callers put pyproject's 3.14
+venv or a `#!/usr/bin/env python3` shebang in front of it — the shebang resolves to the
+system 3.12, where the module raised SyntaxError before any code ran.  Parenthesised
+syntax parses on both, so the file no longer depends on which interpreter wins PATH.
 
 v2 (2026-11-28): `discover_wsl2_gpu_processes` applies `executable_filter` to the
 nvidia-smi rows too.  It used to add every compute-app PID unfiltered and filter
@@ -80,7 +86,7 @@ def probe_cpu_model() -> str:
             for line in res.stdout.splitlines():
                 if line.lower().startswith("model name:"):
                     return line.partition(":")[2].strip()
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
     return ""
@@ -126,7 +132,7 @@ def probe_gpu_memory_mb() -> tuple[int | None, int | None, int | None]:
                 return int(parts[0]), int(parts[1]), int(parts[2])
             if len(parts) == 1 and parts[0].isdigit():
                 return int(parts[0]), None, None
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         pass
     return None, None, None
 
@@ -262,7 +268,7 @@ def discover_wsl2_gpu_processes(executable_filter: str = "llama-server") -> list
                         exe, _read_proc_comm(pid), _read_proc_cmdline(pid), executable_filter
                     ):
                         seen_pids.add(pid)
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
     # 2. Walk /proc/[0-9]*/exe and cmdline (critical on WSL2 unified memory where nvidia-smi returns 0 rows)

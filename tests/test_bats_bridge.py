@@ -160,18 +160,18 @@ def _kill_process_group(pid: int) -> None:
     """
     try:
         pgid = os.getpgid(pid)
-    except ProcessLookupError, OSError:
+    except (ProcessLookupError, OSError):
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pgid, sig)
-        except ProcessLookupError, OSError:
+        except (ProcessLookupError, OSError):
             return
         deadline = time.monotonic() + _GROUP_STOP_GRACE_S
         while time.monotonic() < deadline:
             try:
                 os.killpg(pgid, 0)
-            except ProcessLookupError, OSError:
+            except (ProcessLookupError, OSError):
                 return
             time.sleep(0.25)
 
@@ -887,7 +887,7 @@ def test_kill_process_group_reaps_a_child_that_outlives_the_leader(
     finally:
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError, OSError:
+        except (ProcessLookupError, OSError):
             pass
         proc.wait(timeout=10)
 

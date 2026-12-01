@@ -308,7 +308,7 @@ class MCPHandler(BaseHTTPRequestHandler):
 
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             length = 0
         # Refuse a negative or oversized body BEFORE reading it. A negative
         # length must not reach rfile.read(-1), which reads until EOF —
@@ -342,7 +342,7 @@ class MCPHandler(BaseHTTPRequestHandler):
 
         try:
             req = json.loads(body.decode("utf-8"))
-        except json.JSONDecodeError, UnicodeDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             self._send_error(400, "Invalid JSON")
             return
 
