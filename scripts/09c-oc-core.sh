@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 61
+# Module Version: 62
+#   v62 (2026-12-01): a shell that is BOTH interactive and attached to a terminal declares
+#   OC_PURGE_SELF_AGENT="" at load, so plain `oc purge` works at a human's prompt instead of
+#   needing the prefix on every run. Nothing in the console ever set the variable, so every
+#   caller hit the v54 refusal. Non-interactive callers and `bash -i -c` (no terminal on stdin)
+#   are untouched and still refuse without a declaration.
 #   v61 (2026-12-01): the self-agent refusal names the read-only preview. A run that cannot say
 #       which lane drives it can still show its blast radius: `oc purge --dry-run` returns before
 #       the guard and deletes nothing (verified rc 0 with the variable unset), so the refusal
@@ -1932,6 +1937,17 @@ function __oc_purge_self_agent() {
     fi
     return 1
 }
+
+# A human at a terminal declares "no driver lane" once, at shell start, instead of
+# typing `OC_PURGE_SELF_AGENT= ` before every purge. Both tests are required, and
+# both say the same thing: a prompt (`$-` carries `i`; there is no `-o interactive`)
+# AND a terminal on stdin. An agent driving `bash -i -c …` has the first and not
+# the second, and so does every tool shell and systemd unit — those keep the
+# REFUSAL v54 exists for, because only they know which lane drives them.
+if [[ $- == *i* && -t 0 && -z "${OC_PURGE_SELF_AGENT+set}" ]]
+then
+    export OC_PURGE_SELF_AGENT=""
+fi
 
 # __oc_purge_owns_cgroup — is this shell INSIDE the gateway's own service cgroup?
 #

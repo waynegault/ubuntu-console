@@ -773,6 +773,52 @@ EOS
     [ "$?" -eq 0 ]      # declared lane-less: not the same as undetermined
 }
 
+@test "self-agent: a terminal shell declares 'no driver lane' at load" {
+    # A human at a prompt could not run a plain `oc purge`: nothing in the console ever set
+    # OC_PURGE_SELF_AGENT, so every caller hit the v54 refusal and the prefix had to be typed
+    # each time (measured 2026-12-01).  A shell that is BOTH at a prompt and attached to a
+    # terminal declares the empty — the documented "no driver lane" — at load.  What this case
+    # would catch: the declaration removed, or widened to a shell that has a prompt but no
+    # terminal (the `bash -i -c` shape an agent uses), which must keep refusing.
+    local _rc="$TAC_TEST_TMPDIR/declare.rc"
+    cat > "$_rc" <<EOF
+source "$REPO_ROOT/scripts/09c-oc-core.sh"
+printf 'DECL=[%s] VALUE=[%s]\n' "\${OC_PURGE_SELF_AGENT+set}" "\${OC_PURGE_SELF_AGENT-}"
+EOF
+
+    run script -qec "bash --rcfile '$_rc' -i" /dev/null
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"DECL=[set] VALUE=[]"* ]]
+}
+
+@test "self-agent: a tool shell (no terminal) is still undeclared" {
+    # The other side of the same line: this suite runs without a terminal, exactly as an agent
+    # tool shell and a systemd unit do, so sourcing the module must NOT declare a lane there.
+    # What this case would catch: the declaration keyed on "interactive" alone, which would let
+    # `bash -i -c 'oc purge'` in an agent's tool shell reset its own driver.
+    run bash -c "source '$REPO_ROOT/scripts/09c-oc-core.sh'; printf 'DECL=[%s]\\n' \"\${OC_PURGE_SELF_AGENT+set}\""
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"DECL=[]"* ]]
+}
+
+@test "self-agent: a terminal shell keeps the lane the caller declared" {
+    # Declaring "none" must never overwrite a real lane: a driver that starts a terminal and
+    # declares itself still has its own main skipped.
+    local _rc="$TAC_TEST_TMPDIR/declare-lane.rc"
+    cat > "$_rc" <<EOF
+export OC_PURGE_SELF_AGENT=hal
+source "$REPO_ROOT/scripts/09c-oc-core.sh"
+printf 'VALUE=[%s]\n' "\${OC_PURGE_SELF_AGENT}"
+EOF
+
+    run script -qec "bash --rcfile '$_rc' -i" /dev/null
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VALUE=[hal]"* ]]
+}
+
 @test "self-agent: undetermined is rc 1, not an empty string that reads as a lane" {
     # THE FALSIFIER FOR ANY PROBING IMPLEMENTATION.  A detection that cannot name the caller
     # must say so through its STATUS.  If it printed nothing and returned 0, every caller would
