@@ -663,9 +663,24 @@ EOS
 # absolute tree, so a fixture must supply its own root.
 @test "gpu-exclusivity: 01-constants resolves the PROFILE's build tree, not an inherited one" {
     local root="$TAC_TEST_TMPDIR/home-declared"
-    mkdir -p "$root/llama.cpp/build-cuda/bin" "$root/tree-inherited/bin"
-    : > "$root/llama.cpp/build-cuda/bin/llama-server"
-    chmod +x "$root/llama.cpp/build-cuda/bin/llama-server"
+    # WHICH tree the profile declares is a PER-BOX fact, so the expectation is read from
+    # the profile rather than written here (measured 2026-12-01 on the XPS 15).  This case
+    # used to assert `build-cuda` outright: the arm64 box's tree.  The XPS's CUDA build is
+    # `build/`, so intel-xe-cuda leaves LLAMA_BUILD_DIR UNSET and the assertion failed on
+    # that box while passing on the other — a red describing the box, not the code.  The
+    # property under test is that an INHERITED tree never wins; the tree's name is the
+    # profile's business.
+    local declared
+    declared=$(env -i HOME="$root" PATH="$PATH" LLAMA_ROOT="$root/llama.cpp" bash -c \
+        'source "$1" >/dev/null 2>&1; tac_host_profile_apply >/dev/null 2>&1; printf "%s" "${LLAMA_BUILD_DIR:-}"' \
+        _ "$REPO_ROOT/tools/host-profile.sh")
+    local tree="${declared:-$root/llama.cpp/build}"
+    local expected_dir="${tree/#\$HOME/$root}"
+
+    mkdir -p "$(dirname "$expected_dir")/bin" "$root/tree-inherited/bin"
+    mkdir -p "$expected_dir/bin"
+    : > "$expected_dir/bin/llama-server"
+    chmod +x "$expected_dir/bin/llama-server"
     : > "$root/tree-inherited/bin/llama-server"
     chmod +x "$root/tree-inherited/bin/llama-server"
 
@@ -677,8 +692,8 @@ EOS
     [ "$status" -eq 0 ]
     [[ "$output" != *"tree-inherited"* ]] \
         || { echo "FAIL: an inherited LLAMA_BUILD_DIR redirected the serving binary ('$output')"; return 1; }
-    [ "$output" = "$root/llama.cpp/build-cuda/bin/llama-server|$root/llama.cpp/build-cuda" ] \
-        || { echo "FAIL: expected the profile's build-cuda tree, got '$output'"; return 1; }
+    [ "$output" = "$expected_dir/bin/llama-server|$expected_dir" ] \
+        || { echo "FAIL: expected the profile's '${declared}' tree, got '$output'"; return 1; }
 }
 
 # A lane that named a historical forwarding shim (or the other card's launcher)

@@ -10,6 +10,14 @@
 # `bash -n` parse it; it runs under the bash named in the shebang.
 #
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 14
+#   v14 (2026-12-01): refuse_heading_loss returns early when the store is not a git work tree.
+#   It called `git -C "$QWEN_DIR" ls-tree` unconditionally, and against a store with no `.git`
+#   git prints `fatal: not a git repository` on stderr — which breaks this hook's silent-on-clean
+#   contract and failed two cases in tests/unit/55-memory-markdownlint-hook.bats (measured
+#   2026-12-01).  The condition is real beyond the fixture: a fresh ~/.qwen that has not been
+#   `git init`'d would print that line for every note.  `-e`, not `-d`, so a linked worktree's
+#   `.git` FILE still gets the guard.
 # Module Version: 13
 #   v13 (2026-12-01): the guard's messages go to STDOUT, not fd 2.  §18.3 item 10.7 counts
 #   hand-written `>&2` on echo/printf, and the guard raised it by 2; this hook already prints its
@@ -538,6 +546,19 @@ collect_changed() {
 # BYPASS: MEMORY_ALLOW_HEADING_LOSS='<why>' — printed, so an override is a recorded decision.
 refuse_heading_loss() {
     local note rel before after lost=0
+    # A store that is not a git work tree has no HEAD to compare against, so there is nothing
+    # for this guard to refuse — and asking git anyway prints `fatal: not a git repository`
+    # on stderr, which BREAKS the hook's silent-on-clean contract (measured 2026-12-01: two
+    # cases in tests/unit/55-memory-markdownlint-hook.bats assert an empty output for a clean
+    # note and the fatal line alone failed them).  The case is real, not just a fixture
+    # artefact: a fresh ~/.qwen that Wayne has not `git init`'d yet would print the same line
+    # on every note.  Checked ONCE here rather than per note, and it needs no error
+    # suppression because the test is a plain directory probe.
+    # `-e` not `-d`: in a linked worktree `.git` is a FILE holding the gitdir pointer, and a
+    # store checked out that way must still get the guard.
+    if [[ ! -e "${QWEN_DIR:-}/.git" ]]; then
+        return 0
+    fi
     while IFS= read -r note; do
         [[ -n "$note" ]] || continue
         rel="${note#./}"
