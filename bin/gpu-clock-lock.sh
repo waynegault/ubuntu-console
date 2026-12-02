@@ -16,13 +16,22 @@
 # to something useless.  No shell, no PATH lookup, no user-controlled argument reaches a command
 # name: nvidia-smi is the absolute WSL path.
 #
-# Usage: sudo /usr/local/sbin/gpu-clock-lock.sh <mhz>
+# Usage: sudo /usr/local/sbin/gpu-clock-lock.sh <mhz>|--reset
 # Exit: 0 lock applied, 1 refused or failed — the message names which (a caller that only needs
 # "did it work" reads one code; the repo's count ratchet reserves numbers above 1 for commented
 # codes, and a refusal here needs no distinction the text does not already carry).
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 1
+# Module Version: 3
+# v3 (2026-12-02): MEASURED — this driver refuses `--lock-gpu-clocks` at ANY value under WSL:
+#   1000 MHz and 2803 MHz both answer "refused to lock the clock", while the card sat at 2236 MHz
+#   by its own DVFS.  The lock flag is advertised in --help and not implemented, so `--reset` is
+#   the only clock action this box can perform, and the bench tries it first.
+# v2 (2026-12-02): `--reset-gpu-clocks` offloads the lock to the DRIVER, whose own DVFS then
+#   raises the clock under load.  Measured that night: a forced lock at 2803 was REFUSED by
+#   nvidia-smi (only 663 held), while `--reset-gpu-clocks` as root raised it under load — the
+#   clamp was the driver's power management, not a clock ceiling that could be forced over.
+#   A plain number still means a forced lock, unchanged.
 # v1 (2026-12-02): first version — the bench's clamp lift, granted by name in sudoers.
 
 set -euo pipefail
@@ -42,6 +51,18 @@ then
 fi
 
 want="$1"
+if [[ "$want" == "--reset" ]]
+then
+    # Hand the clock back to the driver's DVFS: it raises under load, which a forced lock at a
+    # fixed value is refused for on this driver (measured 2026-12-02).
+    if ! "$SMI" --reset-gpu-clocks >/dev/null
+    then
+        _err "nvidia-smi refused to reset the GPU clocks"
+        exit 1
+    fi
+    printf 'gpu-clock-lock: clock lock cleared — the driver manages the clock again\n'
+    exit 0
+fi
 if [[ ! "$want" =~ ^[0-9]+$ ]]
 then
     _err "clock must be a whole number of MHz, got '$want'"

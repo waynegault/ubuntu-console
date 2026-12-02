@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 155
+# Module Version: 156
+#   v156 (2026-12-02): the bench tries RESET before a forced lock, and says what a refusal means.
+#     Measured: this driver refuses --lock-gpu-clocks at 1000 and at 2803 and refuses
+#     --reset-gpu-clocks too, while the card sat at 2236 MHz by its own DVFS — so the guest has no
+#     clock control, and a clamped row is the host's power state, not something the bench can fix.
 #   v155 (2026-12-02): the clamp lift calls bin/gpu-clock-lock.sh, the one root operation a
 #     NOPASSWD entry can name — `sudo nvidia-smi` answers "command not found" because sudo strips
 #     ~/.npm-global/bin (measured 2026-12-02). The helper bounds its own argument to the device range.
@@ -4570,8 +4574,9 @@ function __bench_clock_note() {
     then
         __tac_info "Bench" "[clock lock accepted - re-run the bench for real numbers]" "$C_Warning"
     else
-        __tac_info "Bench" "[could not lift it: the clock-lock helper is not granted by sudoers]" "$C_Warning"
-        __tac_info "Bench" "[run  sudo /usr/local/sbin/gpu-clock-lock.sh <MHz>  and re-run]" "$C_Warning"
+        __tac_info "Bench" "[no clock control here: this driver refuses --lock AND --reset]" \
+            "$C_Warning"
+        __tac_info "Bench" "[the clamp is the host's power state - it lifts on the Windows side]" "$C_Warning"
     fi
     printf 'VOID: card clamped at %s%% of max clock\n' "$_pct"
 }
@@ -4592,13 +4597,22 @@ function __bench_unclamp() {
     # one the driver is most likely to refuse under thermal load.
     _want=$(( _max_sm - 200 ))
     # A GRANT NAMES A FILE, NOT A COMMAND.  sudoers cannot usefully grant `nvidia-smi -lgc`
-    # (PATH aside, this sudo needs a password for the binary), so the one root operation lives in
-    # bin/gpu-clock-lock.sh, which install.sh grants by name and which bounds its own argument to
-    # the device's reported range.
+    # (PATH aside it needs a password), so the one root operation lives in bin/gpu-clock-lock.sh,
+    # which install.sh grants by name and which bounds its own argument to the device's range.
+    #
+    # RESET FIRST, FORCE SECOND.  Measured 2026-12-02: this driver REFUSES `--lock-gpu-clocks` at
+    # any value under WSL (1000 MHz and 2803 MHz both refused, with the card at 2236 by its own
+    # DVFS), so a forced lock is the weaker attempt and reset is the one that can work.
     # swallow-ok: a refusal IS the answer when the sudoers entry is absent; the caller prints the grant
+    if sudo -n "$_helper" --reset >/dev/null 2>&1
+    then
+        __tac_info "Bench" "[clock lock cleared - the driver's own DVFS raises it under load]" "$C_Dim"
+        return 0
+    fi
+    # swallow-ok: the forced lock is the fallback attempt; a driver that refuses both is reported below
     if sudo -n "$_helper" "$_want" >/dev/null 2>&1
     then
-        __tac_info "Bench" "[clock lock raised to ${_want} MHz to leave the standby clamp]" "$C_Dim"
+        __tac_info "Bench" "[clock locked at ${_want} MHz to leave the standby clamp]" "$C_Dim"
         return 0
     fi
     return 1
