@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 156
+# Module Version: 157
+#   v157 (2026-12-02): a clamped row WAITS for the host instead of aborting. The guest cannot set
+#     this card clock (--lock and --reset both refused), and the clamp lifted by itself within
+#     minutes, so the attempt repeats every LLM_BENCH_CLAMP_RETRY_SECONDS (300) until the loaded
+#     clock recovers or LLM_BENCH_CLAMP_WAIT_SECONDS (900) runs out; 0 restores abort-now.
 #   v156 (2026-12-02): the bench tries RESET before a forced lock, and says what a refusal means.
 #     Measured: this driver refuses --lock-gpu-clocks at 1000 and at 2803 and refuses
 #     --reset-gpu-clocks too, while the card sat at 2236 MHz by its own DVFS — so the guest has no
@@ -4581,6 +4585,41 @@ function __bench_clock_note() {
     printf 'VOID: card clamped at %s%% of max clock\n' "$_pct"
 }
 
+# __bench_row_attempt <i> — one run of row <i> plus that attempt's clock verdict.
+# Sets __BENCH_ROW_RC and echoes the clock note (empty when the card is sane).  Extracted so the
+# clamp wait can re-run a row without duplicating the launch, the sampler and the cleanup.
+function __bench_row_attempt() {
+    local _i="$1"
+    local _clk_log="$bench_log_dir/.clock-${b_num[$_i]}.log"
+    __BENCH_ROW_RC=0
+    __bench_clock_start "$_clk_log"
+    __bench_run_with_timeout "$bench_model_timeout" __bench_run_single_model "${b_file[$_i]}" \
+        || __BENCH_ROW_RC=$?
+    __bench_clock_stop
+    if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
+    then
+        bench_cleanup_spawned_pids+=("$__BENCH_TIMEOUT_LAST_PID")
+    fi
+    __bench_clock_note "$_clk_log"
+}
+
+# __bench_rc_reason <rc> <i> — the sentence an attempt earned, printed and echoed.
+function __bench_rc_reason() {
+    local _rc="$1" _i="$2" _t
+    case "$_rc" in
+        124) __tac_info "Bench" "[Timed out after ${bench_model_timeout}s for model #${b_num[$_i]}]" "$C_Error"
+             printf 'timed out after %ss\n' "$bench_model_timeout" ;;
+        2)   _t=$(__llm_health_timeout "${b_size[$_i]}" "${b_gpu[$_i]}" "${b_name[$_i]}")
+             __tac_info "Bench" "[Model did not reach healthy state in ${_t}s]" "$C_Error"
+             printf 'never reached healthy in %ss\n' "$_t" ;;
+        3)   __tac_info "Bench" "[Burn failed for model #${b_num[$_i]}]" "$C_Error"
+             printf 'burn failed\n' ;;
+        0)   : ;;
+        *)   __tac_info "Bench" "[Model run failed for model #${b_num[$_i]} (rc=${_rc})]" "$C_Error"
+             printf 'run failed (rc=%s)\n' "$_rc" ;;
+    esac
+}
+
 # __bench_unclamp — try to lift the Modern Standby clock clamp before a row is recorded.
 # Setting the clock needs root; the narrow sudoers grant here covers clear_vram.sh only, so this
 # attempts the lock, and reports rather than assumes. Returns 0 when the lock was accepted.
@@ -4895,46 +4934,48 @@ function __bench_unclamp() {
             bench_model_timeout=$(( _bm_health_t + _bm_burn_t ))
             (( bench_model_timeout < 600 )) && bench_model_timeout=600
         fi
-        local bench_model_rc=0
         # Cleared per row: a refusal from an earlier model must not be filed against this one.
         __BENCH_LAST_REASON=""
         # A ROW THAT FAILS MUST SAY WHY (2026-12-02).  Rows 5 and 7 of the bench_20261202 run
         # read "FAIL" with an empty notes column: the reason was printed once, in passing, and
         # the file kept no trace of it.  Every exit is captured here and written into the row.
-        local bench_reason=""
+        local bench_reason="" _clk_note="" _attempt_rc=0 _left=0
         local _log_before=-1
         if [[ -f "$LLM_LOG_FILE" ]]
         then
             _log_before=$(stat -c %s "$LLM_LOG_FILE") || _log_before=-1
         fi
-        # Use || to capture non-zero exit codes safely under set -e.
-        local _clk_log="$bench_log_dir/.clock-${b_num[$i]}.log"
-        __bench_clock_start "$_clk_log"
-        __bench_run_with_timeout "$bench_model_timeout" __bench_run_single_model "${b_file[$i]}" || bench_model_rc=$?
-        __bench_clock_stop
-        if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
+        # BOUNDED WAIT FOR THE HOST (v157).  Measured 2026-12-02: the guest cannot set this card's
+        # clock (--lock and --reset both refused), and the clamp lifted by itself within minutes
+        # (663-871 under load, then 2215-2436).  So the attempt is repeated until the loaded clock
+        # recovers or the budget runs out, instead of throwing away a run the host was about to
+        # let finish.  LLM_BENCH_CLAMP_WAIT_SECONDS=0 keeps the old abort-immediately behaviour.
+        local _wait_budget="${LLM_BENCH_CLAMP_WAIT_SECONDS:-900}"
+        [[ "$_wait_budget" =~ ^[0-9]+$ ]] || _wait_budget=900
+        local _wait_step="${LLM_BENCH_CLAMP_RETRY_SECONDS:-300}"
+        if ! [[ "$_wait_step" =~ ^[0-9]+$ ]] || (( _wait_step < 1 ))
         then
-            bench_cleanup_spawned_pids+=("$__BENCH_TIMEOUT_LAST_PID")
+            _wait_step=300
         fi
-        if (( bench_model_rc == 124 ))
-        then
-            bench_reason="timed out after ${bench_model_timeout}s"
-            __tac_info "Bench" "[Timed out after ${bench_model_timeout}s for model #${b_num[$i]} (__model_use + burn)]" "$C_Error"
-        elif (( bench_model_rc == 2 ))
-        then
-            local bench_ready_timeout
-            bench_ready_timeout=$(__llm_health_timeout "${b_size[$i]}" "${b_gpu[$i]}" "${b_name[$i]}")
-            bench_reason="never reached healthy in ${bench_ready_timeout}s"
-            __tac_info "Bench" "[Model did not reach healthy state in ${bench_ready_timeout}s]" "$C_Error"
-        elif (( bench_model_rc == 3 ))
-        then
-            bench_reason="burn failed"
-            __tac_info "Bench" "[Burn failed for model #${b_num[$i]}]" "$C_Error"
-        elif (( bench_model_rc != 0 ))
-        then
-            bench_reason="run failed (rc=${bench_model_rc})"
-            __tac_info "Bench" "[Model run failed for model #${b_num[$i]} (rc=${bench_model_rc})]" "$C_Error"
-        fi
+        local _wait_deadline=$(( SECONDS + _wait_budget ))
+        while :
+        do
+            _clk_note=$(__bench_row_attempt "$i")
+            _attempt_rc=$__BENCH_ROW_RC
+            bench_reason=$(__bench_rc_reason "$_attempt_rc" "$i")
+            [[ -n "$_clk_note" ]] || break
+            if (( _wait_budget == 0 )) || (( SECONDS >= _wait_deadline ))
+            then
+                bench_reason="$_clk_note"
+                _bench_clamped=1
+                break
+            fi
+            _left=$(( _wait_deadline - SECONDS ))
+            (( _left <= _wait_step )) || _left=$_wait_step
+            __tac_info "Bench" \
+                "[clamped - waiting ${_left}s for the host to lift it, then retrying the row]" "$C_Warning"
+            sleep "$_left"
+        done
         # ONLY THIS ROW'S OUTPUT.  A run that never started a server leaves the previous row's
         # log in place; copying it filed row 4's Bolt-74B transcript under row 5's Super-VL name
         # (measured 2026-12-02).
@@ -4961,13 +5002,9 @@ function __bench_unclamp() {
             # numbers that did not fit, which "exited 0" cannot.
             bench_reason="${__BENCH_LAST_REASON:-no rate recorded (exited 0)}"
         fi
-        local _clk_note
-        _clk_note=$(__bench_clock_note "$_clk_log")
-        if [[ -n "$_clk_note" ]]
+        if (( _bench_clamped ))
         then
-            bench_reason="$_clk_note"
             tps="VOID"
-            _bench_clamped=1
         fi
         b_tps+=("$tps")
         local win_note=""
