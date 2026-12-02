@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 65
+# Module Version: 66
+#   v66 (2026-12-02): the orphan-row retirement now leans on the store's OWN cascades. The first
+#   version deleted `session_windows` and then `session_nodes` under stock sqlite3, whose
+#   `foreign_keys` default is OFF: no cascade fired, 1190 child rows across transcript_events,
+#   session_transcript_index_state, transcript_rewrite_watermarks and trajectory_runtime_events
+#   were left pointing at deleted windows, and the CLI quarantined six agent databases -- the
+#   fleet could not list sessions until the damage was undone by hand. Now `PRAGMA foreign_keys
+#   = ON` and ONE delete on `session_nodes` (the schema cascades from there), verified by
+#   `PRAGMA foreign_key_check` before the store is called clean. The suite's fixture carries the
+#   real cascade and fails without it.
 #   v65 (2026-12-02): the pool's own job-control chatter is gone from the report. Monitor mode is
 #   off while the agents run, restoring afterwards; the job-START line survives that (bash
 #   announces a job started inside a function regardless), so the spawn carries its stderr away
@@ -1142,17 +1151,23 @@ function __oc_purge_flush_all() {
 # three consecutive runs, each printing the same "Current entries: 8". There is no CLI verb
 # for it, so the repair the old message could only name lives here.
 #
-# SAFETY. Only rows matching that predicate are named, and their children are named rather
-# than assumed: measured 2026-12-02 over every table carrying a `session_key` column, hal's
-# four keys appear in `session_windows` (4 rows) and nowhere else. One transaction per store,
-# the count re-read afterwards, and a remainder is reported as a failure. This runs INSIDE
-# the offline window (gateway stopped), so no live writer races the delete.
+# SAFETY, MEASURED 2026-12-02 THE HARD WAY.  The first version deleted `session_windows` rows
+# and then `session_nodes` under stock `sqlite3`, which starts with `foreign_keys = OFF`: the
+# store's own ON DELETE CASCADE never fired, eleven hundred child rows in `transcript_events`,
+# `session_transcript_index_state`, `transcript_rewrite_watermarks` and
+# `trajectory_runtime_events` were left pointing at windows that no longer existed, and the CLI
+# quarantined six agent databases on the next open.  The schema is now what the delete relies
+# on: `session_windows.session_key -> session_nodes ON DELETE CASCADE`, and every child of
+# `session_windows` is ON DELETE CASCADE too.  So the ONLY statement needed is on
+# `session_nodes`, with `PRAGMA foreign_keys = ON` in the same session, and the count is
+# re-read AND `PRAGMA foreign_key_check` must come back empty before the store is called clean.
+# This runs INSIDE the offline window (gateway stopped), so no live writer races the delete.
 #
 # Prints a line per store that had rows and publishes the total in OC_PURGE_ORPHANS_RETIRED
 # for the banner. Exit 1 when a store could not be cleaned, so a partial repair is never
 # reported as "nothing left".
 function __oc_purge_retire_orphan_rows() {
-    local _db _agent _n _left _total=0 _bad=0
+    local _db _agent _n _left _fk _total=0 _bad=0
     OC_PURGE_ORPHANS_RETIRED=0
     for _db in "$OC_AGENTS"/*/agent/openclaw-agent.sqlite
     do
@@ -1166,11 +1181,9 @@ function __oc_purge_retire_orphan_rows() {
         [[ "$_n" =~ ^[0-9]+$ ]] || { _bad=$(( _bad + 1 )); continue; }
         (( _n > 0 )) || continue
         if ! timeout -k 10 60 sqlite3 "$_db" <<'SQL'
+PRAGMA foreign_keys = ON;
 BEGIN;
-create temp table _orphan_keys as
-  select session_key from session_nodes where entry_valid = -1;
-delete from session_windows where session_key in (select session_key from _orphan_keys);
-delete from session_nodes   where session_key in (select session_key from _orphan_keys);
+delete from session_nodes where entry_valid = -1;
 COMMIT;
 SQL
         then
@@ -1186,6 +1199,20 @@ SQL
             _bad=$(( _bad + 1 ))
             __tac_info "Memory" \
                 "[$_agent: $_left orphan store row(s) STILL there after the delete]" "$C_Error"
+            continue
+        fi
+        # A DELETE THAT LEAVES DANGLING CHILDREN IS WORSE THAN THE ROWS IT REMOVED: the CLI
+        # quarantines the whole agent database. The cascade is verified, not assumed.
+        if ! _fk=$(timeout -k 10 60 sqlite3 "file:$_db?mode=ro" "pragma foreign_key_check;")
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        if [[ -n "$_fk" ]]
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Memory" \
+                "[$_agent: the delete left referential damage - the CLI would quarantine this store]" \
+                "$C_Error"
             continue
         fi
         _total=$(( _total + _n ))

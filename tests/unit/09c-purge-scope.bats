@@ -1235,19 +1235,30 @@ FEED
 @test "orphan store rows: the offline window retires the dead rows and publishes the count" {
     # These are the rows no CLI verb removes (measured 2026-12-02: `sessions delete` answers
     # not_found, `sessions cleanup --fix-missing` left hal's four untouched).  What this case
-    # would catch: a delete that takes a live session with it, or a count published without the
-    # rows actually going -- the failure the summary would then report as "left".
+    # would catch: a delete that takes a live session with it, a count published without the
+    # rows actually going, and -- the defect this fixture now models -- a delete that leaves
+    # dangling children behind because sqlite3 defaults to foreign_keys=OFF and the store's
+    # ON DELETE CASCADE never ran (measured 2026-12-02: 1190 orphans, six agent databases
+    # quarantined by the CLI, the whole fleet refusing to list sessions).
     local _db="$TAC_TEST_TMPDIR/agents/hal/agent/openclaw-agent.sqlite"
     mkdir -p "$(dirname "$_db")"
     sqlite3 "$_db" <<'SQL'
 create table session_nodes (session_key text primary key, entry_valid integer);
-create table session_windows (session_key text);
+create table session_windows (
+  session_key text primary key references session_nodes(session_key) on delete cascade
+);
+create table transcript_events (
+  rowid integer primary key,
+  session_id text references session_windows(session_key) on delete cascade
+);
 insert into session_nodes values ('agent:hal:cron:j1:run:r1', -1);
 insert into session_nodes values ('agent:hal:cron:j1:run:r2', -1);
 insert into session_nodes values ('agent:hal:main', 1);
 insert into session_windows values ('agent:hal:cron:j1:run:r1');
 insert into session_windows values ('agent:hal:cron:j1:run:r2');
 insert into session_windows values ('agent:hal:main');
+insert into transcript_events values (1, 'agent:hal:cron:j1:run:r1');
+insert into transcript_events values (2, 'agent:hal:main');
 SQL
     OC_AGENTS="$TAC_TEST_TMPDIR/agents"
 
@@ -1259,6 +1270,11 @@ SQL
     [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from session_nodes;')" -eq 1 ]
     [ "$(sqlite3 "file:$_db?mode=ro" "select session_key from session_nodes;")" = "agent:hal:main" ]
     [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from session_windows;')" -eq 1 ]
+    # The cascade reached the transcript rows: one for the retired run GONE, the main's kept.
+    [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from transcript_events;')" -eq 1 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" 'select session_id from transcript_events;')" = "agent:hal:main" ]
+    # And the store is left with no referential damage of any kind.
+    [ -z "$(sqlite3 "file:$_db?mode=ro" 'pragma foreign_key_check;')" ]
 }
 # ---------------------------------------------------------------------------
 # v58: D7 one layer down.  `__oc_purge_owns_cgroup` was written to guard a CALLER, and one
