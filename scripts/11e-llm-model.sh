@@ -1,7 +1,20 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 151
+# Module Version: 152
+#   v152 (2026-12-02): two scan/launch rules for the Verre-26B-A3B card
+#     (moeru-ai/Verre-26B-A3B-Preview-1129-GGUF). (1) `__model_is_draft_head` gains the
+#     `dspark-*` basename arm: the card ships `dspark-Verre-…-Q8_0.gguf` for
+#     `--spec-type draft-dspark`, its arch IS the target's (`inkling2_loop`), and its
+#     name carries neither `mtp-` nor `dflash` — so it registered as a second chat row
+#     for the same weights. (2) The auto-attached projector now prefers a MODEL-NAMED
+#     `mmproj-<model>-<quant>.gguf` over the generic `mmproj-BF16.gguf` / `mmproj-F16.gguf`,
+#     which named no model and were tried first for every row in the shared store; a
+#     candidate the compatibility check cannot parse reads as compatible, so a generic
+#     projector could be attached to a model it was never built for and only an image
+#     request would fail. (3) `inkling2` / `inkling2_loop` join the vision-like arch list,
+#     so a row of that family with no projector beside it warns instead of answering text
+#     and failing every image silently.
 #   v151 (2026-11-28): history markers normalised — the four older entries that
 #     carried a second `# Module Version:` line now use the `#   vN` form, so the
 #     canonical marker count is ONE again (inspection 13.4.3).
@@ -713,17 +726,23 @@ function __model_is_projector() {
 # head (`mtp-*.gguf` or `*dflash*.gguf`), which is passed via `--spec-draft-model` beside its
 # target model and must never register as a standalone chat row in `models.conf`.
 #
-# TWO signals, like `__model_is_embedding` beside it.  The BASENAME arms come first and need
-# no metadata: an exporter may name a draft `mtp-*` or `*dflash*` while its arch is its
-# target's (an MTP head shares the target's architecture).  The ARCH arm catches a draft
+# Two signals, like `__model_is_embedding` beside it.  The BASENAME arms come first and need
+# no metadata: an exporter may name a draft `mtp-*`, `*dflash*` or `dspark-*` while its arch is
+# its target's (an MTP head shares the target's architecture).  The ARCH arm catches a draft
 # that names itself neither way — measured 2026-11-23: NVIDIA-Nemotron-3.5-Super-VL-120B-
 # A12B-NVFP4-LiLiCorr.gguf is a `dflash` draft and reached the registry as a chat row,
 # because this function looked only at the basename.
+#
+# `dspark-*` added 2026-12-02 from moeru-ai/Verre-26B-A3B-Preview-1129-GGUF, which ships
+# `dspark-Verre-…-Q8_0.gguf` as its `--spec-type draft-dspark` head.  Its arch is the
+# target's (`inkling2_loop`), so the ARCH arm cannot see it and the basename does not
+# contain `dflash` — without this arm the scan registers a 0.38 GiB draft as a second
+# chat row for the same weights, and `--all-but-done` would autotune it.
 function __model_is_draft_head() {
     local _base="${1##*/}"
     local _lc="${_base,,}"
     local _arch_lc="${2,,}"
-    [[ "$_lc" == mtp-* || "$_lc" == *dflash* ]] && return 0
+    [[ "$_lc" == mtp-* || "$_lc" == *dflash* || "$_lc" == dspark-* ]] && return 0
     [[ -n "$_arch_lc" && " ${LLM_DRAFT_ARCHS:-} " == *" $_arch_lc "* ]] && return 0
     return 1
 }
@@ -2648,8 +2667,34 @@ function __model_use_build_command() {
             if [[ -z "$_mmproj" ]]
             then
                 _mmdir="$(dirname "$model_path")"
-                for _cand in "$_mmdir"/mmproj-F16.gguf "$_mmdir"/mmproj-BF16.gguf \
-                    "$_mmdir"/mmproj*.gguf
+                # A MODEL-NAMED projector wins over a GENERIC one.  The store is shared, so
+                # `mmproj-BF16.gguf` / `mmproj-F16.gguf` name no model at all and were tried
+                # FIRST for every row: the 931 MB `mmproj-BF16.gguf` sat ahead of every
+                # sibling, and a candidate the compatibility check cannot parse reads as
+                # compatible, so a generic projector could be attached to a model it was
+                # never built for — /health and text completions still answer, and only an
+                # image request fails.  `mmproj-<quant>.gguf` is the generic form;
+                # `mmproj-<model>-<quant>.gguf` is model-specific and goes first.
+                local -a _mm_specific=() _mm_generic=() _mm_ordered=()
+                local _mm_cb
+                for _cand in "$_mmdir"/mmproj*.gguf
+                do
+                    [[ -f "$_cand" ]] || continue
+                    # Match on the LOWERCASED basename: the store's own generic files are
+                    # spelled `mmproj-BF16.gguf` / `mmproj-F16.gguf`, and `=~` is
+                    # case-sensitive, so an uppercase pattern here classified them as
+                    # model-specific and the ordering above did nothing (measured: the
+                    # new case in 90-model-mmproj.bats failed with mmproj-BF16.gguf chosen).
+                    _mm_cb="${_cand##*/}"
+                    if [[ "${_mm_cb,,}" =~ ^mmproj-(bf16|f16|f32|q[0-9][^/-]*)\.gguf$ ]]
+                    then
+                        _mm_generic+=("$_cand")
+                    else
+                        _mm_specific+=("$_cand")
+                    fi
+                done
+                _mm_ordered=("${_mm_specific[@]}" "${_mm_generic[@]}")
+                for _cand in "${_mm_ordered[@]}"
                 do
                     if [[ -f "$_cand" ]] && {
                         ! declare -F __model_mmproj_compatible >/dev/null 2>&1 \
@@ -2674,7 +2719,14 @@ function __model_use_build_command() {
                 fi
             else
                 case "${arch,,}" in
+                    # The card's own multimodal arm: inkling2 and its loop variant share the
+                    # InKling-2Mini vision tower, so an image request on a registered inkling2
+                    # GGUF is answered only when a projector is attached (measured from
+                    # moeru-ai/Verre-26B-A3B-Preview-1129-GGUF, whose card ships mmproj files
+                    # and never states the arch its projector attaches to).
                     qwen2vl|qwen2_vl|qwen25vl|qwen2.5vl|qwen3vl|qwen3_vl|qwen3vlmoe)
+                        _vision_like=1 ;;
+                    inkling2|inkling2_loop)
                         _vision_like=1 ;;
                     llava*|bakllava|minicpmv*|gemma3*|mllama*|pixtral*|idefics*)
                         _vision_like=1 ;;

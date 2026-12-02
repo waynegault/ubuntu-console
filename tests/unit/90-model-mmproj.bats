@@ -185,6 +185,46 @@ _has_flag_value() {
         || { echo "a VL file name with no projector was silent"; return 1; }
 }
 
+@test "mmproj: an inkling2 row with no projector warns before launch" {
+    # Criterion: moeru-ai/Verre-26B-A3B-Preview-1129-GGUF's card ships mmproj-*.gguf files
+    # and documents the full setup with `--mmproj`; its arch is inkling2_loop (an Inkling-2-
+    # Mini finetune).  A row of that family with no projector beside it answers text and
+    # fails every image request silently, so it must warn like the other vision archs.
+    run _build none inkling2_loop
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"reads as a vision model"* ]] \
+        || { echo "an inkling2_loop row with no projector was silent; argv:"; printf '%s\n' "$output"; return 1; }
+    [[ "$output" != *"--mmproj"* ]]
+
+    run _build none inkling2
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"reads as a vision model"* ]]
+}
+
+@test "mmproj: a model-named projector wins over a generic one in a shared store" {
+    # Criterion: the store is shared and `mmproj-BF16.gguf` / `mmproj-F16.gguf` name no
+    # model, while `mmproj-<model>-<quant>.gguf` (as Verre's card ships) does.  Tried
+    # generic-first, a projector the compatibility check cannot parse reads as compatible
+    # and attaches to a model it was never built for — /health still answers and only an
+    # image request fails.  Both fixtures are stubs, so the compatibility check passes and
+    # ORDER alone decides; that is the property under test.
+    mkdir -p "$SANDBOX/sharedorder"
+    : > "$SANDBOX/sharedorder/Verre-26B-A3B-Preview-1129-MXFP4_MOE.gguf"
+    : > "$SANDBOX/sharedorder/mmproj-BF16.gguf"
+    : > "$SANDBOX/sharedorder/mmproj-Verre-26B-A3B-Preview-1129-BF16.gguf"
+    run _build sharedorder inkling2_loop "" "" "Verre-26B-A3B-Preview-1129-MXFP4_MOE.gguf"
+    [[ "$status" -eq 0 ]]
+    _has_flag_value "$output" "--mmproj" \
+        "$SANDBOX/sharedorder/mmproj-Verre-26B-A3B-Preview-1129-BF16.gguf" \
+        || { echo "a generic projector was chosen over the model-named one; argv:"; printf '%s\n' "$output"; return 1; }
+    if _has_flag_value "$output" "--mmproj" "$SANDBOX/sharedorder/mmproj-BF16.gguf"
+    then
+        echo "the generic mmproj-BF16.gguf was attached to a model it does not name"
+        return 1
+    fi
+    [[ "$(printf '%s\n' "$output" | grep -c -x -- '--mmproj')" -eq 1 ]]
+}
+
 @test "mmproj: a text row with no projector stays silent" {
     run _build none qwen2
     [[ "$status" -eq 0 ]]

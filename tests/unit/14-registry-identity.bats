@@ -542,6 +542,26 @@ __row39() {  # <num> <file> <ctx> <tps> <workload> <ttft> <repeat_last_n>
     [ "$status" -eq 1 ]
 }
 
+@test "model scan: a dspark- draft head is recognised and skipped" {
+    # Criterion: moeru-ai/Verre-26B-A3B-Preview-1129-GGUF's card lists
+    # `dspark-Verre-26B-A3B-Preview-1129-Q8_0.gguf` as a "Recommended draft — DSpark
+    # speculative decoding" and passes it with `-md`, beside the model — it is not a model.
+    # Its arch is the TARGET's (`inkling2_loop`) and its name carries neither `mtp-` nor
+    # `dflash`, so neither existing arm sees it; without this arm the scan registers a
+    # 0.38 GiB draft as a second chat row for the same weights.
+    run __model_is_draft_head "dspark-Verre-26B-A3B-Preview-1129-Q8_0.gguf"
+    [ "$status" -eq 0 ]
+    run __model_is_draft_head "/store/active/dspark-Verre-26B-A3B-Preview-1129-BF16.gguf"
+    [ "$status" -eq 0 ]
+    # Controls, from the same card: the weights its Selection section names as THE model
+    # (text-only -> MXFP4_MOE, or the Q4_K_M fallback) are models, and their arch is not a
+    # draft arch.
+    run __model_is_draft_head "Verre-26B-A3B-Preview-1129-MXFP4_MOE.gguf" "inkling2_loop"
+    [ "$status" -eq 1 ]
+    run __model_is_draft_head "Verre-26B-A3B-Preview-1129-Q4_K_M.gguf" "inkling2_loop"
+    [ "$status" -eq 1 ]
+}
+
 @test "model scan: a draft head whose NAME says nothing is caught by its ARCH" {
     # Measured 2026-11-23: NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf is a
     # 1.26 GiB `dflash` draft whose basename carries neither `mtp-` nor `dflash`, so the
