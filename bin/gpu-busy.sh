@@ -200,6 +200,16 @@
 #          on the EXECUTING artefact, never on a word like "grpo" or "unsloth": the
 #          false-BUSY regressions recorded below are exactly that mistake, and a false
 #          BUSY stops a serving lane.)
+# Module Version: 32
+#   v32 (2026-12-01): the CUDA-tree copy now follows 01-constants.sh's order.  This file carries
+#     a COPY of "which build serves the card", and it had drifted from the exporter on the Dell
+#     XPS 15: it DROPPED the declared LLAMA_BUILD_DIR when that equalled "$HOME/llama.cpp", and
+#     it tried build-cuda BEFORE build.  intel-xe-cuda declares no build dir and its CUDA tree is
+#     `build/`, so the probe sanctioned build-cuda (absent here) first and disagreed with
+#     scripts/01-constants.sh, which two cases in 60-gpu-busy-sanctioned-tree report as
+#     "gpu-busy.sh carries a COPY of this decision and it has drifted".  The sandbox
+#     property the name test was standing in for is the "$HOME"/* filter in the loop, which is
+#     what actually constrains the result.
 # Module Version: 31
 #   v29 (2026-11-24): the sanctioned-exe list prefers the profile's declared build tree — see
 #     the 1.20.0 entry at the top of this file.  A box that builds build/ and still carries a
@@ -606,9 +616,23 @@ _sanctioned_exes() {
         then
             local _declared="${LLAMA_BUILD_DIR%/}"
             [[ "$_declared" == */bin ]] && _declared="${_declared%/bin}"
-            [[ "$_declared" != "$HOME/llama.cpp" ]] \
-                && _cands+=("$_declared/bin/llama-server")
+            _cands+=("$_declared/bin/llama-server")
         fi
+        # SAME ORDER as scripts/01-constants.sh, which is the exporter: the DECLARED tree,
+        # then build-cuda, then build.  (2026-12-01, measured on the Dell XPS 15.)  Two
+        # divergences were here and the sanctioned-tree cases caught both:
+        #
+        #   * the declared tree was DROPPED when it equalled "$HOME/llama.cpp" — an attempt
+        #     to stop an inherited value escaping a fixture's sandbox.  But intel-xe-cuda
+        #     declares no LLAMA_BUILD_DIR at all and its CUDA build is `build/`, so the drop
+        #     removed nothing useful here while breaking the case that exists to prove the
+        #     copy agrees with the constants.
+        #   * build-cuda was tried before build, so on any box whose CUDA tree is `build/`
+        #     this sanctioned the wrong binary first.  Order matters: it is a preference,
+        #     and the exporter prefers the declared tree.
+        #
+        # The sandbox property is kept by the "$HOME"/* filter in the loop below, which is
+        # what actually constrains the result — not the name test that was here.
         _cands+=("$HOME/llama.cpp/build-cuda/bin/llama-server"
                  "$HOME/llama.cpp/build/bin/llama-server")
         for _cand in "${_cands[@]}"
@@ -620,8 +644,9 @@ _sanctioned_exes() {
                 break
             fi
         done
-        # Nothing sanctioned inside HOME: keep the legacy answer, whose absence
-        # _is_sanctioned_exe already reports by resolving it to nothing.
+        # Nothing sanctioned inside HOME: keep the legacy pair, whose absence
+        # _is_sanctioned_exe already reports by resolving it to nothing.  build-cuda then
+        # build, the same order as the exporter's own probe.
         if [[ -z "$_cuda" ]]
         then
             _cuda="$HOME/llama.cpp/build-cuda/bin/llama-server"

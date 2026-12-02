@@ -224,7 +224,13 @@ prev_exe() {
     # both binary variables cleared.  It is a one-line revert check: put build-cuda/ back
     # at the head of the candidate list and this line goes red.
     make_tree both
-    run env -u LLAMA_CUDA_SERVER_BIN HOME="$FAKE_HOME" \
+    # BOTH server-binary variables cleared, not just the CUDA one (measured 2026-12-01 on
+    # the Dell XPS 15).  A console-sourced shell exports LLAMA_XE_SERVER_BIN as well, and
+    # _sanctioned_exes appends it as a SECOND line — so this case read
+    # ".../build/bin/llama-server\n/home/wayne/llama.cpp/build-opencl/bin/llama-server"
+    # and failed an equality against the one path it asks about.  The property is about
+    # the DECLARED tree, so nothing else may contribute a candidate.
+    run env -u LLAMA_CUDA_SERVER_BIN -u LLAMA_XE_SERVER_BIN HOME="$FAKE_HOME" \
         LLAMA_BUILD_DIR="$FAKE_HOME/llama.cpp/build" \
         bash -c 'source "$1"; _sanctioned_exes' _ "$TAC_TEST_TMPDIR/probe.sh"
     [ "$status" -eq 0 ]
@@ -255,11 +261,17 @@ prev_exe() {
 # change to the constants that gpu-busy does not follow now fails a suite instead of
 # killing a serving lane.
 constants_exe() {
-    # The same three variables cleared as resolved_exes: an operator shell has sourced
-    # the console, so an inherited LLAMA_BUILD_DIR (the profile's own tree) points the
-    # constants at the REAL checkout while the probe reads the sandbox — a one-sided
-    # comparison that reddens on a developer's box and passes on a bare runner.
-    env -u LLAMA_CUDA_SERVER_BIN -u LLAMA_XE_SERVER_BIN -u LLAMA_BUILD_DIR HOME="$FAKE_HOME" \
+    # LLAMA_ROOT and AI_STORAGE_ROOT are cleared too, and that is not cosmetic (measured
+    # 2026-12-01 on the Dell XPS 15).  `01-constants.sh` honours an INHERITED LLAMA_ROOT
+    # (`export LLAMA_ROOT="${LLAMA_ROOT:-$AI_STORAGE_ROOT/llama.cpp}"`), and an operator
+    # shell that has sourced the console exports BOTH — this box's carried
+    # LLAMA_ROOT=/home/wayne/llama.cpp and LLAMA_BUILD_DIR=/home/wayne/llama.cpp/build.
+    # Clearing only LLAMA_BUILD_DIR therefore left the constants pointing at the REAL
+    # checkout while the probe read the sandbox: exactly the one-sided comparison this
+    # comment exists to prevent, and it reddened two cases on a developer's box while
+    # passing on a bare runner.  With the tree variables cleared, the root follows HOME.
+    env -u LLAMA_CUDA_SERVER_BIN -u LLAMA_XE_SERVER_BIN -u LLAMA_BUILD_DIR \
+        -u LLAMA_ROOT -u AI_STORAGE_ROOT HOME="$FAKE_HOME" \
         bash -c 'source "$1" >/dev/null 2>&1; printf %s "$LLAMA_SERVER_BIN"' \
         _ "$REPO_ROOT/scripts/01-constants.sh"
 }
