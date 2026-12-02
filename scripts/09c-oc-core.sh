@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 62
+# Module Version: 63
+#   v63 (2026-12-02): three changes to what a run says and how long it takes.
+#   (1) Phase 1 distils agents in a bounded pool (OC_PURGE_FLUSH_JOBS, default 4) instead of
+#   strictly one after another: hal alone took ~4 minutes over 162 sessions on 2026-12-01 while
+#   thirteen agents queued. Each agent's report is still printed as one block, at the moment it
+#   finishes. (2) The failure list names what failed instead of a source line: the banner read
+#   "1 FAILED: ln556", which told nobody anything. (3) The orphan store rows (`session_nodes`
+#   entry_valid=-1, all `:run:` keys) are RETIRED inside the offline window -- the one place a
+#   store-level write is safe -- because no CLI verb removes them: `sessions delete` answers
+#   not_found and `sessions cleanup --fix-missing` left all four of hal's untouched, measured
+#   2026-12-02. The window also reports rows it could not clean instead of calling them left.
 #   v62 (2026-12-01): a shell that is BOTH interactive and attached to a terminal declares
 #   OC_PURGE_SELF_AGENT="" at load, so plain `oc purge` works at a human's prompt instead of
 #   needing the prefix on every run. Nothing in the console ever set the variable, so every
@@ -953,6 +963,183 @@ function __oc_purge_memory_flush() {
     return 1
 }
 
+# __oc_purge_flush_worker — run ONE agent's online flush with its report held in <log>.
+#
+# WHY (v63).  Phase 1 runs several agents at once, and `__tac_info` writes straight to the
+# terminal: two agents finishing together would interleave their lines into unreadable
+# fragments.  The worker sends the whole report to its own file and the caller prints that file
+# when the agent finishes, so the unit a reader sees stays one agent.  The exit status is the
+# flush verdict (0 durable, 2 nothing to do, 1 refuse), which is what the pool counts.
+function __oc_purge_flush_worker() {
+    local _agent="${1:?__oc_purge_flush_worker needs an agent id}"
+    local _log="${2:?__oc_purge_flush_worker needs a log path}"
+    __oc_purge_memory_flush "$_agent" > "$_log" 2>&1
+}
+
+# __oc_purge_flush_all — flush every agent id on stdin, at most OC_PURGE_FLUSH_JOBS at once.
+#
+# WHY A POOL (v63).  Each flush is an independent CLI run: measured 2026-12-01, hal alone spent
+# ~4 minutes over 162 sessions (~14 s each) while thirteen other agents queued behind it.
+# Running them together is the only lever that does not change what the flush proves.
+# Each agent's report is held in its own file and printed when that agent finishes, so four
+# lanes never interleave into unreadable fragments.  Its verdict is the function's own exit
+# status, unchanged: 0 durable, 2 nothing to do, anything else refuses that agent's reset.
+#
+# Results are published in _OC_FLUSH_OK / _OC_FLUSH_SKIP (agent ids).  Read from stdin rather
+# than from the session keys so this can be driven on its own.
+function __oc_purge_flush_all() {
+    _OC_FLUSH_OK=()
+    _OC_FLUSH_SKIP=()
+    local _fjobs="${OC_PURGE_FLUSH_JOBS:-4}"
+    [[ "$_fjobs" =~ ^[0-9]+$ ]] || _fjobs=4
+    (( _fjobs < 1 )) && _fjobs=1
+    local -a _fq=()
+    local _fk
+    while IFS= read -r _fk
+    do
+        [[ -n "$_fk" ]] && _fq+=("$_fk")
+    done
+    local _flogdir=""
+    _flogdir=$(mktemp -d "${TMPDIR:-/tmp}/oc-purge-flush.XXXXXX")
+    if [[ -z "$_flogdir" ]]
+    then
+        # No scratch directory means no per-agent report to replay, so the run falls back to
+        # the serial order -- and says so, because a silent fallback would read as a pool that
+        # finished in no time.
+        __tac_info "Memory" "[no scratch directory - flushing one agent at a time]" "$C_Warning"
+        for _k in "${_fq[@]}"
+        do
+            _frc=0
+            __oc_purge_memory_flush "$_fk" || _frc=$?
+            case "$_frc" in
+                0|2) _OC_FLUSH_OK+=("$_fk") ;;
+                *)   _OC_FLUSH_SKIP+=("$_fk") ;;
+            esac
+        done
+        return 0
+    fi
+
+    local -a _fpid=() _fagent=() _flog=()
+    local _s _frc _fnext=0 _frun=0 _freaped=0 _total=${#_fq[@]}
+    for (( _s = 0; _s < _fjobs; _s++ ))
+    do
+        _fpid[_s]=""; _fagent[_s]=""; _flog[_s]=""
+    done
+    while (( _frun > 0 || _fnext < _total ))
+    do
+        for (( _s = 0; _s < _fjobs && _fnext < _total; _s++ ))
+        do
+            if [[ -n "${_fpid[$_s]}" ]]
+            then
+                continue
+            fi
+            _fagent[_s]="${_fq[$_fnext]}"
+            _flog[_s]="$_flogdir/${_fagent[$_s]}.log"
+            __oc_purge_flush_worker "${_fagent[$_s]}" "${_flog[$_s]}" &
+            _fpid[_s]=$!
+            _fnext=$(( _fnext + 1 ))
+            _frun=$(( _frun + 1 ))
+        done
+        _freaped=0
+        for (( _s = 0; _s < _fjobs; _s++ ))
+        do
+            # swallow-ok: a gone pid IS "this lane finished"; the verdict comes from `wait` below
+            if [[ -z "${_fpid[$_s]}" ]] || kill -0 "${_fpid[$_s]}" 2>/dev/null
+            then
+                continue
+            fi
+            # `wait` on a lane that refused returns non-zero, which must be a VERDICT here,
+            # not an errexit stop: the first real skip would otherwise end the pool with that
+            # lane's status and leave the rest unflushed (measured 2026-12-02 in the suite).
+            _frc=0
+            wait "${_fpid[$_s]}" || _frc=$?
+            if [[ -s "${_flog[$_s]}" ]]
+            then
+                cat "${_flog[$_s]}"
+            fi
+            case "$_frc" in
+                0|2) _OC_FLUSH_OK+=("${_fagent[$_s]}") ;;
+                *)   _OC_FLUSH_SKIP+=("${_fagent[$_s]}") ;;
+            esac
+            _fpid[_s]=""; _fagent[_s]=""; _flog[_s]=""
+            _frun=$(( _frun - 1 ))
+            _freaped=1
+            break
+        done
+        (( _freaped )) || sleep 0.2
+    done
+    rm -rf -- "$_flogdir"
+    return 0
+}
+
+# __oc_purge_retire_orphan_rows — delete the store rows no session stands behind.
+#
+# WHY (v63). Every run reports the same population and cannot remove it: `session_nodes` rows
+# with `entry_valid = -1` and `entry_json = '{}'` (every one a `:run:` key) that `sessions
+# delete` answers not_found for and the roster omits. Measured 2026-12-02: 21 rows over six
+# agents, and `openclaw sessions cleanup --fix-missing` left all four of hal's untouched on
+# three consecutive runs, each printing the same "Current entries: 8". There is no CLI verb
+# for it, so the repair the old message could only name lives here.
+#
+# SAFETY. Only rows matching that predicate are named, and their children are named rather
+# than assumed: measured 2026-12-02 over every table carrying a `session_key` column, hal's
+# four keys appear in `session_windows` (4 rows) and nowhere else. One transaction per store,
+# the count re-read afterwards, and a remainder is reported as a failure. This runs INSIDE
+# the offline window (gateway stopped), so no live writer races the delete.
+#
+# Prints a line per store that had rows and publishes the total in OC_PURGE_ORPHANS_RETIRED
+# for the banner. Exit 1 when a store could not be cleaned, so a partial repair is never
+# reported as "nothing left".
+function __oc_purge_retire_orphan_rows() {
+    local _db _agent _n _left _total=0 _bad=0
+    OC_PURGE_ORPHANS_RETIRED=0
+    for _db in "$OC_AGENTS"/*/agent/openclaw-agent.sqlite
+    do
+        [[ -f "$_db" ]] || continue
+        _agent=$(basename "$(dirname "$(dirname "$_db")")")
+        if ! _n=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
+            "select count(*) from session_nodes where entry_valid = -1;")
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        [[ "$_n" =~ ^[0-9]+$ ]] || { _bad=$(( _bad + 1 )); continue; }
+        (( _n > 0 )) || continue
+        if ! timeout -k 10 60 sqlite3 "$_db" <<'SQL'
+BEGIN;
+create temp table _orphan_keys as
+  select session_key from session_nodes where entry_valid = -1;
+delete from session_windows where session_key in (select session_key from _orphan_keys);
+delete from session_nodes   where session_key in (select session_key from _orphan_keys);
+COMMIT;
+SQL
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        if ! _left=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
+            "select count(*) from session_nodes where entry_valid = -1;")
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        if [[ ! "$_left" =~ ^[0-9]+$ ]] || (( _left > 0 ))
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Memory" \
+                "[$_agent: $_left orphan store row(s) STILL there after the delete]" "$C_Error"
+            continue
+        fi
+        _total=$(( _total + _n ))
+        __tac_info "Memory" \
+            "[$_agent: $_n orphan store row(s) retired - no session stood behind them]" "$C_Dim"
+    done
+    OC_PURGE_ORPHANS_RETIRED=$_total
+    if (( _bad > 0 ))
+    then
+        __tac_info "Memory" "[$_bad agent store(s) could not be cleaned of orphan rows]" "$C_Error"
+        return 1
+    fi
+    return 0
+}
+
 # __oc_purge_memory_promote_all — run the offline-only `memory promote --apply` for every agent
 # that will be reset, inside ONE offline window (one stop, one guaranteed restart).
 #
@@ -1127,6 +1314,12 @@ function __oc_purge_memory_promote_all() {
         # added, i.e. the gate's verdict stopped travelling. Name it.
         local _prc=0
         _oc_promote_pass || _prc=$?
+        # THE SAME WINDOW OWNS THE STORE REPAIR (v63): these are the rows no CLI verb removes,
+        # and a store-level write needs the state root unowned, which is exactly here. Its
+        # status is kept apart from the promote's so a cleaned store cannot read as a failed
+        # promote (or the reverse).
+        __oc_purge_retire_orphan_rows
+        OC_PURGE_ORPHANS_RC=$?
         return $_prc
     }
 
@@ -2230,7 +2423,8 @@ function oc-purge() {
         # batches landed.  Say what the exit means and let the per-agent lines above name who.
         __tac_info "Sessions" \
             "[at least one agent's delete batch was REFUSED - see the line above naming it]" "$C_Error"
-        _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+        _failed=$(( _failed + 1 ))
+        _failed_why+=("the session delete was refused for at least one agent")
     else
         # FIVE FIELDS, NOT FOUR (v48).  __oc_purge_delete_sessions prints
         # "<deleted> <mains> <cron> <runs> <dfail>"; this read listed four names, so the LAST
@@ -2246,8 +2440,8 @@ function oc-purge() {
         if (( _invisible > 0 ))
         then
             # Two statements because the message is over the 120-column ratchet as one line.
-            local _inv_msg="[$_invisible run row(s) INVISIBLE to sessions delete - rows the CLI"
-            _inv_msg+=" cannot see in its own store; they survive this run]"
+            local _inv_msg="[$_invisible cron-run record(s) the CLI cannot see or delete;"
+            _inv_msg+=" the offline window below retires them]"
             __tac_info "Sessions" "$_inv_msg" "$C_Warning"
         fi
         # NOT "of those": `_runs` counts the cron-run keys that were SENT, and `_invisible`
@@ -2290,7 +2484,6 @@ function oc-purge() {
     # Phase 1 runs first because a promote before a flush has nothing to carry, and because the
     # resets must not happen until both have been given their chance.
     local -a _flush_ok=() _flush_skip=()
-    local _flush_rc=0
     # THE SCOPE MUST EXIST BEFORE PHASE 1 READS IT (v50).  `_reset_scope` used to be assigned
     # further down, next to the reset loop, so at THIS line it was still empty -- and phase 1's
     # own filter `[[ "$_reset_scope" != "all" && "$_reset_key" != "agent::main" ]]` was true for
@@ -2310,10 +2503,18 @@ function oc-purge() {
     if [[ -n "$_reset_scope" ]] && (( ! _dry_run ))
     then
         __tac_info "Memory" "[phase 1/3: distilling session history per agent, online]" "$C_Dim"
-        while IFS= read -r _reset_key
+        # ONE AGENT AT A TIME WAS THE WALL CLOCK (v63).  Each flush is an independent CLI run:
+        # measured 2026-12-01, hal alone spent ~4 minutes over 162 sessions (~14 s each) while
+        # thirteen other agents queued behind it.  The agents now run in a bounded pool, one
+        # report per agent held in its own file so four lanes never interleave.  A single bad
+        # lane still only costs its own reset (the gate below is unchanged), and
+        # OC_PURGE_FLUSH_JOBS=1 restores the old strict order.
+        local -a _fkeys=()
+        local _fk
+        while IFS= read -r _fk
         do
-            [[ "$_reset_key" == *:main ]] || continue
-            if [[ "$_reset_scope" != "all" && "$_reset_key" != "agent:$_reset_scope:main" ]]
+            [[ "$_fk" == *:main ]] || continue
+            if [[ "$_reset_scope" != "all" && "$_fk" != "agent:$_reset_scope:main" ]]
             then
                 continue
             fi
@@ -2321,17 +2522,13 @@ function oc-purge() {
             # promote for it: flushing it would spend an offline window's worth of time on a
             # lane whose main is about to be reset by someone else, and its session is still
             # live so the flush's own read-back is meaningless.
-            [[ -n "$_self" && "$_reset_key" == "agent:$_self:main" ]] && continue
-            local _flush_agent="${_reset_key#agent:}"
-            _flush_agent="${_flush_agent%%:*}"
-            __oc_purge_memory_flush "$_flush_agent"
-            _flush_rc=$?
-            case "$_flush_rc" in
-                0) _flush_ok+=("$_flush_agent") ;;
-                2) _flush_ok+=("$_flush_agent") ;;
-                *) _flush_skip+=("$_flush_agent") ;;
-            esac
+            [[ -n "$_self" && "$_fk" == "agent:$_self:main" ]] && continue
+            _fk="${_fk#agent:}"
+            _fkeys+=("${_fk%%:*}")
         done < <(__oc_purge_session_keys | grep -E ':main$' | sort -u)
+        __oc_purge_flush_all < <(printf '%s\n' "${_fkeys[@]}")
+        _flush_ok+=("${_OC_FLUSH_OK[@]}")
+        _flush_skip+=("${_OC_FLUSH_SKIP[@]}")
         if (( ${#_flush_skip[@]} > 0 ))
         then
             __tac_info "Memory" \
@@ -2341,6 +2538,10 @@ function oc-purge() {
 
     # 3b-0ii. PHASE 2: the one offline window.  It runs AFTER phase 1 and BEFORE the resets.
     local _promote_ok=1
+    # Published by the window's own commands: how many dead store rows were retired, and
+    # whether that repair failed.  Zero here means the window never opened.
+    OC_PURGE_ORPHANS_RETIRED=0
+    OC_PURGE_ORPHANS_RC=0
     if (( ${#_flush_ok[@]} > 0 )) && (( ! _dry_run ))
     then
         # D7.  THE OFFLINE WINDOW WOULD KILL THIS RUN IF IT RUNS IN THE GATEWAY'S CGROUP.
@@ -2361,6 +2562,11 @@ function oc-purge() {
         else
             __tac_info "Memory" "[phase 2/3: promote into MEMORY.md inside one offline window]" "$C_Dim"
             __oc_purge_memory_promote_all "${_flush_ok[@]}" || _promote_ok=0
+        fi
+        if (( OC_PURGE_ORPHANS_RC != 0 ))
+        then
+            _failed=$(( _failed + 1 ))
+            _failed_why+=("orphan store rows could not be retired")
         fi
         # THE GATEWAY MUST BE SERVING BEFORE THE RESETS: they are RPC, and phase 2 owns a stop.
         if ! __oc_purge_ensure_serving
@@ -2415,7 +2621,8 @@ function oc-purge() {
             done
             if (( _proven == 0 ))
             then
-                _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+                _failed=$(( _failed + 1 ))
+                _failed_why+=("$_reset_key was not reset - its memory flush was not proven")
                 __tac_info "Sessions" "[$_reset_key reset SKIPPED - memory flush not proven]" "$C_Error"
                 continue
             fi
@@ -2428,7 +2635,8 @@ function oc-purge() {
                 4) _tombstoned=$(( _tombstoned + 1 ))
                    __tac_info "Sessions" \
                        "[$_reset_key TOMBSTONED - successor started, tombstone REMAINS]" "$C_Warning" ;;
-                *) _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+                *) _failed=$(( _failed + 1 ))
+                   _failed_why+=("$_reset_key could not be reset")
                    __tac_info "Sessions" "[FAILED to reset $_reset_key]" "$C_Error" ;;
             esac
         done < <(__oc_purge_session_keys | grep -E ':main$' | sort -u)
@@ -2447,7 +2655,8 @@ function oc-purge() {
             3) : ;;
             4) _tombstoned=$(( _tombstoned + 1 ))
                __tac_info "Sessions" "[$_tb_key TOMBSTONED - successor started, tombstone REMAINS]" "$C_Warning" ;;
-            *) _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+            *) _failed=$(( _failed + 1 ))
+               _failed_why+=("$_tb_key could not be repaired")
                __tac_info "Sessions" "[FAILED to repair $_tb_key]" "$C_Error" ;;
         esac
     done < <(__oc_purge_broken_tombstones)
@@ -2460,7 +2669,8 @@ function oc-purge() {
     __tac_info "Sessions" "[pruning session files no store row names]" "$C_Dim"
     if ! _pruned=$(__oc_purge_prune_orphans)
     then
-        _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+        _failed=$(( _failed + 1 ))
+        _failed_why+=("orphan session files could not be pruned")
         __tac_info "Sessions" "[FAILED to prune orphan session files]" "$C_Error"
     elif (( _pruned > 0 ))
     then
@@ -2481,7 +2691,8 @@ function oc-purge() {
     # and a body that does not parse is a FAILURE rather than a silent zero.
     if ! _roster_raw=$(timeout -k 10 60 openclaw sessions --all-agents --json)
     then
-        _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+        _failed=$(( _failed + 1 ))
+        _failed_why+=("the session roster could not be read back")
         __tac_info "Sessions" "[could not read the roster back after delete]" "$C_Error"
     else
         _roster_left=$(printf '%s\n' "$_roster_raw" \
@@ -2491,7 +2702,8 @@ function oc-purge() {
         if [[ ! "$_roster_left" =~ ^[0-9]+$ ]]
         then
             _roster_left=""
-            _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+            _failed=$(( _failed + 1 ))
+            _failed_why+=("the roster body could not be parsed as a session list")
             __tac_info "Sessions" "[the roster body could not be parsed as a session list]" "$C_Error"
         fi
     fi
@@ -2503,12 +2715,14 @@ function oc-purge() {
     local _store_rc=$?
     if (( _store_rc != 0 ))
     then
-        _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+        _failed=$(( _failed + 1 ))
+        _failed_why+=("the session stores could not be read back")
         __tac_info "Sessions" "[could not read the STORES back after delete]" "$C_Error"
     fi
     if [[ -n "$_roster_left" && "$_roster_left" != "0" ]]
     then
-        _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+        _failed=$(( _failed + 1 ))
+        _failed_why+=("$_roster_left session(s) are still in the CLI roster")
         __tac_info "Sessions" "[$_roster_left non-main session(s) still in the CLI ROSTER after delete]" "$C_Error"
     fi
     # A STORE ROW THE CLI CANNOT SEE IS NOT A SURVIVING SESSION (v51).
@@ -2556,7 +2770,8 @@ function oc-purge() {
         done < <(__oc_purge_store_left_keys)
         if (( _survivors > 0 ))
         then
-            _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+            _failed=$(( _failed + 1 ))
+            _failed_why+=("$_survivors session(s) survived the delete in the store")
             __tac_info "Sessions" \
                 "[$_survivors stored, gateway-visible session(s) survived the delete]" "$C_Error"
         fi
@@ -2564,7 +2779,8 @@ function oc-purge() {
         then
             if [[ "${OC_PURGE_INVISIBLE_IS_FAILURE:-0}" == "1" ]]
             then
-                _failed=$(( _failed + 1 )); _failed_why+=("ln${LINENO}")
+                _failed=$(( _failed + 1 ))
+                _failed_why+=("$_invisible_left invisible store row(s) left, as requested")
                 __tac_info "Sessions" \
                     "[$_invisible_left orphan store row(s) the CLI cannot see - failing as requested]" \
                     "$C_Error"
@@ -2573,9 +2789,9 @@ function oc-purge() {
                     "[$_invisible_left orphan store row(s) the CLI cannot see - NOT deleted, NOT a purge failure]" \
                     "$C_Warning"
                 __tac_info "Sessions" \
-                    "[their session_nodes entry is '{}' with entry_valid=-1]" "$C_Dim"
+                    "[they are leftover cron-run records with no session behind them]" "$C_Dim"
                 __tac_info "Sessions" \
-                    "[only a schema-level or Doctor repair removes them]" "$C_Dim"
+                    "[the offline window retires them; this run never opened one]" "$C_Dim"
             fi
         fi
     fi
@@ -2631,6 +2847,10 @@ function oc-purge() {
     # The orphan population is said in the banner too, in words that distinguish it from a
     # failure: a run that deleted everything it could and left 21 invisible rows must not read
     # the same as a run that failed.
+    if (( ${OC_PURGE_ORPHANS_RETIRED:-0} > 0 ))
+    then
+        _extra+=", ${OC_PURGE_ORPHANS_RETIRED} orphan store row(s) retired"
+    fi
     if (( ${_invisible_left:-0} > 0 ))
     then
         _extra+=", $_invisible_left orphan store row(s) left (invisible to the CLI)"

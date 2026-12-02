@@ -1035,3 +1035,73 @@ EOS
     grep -q 'detached unit' "$_out"
     [ ! -s "$_promote" ]
 }
+
+@test "phase 1 pool: every agent is flushed, and each report stays one block" {
+    # The pool replaced a strict one-agent-at-a-time loop (2026-12-01: hal alone took ~4 minutes
+    # over 162 sessions while thirteen agents queued).  What this case would catch: a pool that
+    # STARTS the agents but never collects one (a missing slot, a lost pid), which would drop an
+    # agent's reset silently -- and interleaving, which would make the reports unreadable.
+    __oc_purge_memory_flush() {
+        printf 'MEMORY-BEGIN %s\n' "$1"
+        printf 'MEMORY-END %s\n' "$1"
+        return 0
+    }
+
+    __oc_purge_flush_all <<< "$(printf '%s\n' aris chief del finn)" > "$TAC_TEST_TMPDIR/pool.out"
+
+    [ "${#_OC_FLUSH_OK[@]}" -eq 4 ]
+    [ "${#_OC_FLUSH_SKIP[@]}" -eq 0 ]
+    for _a in aris chief del finn
+    do
+        grep -q "MEMORY-BEGIN $_a" "$TAC_TEST_TMPDIR/pool.out"
+        grep -q "MEMORY-END $_a" "$TAC_TEST_TMPDIR/pool.out"
+    done
+    # One agent's block is contiguous: BEGIN is immediately followed by its own END.
+    awk '/^MEMORY-BEGIN/{b=$2} /^MEMORY-END/{if ($2 != b) exit 1}' "$TAC_TEST_TMPDIR/pool.out"
+}
+
+@test "phase 1 pool: a refusing agent is skipped, never dropped from the verdict" {
+    # A flush that refuses must still be COUNTED as a skip, because the reset phase reads that
+    # list to withhold the reset.  What this case would catch: a worker's non-zero status lost
+    # in the pool, which would let a lane whose memory could not be proven be reset anyway.
+    __oc_purge_memory_flush() {
+        [[ "$1" == "del" ]] && return 1
+        return 2
+    }
+
+    __oc_purge_flush_all <<< "$(printf '%s\n' aris del)" > "$TAC_TEST_TMPDIR/pool2.out"
+
+    [ "${#_OC_FLUSH_OK[@]}" -eq 1 ]
+    [ "${_OC_FLUSH_OK[0]}" = "aris" ]
+    [ "${#_OC_FLUSH_SKIP[@]}" -eq 1 ]
+    [ "${_OC_FLUSH_SKIP[0]}" = "del" ]
+}
+
+@test "orphan store rows: the offline window retires the dead rows and publishes the count" {
+    # These are the rows no CLI verb removes (measured 2026-12-02: `sessions delete` answers
+    # not_found, `sessions cleanup --fix-missing` left hal's four untouched).  What this case
+    # would catch: a delete that takes a live session with it, or a count published without the
+    # rows actually going -- the failure the summary would then report as "left".
+    local _db="$TAC_TEST_TMPDIR/agents/hal/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (session_key text primary key, entry_valid integer);
+create table session_windows (session_key text);
+insert into session_nodes values ('agent:hal:cron:j1:run:r1', -1);
+insert into session_nodes values ('agent:hal:cron:j1:run:r2', -1);
+insert into session_nodes values ('agent:hal:main', 1);
+insert into session_windows values ('agent:hal:cron:j1:run:r1');
+insert into session_windows values ('agent:hal:cron:j1:run:r2');
+insert into session_windows values ('agent:hal:main');
+SQL
+    OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+
+    # Called directly, not through `run`: the published count lives in this shell's variable,
+    # and `run` would look for it in a subshell that has already exited.
+    __oc_purge_retire_orphan_rows > "$TAC_TEST_TMPDIR/retire.out"
+    [ "$?" -eq 0 ]
+    [ "$OC_PURGE_ORPHANS_RETIRED" -eq 2 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from session_nodes;')" -eq 1 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select session_key from session_nodes;")" = "agent:hal:main" ]
+    [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from session_windows;')" -eq 1 ]
+}
