@@ -1249,6 +1249,12 @@ FEED
     # dangling children behind because sqlite3 defaults to foreign_keys=OFF and the store's
     # ON DELETE CASCADE never ran (measured 2026-12-02: 1190 orphans, six agent databases
     # quarantined by the CLI, the whole fleet refusing to list sessions).
+    # The guard, not a bare assertion: the ARM64 CI runner has no `sqlite3` on PATH at all
+    # (`command not found`, status 127 on every call — measured 2026-12-02, run 46887007818),
+    # because the declared binary lives in ~/.local/bin and the runner's PATH does not include
+    # it.  A case that cannot build its store must SKIP and say so; it must not report a
+    # behaviour defect it never exercised.  Every other case in this file already guards.
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
     local _db="$TAC_TEST_TMPDIR/agents/hal/agent/openclaw-agent.sqlite"
     mkdir -p "$(dirname "$_db")"
     sqlite3 "$_db" <<'SQL'
@@ -1292,6 +1298,7 @@ SQL
     # "transcript empty".  What this case would catch: a clear that reports a count without the
     # rows going, a clear that spills into another session's events, and a delete whose cascade
     # did not run (the failure that quarantined six stores when it did).
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
     local _db="$TAC_TEST_TMPDIR/agents/vigil/agent/openclaw-agent.sqlite"
     mkdir -p "$(dirname "$_db")"
     sqlite3 "$_db" <<'SQL'

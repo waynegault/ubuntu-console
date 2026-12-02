@@ -89,6 +89,13 @@ def test_a_full_stall_chain_does_not_refuse_the_next_row(tmp_path: Path) -> None
         "TAC_DMESG_BIN": "/bin/true",
         "LLM_REGISTRY": str(registry),
         "LLM_STATE_DIR": str(tmp_path / ".llm"),
+        # The script re-execs itself under bin/heavy-job, which takes a BOX-WIDE flock at
+        # /tmp/heavy-job.lock and QUEUES INDEFINITELY when it is held.  Unpinned, this test
+        # was not hermetic: it waited on whatever real heavy job was running, and on a busy
+        # box that meant the pytest timeout killed it (measured 2026-12-02: run 46887007818,
+        # the `Run Python tests` step hung here while an investigator job held the lock).
+        # It is a fixture, not batch work, so it must not contend for the box's lock at all.
+        "HEAVY_JOB_LOCK": str(tmp_path / "heavy-job.lock"),
     }
     res = subprocess.run(
         ["bash", str(SCRIPT), "1"],
