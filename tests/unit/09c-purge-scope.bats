@@ -1198,6 +1198,40 @@ EOS
     [ "${_OC_FLUSH_SKIP[0]}" = "del" ]
 }
 
+@test "phase 1 pool: an interactive shell gets no job-control chatter" {
+    # Measured 2026-12-02: the first real pooled run buried its own reports in "[1] 2769978"
+    # and "[1] Exit 2 __oc_purge_flush_worker ..." lines, because an interactive shell
+    # announces every background job. What this case would catch: the pool leaving monitor
+    # mode on (the noise returns) or failing to restore it (job control lost after the run).
+    #
+    # The call is made FROM THE PROMPT, not from the rcfile: a startup file runs before bash
+    # has a prompt to print job status at, so the same call there produced no notification at
+    # all and the case passed against the unfixed module.
+    local _rc="$BATS_TEST_TMPDIR/pool.rc"
+    local _feed="$BATS_TEST_TMPDIR/pool.feed"
+    cat > "$_rc" <<EOF
+source "$REPO_ROOT/scripts/09c-oc-core.sh"
+__tac_info() { :; }
+__oc_purge_memory_flush() { printf 'Memory [%s]\n' "\$1"; return 2; }
+EOF
+    cat > "$_feed" <<'FEED'
+__oc_purge_flush_all <<< "aris"
+printf 'MON=[%s]\n' "$-"
+exit 0
+FEED
+
+    run bash -c "script -qec \"bash --rcfile '$_rc' -i\" /dev/null < '$_feed'"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Memory [aris]"* ]]
+    [[ "$output" != *"Exit 2"* ]]
+    [[ "$output" != *"[1]"* ]]
+    # Monitor mode is back for the prompt that follows the run.
+    local _mon_line
+    _mon_line=$(printf '%s\n' "$output" | grep -a 'MON=' | tr -d '\r')
+    [[ "$_mon_line" == *"m"* ]]
+}
+
 @test "orphan store rows: the offline window retires the dead rows and publishes the count" {
     # These are the rows no CLI verb removes (measured 2026-12-02: `sessions delete` answers
     # not_found, `sessions cleanup --fix-missing` left hal's four untouched).  What this case

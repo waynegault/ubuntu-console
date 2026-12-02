@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 64
+# Module Version: 65
+#   v65 (2026-12-02): the pool's own job-control chatter is gone from the report. Monitor mode is
+#   off while the agents run, restoring afterwards; the job-START line survives that (bash
+#   announces a job started inside a function regardless), so the spawn carries its stderr away
+#   from the report -- that fd holds nothing but the announcement. "Exit 2", the command's own
+#   "nothing to do" verdict, no longer appears beside the reports it names.
+#   Renumbered from v64 on rebase: the published v64 below had already taken that number.
 #   v64 (2026-12-02): ported onto v63, so the four entries that are still missing here land
 #       beside the lane's v58..v62 rather than instead of them. (1) THE OFFLINE WINDOW COULD NOT
 #       BE HANDLED BY ITS OWN CALLERS. `__oc_purge_owns_cgroup` (v54, D7) had ONE caller, the
@@ -1038,6 +1044,14 @@ function __oc_purge_flush_all() {
     do
         [[ -n "$_fk" ]] && _fq+=("$_fk")
     done
+    # JOB CONTROL ANNOUNCES EVERY BACKGROUND JOB IN AN INTERACTIVE SHELL -- "[1] 2769978",
+    # "[1] Exit 2 __oc_purge_flush_worker ..." -- and on 2026-12-02 those lines buried the
+    # per-agent reports in exactly the output they were meant to keep readable. Monitor mode is
+    # off for the pool and restored before returning; the user's prompt needs it afterwards.
+    # `Exit 2` is this command's own "nothing to do" verdict, not an error.
+    local _mon=0
+    [[ $- == *m* ]] && _mon=1
+    (( _mon )) && set +m
     local _flogdir=""
     _flogdir=$(mktemp -d "${TMPDIR:-/tmp}/oc-purge-flush.XXXXXX")
     if [[ -z "$_flogdir" ]]
@@ -1055,6 +1069,7 @@ function __oc_purge_flush_all() {
                 *)   _OC_FLUSH_SKIP+=("$_fk") ;;
             esac
         done
+        (( _mon )) && set -m
         return 0
     fi
 
@@ -1074,7 +1089,13 @@ function __oc_purge_flush_all() {
             fi
             _fagent[_s]="${_fq[$_fnext]}"
             _flog[_s]="$_flogdir/${_fagent[$_s]}.log"
-            __oc_purge_flush_worker "${_fagent[$_s]}" "${_flog[$_s]}" &
+            # THE GROUP AND ITS STDERR REDIRECT EXIST FOR ONE REASON: bash announces a job
+            # started INSIDE A FUNCTION with "[1] 27414" even with monitor mode off (measured
+            # 2026-12-02: `set +m` at the function head, and again at the caller, both still
+            # printed it). The worker's own stdout and stderr go into its log on the line
+            # above, so this fd carries only that one announcement.
+            # swallow-ok: the only output on this stderr is bash's job-start line
+            { __oc_purge_flush_worker "${_fagent[$_s]}" "${_flog[$_s]}" & } 2>/dev/null
             _fpid[_s]=$!
             _fnext=$(( _fnext + 1 ))
             _frun=$(( _frun + 1 ))
@@ -1108,6 +1129,7 @@ function __oc_purge_flush_all() {
         (( _freaped )) || sleep 0.2
     done
     rm -rf -- "$_flogdir"
+    (( _mon )) && set -m
     return 0
 }
 
