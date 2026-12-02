@@ -22,6 +22,17 @@ setup() {
     # shellcheck source=/dev/null
     source "$REPO_ROOT/bin/_tac-bin-lib.sh" 2>/dev/null || true
     source "$REPO_ROOT/bin/_tac-bin-lib.sh" >/dev/null 2>&1 || true
+    # THE PRIMARY LANE IS A BOX FACT AND MUST BE PINNED (measured 2026-12-02 on the
+    # XPS 15, x86_64 / intel-xe-cuda).  A case below pins LLAMA_CUDA_LANE_UNIT="" to
+    # exercise the LLAMA_LANE_SPECS filter, and the function then falls back to
+    # TAC_HOST_PRIMARY_LANE -- which the profile applier has already set to THIS box's
+    # serving lane.  On the XPS that is `llama-xe-minicpm5-1b-chat.service`, a NON-CUDA
+    # lane, so the case read "llama-xe- …" in a list it asserted to be CUDA-only and
+    # failed here while passing on the ASUS, whose primary IS a CUDA lane.  That is the
+    # box-literal defect in a test rather than in code: the assertion was about the
+    # filter and the ambient profile answered for it.  Pinning it here makes every case
+    # below measure the function instead of the box it ran on.
+    TAC_HOST_PRIMARY_LANE="llama-cuda-a-8081"
 }
 
 @test "lane units: the primary lane is listed even when the profile names only other CUDA lanes" {
@@ -56,6 +67,23 @@ setup() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"llama-cuda-a"* ]]
     [[ "$output" != *"llama-xe-"* ]]
+}
+
+@test "lane units: a NON-CUDA primary IS listed — the XPS serves through that lane" {
+    # THE OTHER BOX'S SHAPE, pinned so the case above cannot be "fixed" by dropping the
+    # primary.  intel-xe-cuda declares `llama-xe-minicpm5-1b-chat.service` as its PRIMARY
+    # lane (config/hosts.d/intel-xe-cuda.conf), so on the XPS the one lane a caller can
+    # stop, measure or restore is an Xe lane.  Excluding non-CUDA tiers from the list
+    # would leave every consumer with nothing to act on there — which is why the function
+    # lists the primary whatever tier it is, and filters only the LLAMA_LANE_SPECS tail.
+    # This case is what keeps that asymmetry deliberate rather than a leak.
+    LLAMA_LANE_SPECS=$'llama-xe-minicpm5-1b-chat.service|18081\nllama-cuda-a|18087'
+    LLAMA_CUDA_LANE_UNIT=""
+    TAC_HOST_PRIMARY_LANE="llama-xe-minicpm5-1b-chat.service"
+    run _tac_cuda_lane_units
+    [ "$status" -eq 0 ]
+    [ "$(printf '%s\n' "$output" | grep -c 'llama-xe-minicpm5-1b-chat.service')" -eq 1 ]
+    [[ "$output" == *"llama-cuda-a"* ]]
 }
 
 @test "lane units: an absent profile list prints the primary lane alone" {

@@ -423,22 +423,58 @@ EOF
 # unit that is spared is whatever LLAMA_LANE_KEEP_UNITS names, and the card is read
 # from that unit's own `# CARD:` line.
 
-@test "card-attr: the spared lane is a CUDA unit serving :18080 (not an Xe lane)" {
-    local unit
+@test "card-attr: the profile's spared lane exists, serves :18080, and declares a card" {
+    local unit card
+    # THE ASSIGNMENT IS GUARDED, and that is a defect this case carried: on a box whose
+    # profile declares no LLAMA_LANE_KEEP_UNITS the pipeline exits non-zero, and under
+    # bats' `set -e` the case ABORTED here — the "fall back to reading the shipped
+    # profile" block below was dead code (measured 2026-12-02 on the XPS 15, x86_64 /
+    # intel-xe-cuda, whose profile declares no keep unit at all).
     unit=$(bash -c 'source "$1"; tac_host_profile_apply >/dev/null 2>&1; printf "%s" "${LLAMA_LANE_KEEP_UNITS:-}"' \
-        _ "$REPO_ROOT/tools/host-profile.sh" 2>/dev/null | tr ' ' '\n' | grep -m1 .)
-    # The profile may need its facts stated; fall back to reading the shipped profile.
-    if [[ -z "$unit" ]]; then
-        unit=$(grep -oE 'LLAMA_LANE_KEEP_UNITS:=[^}]*' "$REPO_ROOT/config/hosts.d/asus-n1n-rtx-spark.conf" \
-            | head -1 | sed 's/.*:=//')
-    fi
-    [[ -n "$unit" ]] || { echo "no keep unit resolved"; return 1; }
+        _ "$REPO_ROOT/tools/host-profile.sh" 2>/dev/null | tr ' ' '\n' | grep -m1 . || true)
+    # No spare lane on this box is a TRUE answer, not a failure: the two profiles differ in
+    # whether anything is kept for memory search (asus-n1n-rtx-spark keeps its CUDA embed
+    # lane; intel-xe-cuda declares none), so a case that demanded one judged the runner.
+    # Skipping with the reason keeps the population honest: the ARM64 (ASUS) lane runs it.
+    [[ -n "$unit" ]] || skip "this box's profile declares no LLAMA_LANE_KEEP_UNITS - nothing is spared here"
     local unit_file="$REPO_ROOT/systemd/$unit"
     [[ -f "$unit_file" ]] || { echo "no unit file at $unit_file"; return 1; }
-    grep -q '^# CARD: CUDA' "$unit_file" \
-        || { echo "$unit is not declared CUDA: $(grep -m1 '^# CARD:' "$unit_file")"; return 1; }
+    # THE CARD IS THE UNIT'S OWN DECLARATION, NOT THIS CASE'S EXPECTATION.  This asserted
+    # `# CARD: CUDA` and :18080 together, which is the ASUS's shape: there the spared lane
+    # is llama-cuda-qwen3embedding-embed.  On the XPS the :18080 lane is
+    # llama-xe-embeddinggemma-embed, an Xe unit on an Intel iGPU, so the same assertion
+    # failed on a correct box.  What must hold on any box: the spared unit declares a card
+    # the repo names, serves the embedding port, and is the unit its profile keeps.
+    card=$(grep -m1 '^# CARD:' "$unit_file" || true)
+    [[ -n "$card" ]] || { echo "$unit declares no # CARD: line"; return 1; }
+    [[ "$card" =~ ^#\ CARD:\ (CUDA|Xe|none) ]] \
+        || { echo "$unit declares a card the repo does not name: $card"; return 1; }
     grep -q 'port 18080' "$unit_file" \
         || { echo "$unit does not serve :18080: $(grep -m1 '^Description=' "$unit_file")"; return 1; }
+}
+
+@test "card-attr: every profile that keeps a lane names a unit that ships, with a card" {
+    # THE BOX-INDEPENDENT HALF.  The case above can only run where a profile keeps a lane;
+    # this one runs everywhere and holds the rule for EVERY profile in the repo, so a
+    # profile that keeps a unit nothing ships cannot reach either box.  Derived from
+    # config/hosts.d/, not from the runner's facts.
+    local conf unit seen=0
+    for conf in "$REPO_ROOT"/config/hosts.d/*.conf
+    do
+        while IFS= read -r unit
+        do
+            [[ -n "$unit" ]] || continue
+            seen=$((seen + 1))
+            [[ -f "$REPO_ROOT/systemd/$unit" ]] \
+                || { echo "$(basename "$conf") keeps $unit, which no unit file ships"; return 1; }
+            grep -q '^# CARD:' "$REPO_ROOT/systemd/$unit" \
+                || { echo "$unit declares no # CARD:"; return 1; }
+        done < <(grep -oE 'LLAMA_LANE_KEEP_UNITS:=[^}"]*' "$conf" 2>/dev/null \
+            | sed 's/.*:=//' | tr ' ' '\n')
+    done
+    # A vacuous pass is the failure this guard exists for: if the declaration's spelling
+    # changes, `seen` stays 0 and every assertion above is skipped silently.
+    [[ "$seen" -ge 1 ]] || { echo "no profile declares LLAMA_LANE_KEEP_UNITS - locator is stale"; return 1; }
 }
 
 @test "card-attr: the doc block names that unit and drops the false Xe claim" {

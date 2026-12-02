@@ -186,9 +186,20 @@ stub_uname() {
     # that key outranks the arch/CUDA/render facts, so without it this case passes only
     # on a box whose CPU string matches the profile (measured 2026-11-11: the CI runner
     # read a generic CPU and detection reported "no profile matches").
+    #
+    # THE RECORDED OVERRIDE FILE IS BYPASSED, or this case judges the RUNNER instead of the
+    # profile (measured 2026-12-02 on the XPS 15).  `tac_host_profile_selected` asks
+    # `~/.llm/host-profile` BEFORE detection, and this box records `intel-xe-cuda` there — so
+    # the simulated aarch64 facts were never read and the case compared the XPS's five-lane
+    # table against the arm64 one.  It passed on the ASUS only because that box's record
+    # happens to name the profile under test, which is the definition of a case that passes on
+    # one box: the assertion was about the arm64 PROFILE, and the ambient record answered it.
+    # 2026-12-02 before this line: "PROFILE=intel-xe-cuda" and five llama-xe-/cuda/cpu lanes;
+    # with it: "PROFILE=asus-n1n-rtx-spark" and the three CUDA lanes asserted below.
     run env -u LLAMA_LANE_SPECS -u TAC_HOST_PROFILE -u LLM_HOST_PROFILE \
         TAC_HOST_CPU_OVERRIDE="Cortex-X925" \
         TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        TAC_HOST_PROFILE_FILE="$BATS_TEST_TMPDIR/no-recorded-profile" \
         bash -c 'source "$1"; printf "%s\n" "$LLAMA_LANE_SPECS"' \
         _ "$REPO_ROOT/scripts/01-constants.sh"
     [ "$status" -eq 0 ]

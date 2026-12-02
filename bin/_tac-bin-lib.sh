@@ -16,7 +16,13 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2026-12-02): _tac_cuda_lane_units' CONTRACT is now stated as what it does.  It lists
+#     the primary lane WHATEVER TIER IT IS, then the CUDA-tier tail: intel-xe-cuda declares an
+#     Xe lane as its primary, so on the XPS that lane is the only one a caller can act on, and
+#     a "CUDA-only" list would empty itself there.  No behaviour change — a box-blind case in
+#     tests/unit/101-uncovered-pure-helpers.bats asserted the CUDA-only reading and failed on
+#     the XPS while passing on the ASUS, so the fix is the case plus this contract.
 #   v40 (2026-11-30): the clean-room runner hold checks whether a JOB IS IN FLIGHT before
 #     stopping a runner.  `is-active` is true whenever the listener is up, so the hold killed
 #     CI mid-run: measured 11:22:51, the sweep took wsl-console-arm64 down 1s into its job and
@@ -861,11 +867,19 @@ _tac_cuda_lane_unit() {
     printf '%s\n' "$_u"
 }
 
-# _tac_cuda_lane_units — every CUDA lane THIS box declares, one per line.
+# _tac_cuda_lane_units — every lane THIS box declares that a consumer may act on, one per line.
 #
 # From the profile's LLAMA_LANE_SPECS (`<unit>|<port>` per line), filtered to the CUDA tier,
 # with the primary lane first and de-duplicated.  Empty when the profile is absent: a caller
 # that needs a list must then say so, not fall back to another box's names.
+#
+# THE PRIMARY IS LISTED WHATEVER TIER IT IS, and that is deliberate rather than a leak of the
+# CUDA filter: intel-xe-cuda declares an Xe lane as its PRIMARY (config/hosts.d/
+# intel-xe-cuda.conf), because on the XPS that is the one lane that serves.  A list that
+# dropped it would leave every caller with nothing to stop, measure or restore there.  So the
+# contract is "the primary lane, plus the CUDA-tier lanes" — filtered on the SPECS tail only.
+# Measured 2026-12-02: a case asserting a CUDA-only list passed on the ASUS and failed on the
+# XPS for exactly this reason, and the case was box-blind, not the function.
 # @stdout one unit per line.
 _tac_cuda_lane_units() {
     local _primary _lane _port
