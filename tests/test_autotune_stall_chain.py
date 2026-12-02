@@ -75,6 +75,11 @@ def test_a_full_stall_chain_does_not_refuse_the_next_row(tmp_path: Path) -> None
     env = {
         **os.environ,
         "HOME": str(tmp_path),
+        # THE STORE IS A BOX FACT. The ASUS profile derives it from $HOME; the XPS derives
+        # it from LLAMA_DRIVE_ROOT (/mnt/m by default), so a throwaway HOME alone left the
+        # fixture invisible there and the run died on "/mnt/m/active/dummy.gguf" (measured
+        # 2026-12-02, nightly on XPS15-9520). Both knobs point at the same tmp tree.
+        "LLAMA_DRIVE_ROOT": str(tmp_path / "models"),
         "PATH": f"{stub}:{os.environ['PATH']}",
         "AUTOTUNE_SELFTEST": "1",
         "CUDA_STALL_FILE": str(stalls),

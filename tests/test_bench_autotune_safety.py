@@ -208,7 +208,11 @@ __model_bench 1
             text=True,
             encoding="utf-8",
             errors="strict",
-            timeout=20,
+            # The snippet sources 11e and runs __model_bench under stubs. 20s held on the
+            # ASUS and timed out on the XPS (measured 2026-12-02, nightly on XPS15-9520),
+            # which is a slower shell for this path; 90s is headroom, not a changed bar --
+            # the assertion is the exit status and the message, not the clock.
+            timeout=90,
             env=env,
             check=False,
         )

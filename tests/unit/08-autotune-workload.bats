@@ -248,6 +248,7 @@ EOS
     run env -u VIRTUAL_ENV -u HEAVY_JOB_HELD HOME="$sandbox/home" \
         PATH="$sandbox/bin:$PATH" TAC_TEST_TMPDIR="$sandbox" \
         AUTOTUNE_SELFTEST=1 \
+        LLAMA_DRIVE_ROOT="$sandbox/home/models" \
         LLM_REGISTRY="$sandbox/models.conf" \
         LLM_STATE_DIR="$sandbox/.llm" TAC_STATE_DIR="$sandbox/tac-state" \
         HEAVY_JOB_LOCK="$sandbox/heavy-job.lock" \

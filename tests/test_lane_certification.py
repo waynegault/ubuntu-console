@@ -209,8 +209,12 @@ def test_the_embedding_lanes_are_the_only_ones_excluded() -> None:
     all_lanes = {
         u.stem for u in SYSTEMD.glob("llama-cuda-*.service") if "models/active/" in u.read_text(encoding="utf-8")
     }
-    assert "llama-cuda-qwen3coder-30b-chat" in certified
-    assert "llama-cuda-qwen25-3b-measure" in certified
+    # WHICH lanes exist is a BOX fact: the tracked units serve rows from THIS box's
+    # registry, and the XPS's registry does not hold the ASUS's 30B row (measured
+    # 2026-12-02, nightly on XPS15-9520).  Naming two lanes made the check ASUS-shaped.
+    # What must hold everywhere is that the exclusion does not swallow a chat lane --
+    # and that at least one lane survived it, or the loop below proves nothing.
+    assert certified, "no lane serves a certified row -- the exclusion check is vacuous"
     for name in all_lanes - certified:
         assert "embed" in name, f"{name} serves a registry row but was excluded"
 
@@ -310,7 +314,23 @@ def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tm
     # would become a lane of its own on the next run.
     unit = SYSTEMD / "llama-cuda-qwen3coder-30b-chat.service"
     registry = _registry_path()
+    # THE LANE IS CHOSEN FROM THIS BOX'S CERTIFIED SET, not by name: the XPS registry does
+    # not hold the 30B row (measured 2026-12-02, nightly on XPS15-9520), so a hardcoded
+    # unit name made the gate's own teeth un-runnable there.  A lane qualifies when it
+    # declares BOTH fields the two mutations use, so each mutant is a real change.
+    candidates = [
+        u
+        for u in _lane_units()
+        if "batch" in _declared(u)
+        and "threads" in _declared(u)
+        and _declared(u)["batch"][0] != "4096"
+        and _declared(u)["threads"][0] != "7"
+    ]
+    assert candidates, "no certified lane can be mutated on this box -- the gate's teeth are untested"
+    unit = candidates[0]
     row = _row(registry, _model_file(unit))
+    declared_batch = _declared(unit)["batch"][0]
+    declared_threads = _declared(unit)["threads"][0]
     # What a careless edit looks like, in the two directions that matter:
     #   * the value changes and the declaration does NOT — the served number is not the
     #     declared one, which is the case a reader would be misled by;
@@ -329,12 +349,12 @@ def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tm
     # green — its documented limit — while the reason check still fires, because the
     # untouched reason no longer names the certified value it argues about.
     assert test_undeclared_deviations(mutant) is None
-    with pytest.raises(AssertionError, match="declares batch=2048 but serves 4096"):
+    with pytest.raises(AssertionError, match=rf"declares batch={declared_batch} but serves 4096"):
         test_declarations_match_what_is_served(mutant)
 
     # ...and a lane line rewritten out of step with its own declaration.  The mutant's
     # `--threads 7` IS in its text — that is the mutation — so the assertion belongs on
     # the SERVED value, and on the gate naming it.
     undeclared = _reasons(unit, {"threads": "7"}, row, tmp_path)
-    with pytest.raises(AssertionError, match="declares threads=10 but serves 7"):
+    with pytest.raises(AssertionError, match=rf"declares threads={declared_threads} but serves 7"):
         test_declarations_match_what_is_served(undeclared)
