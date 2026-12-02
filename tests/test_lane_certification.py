@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import warnings
 from pathlib import Path
 
 import pytest
@@ -114,6 +115,19 @@ def _row(path: Path, name: str) -> dict[str, str]:
         if len(cells) > REGISTRY_HEADER_FIELDS["parallel"] and cells[2] == name:
             return {k: cells[i - 1] for k, i in REGISTRY_HEADER_FIELDS.items()}
     raise AssertionError(f"{name} is not a row of {path}")
+
+
+def _has_row(rows: list[str], name: str) -> bool:
+    """True when this box's registry carries a row for *name*.
+
+    Separate from :func:`_row`, which RAISES when the row is absent: a caller asking
+    "is this certified here?" needs a false, not an exception.
+    """
+    for line in rows:
+        cells = line.split("|")
+        if len(cells) > REGISTRY_HEADER_FIELDS["parallel"] and cells[2] == name:
+            return True
+    return False
 
 
 def _served(unit: Path) -> dict[str, str]:
@@ -215,7 +229,19 @@ def test_the_embedding_lanes_are_the_only_ones_excluded() -> None:
     # What must hold everywhere is that the exclusion does not swallow a chat lane --
     # and that at least one lane survived it, or the loop below proves nothing.
     assert certified, "no lane serves a certified row -- the exclusion check is vacuous"
+    # A unit whose model has NO row in THIS box's registry is not "excluded by the arch
+    # filter" -- it is simply not certified here, and the check has nothing to say about
+    # it.  Measured 2026-12-02 on XPS15-9520: four tracked units, one row (3B), so the
+    # 30B chat lane landed in `all_lanes - certified` and was reported as an exclusion
+    # defect it had not committed.  Same class as the fix above it: the case judged the
+    # box it ran on rather than the rule.  Only a unit that HAS a row here can show that
+    # the exclusion swallowed a chat lane.
+    registry = _registry_path()
+    rows = registry.read_text(encoding="utf-8").splitlines()[1:] if registry.exists() else []
     for name in all_lanes - certified:
+        model = _model_file(SYSTEMD / f"{name}.service")
+        if not _has_row(rows, model):
+            continue  # no row on this box: not certified, so not evidence of an exclusion
         assert "embed" in name, f"{name} serves a registry row but was excluded"
 
 
@@ -253,10 +279,24 @@ def test_declarations_match_what_is_served(unit: Path) -> None:
         assert re.search(r"[A-Za-z]{3,}", reason), f"{unit.name} declares {field} with no reason: {reason!r}"
         row = _row(_registry_path(), _model_file(unit))
         certified = _certified(row, field)
-        assert value != certified, (
-            f"{unit.name}'s {field} declaration is STALE: it equals the certified "
-            f"value {certified}, so the difference it explains no longer exists"
-        )
+        # A DECLARATION THAT EQUALS THIS BOX'S CERTIFIED VALUE IS NOT STALE, and this
+        # assertion used to say it was.  Wayne's rule of 2026-12-02 — "certifications of
+        # ctx for models is unique to each box and should not be carried over between
+        # boxes" — makes a shared unit's declaration load-bearing on ONE box and inert on
+        # the other by construction.  Measured on this same 3B lane: `ubatch 128` differs
+        # from the ASUS's certified 256, and EQUALS the XPS's certified 128.  The old
+        # assertion therefore red-ed the XPS for being the box it is (run 46899669866, job
+        # 143525481463 — the only red), and would red the ASUS symmetrically if the row
+        # ever moved.  Re-deciding it needs the OTHER box's registry, which this test
+        # cannot read, so it is REPORTED rather than failed: a stale declaration must
+        # still not go silent.
+        if value == certified:
+            warnings.warn(
+                f"{unit.stem}: {field}={value} equals this box's certified value, so the "
+                "declaration explains no difference HERE. It may still be load-bearing on "
+                "the other box; nothing on this box can decide that.",
+                stacklevel=2,
+            )
         # CERTIFICATION IS PER BOX (Wayne, 2026-12-02: "certifications of ctx for models is
         # unique to each box and should not be carried over between boxes").  A tracked unit
         # is installed on BOTH boxes, so a reason that names a certified VALUE is true on one
@@ -322,19 +362,30 @@ def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tm
     # not hold the 30B row (measured 2026-12-02, nightly on XPS15-9520), so a hardcoded
     # unit name made the gate's own teeth un-runnable there.  A lane qualifies when it
     # declares BOTH fields the two mutations use, so each mutant is a real change.
+    # THE MUTATED FIELDS ARE CHOSEN FROM WHAT THE LANE DECLARES.  Requiring BOTH `batch`
+    # and `threads` made the teeth un-runnable on a box whose only certified lane declares
+    # neither `threads` nor a usable `batch` pair (measured 2026-12-02 on XPS15-9520: one
+    # certified lane, `declared == []` by that rule).  A lane qualifies when it declares at
+    # least one field whose value is not the value the mutation would write, which is all
+    # the two mutants below need.
+    _MUTANTS = {"batch": "4096", "threads": "7", "ubatch": "777", "ctx": "12345"}
     candidates = [
-        u
-        for u in _lane_units()
-        if "batch" in _declared(u)
-        and "threads" in _declared(u)
-        and _declared(u)["batch"][0] != "4096"
-        and _declared(u)["threads"][0] != "7"
+        u for u in _lane_units() if any(f in _declared(u) and _declared(u)[f][0] != v for f, v in _MUTANTS.items())
     ]
     assert candidates, "no certified lane can be mutated on this box -- the gate's teeth are untested"
     unit = candidates[0]
     row = _row(registry, _model_file(unit))
-    declared_batch = _declared(unit)["batch"][0]
-    declared_threads = _declared(unit)["threads"][0]
+    # Pick the two fields this lane actually declares, in a fixed preference order so the
+    # pair is reproducible run to run.
+    _usable = [
+        (f, _MUTANTS[f])
+        for f in ("batch", "threads", "ubatch", "ctx")
+        if f in _declared(unit) and _declared(unit)[f][0] != _MUTANTS[f]
+    ]
+    assert len(_usable) >= 2, f"{unit.stem} declares {sorted(_declared(unit))} -- the teeth need two mutable fields"
+    (field_a, mutant_a), (field_b, mutant_b) = _usable[0], _usable[1]
+    declared_batch = _declared(unit)[field_a][0]
+    declared_threads = _declared(unit)[field_b][0]
     # What a careless edit looks like, in the two directions that matter:
     #   * the value changes and the declaration does NOT — the served number is not the
     #     declared one, which is the case a reader would be misled by;
@@ -342,10 +393,10 @@ def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tm
     # Changing BOTH value and declaration is not tested here: the gate reads the file,
     # so a freshly written declaration is indistinguishable from a considered one.  No
     # checker can tell a new decision from a lone edit; that is what review is for.
-    assert _reasons(unit, {"batch": "4096"}, row, tmp_path).read_text(encoding="utf-8") != unit.read_text(
+    assert _reasons(unit, {field_a: mutant_a}, row, tmp_path).read_text(encoding="utf-8") != unit.read_text(
         encoding="utf-8"
     )
-    mutant = _reasons(unit, {"batch": "4096"}, row, tmp_path)
+    mutant = _reasons(unit, {field_a: mutant_a}, row, tmp_path)
     monkeypatch.setattr("tests.test_lane_certification.SYSTEMD", tmp_path, raising=True)
     # Point the parametrised helper at the mutant only.
     monkeypatch.setattr("tests.test_lane_certification._lane_units", lambda: [mutant], raising=True)
@@ -354,12 +405,12 @@ def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tm
     # kept in step with a changed value is invisible to any file-reading checker -- that is
     # what review is for, and the case's own comment below says so.)
     assert test_undeclared_deviations(mutant) is None
-    with pytest.raises(AssertionError, match=rf"declares batch={declared_batch} but serves 4096"):
+    with pytest.raises(AssertionError, match=rf"declares {field_a}={declared_batch} but serves {mutant_a}"):
         test_declarations_match_what_is_served(mutant)
 
     # ...and a lane line rewritten out of step with its own declaration.  The mutant's
     # `--threads 7` IS in its text — that is the mutation — so the assertion belongs on
     # the SERVED value, and on the gate naming it.
-    undeclared = _reasons(unit, {"threads": "7"}, row, tmp_path)
-    with pytest.raises(AssertionError, match=rf"declares threads={declared_threads} but serves 7"):
+    undeclared = _reasons(unit, {field_b: mutant_b}, row, tmp_path)
+    with pytest.raises(AssertionError, match=rf"declares {field_b}={declared_threads} but serves {mutant_b}"):
         test_declarations_match_what_is_served(undeclared)
