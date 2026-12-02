@@ -44,7 +44,7 @@
 ║ oc stop Delete agent by ID ║
 ║ oc mem-index Rebuild vector memory index ║
 ║ oc memory-search Semantic memory search ║
-║ oc purge Reset sessions (mains/cron kept); empty hal main ║
+║ oc purge Reset sessions; names its driving lane, skips it ║
 ║ occhat [sessionKey] Open chat page for a session in browser ║
 ╠══════════════════════════════════════════════════════════════════════════════╣
 ║ OPENCLAW — CONFIG & LOGS ║

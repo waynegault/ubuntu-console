@@ -2,7 +2,11 @@
 # ─── Module: 12-dashboard-help ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 37
+# Module Version: 38
+#   v38 (2026-12-01): the `oc purge` row stops claiming it empties `hal`.  It has reset EVERY
+#   agent's main by default since v35 (2026-10-24) and skips the lane the shell is driving
+#   since v54, so the row named a default that no longer exists.  It now says what the command
+#   does: resets sessions, names its driving lane, and skips it.
 #   v37 (2026-11-22): the GPU row labels a shared-memory host's figure "Mb carved".
 #   nvidia-smi's memory.total is a per-boot CARVE of one pool there, not the model
 #   budget (measured: 5495 / 8192 MiB beside a 102401 MiB pool), so the unlabelled
@@ -725,7 +729,7 @@ function tactical_help() {
         __hRow "oc stop" "Delete agent by ID"
         __hRow "oc mem-index" "Rebuild vector memory index"
         __hRow "oc memory-search" "Semantic memory search"
-        __hRow "oc purge" "Reset sessions (mains/cron kept); empty hal main"
+        __hRow "oc purge" "Reset sessions; names its driving lane, skips it"
         __hRow "occhat [sessionKey]" "Open chat page for a session in browser"
 
         __hSection "OPENCLAW — CONFIG & LOGS"

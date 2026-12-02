@@ -1374,4 +1374,96 @@ MOCK
     [[ "$output" == *"2 main(s) reset"* ]] || { echo "summary must count both"; return 1; }
 }
 
+@test "oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration" {
+    # Measured 2026-12-01 on this box: a tool shell of an agent turn exports QWEN_CODE_AGENT_ID
+    # (and QWEN_CODE_SESSION_ID), so `oc purge` run from it can name its own driver and does not
+    # need `OC_PURGE_SELF_AGENT=` typed -- the refusal it printed named no lane to type.  Read
+    # from the RESET ARGV: a pass means the loop never reset the driver, not that it said so.
+    export __TAC_OPENCLAW_OK=1
+    export OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET OC_PURGE_SELF_AGENT
+    export QWEN_CODE_AGENT_ID=alpha QWEN_CODE_SESSION_ID=s-1
+    mkdir -p "$OC_AGENTS/alpha/agent" "$OC_AGENTS/alpha/sessions" \
+        "$OC_AGENTS/beta/agent" "$OC_AGENTS/beta/sessions"
+    for _agent in alpha beta
+    do
+        sqlite3 "$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite" \
+            "create table session_windows(session_key text);" \
+            "create table session_nodes(session_key text, current_session_id text, entry_json text);" \
+            "create table session_transcript_archives(archive_name text);" \
+            "create table session_transcript_cold_archives(archive_name text);" \
+            "insert into session_windows values('agent:$_agent:main');" \
+            "insert into session_nodes values('agent:$_agent:main','sid-1','{\"sessionId\":\"sid-1\"}');"
+    done
+    mkdir -p "$TAC_TEST_TMPDIR/bin"
+    cat > "$TAC_TEST_TMPDIR/bin/openclaw" <<'MOCK'
+#!/usr/bin/env bash
+case "$1 ${2:-}" in
+    "sessions --all-agents") printf '%s\n' '{"sessions":[{"key":"agent:alpha:main"},{"key":"agent:beta:main"}]}' ;;
+    "gateway call") printf '%s\n' "$*" >> "$TAC_TEST_TMPDIR/rpc-argv"; printf '%s\n' '{"ok":true}' ;;
+esac
+MOCK
+    chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
+    export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+
+    run oc-purge
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    grep -qF 'agent:beta:main' "$TAC_TEST_TMPDIR/rpc-argv" || { echo "the other lane was not reset"; return 1; }
+    ! grep -qF 'agent:alpha:main' "$TAC_TEST_TMPDIR/rpc-argv" \
+        || { echo "the shell's own lane was reset - the guard read no hint"; return 1; }
+    [[ "$output" == *"agent:alpha:main KEPT - this run's own driver"* ]]
+    [[ "$output" == *"the driving lane's own main KEPT"* ]]
+}
+
+@test "oc purge: a server's lane export is NOT trusted as this shell's driver" {
+    # The other side of the same boundary.  `qwen serve` hands QWEN_CODE_AGENT_ID to every exec
+    # it spawns, so a teammate's shell carries the COORDINATOR's id with no session of its own;
+    # trusting it would SKIP that lane as "this run's driver" and sweep the rest silently.
+    # Dropped, the run has no hint at all, so the guard REFUSES before any destructive phase --
+    # fail-safe, and it names the lane-less declaration as the way through, which is honest for
+    # a shell that is not inside a `qwen serve` session.  Asserted on the RESET helper: a
+    # borrowed id must never reach it (either direction: skip or sweep).
+    export __TAC_OPENCLAW_OK=1
+    export OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET OC_PURGE_SELF_AGENT QWEN_CODE_SESSION_ID
+    export QWEN_CODE_AGENT_ID=alpha
+    mkdir -p "$OC_AGENTS/alpha/agent" "$OC_AGENTS/alpha/sessions" \
+        "$OC_AGENTS/beta/agent" "$OC_AGENTS/beta/sessions"
+    for _agent in alpha beta
+    do
+        sqlite3 "$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite" \
+            "create table session_windows(session_key text);" \
+            "insert into session_windows values('agent:$_agent:main');"
+    done
+    mkdir -p "$TAC_TEST_TMPDIR/bin"
+    cat > "$TAC_TEST_TMPDIR/bin/openclaw" <<'MOCK'
+#!/usr/bin/env bash
+case "$1 ${2:-}" in
+    "sessions --all-agents") printf '%s\n' '{"sessions":[{"key":"agent:alpha:main"},{"key":"agent:beta:main"}]}' ;;
+    "gateway call") printf '%s\n' '{"ok":true}' ;;
+esac
+MOCK
+    chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
+    export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
+    __oc_purge_memory_flush() { return 0; }
+    __oc_purge_memory_promote_all() { return 0; }
+    __oc_purge_reset_main() { printf '%s\n' "$1" >> "$TAC_TEST_TMPDIR/reset-argv"; return 0; }
+    # The boundary is dispatch-side, so this case drives `oc purge` and not `oc-purge`: the
+    # library sourcing above on its own would bypass the one line that drops a server-wide id.
+    __oc_purge_offline_window() { bash -c "$*"; }
+
+    run oc purge
+
+    [[ "$output" == *"REFUSED (rc 1) - the driving lane is undetermined"* ]] \
+        || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"nothing was deleted and no session was flushed"* ]] \
+        || { printf '%s\n' "$output"; return 1; }
+    [ ! -e "$TAC_TEST_TMPDIR/reset-argv" ] \
+        || { echo "a server-wide export reached a destructive phase"; return 1; }
+    ! grep -q 'KEPT - this run' <<< "$output"
+}
+
 # end of file

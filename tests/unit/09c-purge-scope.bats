@@ -19,6 +19,17 @@ setup() {
 
     source "$REPO_ROOT/scripts/09c-oc-core.sh"
 
+    # A GLOBAL health PREDICATE: the window calls `timeout 10 openclaw health`, the shim resolves
+    # it in-process, and a function with a hyphenated name is internal to the window, so no
+    # function stub here can answer it.  One PATH stub does, for every case.
+    mkdir -p "$TAC_TEST_TMPDIR/bin"
+    cat > "$TAC_TEST_TMPDIR/bin/openclaw" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+    chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
+    export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
+
     # Silence the console renderer so assertions read only the function's rc/output.
     __tac_info() { :; }
 }
@@ -37,6 +48,10 @@ teardown() { rm -rf "$TAC_TEST_TMPDIR"; }
 # The shim drops `-k <dur>` and the duration, then runs the remaining argv here, so the
 # command IS a shell function and the stub is reached.  It implements no deadline on
 # purpose: a case that needs one should say so, and none here does.
+# IT IS REQUIRED TO OBSERVE THE GATEWAY CALLS AT ALL (measured 2026-12-01): in production
+# `timeout` is an EXTERNAL binary, so `timeout -k 30 180 systemctl --user stop` execs the real
+# systemctl and a shell-function stub never sees the call.  A case that stubs systemctl or
+# openclaw without this helper is asserting on calls that actually ran in the box's systemd.
 stub_timeout() {
     timeout() {
         while [[ $# -gt 0 && "$1" == -* ]]; do
@@ -766,6 +781,10 @@ EOS
 # ---------------------------------------------------------------------------
 
 @test "self-agent: a declared lane is returned verbatim, and an EMPTY declaration is a lane-less run" {
+    # The hint is cleared first: v58 gives QWEN_CODE_AGENT_ID precedence over the declaration,
+    # and this suite can run inside a shell that exports one.  An inherited value would make
+    # the lane-less half of this case pass for the wrong reason.
+    unset QWEN_CODE_AGENT_ID
     OC_PURGE_SELF_AGENT=hal
     [ "$(__oc_purge_self_agent)" = "hal" ]
     OC_PURGE_SELF_AGENT=
@@ -827,10 +846,112 @@ EOF
     # OPENCLAW_AGENT_ID in the tool shell's environment, no lane name anywhere in the /proc
     # ancestry (exec bash -> spawn-broker worker -> child-group anchor -> gateway -> systemd),
     # and `openclaw sessions list` carries no run state.  There is nothing to read.
-    unset OC_PURGE_SELF_AGENT
+    unset OC_PURGE_SELF_AGENT QWEN_CODE_AGENT_ID
     run __oc_purge_self_agent
     [ "$status" -eq 1 ]
     [ -z "$output" ]
+}
+
+# ---------------------------------------------------------------------------
+# v58: the hint the shell already carries, and what beats what.
+#
+# Measured 2026-12-01: a tool shell of an agent turn exports QWEN_CODE_AGENT_ID (empty there,
+# i.e. no lane named), and the `qwen serve` daemon that hosts it does not.  The declaration
+# v54 added is still what covers a box whose shells carry none -- but it used to be read FIRST
+# and by SHAPE alone, so a stale export silently outranked a measured hint.
+# ---------------------------------------------------------------------------
+
+@test "self-agent: the shell's own QWEN_CODE_AGENT_ID is the lane, with nothing declared" {
+    # Measured 2026-12-01 on this box.  Without it, the very report this change was opened from
+    # printed "name the lane" and no lane to name: the one source that needs no typing was
+    # already in the environment and unread.
+    unset OC_PURGE_SELF_AGENT
+    export QWEN_CODE_AGENT_ID=hal
+    [ "$(__oc_purge_self_agent)" = "hal" ]
+}
+
+@test "self-agent: an EMPTY declaration no longer overrules a lane the shell carries" {
+    # The pasted report's own repair -- OC_PURGE_SELF_AGENT= -- is honest at a terminal and a
+    # LIE from an agent turn: it declares the lane-less sweep, i.e. reset all fourteen
+    # including the driver, which is the D6 run.  A hint outranks it.
+    export QWEN_CODE_AGENT_ID=hal
+    OC_PURGE_SELF_AGENT=
+    [ "$(__oc_purge_self_agent)" = "hal" ]
+}
+
+@test "self-agent: a declaration that MATCHES the shell's id is accepted" {
+    export QWEN_CODE_AGENT_ID=hal
+    OC_PURGE_SELF_AGENT=hal
+    [ "$(__oc_purge_self_agent)" = "hal" ]
+}
+
+@test "self-agent: a declaration that CONTRADICTS the shell's id is rc 2, not a silent choice" {
+    # THE FALSIFIER FOR THE PRECEDENCE ITSELF.  Two sources that disagree are a contradiction,
+    # and either choice is a guess: trusting the declaration resets hal while the shell runs in
+    # finn; trusting the hint resets finn while the operator named hal.  Measured 2026-12-01:
+    # the id names an agent host, not a lane, so "hal" in a finn shell is possible.  No lane is
+    # printed -- rc 2 with a name would be a guess with a label on it -- only the disagreement.
+    # Asserted on the STDOUT only: the disagreement is explained on stderr by design, and the
+    # helper itself is a prerequisite so a missing one is a red here, not a silent 127.
+    [ "$(type -t __oc_purge_self_agent)" = "function" ]
+    export QWEN_CODE_AGENT_ID=finn
+    OC_PURGE_SELF_AGENT=hal
+    # Read the rc on the helper's own line, as oc-purge does: sourcing the console installs an
+    # ERR trap, so a failing simple command inside a case aborts the case before $? is read
+    # (measured here: the `_out=$(...)` form reported "failed with status 2" and never asserted).
+    local _out="" _rc=0
+    _out="$(__oc_purge_self_agent 2>/dev/null)" || _rc=$?
+    [ "$_rc" -eq 2 ]
+    [ -z "$_out" ]
+}
+
+@test "self-agent: rc 2 and rc 1 get DIFFERENT advice, from one helper" {
+    # The refusal and the dry run both print this helper, so a disagreement elsewhere is a
+    # single edit here.  Asserted on content: the undetermined advice names the declaration,
+    # the contradiction advice names the disagreement and says to unset BOTH.
+    [ "$(type -t __oc_purge_self_refusal)" = "function" ]
+    unset QWEN_CODE_AGENT_ID
+    local _out="" _rc=0
+    _out="$(__oc_purge_self_refusal 1)" || _rc=$?
+    [ "$_rc" -eq 0 ]
+    [[ "$_out" == *"OC_PURGE_SELF_AGENT=<id>"* ]]
+    [[ "$_out" != *"disagrees"* ]]
+    _out="$(__oc_purge_self_refusal 2)" || _rc=$?
+    [ "$_rc" -eq 0 ]
+    [[ "$_out" == *"disagrees"* ]]
+}
+
+@test "refusal: the lane-less declaration is NOT the leading advice, and the bracket is closed" {
+    # Measured from the pasted 2026-12-01 report, which ended at the second of two lines:
+    #   "[name the lane: OC_PURGE_SELF_AGENT=hal. EMPTY for a terminal/detached run."
+    # Two defects in one print line: the node's title ended in ".", so nothing could follow it,
+    # and the LINE had no closing bracket -- no test read a printed line, so nothing noticed.
+    # The repair that means no lane is no longer the only one offered: an agent carrying the
+    # report is satisfied by EMPTY too, and that is the sweep that kills its own run.
+    unset QWEN_CODE_AGENT_ID
+    local _out="" _rc=0
+    _out="$(__oc_purge_self_refusal 1)" || _rc=$?
+    [ "$_rc" -eq 0 ]
+    [ "$(printf '%s\n' "$_out" | head -n 1)" = "[name the lane: OC_PURGE_SELF_AGENT=<id>; this shell's id is none]" ]
+    [[ "$_out" == *"OC_PURGE_ALLOW_SELF_RESET=1 sweeps all"* ]]
+    # Every line is bracketed, both ends.  THE DASH: the console's own renderer wraps a status in
+    # "[ ]" and its callers pass the brackets INSIDE the string, so a line carrying both ends
+    # printed "]".  Asserted here rather than left to a reader.
+    local _line
+    while IFS= read -r _line
+    do
+        [[ "$_line" == "["*"]" ]] || { echo "unbracketed advice line: $_line"; return 1; }
+    done <<< "$_out"
+}
+
+@test "refusal: the lane-less word is QUALIFIED where it is printed, so it cannot read as 'do this'" {
+    # The exact hazard: a lane-less declaration from an agent turn resets the driver.  The word
+    # survives (a terminal genuinely has no lane), but it says whose it is.
+    unset QWEN_CODE_AGENT_ID
+    local _out="" _rc=0
+    _out="$(__oc_purge_self_refusal 1)" || _rc=$?
+    [ "$_rc" -eq 0 ]
+    [[ "$_out" == *"no lane of your own"* ]]
 }
 
 @test "dry run: an undeclared caller is shown as a REFUSED reset phase, not fourteen resets" {
@@ -1104,4 +1225,221 @@ SQL
     [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from session_nodes;')" -eq 1 ]
     [ "$(sqlite3 "file:$_db?mode=ro" "select session_key from session_nodes;")" = "agent:hal:main" ]
     [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from session_windows;')" -eq 1 ]
+}
+# ---------------------------------------------------------------------------
+# v58: D7 one layer down.  `__oc_purge_owns_cgroup` was written to guard a CALLER, and one
+# caller (oc-purge) obeys it.  The function it protects still stopped the unit unconditionally,
+# so anything else that opens the window inside the gateway's cgroup would be killed by its own
+# stop -- and the caller's guard was the evidence that this is the production shape, not a
+# hypothetical.  The window now refuses for itself.
+#
+# HOW THE SELF-KILL IS SHOWN.  Measured here: a stop that sends a signal back INTO the shell
+# does not reach it (the command substitution runs in a subshell, and the kill lands on that
+# subshell), so a fixture cannot demonstrate the signal.  What it CAN show is everything the
+# function does AROUND the stop -- it stops the unit and falls into the restore arm -- and that
+# is what the refusal removes.
+# ---------------------------------------------------------------------------
+
+@test "offline window: inside the gateway's cgroup it REFUSES and never stops the unit" {
+    local _log="$TAC_TEST_TMPDIR/window.log" _ran="$TAC_TEST_TMPDIR/ran" _refusal="$TAC_TEST_TMPDIR/refusal"
+    : > "$_log"
+    : > "$_refusal"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_refusal"; }
+    __oc_purge_owns_cgroup() { return 0; }        # the measured production shape
+    _probe() { echo reached >> "$_ran"; return 0; }
+    # The marker records NOTHING: if the refusal were bypassed, a logging stub would be run
+    # through it and the case would read that ordering rather than the guard.
+    run __oc_purge_offline_window _probe
+    [ "$status" -eq 3 ]                           # not opened: distinct from the command's rc
+    [ ! -e "$_ran" ]                              # the promote never ran outside a window
+    [ ! -s "$_log" ]                              # NO systemctl ran at all: not stopped, not probed
+    grep -q 'cgroup' "$_refusal"                  # and it says why, on the renderer
+}
+
+@test "offline window: OUTSIDE the cgroup it still opens, so the guard cannot remove the phase" {
+    # The falsifier for the refusal: a function that refuses everywhere would pass the case
+    # above and make promotion permanently unreachable -- a guard that never lets the
+    # operation run is not a guard.  Asserted on the stop actually being issued.
+    # NEITHER CASES BELOW MAY CALL THE FUNCTION AS A BARE STATEMENT.  Measured 2026-12-01:
+    # sourcing the console installs `set -E; trap __tac_err_handler ERR`, and with that trap
+    # `bash -c 'false; true'` never runs the `true` -- so a non-zero return from the function
+    # under test skipped every remaining assertion, and bats reported no result for the case at
+    # all ("Executed 59 instead of expected 61").  The verdict is taken into a variable instead.
+    local _log="$TAC_TEST_TMPDIR/window2.log" _ran="$TAC_TEST_TMPDIR/ran2" _out="$TAC_TEST_TMPDIR/w2.out"
+    : > "$_log"
+    : > "$_out"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_out"; }
+    __oc_purge_owns_cgroup() { return 1; }
+    # A SYSTEMCTL FUNCTION, NOT A TIMEOUT WHOSE ARGV IS PARSED.  Measured 2026-12-01: `timeout` is
+    # an EXTERNAL binary in production, so `timeout -k 30 180 systemctl --user stop` execs the
+    # real systemctl and a shell-function stub never sees it.  `stub_timeout` resolves the call
+    # in-process, which is the only way this layer can observe the stop at all.
+    stub_timeout
+    systemctl() {
+        printf '%s\n' "$*" >> "$_log"
+        [[ "$*" == *is-active* ]] && return 0     # the gateway IS serving: there is a window
+        return 0
+    }
+    # HEALTH ANSWERS, so the restore arm is not a real 60-probe wait.  Measured 2026-12-01: without
+    # this the window is correct and the case still times out at ten minutes, because
+    # `__oc_purge_gateway_restore` polls `timeout 10 openclaw health` up to 60 times with sleep 3.
+    openclaw() { return 0; }
+    _probe() { echo reached >> "$_ran"; return 0; }
+    # THE STATUS COMES FROM A SUBSHELL THAT CANNOT FAIL (`set +e`, then `echo` last).  Measured
+    # 2026-12-01: sourcing the console installs `set -E; trap __tac_err_handler ERR`, and a bare
+    # `f` or `X=$(f)` statement that returns non-zero fires that trap and the case's own report is
+    # lost (bats then prints no result at all -- "Executed 5 instead of expected 6").  A subshell
+    # whose last command is `echo` gives the verdict without ever leaving a failing statement.
+    local _rc=""
+    _rc="$(set +e; __oc_purge_offline_window _probe >/dev/null 2>&1; printf '%s' "$?")"
+    [ "$_rc" = "0" ] || { echo "the window returned $_rc outside the cgroup"; return 1; }
+    [ -e "$_ran" ]                                # and the command really ran
+    [ -s "$_log" ]                                # and systemctl was reached at all
+    # The POSITIVE probes too: on v57 a timeout stub that never logged left `is-active` looking
+    # unsuccessful, so the window ran the command with nothing open -- exactly the silent shape
+    # v58 names.  Asserting only the ABSENCE of a stop passed on that defect.
+    # `$*` inside a shell function excludes its own name, so the log carries `--user ...`, not
+    # `systemctl --user ...` (measured 2026-12-01: the first version of these greps could never
+    # match, whatever the code did).
+    grep -q -- '--user is-active' "$_log"
+    grep -q -- '--user stop openclaw-gateway.service' "$_log"
+    grep -q -- '--user start openclaw-gateway.service' "$_log"
+    ! grep -q 'no window to open' "$_out"
+}
+
+@test "offline window: an already-stopped gateway runs the command and SAYS it opened no window" {
+    # Measured 2026-12-01 while writing the case above: the offline branch ran the command and
+    # said nothing, so a promote that was refused for "exclusive offline state ownership" had no
+    # line saying no window had been opened.  Silent-success shape; now stated.
+    local _log="$TAC_TEST_TMPDIR/window3.log" _ran="$TAC_TEST_TMPDIR/ran3" _out="$TAC_TEST_TMPDIR/w3.out"
+    : > "$_log"
+    : > "$_out"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_out"; }
+    __oc_purge_owns_cgroup() { return 1; }
+    systemctl() {
+        printf '%s\n' "$*" >> "$_log"
+        return 1                                  # unit inactive / absent: nothing to open
+    }
+    _probe() { echo reached >> "$_ran"; return 0; }
+    # Same subshell verdict as the case above, for the same measured reason.
+    local _rc=""
+    _rc="$(set +e; __oc_purge_offline_window _probe >/dev/null 2>&1; printf '%s' "$?")"
+    [ "$_rc" = "0" ] || { echo "an offline gateway returned $_rc: not a failure to open a window"; return 1; }
+    [ -e "$_ran" ]
+    ! grep -q -- '--user stop' "$_log"
+    grep -q 'no window to open' "$_out"
+}
+
+@test "dispatch: the lane a TURN's shell carries reaches the purge, and a server's export does not" {
+    # THE BOUNDARY, which is where the hint either exists or does not.  2026-12-01 measurement
+    # on this box: a tool shell of qwen-code runs from `cli.js --acp`, exports
+    # QWEN_CODE_AGENT_ID (and QWEN_CODE_SESSION_ID) and does NOT export CLAUDE_CODE_AGENT_ID;
+    # the `cli.js serve` daemon that hosts it exports neither, and hands the id to every exec it
+    # spawns, including a teammate's.  So: a session attached to the id is a lane's own shell; an
+    # id alone is a server-wide export, which must not be read as this shell's driver.
+    # The falsifier for the whole case: an implementation that trusted any id would reset the
+    # driver from a teammate's shell, and one that dropped every id would refuse every turn.
+    local _seen="$TAC_TEST_TMPDIR/seen"
+    local _driver="$TAC_TEST_TMPDIR/driver.sh"
+    # A spy instead of the command, written as a script so the fragment can be sourced in a
+    # subshell carrying the variables under test: `bash -c` would not see a function defined here.
+    printf '%s\n' '#!/usr/bin/env bash' \
+        'printf "%s|%s\n" "${QWEN_CODE_AGENT_ID-<unset>}" "${OC_PURGE_SELF_AGENT-<unset>}" >> "$OCP_SEEN"' \
+        > "$_driver"
+    chmod +x "$_driver"
+    local _src
+    _src="$(sed -n '/^        purge) /,/^        # Config & Logs/p' "$REPO_ROOT/scripts/09c-oc-core.sh")"
+    [[ -n "$_src" ]]
+    _src="${_src/oc-purge \"\$@\"/"$_driver"}"
+    # A case arm only parses inside a case statement: the fragment is carried into one, which is
+    # the shape the dispatcher itself gives it.
+    _src="case purge in
+$_src
+esac"
+    : > "$_seen"
+    # Every scenario is spelled in FULL, and with `env`: assigning QWEN_CODE_SESSION_ID= passes
+    # an empty value, which is SET (an empty session id is not "no session"), and inheriting the
+    # harness's own exports would make the turn's case pass for the harness's reason.
+    env -u QWEN_CODE_SESSION_ID -u QWEN_CODE_AGENT_ID -u OC_PURGE_SELF_AGENT \
+        OCP_SEEN="$_seen" QWEN_CODE_AGENT_ID=hal QWEN_CODE_SESSION_ID=s-1 OC_PURGE_SELF_AGENT= \
+        bash -c "$_src"                          # 1: a turn's shell, no declaration
+    env -u QWEN_CODE_SESSION_ID -u QWEN_CODE_AGENT_ID -u OC_PURGE_SELF_AGENT \
+        OCP_SEEN="$_seen" QWEN_CODE_AGENT_ID=hal OC_PURGE_SELF_AGENT= \
+        bash -c "$_src"                          # 2: a server's export, lane-less declaration
+    env -u QWEN_CODE_SESSION_ID -u QWEN_CODE_AGENT_ID -u OC_PURGE_SELF_AGENT \
+        OCP_SEEN="$_seen" bash -c "$_src"        # 3: a plain TERMINAL shell
+    [ "$(sed -n 1p "$_seen")" = "hal|" ]          # a turn's shell: the lane survives
+    [ "$(sed -n 2p "$_seen")" = "|" ]             # a server's export: dropped, declaration kept
+    # A terminal inherits nothing and stays UNSET -- the case where the purge must refuse and
+    # tell the operator to declare.
+    [ "$(sed -n 3p "$_seen")" = "<unset>|<unset>" ]
+}
+
+@test "cache clear: an UNSET TAC_CACHE_DIR is a skipped step, not a shell error mid-run" {
+    # Measured 2026-12-01: under `set -u` the four `rm -f "$TAC_CACHE_DIR/..."` lines were a
+    # SHELL ERROR ("TAC_CACHE_DIR: unbound variable"), so nothing after them ran -- in this
+    # suite every purge case died at the first cache line, and a real shell only escaped it
+    # because it sources the constants that set the variable.  The run must reach its end.
+    unset TAC_CACHE_DIR
+    export __TAC_OPENCLAW_OK=1
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET QWEN_CODE_AGENT_ID
+    export OC_PURGE_SELF_AGENT=hal
+    local _out="$TAC_TEST_TMPDIR/cache.out" _reached="$TAC_TEST_TMPDIR/reached"
+    : > "$_out"
+    : > "$_reached"
+    __tac_info() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$_out"; }
+    __oc_purge_store_census() { return 0; }
+    __oc_purge_session_keys() { printf '%s\n' agent:hal:main; }
+    __oc_purge_broken_tombstones() { :; }
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+    __oc_purge_ensure_serving() { echo serving >> "$_reached"; return 0; }
+    __oc_purge_delete_sessions() { echo deleted >> "$_reached"; printf '%s' "0 1 0 0 0 0"; }
+    __oc_purge_prune_orphans() { printf '%s' "0"; }
+    __oc_purge_store_left_count() { printf '%s' "0"; return 0; }
+    __oc_purge_reset_main() { return 0; }
+    openclaw() { printf '%s\n' '{"sessions":[]}'; return 0; }
+    stub_timeout
+    run oc-purge
+    [ "$status" -eq 0 ]
+    # THE PHASES AFTER THE CACHE WERE REACHED -- the guard is that the run survives the clear,
+    # and the clear is the step whose absence would silently leave stale sessions behind.
+    grep -q 'deleted' "$_reached"
+    grep -q 'TAC_CACHE_DIR is unset' "$_out"
+    grep -q 'Purge Complete' "$_out"
+}
+
+@test "cache clear: WITH a cache dir it still clears the four session caches" {
+    # The falsifier for the guarded prefix: a prefix that skipped the clear everywhere would
+    # pass the case above and leave stale session data behind, which is the only reason the
+    # four lines exist.
+    export TAC_CACHE_DIR="$TAC_TEST_TMPDIR/cache"
+    mkdir -p "$TAC_CACHE_DIR"
+    local _f
+    for _f in oc_sessions.json oc_agents.json oc_agent_use.txt oc_agent_stats.tsv
+    do
+        : > "$TAC_CACHE_DIR/$_f"
+    done
+    export __TAC_OPENCLAW_OK=1
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET QWEN_CODE_AGENT_ID
+    export OC_PURGE_SELF_AGENT=hal
+    __tac_info() { :; }
+    __oc_purge_store_census() { return 0; }
+    __oc_purge_session_keys() { printf '%s\n' agent:hal:main; }
+    __oc_purge_broken_tombstones() { :; }
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+    __oc_purge_ensure_serving() { return 0; }
+    __oc_purge_delete_sessions() { printf '%s' "0 1 0 0 0 0"; }
+    __oc_purge_prune_orphans() { printf '%s' "0"; }
+    __oc_purge_store_left_count() { printf '%s' "0"; return 0; }
+    __oc_purge_reset_main() { return 0; }
+    openclaw() { printf '%s\n' '{"sessions":[]}'; return 0; }
+    stub_timeout
+    run oc-purge
+    [ "$status" -eq 0 ]
+    for _f in oc_sessions.json oc_agents.json oc_agent_use.txt oc_agent_stats.tsv
+    do
+        [ ! -e "$TAC_CACHE_DIR/$_f" ] || { echo "$_f was not cleared"; return 1; }
+    done
 }

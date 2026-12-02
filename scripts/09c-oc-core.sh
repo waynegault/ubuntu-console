@@ -1,7 +1,31 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 63
+# Module Version: 64
+#   v64 (2026-12-02): ported onto v63, so the four entries that are still missing here land
+#       beside the lane's v58..v62 rather than instead of them. (1) THE OFFLINE WINDOW COULD NOT
+#       BE HANDLED BY ITS OWN CALLERS. `__oc_purge_owns_cgroup` (v54, D7) had ONE caller, the
+#       phase-2 skip; `__oc_purge_offline_window` still stopped `openclaw-gateway.service`
+#       unconditionally, so a second caller inside the gateway's cgroup would be killed by the
+#       unit it stopped. The window now refuses for itself (rc 3) before touching it, and its
+#       "already offline" branch says no window was opened instead of running the command
+#       silently. (2) `rm -f "$TAC_CACHE_DIR/..."` under `set -u` is a SHELL ERROR, not a missing
+#       file: with errexit it ended the whole command before a single session was deleted
+#       (measured in the 09c suite, where every purge case stopped at the first cache line). The
+#       four clears share one guarded prefix. (3) THE LANE WAS ASKED FOR AND NOT READ:
+#       `QWEN_CODE_AGENT_ID` is exported by the host that runs the turn's tool shell (measured:
+#       `cli.js --acp` carries it and QWEN_CODE_SESSION_ID; the `qwen serve` daemon carries
+#       neither), so the helper now reads it as a HINT and treats the DECLARATION as a
+#       cross-check -- matching id accepted, an EMPTY declaration no longer overrules a hint,
+#       a contradictory id is rc 2 (a contradiction refuses; a guess is how the driver gets
+#       reset). The dispatcher drops an id that arrives with NO session attached, because a
+#       server hands its id to every exec it spawns and a teammate's lease is not this shell's
+#       driver. v62's prompt+terminal declaration still covers the human at a prompt; this adds
+#       the case it cannot: a shell that has no prompt and does know its lane. (4) The refusal's
+#       advice and the dry run's now come from ONE helper (`__oc_purge_self_refusal`) and every
+#       line is bracketed both ends -- v54's second line ended ". EMPTY for a terminal/detached
+#       run" with no closing bracket, and led with the declaration that resets a driver when
+#       typed from an agent turn.
 #   v63 (2026-12-02): three changes to what a run says and how long it takes.
 #   (1) Phase 1 distils agents in a bounded pool (OC_PURGE_FLUSH_JOBS, default 4) instead of
 #   strictly one after another: hal alone took ~4 minutes over 162 sessions on 2026-12-01 while
@@ -559,7 +583,22 @@ function oc() {
         agent-usage)   oc-agent-use "$@" ;;
         mem-index)     mem-index "$@" ;;
         memory-search) oc-memory-search "$@" ;;
-        purge)         oc-purge "$@" ;;
+        purge)         # A TURN'S LANE HINT SURVIVES; A DAEMON-WIDE ONE DOES NOT (v58).
+                       # QWEN_CODE_AGENT_ID is exported by the host that runs the tool shell, and
+                       # `oc purge` NEEDS it: measured 2026-12-01, a turn's shell carried it (and
+                       # the `qwen serve` on this box does not), and without reading it the
+                       # command could only ever print "name the lane" -- it already knew it.
+                       # What is dropped is the export a SERVER hands every exec that has no lane
+                       # of its own: `qwen serve` sets the id on the shells it spawns, so a
+                       # teammate's lease must not be read as this shell's driver.  The rule is
+                       # the one the rest of this file keeps -- a lane name is trusted only with
+                       # its identity, and an id with no session attached to it is no identity.
+                       # The declaration OC_PURGE_SELF_AGENT="" is honoured (no lane here).
+                       if [[ -z "${QWEN_CODE_SESSION_ID:-}" ]]
+                       then
+                           QWEN_CODE_AGENT_ID=
+                       fi
+                       oc-purge "$@" ;;
         # Config & Logs
         conf)          occonf "$@" ;;
         config)        oc-config "$@" ;;
@@ -1376,8 +1415,8 @@ function __oc_purge_promote_possible() {
 
 # __oc_purge_offline_window — stop the Gateway so the offline-only memory writes can run, run
 # the caller's command, then GUARANTEE the Gateway comes back.  Returns 1 if it could not
-# restart, and says so loudly: a purge that leaves the fleet dark is worse than a purge that
-# never ran.
+# restart, 3 if the window was refused because this process lives in the Gateway's own cgroup,
+# and says so loudly: a purge that leaves the fleet dark is worse than a purge that never ran.
 #
 # Wayne, 2026-11-25T19:06Z: "i dont mind purge closing the gateway as long as it starts again."
 # That is a change of owner position.  v33 recorded "oc-purge NEVER stops or restarts the
@@ -1400,10 +1439,26 @@ function __oc_purge_offline_window() {
         __tac_info "Offline" "[offline window: no command supplied]" "$C_Error"
         return 1
     fi
+    # THE WINDOW'S OWN STOP WOULD KILL THIS RUN, SO THE FUNCTION REFUSES FROM THERE (v58).
+    # `__oc_purge_owns_cgroup` was added in v54 (D7) to guard the CALLER, and the caller still
+    # skips phase 2 when it answers yes -- but that guard is what proved this function's stop
+    # kills its own caller, and a guard on one caller is not a property of the function.  A
+    # `systemctl --user stop` is a cgroup kill (KillMode=mixed), so inside the gateway's cgroup
+    # the command this function wraps would run and then the shell would die with the unit.
+    # rc 3 = "not opened", distinct from the command's own status, so a caller can tell a
+    # refused window from a promote that ran and failed.
+    if __oc_purge_owns_cgroup
+    then
+        __tac_info "Offline" \
+            "[offline window REFUSED - inside $_svc's cgroup; stopping it would kill this run]" \
+            "$C_Error"
+        return 3   # 3 = not opened (distinct from the wrapped command's own status)
+    fi
     # swallow-ok: an inactive or absent unit IS the "already offline" answer; the caller then runs the command and the promote refusal reports itself
     if ! systemctl --user is-active -q "$_svc" 2>/dev/null
     then
         # Already offline (a maintenance window, or a stopped box): just run the command.
+        __tac_info "Offline" "[Gateway not serving - no window to open; running the command]" "$C_Dim"
         "${_cmd[@]}"
         return $?
     fi
@@ -2101,31 +2156,67 @@ function __oc_purge_reset_scope() {
 # process that would have stopped the gateway was gone. A destructive command must not be
 # able to kill its own driver, so purge REFUSES to reset the main it is itself running in.
 #
-# Detection has to work from inside a tool shell. Measured 2026-11-26, in that order:
-#   - the environment carries no agent id: the gateway's own environ has OPENCLAW_SERVICE_*
-#     but no OPENCLAW_AGENT_ID, and the tool shell inherits exactly that;
-#   - the ancestry carries none either: /proc walk upward is exec-tool bash -> spawn-broker
-#     worker.js -> service-child-group-anchor.js -> openclaw-gateway -> systemd --user, and no
-#     link names a lane;
-#   - `openclaw sessions --all-agents --json` exposes no run state (sessionStartedAt, totals,
-#     participants -- no `state`, no holder), so it cannot say which main is executing.
-# A control that must GUESS which lane it is about to destroy is the defect, not the fix.
-# So the caller declares itself, and the run REFUSES rather than guessing when it is
-# unset — the same shape as promote's offline gate: no unambiguous identity, no destructive
-# phase. Leaving the whole reset phase to a human `OC_PURGE_SELF_AGENT=` is loud and safe;
-# resetting the wrong lane during an unattended nightly sweep is silent, and this command's
-# own history is fourteen mains emptied in alphabetical order up to the point the driver died.
-#
-#   OC_PURGE_SELF_AGENT=<id>   the lane whose main is THIS shell's driver: it is skipped
-#   OC_PURGE_SELF_AGENT=""     declares "no driver lane" (a human at a terminal, a detached unit)
-#   unset                      the caller did not say, so the reset phase REFUSES and names it
-#
+# TWO SOURCES, AND THE ORDER BETWEEN THEM IS THE DESIGN (v58).
+#   HINT         whatever the shell exports as QWEN_CODE_AGENT_ID.  Measured 2026-12-01: it is
+#                in the environment of the tool shells this box's agent turns run (it was
+#                empty there, i.e. no lane named), and it is ABSENT from the unapplied default
+#                of a daemon, so its presence means an agent host is driving the shell.  It
+#                needs nothing typed, which is what the pasted report asked for -- "name the
+#                lane" was printed WITHOUT the lane to name.
+#   DECLARATION  OC_PURGE_SELF_AGENT.  v54 established that no source on this box names the
+#                lane (2026-11-26, in this order: the gateway's environ has OPENCLAW_SERVICE_*
+#                but no OPENCLAW_AGENT_ID; the /proc walk up is exec-tool bash -> spawn-broker
+#                worker.js -> service-child-group-anchor.js -> openclaw-gateway -> systemd
+#                --user, no link names a lane; `sessions --all-agents --json` carries no run
+#                state).  So when the hint is absent the caller still declares:
+#                  OC_PURGE_SELF_AGENT=<id>  that lane's main is this shell's driver: SKIPPED
+#                  OC_PURGE_SELF_AGENT=     no driver lane: honest at a terminal, a lie from an
+#                                            agent turn
+#                  unset                     the caller did not say: REFUSED
+# The precedence, stated rather than implied (v54's single source had none because it had no
+# second source): the DECLARATION is checked LAST and by IDENTITY, so a stale export cannot
+# silently outrank a measured hint, and a second derivation cannot quietly replace the first.
+#   hint only                          -> the hint's lane
+#   hint present, declaration EMPTY    -> the hint's lane (the lane-less word is overruled,
+#                                         because this shell was driven by a lane)
+#   hint present, declaration names the SAME id -> that lane (agreement, nothing to weigh)
+#   hint present, declaration names one whose ID differs -> rc 2 (a CONTRADICTION; the id names
+#                                         an unchecked agent host, so identity cannot be proven)
+#   no hint, declaration names one     -> that lane
+#   no hint, declaration EMPTY         -> rc 0 with no output: declared lane-less
+#   no hint, declaration UNSET         -> rc 1: undetermined, the destructive phases REFUSE
+# STATUS IS THE ONLY CHANNEL for "undetermined" (rc 1) or "contradiction" (rc 2); the lane, when
+# there is one, is the output.  A control that must GUESS which lane it is about to destroy is
+# the defect, not the fix -- the same shape as promote's offline gate: no unambiguous identity,
+# no destructive phase.
 # OC_PURGE_ALLOW_SELF_RESET=1 overrides the skip for a detached driver that genuinely wants all
-# fourteen; it is the only way the invoking lane's main is emptied while it is still live.
+# fourteen; it is the only way the invoking lane's main is emptied while it is still live, and
+# it is what a `qwen serve` shell -- which belongs to no lane, so it can skip nothing -- must use.
+# Returns 0 with the lane (or with nothing when declared lane-less), 1 undetermined, 2 contradiction.
 function __oc_purge_self_agent() {
+    local _hint="${QWEN_CODE_AGENT_ID:-}" _decl=""
     if [[ -n "${OC_PURGE_SELF_AGENT+set}" ]]
     then
-        printf '%s\n' "${OC_PURGE_SELF_AGENT}"
+        _decl="${OC_PURGE_SELF_AGENT}"
+    fi
+    if [[ -n "$_decl" ]]
+    then
+        if [[ -n "$_hint" && "$_hint" != "$_decl" ]]
+        then
+            __oc_purge_stderr "(OC_PURGE_SELF_AGENT=$_decl contradicts QWEN_CODE_AGENT_ID=$_hint:" \
+                " identity cannot be proven, so neither is trusted)"
+            return 2   # 2 = the two sources contradict each other
+        fi
+        printf '%s\n' "$_decl"
+        return 0
+    fi
+    if [[ -n "$_hint" ]]
+    then
+        printf '%s\n' "$_hint"
+        return 0
+    fi
+    if [[ -n "${OC_PURGE_SELF_AGENT+set}" ]]
+    then
         return 0
     fi
     return 1
@@ -2141,6 +2232,32 @@ if [[ $- == *i* && -t 0 && -z "${OC_PURGE_SELF_AGENT+set}" ]]
 then
     export OC_PURGE_SELF_AGENT=""
 fi
+# __oc_purge_self_refusal — what to do about an undetermined (rc 1) or contradictory
+# (rc 2) driving lane.  ONE place, so the refusal and the dry run cannot give different
+# instructions for the same status -- the defect this command has already paid for twice (the
+# reset scope, v37; the preview's list against the run's, v54).
+#
+# WHY "EMPTY" IS NO LONGER THE LEADING ADVICE (v58).  v54's two lines were "[name the lane:
+# OC_PURGE_SELF_AGENT=hal. EMPTY for a terminal/detached run." and they were read, in the
+# report that prompted this change, by something that had to choose.  An agent carrying the
+# report and a `qwen serve` shell are both satisfied by EMPTY -- and the lane-less declaration
+# then silently resets the lane the turn is driving, which is the D6 run exactly.  So the
+# lane-less word is qualified where it is printed and the way out that can kill nothing comes
+# first.  `OC_PURGE_ALLOW_SELF_RESET=1` is the third case: it skips no lane, so a shell that
+# belongs to no lane (qwen serve) still completes all fourteen.
+function __oc_purge_self_refusal() {
+    case "${1:-1}" in
+        2)
+            printf '%s\n' \
+                "[OC_PURGE_SELF_AGENT disagrees with this shell's QWEN_CODE_AGENT_ID]" \
+                "[unset both, or name the lane whose id the shell already carries]" ;;
+        *)
+            printf '%s\n' \
+                "[name the lane: OC_PURGE_SELF_AGENT=<id>; this shell's id is ${QWEN_CODE_AGENT_ID:-none}]" \
+                "[no lane of your own (terminal, detached unit): OC_PURGE_SELF_AGENT=]" \
+                "[this shell drives a lane but carries no id: OC_PURGE_ALLOW_SELF_RESET=1 sweeps all]" ;;
+    esac
+}
 
 # __oc_purge_owns_cgroup — is this shell INSIDE the gateway's own service cgroup?
 #
@@ -2244,7 +2361,7 @@ function oc-purge() {
     # dry run, which is a side effect the name denies.
     if (( _dry_run == 1 ))
     then
-        local _agent_dir _key _tb_recovered _reset_scope _dry_key
+        local _agent_dir _key _tb_recovered _dry_key _line _self="" _self_rc=0
         # The destructive arm lists every KEY it would delete.  Its old form printed one summary
         # line while every other arm listed keys -- so the one irreversible action was the one
         # with no preview (Wayne, 2026-11-25: "i don't think it works properly").  Derived from
@@ -2277,7 +2394,8 @@ function oc-purge() {
         # UNDECLARED caller does not suppress the list -- it is listed as WOULD RESET and the
         # phase is flagged REFUSED above it, because a preview's job is to show what the run
         # would do if admitted, and the refusal is what the run actually does.
-        local _self="" _self_rc=0
+        _self=""
+        _self_rc=0
         if [[ "${OC_PURGE_ALLOW_SELF_RESET:-0}" == "1" ]]
         then
             _self=""
@@ -2288,8 +2406,11 @@ function oc-purge() {
         if (( _self_rc != 0 ))
         then
             __tac_info "Sessions" \
-                "[WOULD REFUSE the reset phase - OC_PURGE_SELF_AGENT is unset; name the driving lane]" \
-                "$C_Error"
+                "[WOULD REFUSE the reset phase - undetermined or contradictory driving lane]" "$C_Error"
+            while IFS= read -r _line
+            do
+                __tac_info "Sessions" "$_line" "$C_Dim"
+            done < <(__oc_purge_self_refusal "$_self_rc")
         elif [[ -n "$_self" ]]
         then
             __tac_info "Sessions" \
@@ -2361,14 +2482,27 @@ function oc-purge() {
     fi
 
     # 2. Clear session state caches
-    # swallow-ok: removing a cache file that may not exist is the intended state, not a failure — these are rebuilt on next read
-    rm -f "$TAC_CACHE_DIR/oc_sessions.json" 2>/dev/null
-    # swallow-ok: as above — an absent cache file is already the desired end state
-    rm -f "$TAC_CACHE_DIR/oc_agents.json" 2>/dev/null
-    # swallow-ok: as above — an absent cache file is already the desired end state
-    rm -f "$TAC_CACHE_DIR/oc_agent_use.txt" 2>/dev/null
-    # swallow-ok: as above — an absent cache file is already the desired end state
-    rm -f "$TAC_CACHE_DIR/oc_agent_stats.tsv" 2>/dev/null
+    # THE PREFIX IS PART OF THE GUARD, NOT DECORATION (v58).  Under `set -u` an unset
+    # TAC_CACHE_DIR makes `"$TAC_CACHE_DIR/oc_sessions.json"` a SHELL ERROR, not a missing file:
+    # `rm` never runs, the expansion fails, and depending on errexit the whole of `oc purge`
+    # exits before the first delete.  Measured 2026-12-01 in the 09c suite, where every purge
+    # case stopped dead at the first cache line.  A real shell sources the constants that set
+    # it, so this is the test's exposure as much as production's -- and an expansion that
+    # cannot fail is better than one that does.  One prefix, four uses, so the four lines
+    # cannot drift apart.
+    # The files go one to a line on purpose: the swallow on the last one carries its marker
+    # on THAT line, because the counter attaches a marker only to the line directly below it,
+    # and measured 2026-12-01 the continuation form left the redirection unclassified.
+    local _cache_dir="${TAC_CACHE_DIR:-}"
+    if [[ -n "$_cache_dir" ]]
+    then
+        rm -f "$_cache_dir/oc_sessions.json"
+        rm -f "$_cache_dir/oc_agents.json"
+        rm -f "$_cache_dir/oc_agent_use.txt"
+        rm -f "$_cache_dir/oc_agent_stats.tsv" 2>/dev/null  # swallow-ok: absent cache is intended; rebuilt on read
+    else
+        __tac_info "Sessions" "[TAC_CACHE_DIR is unset - no session shell cache to clear]" "$C_Dim"
+    fi
 
     # THE DRIVER GUARD RUNS BEFORE ANY MUTATION (v59).  It used to sit after the session
     # delete, so a run that would be REFUSED at the reset phase had already deleted sessions:
@@ -2379,10 +2513,11 @@ function oc-purge() {
     # An undeclared caller aborts the destructive phases (v54, D6).  Measured 2026-11-26
     # 14:47-14:51: the run reset the five alphabetically-first mains and then stopped, because
     # the fifth was the main whose turn owned the exec running the loop.  A destructive run must
-    # not be able to kill its driver, and it must not guess which lane that is: detection is
-    # impossible from inside a tool shell (no OPENCLAW_AGENT_ID in the environment, no lane name
-    # in the /proc ancestry, no run state in `sessions list`), so OC_PURGE_SELF_AGENT declares
-    # it and an unset value REFUSES.
+    # not be able to kill its driver, and it must not guess which lane that is.  v63 reads the
+    # lane from the shell's own QWEN_CODE_AGENT_ID when the host exported one and treats
+    # OC_PURGE_SELF_AGENT as the cross-check; an undetermined (rc 1) or contradictory (rc 2)
+    # answer REFUSES, and the advice comes from __oc_purge_self_refusal so this arm and the
+    # preview cannot give different instructions.
     local _self="" _self_rc=0 _self_out=""
     if [[ "${OC_PURGE_ALLOW_SELF_RESET:-0}" != "1" ]]
     then
@@ -2397,11 +2532,13 @@ function oc-purge() {
         if (( _self_rc != 0 ))
         then
             __tac_info "Purge" \
-                "[REFUSED - OC_PURGE_SELF_AGENT is unset: this run cannot tell whether it would reset its own driver]" \
+                "[REFUSED (rc $_self_rc) - the driving lane is undetermined or contradictory]" \
                 "$C_Error"
-            __tac_info "Purge" \
-                "[set the lane (OC_PURGE_SELF_AGENT=hal oc purge), or OC_PURGE_SELF_AGENT= to declare none]" \
-                "$C_Dim"
+            local _line
+            while IFS= read -r _line
+            do
+                __tac_info "Purge" "$_line" "$C_Dim"
+            done < <(__oc_purge_self_refusal "$_self_rc")
             __tac_info "Purge" "[nothing was deleted and no session was flushed]" "$C_Dim"
             # The preview is read-only and needs no declaration, so the refusal names it: a run
             # that cannot say which lane drives it can still show its blast radius safely.

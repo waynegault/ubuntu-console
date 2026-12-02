@@ -458,9 +458,9 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, reset the configured main to empty, repair a tombstoned main and prune only the session files no store row names; the gateway is started only when it is not already serving and is never stopped
-    version: 7
-    updated: 2026-10-23
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory, reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    version: 8
+    updated: 2026-12-01
     status: active
     scope: both
     effect: mutate
@@ -522,7 +522,21 @@ commands:
     # and never stops or restarts one that does; `__oc_purge_prune_orphans` removes a session
     # file only when neither archive table names it, never walks cold/, and keeps a file whose
     # store cannot be read.  All journal/stop/kill helpers were deleted with the stop.
+    # v8 (2026-12-01) — the summary named a scope the command has not had since v35
+    #   (2026-10-24), and "never stopped" stopped being true at v46: the reset walks EVERY
+    #   agent's main, the driving lane is skipped (v54, D6), memory is flushed online and
+    #   promoted inside ONE offline window opened for that promote alone (v46, D9), and the
+    #   lane is read from `QWEN_CODE_AGENT_ID` with `OC_PURGE_SELF_AGENT` as a cross-check
+    #   (v58) so an agent-turn shell needs nothing typed -- a caveat stated rather than implied:
+    #   the delete phase runs BEFORE that read, so the driving lane's own MAN is protected but a
+    #   turn working in a non-`main` window of its lane has that window deleted.  The phase-2 gate
+    #   now lives in the helper rather than only in its caller, and an unset `TAC_CACHE_DIR` no
+    #   longer aborts the run at its first cache clear.  The three nodes below were added for the
+    #   new behaviour; every pre-v8 node still holds.
     verified_by:
+      - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
+      - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
+      - "tests/unit/09c-purge-scope.bats::offline window: inside the gateway's cgroup it REFUSES and never stops the unit"
       - "tests/unit/02-so-startup.bats::oc purge: a gateway that answers RPC only after a cold start is WAITED for, not refused"
       - "tests/unit/02-so-startup.bats::oc purge: ONLINE on the port is not proof the RPC answers — nothing is deleted"
       - "tests/unit/02-so-startup.bats::oc purge: a serving gateway is never stopped or restarted"
@@ -579,14 +593,16 @@ commands:
       args:
         - --dry-run
       side_effects:
-        - starts the gateway when it is not already serving (never stops or restarts one that is)
+        - starts the gateway when it is not already serving, and stops it only for the one offline promote window, which restores it on a trap
         - prunes only ~/.openclaw/agents/*/sessions files that no store row names, keeping cold/
         - deletes every stored non-main, non-cron session through `openclaw sessions delete`
-        - resets the configured main (`OC_PURGE_RESET_MAIN`, default `hal`) to empty through `sessions.patch` and `sessions.reset`
+        - flushes each agent's session history online into durable memory, then promotes it into MEMORY.md
+        - resets every agent's main to empty through `sessions.patch` and `sessions.reset`, skipping the lane the calling shell reports as its driver
         - repairs a main whose recovery tombstone names a successor the store no longer holds
       output_shape:
-        - per-session rows (deleted, kept main, kept cron), a reset/repair row, an orphan-prune row and a summary line
-      exit_code: non-zero when the gateway cannot be made to serve, or a delete, reset, repair or prune failed
+        - per-session rows (deleted, kept main, kept cron), a reset/repair row, an orphan-prune row, the memory outcome and a summary line
+        - a refusal that names the driving-lane status and the three ways to declare it, at exit 1 before any destructive phase
+      exit_code: nonzero when the driving lane is undetermined (1), the gateway cannot be made to serve, or a delete, flush, promote, reset, repair or prune failed
 fixture_priority:
   - m
   - h
