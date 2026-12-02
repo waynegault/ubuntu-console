@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 66
+# Module Version: 67
+#   v67 (2026-12-02): "transcript empty" is now measured, and made true. `sessions.reset` is the
+#   only reset verb the gateway has, and measured 2026-12-02 it returns ok while keeping the SAME
+#   session id and leaving every event in place (hal: 169,768 events before the call, 171,015
+#   after; `sessions.compact` only summarises, and the CLI refuses to delete a main). The mains'
+#   transcripts are therefore cleared inside the offline window, cascading from transcript_events
+#   with foreign_keys ON and verified by foreign_key_check; the reset line reports the count it
+#   read back, and says "event(s) still stored" rather than "empty" when any remain.
 #   v66 (2026-12-02): the orphan-row retirement now leans on the store's OWN cascades. The first
 #   version deleted `session_windows` and then `session_nodes` under stock sqlite3, whose
 #   `foreign_keys` default is OFF: no cascade fired, 1190 child rows across transcript_events,
@@ -1228,7 +1235,80 @@ SQL
     return 0
 }
 
-# __oc_purge_memory_promote_all — run the offline-only `memory promote --apply` for every agent
+# __oc_purge_clear_main_transcripts — empty each main's transcript, inside the offline window.
+#
+# WHY (v67).  The reset line claimed "transcript empty" and nothing made that true:
+# `sessions.reset` is the only reset verb the gateway offers, and measured 2026-12-02 it returns
+# ok while keeping the SAME session id and leaving every event in place (hal: 169,768 events
+# before the call, 171,015 after).  `sessions.compact` summarises rather than removes, and the
+# CLI refuses to delete a main.  So a main's history can only be emptied at rest -- here, with
+# the gateway stopped, exactly like the orphan-row retirement beside it.
+#
+# Deleting `transcript_events` for the main's current session id cascades to
+# transcript_event_identities and session_transcript_active_events (both ON DELETE CASCADE,
+# read from the schema, not assumed), `PRAGMA foreign_keys = ON` is set in the same session, and
+# `PRAGMA foreign_key_check` must come back empty before the store is called clean.
+#
+# Takes agent ids.  Publishes the event total in OC_PURGE_TRANSCRIPTS_CLEARED; exit 1 when a
+# store could not be cleared, so a partial clear is never reported as "empty".
+function __oc_purge_clear_main_transcripts() {
+    local _agent _db _sid _n _left _fk _total=0 _bad=0
+    OC_PURGE_TRANSCRIPTS_CLEARED=0
+    for _agent in "$@"
+    do
+        _db="$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite"
+        [[ -f "$_db" ]] || continue
+        _sid=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
+            "select current_session_id from session_nodes where session_key='agent:$_agent:main';") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        [[ -n "$_sid" ]] || continue
+        _n=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
+            "select count(*) from transcript_events where session_id='$_sid';") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        [[ "$_n" =~ ^[0-9]+$ ]] || { _bad=$(( _bad + 1 )); continue; }
+        (( _n > 0 )) || continue
+        if ! timeout -k 10 120 sqlite3 "$_db" <<SQL
+PRAGMA foreign_keys = ON;
+BEGIN;
+delete from transcript_events where session_id='$_sid';
+COMMIT;
+SQL
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        _left=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
+            "select count(*) from transcript_events where session_id='$_sid';") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        if [[ ! "$_left" =~ ^[0-9]+$ ]] || (( _left > 0 ))
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Memory" \
+                "[$_agent: $_left transcript event(s) STILL there after the clear]" "$C_Error"
+            continue
+        fi
+        if ! _fk=$(timeout -k 10 60 sqlite3 "file:$_db?mode=ro" "pragma foreign_key_check;")
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        if [[ -n "$_fk" ]]
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Memory" \
+                "[$_agent: the transcript clear left referential damage]" "$C_Error"
+            continue
+        fi
+        _total=$(( _total + _n ))
+        __tac_info "Memory" "[$_agent: $_n transcript event(s) cleared]" "$C_Dim"
+    done
+    OC_PURGE_TRANSCRIPTS_CLEARED=$_total
+    if (( _bad > 0 ))
+    then
+        __tac_info "Memory" "[$_bad agent transcript(s) could not be cleared]" "$C_Error"
+        return 1
+    fi
+    return 0
+}
+
 # that will be reset, inside ONE offline window (one stop, one guaranteed restart).
 #
 # This is the step that makes backfill's staged candidates DURABLE in MEMORY.md.  Without it a
@@ -1408,8 +1488,33 @@ function __oc_purge_memory_promote_all() {
         # promote (or the reverse).
         __oc_purge_retire_orphan_rows
         OC_PURGE_ORPHANS_RC=$?
+        # THE MAINS' TRANSCRIPTS ARE CLEARED IN THE SAME WINDOW (v67): no online verb empties
+        # them -- measured 2026-12-02, `sessions.reset` returns ok and leaves every event in
+        # place -- so the store is the only place it can happen, and the window is the only
+        # safe moment to write it.
+        __oc_purge_clear_main_transcripts "${_agents[@]}"
+        OC_PURGE_TRANSCRIPTS_RC=$?
         return $_prc
     }
+
+# __oc_purge_main_event_count — how many transcript events the main's current session holds.
+# Read-only; used by the reset report so "transcript empty" is a measurement, not a claim.
+function __oc_purge_main_event_count() {
+    local _key="$1"
+    local _db
+    local _sid
+    _db=$(__oc_purge_agent_store "$_key") || return 1
+    [[ -n "$_db" && -f "$_db" ]] || return 1
+    _sid=$(__oc_purge_store_read "$_db" \
+        "select current_session_id from session_nodes where session_key='$_key';") || return 1
+    if [[ -z "$_sid" ]]
+    then
+        printf '0\n'
+        return 0
+    fi
+    __oc_purge_store_read "$_db" \
+        "select count(*) from transcript_events where session_id='$_sid';"
+}
 
     __oc_purge_offline_window _oc_promote_pass_with_probe
     local _rc=$?
@@ -2512,6 +2617,7 @@ function oc-purge() {
     fi
 
     local _pruned=0 _failed=0 _deleted=0 _mains=0 _cron=0 _resets=0 _repairs=0 _tombstoned=0
+    local _reset_events=""
     # D8: WHY counts live beside the count itself -- a bare number is not a finding.
     local -a _failed_why=()
     # v54: the driving lane's own main, kept by design. Declared here because this function is
@@ -2724,10 +2830,13 @@ function oc-purge() {
 
     # 3b-0ii. PHASE 2: the one offline window.  It runs AFTER phase 1 and BEFORE the resets.
     local _promote_ok=1
-    # Published by the window's own commands: how many dead store rows were retired, and
-    # whether that repair failed.  Zero here means the window never opened.
+    # Published by the window's own commands: how many dead store rows were retired, how many
+    # transcript events were cleared, and whether either repair failed.  Zero here means the
+    # window never opened.
     OC_PURGE_ORPHANS_RETIRED=0
     OC_PURGE_ORPHANS_RC=0
+    OC_PURGE_TRANSCRIPTS_CLEARED=0
+    OC_PURGE_TRANSCRIPTS_RC=0
     if (( ${#_flush_ok[@]} > 0 )) && (( ! _dry_run ))
     then
         # D7.  THE OFFLINE WINDOW WOULD KILL THIS RUN IF IT RUNS IN THE GATEWAY'S CGROUP.
@@ -2753,6 +2862,11 @@ function oc-purge() {
         then
             _failed=$(( _failed + 1 ))
             _failed_why+=("orphan store rows could not be retired")
+        fi
+        if (( OC_PURGE_TRANSCRIPTS_RC != 0 ))
+        then
+            _failed=$(( _failed + 1 ))
+            _failed_why+=("a main transcript could not be cleared")
         fi
         # THE GATEWAY MUST BE SERVING BEFORE THE RESETS: they are RPC, and phase 2 owns a stop.
         if ! __oc_purge_ensure_serving
@@ -2816,7 +2930,17 @@ function oc-purge() {
             _rc=$?
             case "$_rc" in
                 0) _resets=$(( _resets + 1 ))
-                   __tac_info "Sessions" "[$_reset_key reset - main kept, transcript empty]" "$C_Dim" ;;
+                   _reset_events=$(__oc_purge_main_event_count "$_reset_key") || _reset_events="?"
+                   if [[ "$_reset_events" == "0" ]]
+                   then
+                       __tac_info "Sessions" "[$_reset_key reset - transcript empty]" "$C_Dim"
+                   else
+                       # SAY WHAT IS TRUE: the reset restarts the lane's context; if events are
+                       # still stored, the operator needs to know that, not a promise.
+                       __tac_info "Sessions" \
+                           "[$_reset_key reset - context restarted, $_reset_events event(s) still stored]" \
+                           "$C_Warning"
+                   fi ;;
                 3) : ;;
                 4) _tombstoned=$(( _tombstoned + 1 ))
                    __tac_info "Sessions" \
@@ -3036,6 +3160,10 @@ function oc-purge() {
     if (( ${OC_PURGE_ORPHANS_RETIRED:-0} > 0 ))
     then
         _extra+=", ${OC_PURGE_ORPHANS_RETIRED} orphan store row(s) retired"
+    fi
+    if (( ${OC_PURGE_TRANSCRIPTS_CLEARED:-0} > 0 ))
+    then
+        _extra+=", ${OC_PURGE_TRANSCRIPTS_CLEARED} transcript event(s) cleared"
     fi
     if (( ${_invisible_left:-0} > 0 ))
     then

@@ -1276,6 +1276,46 @@ SQL
     # And the store is left with no referential damage of any kind.
     [ -z "$(sqlite3 "file:$_db?mode=ro" 'pragma foreign_key_check;')" ]
 }
+
+@test "main transcripts: the window clears the events and publishes the count" {
+    # Measured 2026-12-02: `sessions.reset` returns ok, keeps the SAME session id, and leaves
+    # every event in place (hal 169,768 before the call, 171,015 after) -- yet purge printed
+    # "transcript empty".  What this case would catch: a clear that reports a count without the
+    # rows going, a clear that spills into another session's events, and a delete whose cascade
+    # did not run (the failure that quarantined six stores when it did).
+    local _db="$TAC_TEST_TMPDIR/agents/vigil/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (
+  session_key text primary key,
+  entry_valid integer,
+  current_session_id text
+);
+create table transcript_events (rowid integer primary key, session_id text, seq integer);
+create table transcript_event_identities (
+  session_id text,
+  event_rowid integer references transcript_events(rowid) on delete cascade
+);
+insert into session_nodes values ('agent:vigil:main', 1, 'sid-main');
+insert into transcript_events values (1, 'sid-main', 1);
+insert into transcript_events values (2, 'sid-main', 2);
+insert into transcript_events values (3, 'sid-main', 3);
+insert into transcript_events values (4, 'sid-other', 4);
+insert into transcript_event_identities values ('sid-main', 1);
+insert into transcript_event_identities values ('sid-main', 2);
+SQL
+    OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+
+    __oc_purge_clear_main_transcripts vigil > "$TAC_TEST_TMPDIR/clear.out"
+    [ "$?" -eq 0 ]
+    [ "$OC_PURGE_TRANSCRIPTS_CLEARED" -eq 3 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from transcript_events where session_id='sid-main';")" -eq 0 ]
+    # The other session's event is untouched -- this clears a MAIN, not a store.
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from transcript_events where session_id='sid-other';")" -eq 1 ]
+    # The cascade reached the identity rows that pointed at the cleared events.
+    [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from transcript_event_identities;')" -eq 0 ]
+    [ -z "$(sqlite3 "file:$_db?mode=ro" 'pragma foreign_key_check;')" ]
+}
 # ---------------------------------------------------------------------------
 # v58: D7 one layer down.  `__oc_purge_owns_cgroup` was written to guard a CALLER, and one
 # caller (oc-purge) obeys it.  The function it protects still stopped the unit unconditionally,
