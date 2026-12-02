@@ -65,17 +65,22 @@ Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
 # two surfaces before any fit verdict, and read /props for what the process actually
 # allocated.
 #
-# lane-deviation: ctx 131072 — the provider advertises 131072, so the certified 262144
-#                 paid 12.75 GiB of KV for a window no client can use; 131072 keeps 6.38.
+# CERTIFICATION IS PER BOX (Wayne, 2026-12-02: "certifications of ctx for models is unique to
+# each box and should not be carried over between boxes"). The row is certified on whichever
+# box runs the sweep, so a certified number quoted here would be true on one box and false on
+# the other. The reasons below argue from the MEASUREMENT and name no certified number.
+#
+# lane-deviation: ctx 131072 — the provider advertises 131072, so a 262144 window paid
+#                 12.75 GiB of KV for a window no client can use; 131072 keeps 6.38 GiB.
 # lane-deviation: parallel 4 — measured 2026-11-07: 189-218 ms for four concurrent 8-token
-#                 requests against 305 ms sequential; the certified 1 slot is the
-#                 single-slot autotune and never measured four.
+#                 requests against 305 ms sequential; the single-slot autotune never
+#                 measured four.
 # lane-deviation: batch 2048 — the unit's serving choice for 30k-104k token prompts; no
-#                 measurement against the certified 512 exists.
+#                 measurement against the autotune's own batch exists.
 # lane-deviation: ubatch 512 — same provenance and same untested status as batch: the
-#                 certified 256 is the sweep's starting point and no run compared the two.
-# lane-deviation: threads 10 — this box's threads_base is 10; the certified 6 is the
-#                 sweep's starting point, and threads do not bound the GPU decode.
+#                 autotune's value is its starting point and no run compared the two.
+# lane-deviation: threads 10 — this box's threads_base is 10; the autotune's thread count
+#                 is a sweep starting point, and threads do not bound the GPU decode.
 # --metrics (SWITCH-CONSOLE-METRICS-001): serves llama.cpp's Prometheus counters on
 # the SAME listener as the model API.  --host 127.0.0.1 is the only bind, so
 # /metrics is loopback-only — never a wider interface.

@@ -19,8 +19,8 @@ What each case would catch, in one sentence:
     deviation line stays, so the next reader is told a difference that no longer exists;
   * `reasonliness` — a declaration with no reason, which satisfies the syntax and
     records nothing, exactly the kind of gate that cannot fail;
-  * `stale reasons` — the reason outlives the row it explains (a re-certification
-    changes ctx and the declaration still argues about the OLD one).
+  * `per-box numbers` — a shared unit names a certified VALUE in its reason, which only one
+    box's certification can make true (certification is per box, Wayne 2026-12-02).
 
 The registry path is read from the box profile, not hardcoded: the XPS names its own
 store and this module must not fail there for the ASUS's layout.
@@ -257,11 +257,15 @@ def test_declarations_match_what_is_served(unit: Path) -> None:
             f"{unit.name}'s {field} declaration is STALE: it equals the certified "
             f"value {certified}, so the difference it explains no longer exists"
         )
-        # A reason is a measurement, and a measurement names the number it measured.
-        # Catches a declaration kept after a re-certification moved the certified value
-        # away from the one the reason argues about.
-        assert re.search(rf"\b{re.escape(certified)}\b", reason), (
-            f"{unit.name}'s {field} reason does not name the certified value it deviates FROM ({certified}): {reason!r}"
+        # CERTIFICATION IS PER BOX (Wayne, 2026-12-02: "certifications of ctx for models is
+        # unique to each box and should not be carried over between boxes").  A tracked unit
+        # is installed on BOTH boxes, so a reason that names a certified VALUE is true on one
+        # and false on the other by construction -- measured: the same 3B row certifies batch
+        # 2048 on the ASUS and 512 on the XPS.  The per-box checks that remain are above:
+        # served == declared, and declared != certified on this box.
+        assert not re.search(r"\bcertified\s+\d", reason), (
+            f"{unit.name}'s {field} reason names a certified VALUE ({reason!r}); certification "
+            "is per box, so argue from the measurement instead of the number"
         )
 
 
@@ -345,9 +349,10 @@ def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tm
     monkeypatch.setattr("tests.test_lane_certification.SYSTEMD", tmp_path, raising=True)
     # Point the parametrised helper at the mutant only.
     monkeypatch.setattr("tests.test_lane_certification._lane_units", lambda: [mutant], raising=True)
-    # With BOTH changed the declaration is self-consistent, so the deviation case stays
-    # green — its documented limit — while the reason check still fires, because the
-    # untouched reason no longer names the certified value it argues about.
+    # The mutation changes the SERVED value and leaves the declaration untouched, so the
+    # gate must name the field: the served number is not the declared one.  (A declaration
+    # kept in step with a changed value is invisible to any file-reading checker -- that is
+    # what review is for, and the case's own comment below says so.)
     assert test_undeclared_deviations(mutant) is None
     with pytest.raises(AssertionError, match=rf"declares batch={declared_batch} but serves 4096"):
         test_declarations_match_what_is_served(mutant)

@@ -45,12 +45,19 @@ ExecStartPre=%h/.local/bin/llama-gpu-clear.sh %n
 # would make every measurement here describe a different server). Every difference from
 # row 16 is declared below, and tests/test_lane_certification.py enforces it.
 #
+# CERTIFICATION IS PER BOX (Wayne, 2026-12-02: "certifications of ctx for models is unique to
+# each box and should not be carried over between boxes"). The row is certified on whichever
+# box runs the sweep, so a certified number quoted here would be true on one box and false on
+# the other -- this same 3B row is batch 2048 on the ASUS and 512 on the XPS. The reasons
+# below argue from the MEASUREMENT and name no certified number.
+#
 # lane-deviation: batch 1024 — tuned for prefill latency on a 3B measurement lane; the
-#                 certified 2048 is the sweep's ceiling, not a measured optimum here.
+#                 sweep's own starting point is a ceiling for the sweep, not a measured
+#                 optimum for this lane.
 # lane-deviation: ubatch 128 — the sweep's starting point for the 3B; a 3B decode does
-#                 not fill even this ubatch, and the certified 256 never showed a gain.
-# lane-deviation: gpu_layers 99 — the certified 999 is llama.cpp's "all layers" idiom,
-#                 and the loader resolves both to the full 37 layers of this model.
+#                 not fill even this ubatch, and a larger ubatch never showed a gain.
+# lane-deviation: gpu_layers 99 — the symbolic "all layers" form of the server, which the
+#                 loader resolves to the full 37 layers of this model.
 ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/qwen2.5-3b-instruct-q4_k_m.gguf --alias qwen2.5-3b-instruct --port 18089 --host 127.0.0.1 --ctx-size 32768 --batch-size 1024 --ubatch-size 128 --threads 6 --n-gpu-layers 99 --parallel 1 --cache-ram 0 --fit off --flash-attn on --kv-offload --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off --metrics
 Restart=no
 # The 3B plus its KV at 32768 sits well under 7G; the cap keeps a runaway allocation
