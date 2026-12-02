@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 152
+# Module Version: 153
+#   v153 (2026-12-02): the bench tells you WHY a row failed, and the MoE refusal's arithmetic
+#     reads true. Measured on bench_20261202_112019: rows 5 and 7 recorded "FAIL" with an empty
+#     notes column, and row 5's message said "MoE weights (75047 MiB) exceed 75057 MiB" — it had
+#     compared 75047 + 1024 margin against the budget and printed neither the margin nor the sum.
+#     (1) the refusal names the margin it counted; (2) every non-zero exit (timeout, unhealthy,
+#     burn, run) and the "exited 0 with no rate" case are written into that row's notes, so the
+#     table and the TSV carry the reason; (3) a row's log is copied only when that row wrote to
+#     it — a pre-flight refusal used to file the previous model's transcript under the new name.
 #   v152 (2026-12-02): two scan/launch rules for the Verre-26B-A3B card
 #     (moeru-ai/Verre-26B-A3B-Preview-1129-GGUF). (1) `__model_is_draft_head` gains the
 #     `dspark-*` basename arm: the card ships `dspark-Verre-…-Q8_0.gguf` for
@@ -2308,8 +2316,13 @@ function __model_use_fit_verdict() {
     then
         if [[ "$shared" == "1" ]]
         then
-            printf 'refuse:MoE weights (%s MiB) exceed %s MiB of %s MiB RAM (%s MiB pool; GPU-only)\n' \
-                "$gpu_mb" "$budget" "$avail" "$vram"
+            # NAME THE HEADROOM.  Measured 2026-12-02, bench row 5: the guard compared
+            # 75047 + 1024 against a 75057 MiB budget and the message printed only the two
+            # larger numbers -- "MoE weights (75047 MiB) exceed 75057 MiB", arithmetic that
+            # reads as false.  The margin is what decides a 73.3G row, so it is printed.
+            printf 'refuse:MoE weights (%s MiB) + %s MiB headroom exceed %s MiB of %s MiB RAM' \
+                "$gpu_mb" "$margin" "$budget" "$avail"
+            printf ' (%s MiB pool; GPU-only)\n' "$vram"
             return 0
         fi
         # Experts to the CPU leaves non-expert tensors on the card; host side is bounded by the whole file.
@@ -2475,6 +2488,10 @@ function __model_use_fit_preflight() {
             ;;
         refuse:*)
             __tac_info "Error" "[${_verdict#refuse:}]" "$C_Error"
+            # The bench row has no other way to learn this: the verdict is printed once and the
+            # run then ends with no rate, which used to be filed as a bare "FAIL" (measured
+            # 2026-12-02 on the 120B Super VL row).
+            __BENCH_LAST_REASON="refused: ${_verdict#refuse:}"
             return 1
             ;;
         *)
@@ -4748,6 +4765,17 @@ function __model_bench() {
             (( bench_model_timeout < 600 )) && bench_model_timeout=600
         fi
         local bench_model_rc=0
+        # Cleared per row: a refusal from an earlier model must not be filed against this one.
+        __BENCH_LAST_REASON=""
+        # A ROW THAT FAILS MUST SAY WHY (2026-12-02).  Rows 5 and 7 of the bench_20261202 run
+        # read "FAIL" with an empty notes column: the reason was printed once, in passing, and
+        # the file kept no trace of it.  Every exit is captured here and written into the row.
+        local bench_reason=""
+        local _log_before=-1
+        if [[ -f "$LLM_LOG_FILE" ]]
+        then
+            _log_before=$(stat -c %s "$LLM_LOG_FILE") || _log_before=-1
+        fi
         # Use || to capture non-zero exit codes safely under set -e.
         __bench_run_with_timeout "$bench_model_timeout" __bench_run_single_model "${b_file[$i]}" || bench_model_rc=$?
         if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
@@ -4756,32 +4784,55 @@ function __model_bench() {
         fi
         if (( bench_model_rc == 124 ))
         then
+            bench_reason="timed out after ${bench_model_timeout}s"
             __tac_info "Bench" "[Timed out after ${bench_model_timeout}s for model #${b_num[$i]} (__model_use + burn)]" "$C_Error"
         elif (( bench_model_rc == 2 ))
         then
             local bench_ready_timeout
             bench_ready_timeout=$(__llm_health_timeout "${b_size[$i]}" "${b_gpu[$i]}" "${b_name[$i]}")
+            bench_reason="never reached healthy in ${bench_ready_timeout}s"
             __tac_info "Bench" "[Model did not reach healthy state in ${bench_ready_timeout}s]" "$C_Error"
         elif (( bench_model_rc == 3 ))
         then
+            bench_reason="burn failed"
             __tac_info "Bench" "[Burn failed for model #${b_num[$i]}]" "$C_Error"
         elif (( bench_model_rc != 0 ))
         then
+            bench_reason="run failed (rc=${bench_model_rc})"
             __tac_info "Bench" "[Model run failed for model #${b_num[$i]} (rc=${bench_model_rc})]" "$C_Error"
         fi
+        # ONLY THIS ROW'S OUTPUT.  A run that never started a server leaves the previous row's
+        # log in place; copying it filed row 4's Bolt-74B transcript under row 5's Super-VL name
+        # (measured 2026-12-02).
         if [[ -f "$LLM_LOG_FILE" ]]
         then
-            # Named by FILE, not by selection-time number: the run-id directory bounds the
-            # ambiguity either way, but a number in the name is a claim about a row that a
-            # rescan can reassign.
-            cp "$LLM_LOG_FILE" "$bench_log_dir/${b_file[$i]//[^A-Za-z0-9._-]/_}.log" 2>/dev/null
+            local _log_after=$_log_before
+            _log_after=$(stat -c %s "$LLM_LOG_FILE") || _log_after=$_log_before
+            if [[ "$_log_after" != "$_log_before" ]]
+            then
+                # Named by FILE, not by selection-time number: the run-id directory bounds the
+                # ambiguity either way, but a number in the name is a claim about a row that a
+                # rescan can reassign.
+                cp "$LLM_LOG_FILE" "$bench_log_dir/${b_file[$i]//[^A-Za-z0-9._-]/_}.log" 2>/dev/null
+            fi
         fi
         local tps="FAIL"
         [[ -f "$LLM_TPS_CACHE" ]] && tps=$(< "$LLM_TPS_CACHE")
+        # The cache stores "57.5 tps" WITH the unit, so the rate test must accept it or every
+        # successful row gains a false "no rate recorded" note (caught 2026-12-02 on row 7,
+        # which had just read 57.5 tps).
+        if [[ ! "$tps" =~ ^[0-9]+(\.[0-9]+)?(\ tps)?$ ]] && [[ -z "$bench_reason" ]]
+        then
+            # Prefer the placement refusal when that is what stopped the row: it names the
+            # numbers that did not fit, which "exited 0" cannot.
+            bench_reason="${__BENCH_LAST_REASON:-no rate recorded (exited 0)}"
+        fi
         b_tps+=("$tps")
         local win_note=""
         [[ -f "$LLM_WINDOW_MISMATCH_CACHE" ]] && win_note="window mismatch: $(< "$LLM_WINDOW_MISMATCH_CACHE")"
-        b_notes+=("$win_note")
+        local _row_note="$bench_reason"
+        [[ -n "$win_note" ]] && _row_note="${_row_note:+$_row_note; }$win_note"
+        b_notes+=("$_row_note")
         # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
         __model_stop 2>/dev/null
         printf "\nClearing VRAM\n"
