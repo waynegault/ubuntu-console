@@ -3,6 +3,12 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.21 (2026-12-02, the GPU clock lock gets a grant): `model bench` cannot lift the Modern
+#   Standby clamp through `sudo nvidia-smi` — the binary is only on PATH via ~/.npm-global/bin,
+#   which sudo strips, and sudoers grants nothing for it ("sudo: 'nvidia-smi': command not
+#   found", measured 2026-12-02).  The one privileged operation is now bin/gpu-clock-lock.sh,
+#   installed to /usr/local/sbin and granted by NAME in one validated drop-in; the helper itself
+#   bounds its argument to the device's reported clock range.
 # v1.20 (2026-11-22, the repo import shim is INSTALLED, not assumed): docs/inspection.md
 #   states that `.venv/lib/python3.14/site-packages/ubuntu_console.pth` is what gives
 #   `import tools` / `import kgraph` their resolution, and NOTHING WROTE IT — the file
@@ -752,6 +758,56 @@ else
          "           and: sudo systemctl enable --now ${_sys_units[*]}"
 fi
 unset _sys_units
+
+# ── GPU clock lock helper (the bench's one privileged operation) ─────────────
+# `model bench` measures the Modern Standby clamp unless it can raise the SM clock lock, and
+# `sudo nvidia-smi` cannot do that here: the binary is only on PATH through
+# ~/.npm-global/bin (sudo strips it) and sudoers grants nothing for it (measured 2026-12-02).
+# The operation is therefore isolated in bin/gpu-clock-lock.sh, which bounds its own argument to
+# the device's reported range, and granted by NAME in one drop-in. No shell, no wildcard, no
+# user-supplied command name reaches root.
+_clock_src="$REPO/bin/gpu-clock-lock.sh"
+_clock_dest="/usr/local/sbin/gpu-clock-lock.sh"
+_clock_sudoers="/etc/sudoers.d/50-gpu-clock-lock"
+if [[ ! -f "$_clock_src" ]]
+then
+    warn "  WARNING: bin/gpu-clock-lock.sh is missing — the bench cannot lift the clock clamp"
+elif sudo -n true 2>/dev/null
+then
+    if cmp -s "$_clock_src" "$_clock_dest" 2>/dev/null
+    then
+        echo "  $_clock_dest - already current (skipped)"
+    else
+        sudo install -o root -g root -m 755 "$_clock_src" "$_clock_dest" \
+            || warn "  WARNING: could not install $_clock_dest"
+        echo "  $_clock_dest - installed"
+    fi
+    _want_rule="${USER:-wayne} ALL=(root) NOPASSWD: ${_clock_dest}"
+    # A drop-in is validated BEFORE it is put in place: an unparseable sudoers file locks sudo
+    # out of the machine, which is the one failure an installer must never risk.
+    _tmp_rule=$(mktemp)
+    printf '%s\n' "$_want_rule" > "$_tmp_rule"
+    if visudo -cf "$_tmp_rule" >/dev/null 2>&1
+    then
+        if cmp -s "$_tmp_rule" "$_clock_sudoers" 2>/dev/null
+        then
+            echo "  $_clock_sudoers - already current (skipped)"
+        else
+            sudo install -o root -g root -m 440 "$_tmp_rule" "$_clock_sudoers" \
+                || warn "  WARNING: could not write $_clock_sudoers"
+            echo "  $_clock_sudoers - installed"
+        fi
+    else
+        warn "  WARNING: generated sudoers rule failed validation — NOT installed:" \
+             "           $_want_rule"
+    fi
+    rm -f "$_tmp_rule"
+else
+    warn "  WARNING: passwordless sudo unavailable — the GPU clock lock is NOT granted" \
+         "           run: sudo install -m 755 $_clock_src $_clock_dest" \
+         "           and: echo '<user> ALL=(root) NOPASSWD: $_clock_dest' | sudo tee $_clock_sudoers"
+fi
+unset _clock_src _clock_dest _clock_sudoers _want_rule
 
 # ── System drop-ins (/etc/systemd/system/<unit>.service.d) ───────────────────
 # The same declarations, at the root-owned destinations: `system/<unit> <name>`.

@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 154
+# Module Version: 155
+#   v155 (2026-12-02): the clamp lift calls bin/gpu-clock-lock.sh, the one root operation a
+#     NOPASSWD entry can name — `sudo nvidia-smi` answers "command not found" because sudo strips
+#     ~/.npm-global/bin (measured 2026-12-02). The helper bounds its own argument to the device range.
 #   v154 (2026-12-02): bench refuses to record a card it cannot trust. Wayne: "there is
 #     absolutely no point running bench when the pc is clamped. either dont run bench whilst
 #     clamped or unclamp when running bench. i'd prefer the latter." (1) A sampler runs beside each
@@ -4567,8 +4570,8 @@ function __bench_clock_note() {
     then
         __tac_info "Bench" "[clock lock accepted - re-run the bench for real numbers]" "$C_Warning"
     else
-        __tac_info "Bench" "[could not lift it: sudo nvidia-smi -lgc \$(nvidia-smi" "$C_Warning"
-        __tac_info "Bench" "  --query-gpu=clocks.max.sm --format=csv,noheader,nounits), then re-run]" "$C_Warning"
+        __tac_info "Bench" "[could not lift it: the clock-lock helper is not granted by sudoers]" "$C_Warning"
+        __tac_info "Bench" "[run  sudo /usr/local/sbin/gpu-clock-lock.sh <MHz>  and re-run]" "$C_Warning"
     fi
     printf 'VOID: card clamped at %s%% of max clock\n' "$_pct"
 }
@@ -4577,14 +4580,28 @@ function __bench_clock_note() {
 # Setting the clock needs root; the narrow sudoers grant here covers clear_vram.sh only, so this
 # attempts the lock, and reports rather than assumes. Returns 0 when the lock was accepted.
 function __bench_unclamp() {
-    local _max_sm
+    # Absolute by necessity: `nvidia-smi` here is a symlink on ~/.npm-global/bin, which sudo's
+    # secure_path does not carry -- `sudo nvidia-smi` answers "command not found" (2026-12-02).
+    local _smi="${LLM_NVIDIA_SMI:-/usr/lib/wsl/lib/nvidia-smi}"
+    local _helper="${LLM_GPU_CLOCK_LOCK:-/usr/local/sbin/gpu-clock-lock.sh}"
+    local _max_sm _want
     # swallow-ok: an unreadable max clock means the clamp cannot be lifted here; the caller reports that
-    _max_sm=$(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits 2>/dev/null | head -1)
+    _max_sm=$("$_smi" --query-gpu=clocks.max.sm --format=csv,noheader,nounits 2>/dev/null | head -1)
     [[ "$_max_sm" =~ ^[0-9]+$ ]] || return 1
-    # swallow-ok: the refusal IS the answer when sudoers does not grant nvidia-smi; the caller reports it
-    sudo -n nvidia-smi -lgc "$(( _max_sm - 200 ))" >/dev/null 2>&1 || return 1
-    __tac_info "Bench" "[clock lock set to $(( _max_sm - 200 )) MHz to leave the standby clamp]" "$C_Dim"
-    return 0
+    # 200 MHz under the device max: the clamp reads 663-942, and a lock at the exact max is the
+    # one the driver is most likely to refuse under thermal load.
+    _want=$(( _max_sm - 200 ))
+    # A GRANT NAMES A FILE, NOT A COMMAND.  sudoers cannot usefully grant `nvidia-smi -lgc`
+    # (PATH aside, this sudo needs a password for the binary), so the one root operation lives in
+    # bin/gpu-clock-lock.sh, which install.sh grants by name and which bounds its own argument to
+    # the device's reported range.
+    # swallow-ok: a refusal IS the answer when the sudoers entry is absent; the caller prints the grant
+    if sudo -n "$_helper" "$_want" >/dev/null 2>&1
+    then
+        __tac_info "Bench" "[clock lock raised to ${_want} MHz to leave the standby clamp]" "$C_Dim"
+        return 0
+    fi
+    return 1
 }
 
     # NOTE: the __bench_* helpers below are deliberately global.  Bash has no
