@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 153
+# Module Version: 154
+#   v154 (2026-12-02): bench refuses to record a card it cannot trust. Wayne: "there is
+#     absolutely no point running bench when the pc is clamped. either dont run bench whilst
+#     clamped or unclamp when running bench. i'd prefer the latter." (1) A sampler runs beside each
+#     row and the LOADED-clock level (util>=50% samples, median) decides: idle reads 2431 of
+#     3003 MHz even while the clamp holds 663-871 under load, so an idle probe cannot see it.
+#     (2) Below LLM_BENCH_CLOCK_FLOOR_PCT (default 60, the autotune's own floor) the row is
+#     written VOID with the level, `sudo -n nvidia-smi -lgc` is attempted to lift the clamp, and
+#     the run stops after that row instead of spending an hour on more VOID rows. Measured
+#     2026-12-02: LFM3 13.8 tps and Calme 6.6 tps against certificates of 96.26 and 27.23.
 #   v153 (2026-12-02): the bench tells you WHY a row failed, and the MoE refusal's arithmetic
 #     reads true. Measured on bench_20261202_112019: rows 5 and 7 recorded "FAIL" with an empty
 #     notes column, and row 5's message said "MoE weights (75047 MiB) exceed 75057 MiB" — it had
@@ -4477,6 +4486,7 @@ function __model_bench() {
     # sits at row 26 now" is how the wrong model gets started afterwards.
     local _bench_prev_file=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _bench_prev_file=$(< "$ACTIVE_LLM_FILE")
+    local _bench_clamped=0
     local bench_backend=""
     bench_backend=$(__llm_backend_normalize "${LLM_SERVER_BACKEND:-native}")
     local bench_autotune_mode="unified"
@@ -4486,6 +4496,96 @@ function __model_bench() {
     fi
 
     local -a b_num=() b_name=() b_file=() b_size=() b_arch=() b_gpu=() b_tps=() b_notes=()
+
+# __bench_clock_start <log> — sample the SM clock and GPU utilisation while a row runs.
+#
+# WHY (v154).  Measured 2026-12-02: the Modern Standby clamp holds 663-871 MHz of 3003 while the
+# GPU is 87-95% busy and drawing 2 W, and `model bench` recorded those rows as if they were
+# measurements (Calme 6.6 vs certified 27.2, LFM3 13.8 vs 96.3).  Autotune has a clock-LEVEL term
+# for exactly this; the bench had none.  The probe runs alongside the row and the level is read
+# after it, so the row can say "clamped" instead of a tps nobody should compare.
+function __bench_clock_start() {
+    __BENCH_CLK_LOG="${1:?__bench_clock_start needs a log path}"
+    : > "$__BENCH_CLK_LOG"
+    (
+        while :
+        do
+            # swallow-ok: a transient smi failure skips one sample; the median needs samples, not every one
+            nvidia-smi --query-gpu=clocks.sm,clocks.max.sm,utilization.gpu 2>/dev/null \
+                --format=csv,noheader,nounits >> "$__BENCH_CLK_LOG"
+            sleep 0.5
+        done
+    ) &
+    __BENCH_CLK_PID=$!
+}
+
+# __bench_clock_stop — end the sampler started by __bench_clock_start.
+function __bench_clock_stop() {
+    if [[ -n "${__BENCH_CLK_PID:-}" ]]
+    then
+        # swallow-ok: the sampler may have exited on its own; stopping a finished sampler is the state sought
+        kill "$__BENCH_CLK_PID" 2>/dev/null
+        # swallow-ok: `wait` on an already-reaped sampler has nothing to report
+        wait "$__BENCH_CLK_PID" 2>/dev/null
+        __BENCH_CLK_PID=""
+    fi
+}
+
+# __bench_clock_level <log> — median SM clock as a percentage of max over LOADED samples.
+# Echoes an integer, or nothing when the row never loaded the card (nothing to judge).
+function __bench_clock_level() {
+    local _log="$1"
+    local -a _pct=()
+    if [[ -f "$_log" ]]
+    then
+        mapfile -t _pct < <(awk -F', *' '$3 + 0 >= 50 && $2 + 0 > 0 { printf "%d\n", ($1 * 100) / $2 }' \
+            "$_log" | sort -n)
+    fi
+    (( ${#_pct[@]} )) || return 0
+    printf '%s\n' "${_pct[$((${#_pct[@]} / 2))]}"
+}
+
+# __bench_clock_note <log> — the row's clock verdict, or empty when the card is sane.
+#
+# A CLAMPED CARD IS NOT A MEASUREMENT (Wayne, 2026-12-02: "there is absolutely no point running
+# bench when the pc is clamped ... i'd prefer" lifting it).  The level comes from the samples
+# taken while THIS row ran, because an idle card reads 2431 of 3003 MHz even while the clamp
+# holds 663-871 under load -- an idle probe cannot see the defect.  Below the floor the function
+# prints the note the row carries and tries to lift the clamp; the caller stops the run.
+function __bench_clock_note() {
+    local _log="$1" _pct _floor
+    _pct=$(__bench_clock_level "$_log")
+    _floor="${LLM_BENCH_CLOCK_FLOOR_PCT:-60}"
+    [[ "$_floor" =~ ^[0-9]+$ ]] || _floor=60
+    if [[ ! "$_pct" =~ ^[0-9]+$ ]] || (( _pct >= _floor ))
+    then
+        return 0
+    fi
+    __tac_info "Bench" \
+        "[card clamped at ${_pct}% of max clock (floor ${_floor}%) - the row is VOID]" "$C_Error"
+    if __bench_unclamp
+    then
+        __tac_info "Bench" "[clock lock accepted - re-run the bench for real numbers]" "$C_Warning"
+    else
+        __tac_info "Bench" "[could not lift it: sudo nvidia-smi -lgc \$(nvidia-smi" "$C_Warning"
+        __tac_info "Bench" "  --query-gpu=clocks.max.sm --format=csv,noheader,nounits), then re-run]" "$C_Warning"
+    fi
+    printf 'VOID: card clamped at %s%% of max clock\n' "$_pct"
+}
+
+# __bench_unclamp — try to lift the Modern Standby clock clamp before a row is recorded.
+# Setting the clock needs root; the narrow sudoers grant here covers clear_vram.sh only, so this
+# attempts the lock, and reports rather than assumes. Returns 0 when the lock was accepted.
+function __bench_unclamp() {
+    local _max_sm
+    # swallow-ok: an unreadable max clock means the clamp cannot be lifted here; the caller reports that
+    _max_sm=$(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits 2>/dev/null | head -1)
+    [[ "$_max_sm" =~ ^[0-9]+$ ]] || return 1
+    # swallow-ok: the refusal IS the answer when sudoers does not grant nvidia-smi; the caller reports it
+    sudo -n nvidia-smi -lgc "$(( _max_sm - 200 ))" >/dev/null 2>&1 || return 1
+    __tac_info "Bench" "[clock lock set to $(( _max_sm - 200 )) MHz to leave the standby clamp]" "$C_Dim"
+    return 0
+}
 
     # NOTE: the __bench_* helpers below are deliberately global.  Bash has no
     # function-local functions, so defining them here registers them for the
@@ -4777,7 +4877,10 @@ function __model_bench() {
             _log_before=$(stat -c %s "$LLM_LOG_FILE") || _log_before=-1
         fi
         # Use || to capture non-zero exit codes safely under set -e.
+        local _clk_log="$bench_log_dir/.clock-${b_num[$i]}.log"
+        __bench_clock_start "$_clk_log"
         __bench_run_with_timeout "$bench_model_timeout" __bench_run_single_model "${b_file[$i]}" || bench_model_rc=$?
+        __bench_clock_stop
         if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
         then
             bench_cleanup_spawned_pids+=("$__BENCH_TIMEOUT_LAST_PID")
@@ -4827,6 +4930,14 @@ function __model_bench() {
             # numbers that did not fit, which "exited 0" cannot.
             bench_reason="${__BENCH_LAST_REASON:-no rate recorded (exited 0)}"
         fi
+        local _clk_note
+        _clk_note=$(__bench_clock_note "$_clk_log")
+        if [[ -n "$_clk_note" ]]
+        then
+            bench_reason="$_clk_note"
+            tps="VOID"
+            _bench_clamped=1
+        fi
         b_tps+=("$tps")
         local win_note=""
         [[ -f "$LLM_WINDOW_MISMATCH_CACHE" ]] && win_note="window mismatch: $(< "$LLM_WINDOW_MISMATCH_CACHE")"
@@ -4852,6 +4963,12 @@ function __model_bench() {
         if (( _cooldown_s > 0 )); then
             sync 2>/dev/null || true
             sleep "$_cooldown_s"
+        fi
+        if (( _bench_clamped ))
+        then
+            __tac_info "Bench" \
+                "[stopping: the card is clamped, so every further row would be VOID too]" "$C_Error"
+            break
         fi
     done
     unset __BENCH_MODE
@@ -4955,6 +5072,10 @@ function __model_bench() {
     __bench_heavy_lock_release
     __bench_restore_traps
     __tac_footer
+    if (( _bench_clamped ))
+    then
+        return 1
+    fi
     return "$_bench_save_rc"
 }
 
