@@ -799,10 +799,17 @@ EOS
     # terminal declares the empty — the documented "no driver lane" — at load.  What this case
     # would catch: the declaration removed, or widened to a shell that has a prompt but no
     # terminal (the `bash -i -c` shape an agent uses), which must keep refusing.
+    #
+    # `exit 0` IS PART OF THE FIXTURE, NOT HOUSEKEEPING.  Without it the interactive shell
+    # inside the pty waits for more input and `script` returns only on EOF: bats run from a
+    # shell (stdin a terminal, a file or /dev/null) reached EOF and passed, but the VS Code
+    # Testing panel spawns with an OPEN PIPE, so the case printed "1..1" and never finished
+    # (measured 2026-12-02).
     local _rc="$TAC_TEST_TMPDIR/declare.rc"
     cat > "$_rc" <<EOF
 source "$REPO_ROOT/scripts/09c-oc-core.sh"
 printf 'DECL=[%s] VALUE=[%s]\n' "\${OC_PURGE_SELF_AGENT+set}" "\${OC_PURGE_SELF_AGENT-}"
+exit 0
 EOF
 
     run script -qec "bash --rcfile '$_rc' -i" /dev/null
@@ -824,12 +831,14 @@ EOF
 
 @test "self-agent: a terminal shell keeps the lane the caller declared" {
     # Declaring "none" must never overwrite a real lane: a driver that starts a terminal and
-    # declares itself still has its own main skipped.
+    # declares itself still has its own main skipped.  `exit 0` makes the pty shell finish on
+    # its own -- see the note on the case above (an open stdin never sends EOF).
     local _rc="$TAC_TEST_TMPDIR/declare-lane.rc"
     cat > "$_rc" <<EOF
 export OC_PURGE_SELF_AGENT=hal
 source "$REPO_ROOT/scripts/09c-oc-core.sh"
 printf 'VALUE=[%s]\n' "\${OC_PURGE_SELF_AGENT}"
+exit 0
 EOF
 
     run script -qec "bash --rcfile '$_rc' -i" /dev/null
