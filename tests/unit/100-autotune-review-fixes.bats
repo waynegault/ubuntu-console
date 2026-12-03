@@ -402,11 +402,23 @@ EOF
     [ -z "$BENCH_SPEC_DRAFT_MODEL" ]
     [ -z "$BENCH_SPEC_NGL" ]
 
-    local src
+    # The contract is ORDERING, not adjacency text: WIN_SPEC must be applied before each
+    # post-probe loop, and BEST_TPS must be promoted from the recheck arm that confirmed the
+    # win.  These were string matches on exact indentation; v174 rewrote the promotion to
+    # come from the in-window recheck, and the text form then failed on a change that kept
+    # the contract (measured: CI case 1503, run 47208101008).  Compare line numbers instead,
+    # so a re-indent or a renamed local cannot turn a true invariant into a false red.
+    local src apply_line th_line p2_line
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
-    [[ "$src" == *'BEST_TPS="$_sb_best_tps"'* ]]
+    apply_line=$(grep -n '^[[:space:]]*_apply_win_spec$' <<< "$src" | head -1 | cut -d: -f1)
+    th_line=$(grep -n 'for _th_cand in' <<< "$src" | head -1 | cut -d: -f1)
+    p2_line=$(grep -n '^[[:space:]]*_apply_win_spec$' <<< "$src" | tail -1 | cut -d: -f1)
+    [ -n "$apply_line" ] && [ -n "$th_line" ] || { echo "the win-spec apply or the thread loop is gone"; return 1; }
+    (( apply_line < th_line )) || { echo "WIN_SPEC is not applied before the threads probe (apply=$apply_line th=$th_line)"; return 1; }
+    (( p2_line > th_line )) || { echo "the p2 re-measure does not follow the threads probe (p2=$p2_line th=$th_line)"; return 1; }
+    # BEST_TPS comes from the arm the in-window recheck measured, and the pass is named.
+    [[ "$src" == *'BEST_TPS="$_rc_arm"'* ]] || { echo "BEST_TPS is not promoted from the recheck arm"; return 1; }
+    [[ "$src" == *'spec-decode winner confirmed in-window'* ]] || { echo "the recheck's confirmation is not named"; return 1; }
     [[ "$src" == *'if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then'* ]]
     [[ "$src" == *'P2_TPS="$BEST_TPS"'* ]]
-    [[ "$src" == *$'_apply_win_spec\n            for _th_cand'* ]]
-    [[ "$src" == *$'_apply_win_spec\n        _meas_pos2='* ]]
 }
