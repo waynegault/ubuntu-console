@@ -112,3 +112,62 @@ def test_a_full_stall_chain_does_not_refuse_the_next_row(tmp_path: Path) -> None
     assert res.returncode == 0, output[-2000:]
     # A reset, not a bypass: the new row starts from an empty chain.
     assert stalls.read_text(encoding="utf-8").strip() in ("", "0")
+
+
+def test_a_spec_sweep_winner_must_survive_the_same_window_recheck(tmp_path: Path) -> None:
+    """v174: the sweep winner is re-measured adjacent before spec_type is stamped.
+
+    _SELFTEST_SPEC_GAIN makes every spec-on bench_ctx call return gain x baseline with
+    draft-acceptance metrics, so the ngram sweep records a winner; the recheck then
+    compares arm vs no-spec in the same window.  What the case would catch: the old
+    code stamping BEST_TPS from the sweep single sample with no margin check — the new
+    code must print the confirmed-in-window line and the coverage record.
+    """
+    (tmp_path / "models" / "active").mkdir(parents=True)
+    (tmp_path / "models" / "active" / "dummy.gguf").write_bytes(b"GGUF" + b"\x00" * 2048)
+
+    registry = tmp_path / "models.conf"
+    registry.write_text(
+        _registry_header()
+        + "\n"
+        + "1|Dummy|dummy.gguf|0.0G|Q4_K_M/q8_0/q8_0|qwen2|999|32768|6|1024|256|1|256"
+        + "|native|auto|on|0|no|no|no\n",
+        encoding="utf-8",
+    )
+    stalls = tmp_path / "stalls"
+    stalls.write_text("0\n", encoding="utf-8")
+    cycles = tmp_path / "cycles"
+    cycles.write_text("0\n", encoding="utf-8")
+    stub = _stub_pkill(tmp_path)
+
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "LLAMA_DRIVE_ROOT": str(tmp_path / "models"),
+        "PATH": str(stub) + ":" + os.environ["PATH"],
+        "AUTOTUNE_SELFTEST": "1",
+        "_SELFTEST_SPEC_GAIN": "1.20",
+        "_SELFTEST_FLOOR_ABOVE": "400000",
+        "CUDA_STALL_FILE": str(stalls),
+        "CUDA_CYCLE_FILE": str(cycles),
+        "LLAMA_WATCHDOG_CUDA_SUSPEND_FILE": str(tmp_path / "suspend"),
+        "TAC_TEST_TMPDIR": str(tmp_path),
+        "TAC_DMESG_BIN": "/bin/true",
+        "LLM_REGISTRY": str(registry),
+        "LLM_STATE_DIR": str(tmp_path / ".llm"),
+        "HEAVY_JOB_LOCK": str(tmp_path / "heavy-job.lock"),
+    }
+    res = subprocess.run(
+        ["bash", str(SCRIPT), "1"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    output = res.stdout + res.stderr
+
+    assert res.returncode == 0, output[-3000:]
+    assert "spec-decode winner confirmed in-window" in output, output[-3000:]
+    assert "spec sweep ngram: 4/4 blocks" in output, output[-3000:]
+    assert "no block beat the no-spec baseline" not in output

@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 173
+# Module Version: 174
+#   v174 (2026-12-03): the spec-decode sweep now records what it did not test, and a
+#     winner must survive a same-window recheck before spec_type is stamped.  The
+#     economy stop names the untested blocks instead of leaving "planned: [4 8 16 32]"
+#     to read as "swept"; per-type coverage (tested/total, probe, stop reason) and the
+#     recheck outcome accumulate in __AUTOTUNE_SPEC_SWEEP_NOTES — the warm-up-notes
+#     channel, informational only — so "2 of 4 stopped by rule" no longer reads as
+#     "4 of 4, none won" in the run record.  A winning block is re-measured adjacent — arm then
+#     no-spec baseline, median-of-3 each — and must beat the baseline by the LARGER of
+#     SPEC_MIN_GAIN_PCT and the drift that re-measurement itself exposes; BEST_TPS is
+#     stamped from the recheck arm figure, not the sweep's single sample.  Both
+#     findings survived v173's review named-not-fixed; this is the fix.
 #   v173 (2026-12-03): the review's report fixes.  Each line here was measured in the row-18
 #     log and printed something its own number contradicted:
 #       * `threads: 20 gave no material gain (0 tps)` printed the probe's sentinel beside a
@@ -2727,7 +2738,16 @@ EOF
             && (( samples >= 5 )); then
             _st_tps=$(echo "scale=2; $_st_tps / ${_SELFTEST_CERT_GAP_FACTOR:-4}" | bc -l 2>/dev/null || echo "$_st_tps")
         fi
-        echo "${_st_tps}|500.0|0" > "/tmp/at-metrics-$$"
+        # _SELFTEST_SPEC_GAIN models a spec-decode win for the v174 recheck path:
+        # tps scales and the metrics file reports draft acceptance, both keyed on
+        # BENCH_SPEC_TYPE != off so the sweep, the winner record and the same-window
+        # recheck all see a consistent arm.
+        if [[ "${BENCH_SPEC_TYPE:-off}" != "off" && -n "${_SELFTEST_SPEC_GAIN:-}" ]]; then
+            _st_tps=$(echo "scale=4; $_st_tps * $_SELFTEST_SPEC_GAIN" | bc -l 2>/dev/null || echo "$_st_tps")
+            echo "${_st_tps}|500.0||2.5|0.6|${BENCH_SPEC_N_MAX:-8}|${c}" > "/tmp/at-metrics-$$"
+        else
+            echo "${_st_tps}|500.0|0" > "/tmp/at-metrics-$$"
+        fi
         echo "$_st_tps"
         return 0
     }
@@ -3708,6 +3728,14 @@ _clear_bench_spec() {
     BENCH_SPEC_NGL=""
 }
 
+# _spec_sweep_note <msg> — accumulate spec-sweep provenance for the record line.
+# Mirrors __AUTOTUNE_WARM_NOTES: informational only, never feeds meas_state.
+_spec_sweep_note() {
+    local _m="${1:-}"
+    [[ -n "$_m" ]] || return 0
+    __AUTOTUNE_SPEC_SWEEP_NOTES="${__AUTOTUNE_SPEC_SWEEP_NOTES:+${__AUTOTUNE_SPEC_SWEEP_NOTES}; }${_m}"
+}
+
 if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     IFS=':' read -r _sb_b _sb_u <<< "$BEST_COMBO"
     echo ""
@@ -3729,15 +3757,16 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     }')
     # AUTOTUNE_SPEC_SWEEP=0 skips the sweep: it is SEVERAL launches per row and its
     _sb_skip=0
+    _sb_skip_why=""
     if [[ "${AUTOTUNE_SPEC_SWEEP:-1}" == "0" ]]; then
-        _sb_skip=1
+        _sb_skip=1; _sb_skip_why="AUTOTUNE_SPEC_SWEEP=0"
         echo "  (AUTOTUNE_SPEC_SWEEP=0 — skipping the sweep to conserve CUDA cycles)"
     elif ! _cuda_budget_has_headroom "$_POST_CERT_RESERVE"; then
-        _sb_skip=1
+        _sb_skip=1; _sb_skip_why="cycle budget"
         echo "  (budget tight ($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) —" \
              "skipping spec-decode sweep to preserve certification save)"
     elif [[ "${_P4_TOO_SLOW:-0}" == "1" && "${HAS_MTP:-0}" != "1" && "${HAS_DFLASH:-0}" != "1" ]]; then
-        _sb_skip=1
+        _sb_skip=1; _sb_skip_why="below floor, no draft head"
         echo "  (row is below floor with no MTP/dflash head — skipping ngram-only spec sweep to save CUDA cycles)"
     fi
     for _sb_type in $_sb_types
@@ -3752,6 +3781,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         fi
         echo "  ${_sb_type} blocks (planned): [${_sb_list}]"
         _sb_zero=0
+        _sb_done=""; _sb_stop=""
         for _sb_block in $_sb_list
         do
             if [[ ! "$_sb_block" =~ ^[0-9]+$ ]] || (( _sb_block <= 0 )); then
@@ -3760,7 +3790,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             if ! _cuda_budget_has_headroom "$_POST_CERT_RESERVE"; then
                 echo "  ${_sb_type}: stopping sweep early to preserve CUDA cycle budget" \
                      "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET})"
-                _sb_skip=1
+                _sb_skip=1; _sb_stop="cycle budget"; _sb_skip_why="cycle budget"
                 break
             fi
             _cuda_guard_or_exit
@@ -3779,7 +3809,9 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             _sb_t=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _sb_t=""
             _sb_t=$(echo "$_sb_t" | bc 2>/dev/null || echo "0"); [ -z "$_sb_t" ] && _sb_t=0
             _sb_al="0"; _sb_ar="0"
+            # swallow-ok: metrics file may not exist on a failed launch; al/ar stay 0
             IFS='|' read -r _sb_d _sb_p _sb_f _sb_al _sb_ar _sb_bl < "/tmp/at-metrics-$$" 2>/dev/null || true
+            _sb_done="${_sb_done} ${_sb_block}"
             echo "  ${_sb_type} block ${_sb_block}: ${_sb_t} tps (accept len ${_sb_al:-0}, rate ${_sb_ar:-0})"
             # ECONOMY (2026-11-03): two consecutive blocks that accepted nothing is enough
             if ! __autotune_spec_worth_keeping "${_sb_al:-0}" "${_sb_ar:-0}"
@@ -3790,7 +3822,19 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             fi
             if __autotune_spec_sweep_stop "$_sb_zero"
             then
-                echo "  ${_sb_type}: ${_sb_zero} consecutive blocks accepted nothing — moving on"
+                # v174: name the blocks the economy rule left untested — "planned:
+                # [4 8 16 32]" must not read as "swept".  A longer draft is strictly
+                # harder to accept, so the stop is a declared ceiling, not a fault.
+                _sb_left=""
+                for _sb_b2 in $_sb_list; do
+                    case " ${_sb_done} " in
+                        *" ${_sb_b2} "*) ;;
+                        *) _sb_left="${_sb_left} ${_sb_b2}" ;;
+                    esac
+                done
+                echo "  ${_sb_type}: stopped after ${_sb_zero} consecutive zero-accept blocks" \
+                     "(economy rule, not a failure); untested:${_sb_left:- none}"
+                _sb_stop="economy rule (${_sb_zero} consecutive zero-accept)"
                 break
             fi
             if [[ $(echo "$_sb_t > $_sb_best_tps" | bc 2>/dev/null || echo "0") == 1 ]]; then
@@ -3820,23 +3864,104 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 fi
             fi
         done
+        # v174 coverage provenance: "2 of 4 stopped by rule" and "4 of 4, none won"
+        # are different facts about the model — they must not land as the same row.
+        # probe=bench_ctx/filled names the workload whose acceptance decided the
+        # stop: the fixed filled-cache bench prompt, the same one certification uses.
+        _sb_tested=$(echo "${_sb_done:-}" | wc -w | tr -d "[:space:]")
+        _sb_total=$(echo "$_sb_list" | wc -w | tr -d "[:space:]")
+        _sb_cov="spec sweep ${_sb_type}: ${_sb_tested}/${_sb_total} blocks on probe=bench_ctx/filled"
+        [[ -n "${_sb_stop:-}" ]] && _sb_cov="${_sb_cov}, stopped early (${_sb_stop})"
+        echo "  ${_sb_cov}"
+        _spec_sweep_note "$_sb_cov"
+        _sb_types_seen="${_sb_types_seen:-} ${_sb_type}"
+    done
+    # Types the skip never reached are coverage too — name them with the reason.
+    for _sb_type in $_sb_types
+    do
+        case " ${_sb_types_seen:-} " in
+            *" ${_sb_type} "*) ;;
+            *) _sb_m="spec sweep ${_sb_type}: not attempted (${_sb_skip_why:-skipped})"
+               echo "  ${_sb_m}"; _spec_sweep_note "$_sb_m" ;;
+        esac
     done
     BENCH_SPEC_TYPE="off"; BENCH_SPEC_N_MAX=""; BENCH_SPEC_DRAFT_MODEL=""; BENCH_SPEC_NGL=""
     if [[ -n "$WIN_SPEC_N_MAX" ]]; then
-        BEST_TPS="$_sb_best_tps"
-        if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
-            P2_TPS="$BEST_TPS"
+        # v174 same-window recheck: the winning tps is ONE sample taken minutes
+        # after certification, on a clock that has drifted, and its margin was never
+        # compared against the run noise floor.  Re-measure BOTH arms adjacent — winner
+        # config then no-spec baseline, median-of-3 each — and require the arm to beat
+        # the baseline by the LARGER of SPEC_MIN_GAIN_PCT and the drift this recheck
+        # itself exposes vs the certified BEST_TPS.  BEST_TPS is stamped from the
+        # recheck arm figure, not the single sample the sweep recorded.
+        _rc_ok=0
+        _rc_tag="${WIN_SPEC_TYPE}/${WIN_SPEC_N_MAX}"
+        if ! _cuda_budget_has_headroom "$_POST_CERT_RESERVE"; then
+            echo "  spec-decode winner ${_rc_tag}: recheck skipped —" \
+                 "CUDA budget tight; leaving spec-decode off"
+            _spec_sweep_note "sweep ${_rc_tag} rejected: recheck skipped (cycle budget)"
+        else
+            _cuda_guard_or_exit
+            _apply_win_spec
+            _rc_arm=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+                "filled" "$WIN_KVK" "$WIN_KVV") || _rc_arm=""
+            # swallow-ok: bc on empty/garbage yields 0, normalized below
+            _rc_arm=$(echo "$_rc_arm" | bc 2>/dev/null || echo "0"); [[ -z "$_rc_arm" ]] && _rc_arm=0
+            _clear_bench_spec
+            _cuda_guard_or_exit
+            _rc_base=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+                "filled" "$WIN_KVK" "$WIN_KVV") || _rc_base=""
+            # swallow-ok: bc on empty/garbage yields 0, normalized below
+            _rc_base=$(echo "$_rc_base" | bc 2>/dev/null || echo "0"); [[ -z "$_rc_base" ]] && _rc_base=0
+            if awk -v a="$_rc_arm" -v b="$_rc_base" "BEGIN{exit !(a+0 > 0 && b+0 > 0)}"; then
+                _rc_drift=$(awk -v a="$_rc_base" -v b="${BEST_TPS:-0}" \
+                    "BEGIN{if (b+0>0){d=(a-b<0?b-a:a-b)/b*100; printf \"%.4f\", d}else print \"0\"}")
+                _rc_margin=$(awk -v g="${SPEC_MIN_GAIN_PCT:-5}" -v d="$_rc_drift" \
+                    "BEGIN{m=(g+0>d+0?g+0:d+0); printf \"%.4f\", m}")
+                _rc_need=$(awk -v b="$_rc_base" -v m="$_rc_margin" \
+                    "BEGIN{printf \"%.4f\", b*(1+m/100)}")
+                if awk -v a="$_rc_arm" -v n="$_rc_need" "BEGIN{exit !(a+0 > n+0)}"; then
+                    _rc_ok=1
+                    BEST_TPS="$_rc_arm"
+                    if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
+                        P2_TPS="$BEST_TPS"
+                    fi
+                    echo "  spec-decode winner confirmed in-window: ${_rc_tag}" \
+                         "(${_rc_arm} tps vs no-spec ${_rc_base}; margin ${_rc_margin}% required)"
+                    _rc_msg="sweep ${_rc_tag} confirmed in-window: ${_rc_arm} vs ${_rc_base} tps, margin ${_rc_margin}%"
+                    _spec_sweep_note "$_rc_msg"
+                else
+                    echo "  spec-decode winner ${_rc_tag} FAILED same-window recheck:" \
+                         "${_rc_arm} tps < required ${_rc_need} (baseline ${_rc_base} +" \
+                         " ${_rc_margin}% margin; drift ${_rc_drift}%) — leaving spec-decode off"
+                    _rc_msg="sweep ${_rc_tag} rejected at recheck: ${_rc_arm} < ${_rc_need} tps"
+                    _spec_sweep_note "$_rc_msg"
+                fi
+            else
+                echo "  spec-decode winner recheck unmeasurable" \
+                     "(arm=${_rc_arm} base=${_rc_base}) — leaving spec-decode off"
+                _spec_sweep_note "sweep ${_rc_tag} rejected at recheck: unmeasurable"
+            fi
         fi
-        echo "  spec-decode winner: ${WIN_SPEC_TYPE} block ${WIN_SPEC_N_MAX}" \
-             "(${_sb_best_tps} tps, accept len ${WIN_SPEC_ACCEPT_LEN:-0})"
-        echo "  spec-decode is LOSSLESS (rejects preserve the target distribution) — preferred over"
-        echo "  lossy quantization for quality-critical paths; ngram needs no extra model on 4 GB."
+        if [[ $_rc_ok != 1 ]]; then
+            WIN_SPEC_TYPE=""; WIN_SPEC_N_MAX=""; WIN_SPEC_DRAFT_MODEL=""
+            WIN_SPEC_DRAFT_PATH=""; WIN_SPEC_NGL=""; WIN_SPEC_ACCEPT_LEN=""
+        fi
+        if [[ -n "$WIN_SPEC_N_MAX" ]]; then
+            echo "  spec-decode winner: ${WIN_SPEC_TYPE} block ${WIN_SPEC_N_MAX}" \
+                 "(${BEST_TPS} tps, accept len ${WIN_SPEC_ACCEPT_LEN:-0})"
+            echo "  spec-decode is LOSSLESS (rejects preserve the target distribution) — preferred over"
+            echo "  lossy quantization for quality-critical paths; ngram needs no extra model on 4 GB."
+        fi
     else
         echo "  spec-decode: no block beat the no-spec baseline — leaving spec-decode off"
         if [[ ${HAS_MTP:-0} != 1 ]]; then
             echo "  (this file carries no nextn head, so draft-mtp was not offered — a"
             echo "   conversion that dropped it cannot use MTP at all; re-convert to gain it)"
         fi
+    fi
+    if [[ -n "${__AUTOTUNE_SPEC_SWEEP_NOTES:-}" ]]; then
+        echo "  spec sweep record: ${__AUTOTUNE_SPEC_SWEEP_NOTES}"
     fi
 fi
 
