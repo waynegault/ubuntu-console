@@ -31,7 +31,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import warnings
+import sys
 from pathlib import Path
 
 import pytest
@@ -290,12 +290,14 @@ def test_declarations_match_what_is_served(unit: Path) -> None:
         # ever moved.  Re-deciding it needs the OTHER box's registry, which this test
         # cannot read, so it is REPORTED rather than failed: a stale declaration must
         # still not go silent.
+        # Reported on stderr, not through warnings.warn: the suite runs under `-W error`, which
+        # would turn this deliberate, non-failing report into the very failure described above.
         if value == certified:
-            warnings.warn(
+            print(
                 f"{unit.stem}: {field}={value} equals this box's certified value, so the "
                 "declaration explains no difference HERE. It may still be load-bearing on "
                 "the other box; nothing on this box can decide that.",
-                stacklevel=2,
+                file=sys.stderr,
             )
         # CERTIFICATION IS PER BOX (Wayne, 2026-12-02: "certifications of ctx for models is
         # unique to each box and should not be carried over between boxes").  A tracked unit
