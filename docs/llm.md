@@ -1090,7 +1090,15 @@ boot-scoped ledger in `/dev/shm` and halt with a resume hint when:
 - the cycle count reaches `CUDA_CYCLE_BUDGET` — the batch exits **4**. This is the
   designed end of one boot's measuring and the ONLY halt a restart resumes, so
   `autotune-resume.service` re-derives the remainder and arms the next restart by
-  itself when a budget halt made progress; or
+  itself when a budget halt made progress. A row whose OWN certification spawn took
+  the last cycle is not discarded: the boundary after the certification yields the
+  cycle arm, every remaining post-cert launch (profile 2, spec-decode, threads, TTFT,
+  the second position) skips itself on headroom, and the row SAVES what it measured —
+  stamped INDICATIVE when the second position could not be taken (v175; measured
+  2026-12-03, row 1 at 53/60: seven cycles left, the certification took the seventh,
+  and the guard threw away a row that had just measured 28.73 tps). A non-chat
+  workload keeps the refusal at its task-quality gate, because that contract is a
+  launch of its own and an unverified contract is not a certification; or
 - `CUDA_DEGRADE_CONSECUTIVE_STALLS` launches in a row come up alive but never report
   healthy — the signature of an already-degraded adapter. The batch exits **3**,
   because the ledger is NOT the explanation: a restart would buy nothing, and a

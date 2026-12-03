@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 174
+# Module Version: 175
+#   v175 (2026-12-03): a certification the row has ALREADY taken survives a budget that
+#     its own spawn exhausted.  Measured in `model autotune 1 5 13 15 16 17` (log
+#     autotune-20261203-181342-rows-1_to_17.log): the campaign started at 53/60 with seven
+#     cycles left, row 1's ctx walk + four beam anchors + filled bench took six, and the
+#     median-of-5 certification took the seventh — so the guard AFTER that certification
+#     read 60 >= 60 and discarded a healthy 28.73 tps row with "nothing was certified this
+#     run", and the batch halted having certified nothing.  The guard at that boundary now
+#     yields its CYCLE arm (still halting on stalls and dxg kernel errors) and the row SAVES
+#     what it measured; every spawn below is headroom-gated, so the tail is skipped:
+#     profile 2 / spec-decode / threads already were, and the TTFT probe and the
+#     second-position recheck now are — the latter stamps the row INDICATIVE, the same
+#     verdict an unmeasurable second position already gets (v85 FAIL CLOSED), so a row
+#     measured at one position is not written as certified.  The final certification also
+#     gains the pre-spawn guard it was missing, so no phase can spawn past the ceiling.
+#     A NON-CHAT workload keeps the old refusal at its task-quality gate: that contract is
+#     a launch of its own, and an unverified contract is not a certification.
 #   v174 (2026-12-03): the spec-decode sweep now records what it did not test, and a
 #     winner must survive a same-window recheck before spec_type is stamped.  The
 #     economy stop names the untested blocks instead of leaving "planned: [4 8 16 32]"
@@ -472,6 +488,12 @@ CUDA_CYCLE_BUDGET="${CUDA_CYCLE_BUDGET:-60}"
 # Reserve enough cycles after Phase 4 for TTFT + pos2 + task-quality + margin.
 _POST_CERT_RESERVE="${LLM_AUTOTUNE_POST_CERT_RESERVE:-4}"
 [[ "$_POST_CERT_RESERVE" =~ ^[0-9]+$ ]] || _POST_CERT_RESERVE=4
+# The certification's own TAIL: the TTFT probe and the second-position recheck, one launch
+# each.  These are the last spawns before the save, and an unmeasured second position is
+# INDICATIVE (v85 FAIL CLOSED), so a budget that cannot pay for BOTH skips them and stamps
+# the row rather than refusing a certification already taken (v175).
+_CERT_TAIL_RESERVE="${LLM_AUTOTUNE_CERT_TAIL_RESERVE:-2}"
+[[ "$_CERT_TAIL_RESERVE" =~ ^[0-9]+$ ]] || _CERT_TAIL_RESERVE=2
 # Maximum allowed cumulative VRAM baseline drift (MiB) before halting due to VA fragmentation.
 LLM_AUTOTUNE_MAX_DRIFT_MIB="${LLM_AUTOTUNE_MAX_DRIFT_MIB:-1536}"
 # Drift positions are taken only on a card at or above this share of clocks.max.sm, and the
@@ -674,17 +696,35 @@ _bump_cuda_cycle() {
     return 0
 }
 
-# _cuda_guard_or_exit — halt BEFORE the next spawn when the ledger says the
+# _cuda_guard_or_exit [after-cert] — halt BEFORE the next spawn when the ledger says the
+# budget is spent, or launches have stalled, or the kernel log carries dxg errors.
+#
+# `after-cert` marks the boundary that FOLLOWS the median-of-5 certification.  The spawn
+# that produced that figure can be the one that spends the last cycle, and refusing here
+# discarded a certification already taken — measured 2026-12-03: row 1 measured 28.73 tps
+# at ctx 32768, the certification took the ledger to 60/60, and this guard threw the row
+# away with "nothing was certified this run".  In that mode the CYCLE arm prints its own
+# line and YIELDS: every spawn below (profile 2, the spec-decode sweep, the threads probe,
+# TTFT, the second position) is headroom-gated and skips itself, so the row saves what it
+# measured.  The STALL and dxg arms still halt even after a certification: those name an
+# adapter the row's own measurement does not explain, and a restart is the remedy.
 _cuda_guard_or_exit() {
-    local c s
+    local c s _mode="${1:-}"
     c=$(_cuda_cycles)
     if (( c >= CUDA_CYCLE_BUDGET )); then
-        echo "ERROR: CUDA context-cycle budget reached (${c} >= ${CUDA_CYCLE_BUDGET}) — WSL2 dxgkrnl leaks GPU VA on every llama-server spawn and an exhausted adapter hangs the VM." >&2
-        echo "       Restart WSL from Windows ('wsl --shutdown') to reset the ledger; nothing was certified this run." >&2
-        _EXIT3_REASON="cycle_budget"
-        # DEF-024: a refused pre-flight is not a failed configuration list.  The class is
-        _preflight_refuse adapter_degraded 3 \
-            "CUDA context-cycle budget reached (${c} >= ${CUDA_CYCLE_BUDGET}); restart WSL"
+        if [[ "$_mode" == "after-cert" ]]; then
+            # 3 = the adapter backstop, but this one has a row to save: the pre-flight
+            # refusal below exits and would discard it.  Say which reading decides.
+            echo "  budget spent (${c}/${CUDA_CYCLE_BUDGET}) after certification —" \
+                 "skipping the remaining post-certification probes and SAVING this row"
+        else
+            echo "ERROR: CUDA context-cycle budget reached (${c} >= ${CUDA_CYCLE_BUDGET}) — WSL2 dxgkrnl leaks GPU VA on every llama-server spawn and an exhausted adapter hangs the VM." >&2
+            echo "       Restart WSL from Windows ('wsl --shutdown') to reset the ledger; nothing was certified this run." >&2
+            _EXIT3_REASON="cycle_budget"
+            # DEF-024: a refused pre-flight is not a failed configuration list.  The class is
+            _preflight_refuse adapter_degraded 3 \
+                "CUDA context-cycle budget reached (${c} >= ${CUDA_CYCLE_BUDGET}); restart WSL"
+        fi
     fi
     if (( CUDA_DEGRADE_CONSECUTIVE_STALLS > 0 )); then
         s=$(_cuda_stalls)
@@ -2748,6 +2788,14 @@ EOF
         else
             echo "${_st_tps}|500.0|0" > "/tmp/at-metrics-$$"
         fi
+        # _SELFTEST_CERT_TAKES_LAST_CYCLE: the certification (samples >= 5) is ONE CUDA
+        # context create/destroy, and it can be the spawn that reaches the ceiling.  The
+        # canned curve spends nothing by itself, so without this no case could tell a guard
+        # that discards such a row from one that saves it (measured 2026-12-03, row 1).
+        if [[ "${_SELFTEST_CERT_TAKES_LAST_CYCLE:-0}" == "1" ]] && (( samples >= 5 )); then
+            # swallow-ok: canned ledger write, best-effort like _bump_cuda_cycle
+            printf '%s\n' "$CUDA_CYCLE_BUDGET" > "$CUDA_CYCLE_FILE" 2>/dev/null
+        fi
         echo "$_st_tps"
         return 0
     }
@@ -3538,6 +3586,11 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
 
     # Final certification: multi-sample (median) at the winner for the
+    # This is a spawn of its own and it is the row's one ESSENTIAL launch, so it gets the
+    # same pre-spawn gate every phase boundary has (v175): a ledger already at the ceiling
+    # must refuse here, where nothing has been certified yet, instead of overshooting with
+    # the last sample of a row it would then have to discard.
+    _cuda_guard_or_exit
     _FAST_REJECT=0
     __autotune_warm_card "p1"
     : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
@@ -3664,9 +3717,16 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
 fi
 
-_cuda_guard_or_exit
-
-# After a TPS-floor descent, the interactive profile must never exceed the
+# The certification above is the row's cargo.  A spent budget must not discard it — the
+# spawn that produced the figure can be the one that took the ledger to the ceiling — but
+# a FAILED certification leaves only the Phase 4 single sample, which a spent budget must
+# still refuse rather than write as a budget-exhausted save.  Both classes stay in ONE call
+# so no future edit can drop the stall/dxg arms from this boundary.
+if [[ -n "${_cert:-}" ]] && [[ $(echo "${_cert:-0} > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+    _cuda_guard_or_exit after-cert
+else
+    _cuda_guard_or_exit
+fi
 if [[ $P2_CTX -gt $BEST_CTX ]]; then
     echo "  profile 2 ctx $(fmt "$P2_CTX") clamped to certified $(fmt "$BEST_CTX")"
     P2_CTX=$BEST_CTX
@@ -3739,7 +3799,10 @@ _spec_sweep_note() {
 if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     IFS=':' read -r _sb_b _sb_u <<< "$BEST_COMBO"
     echo ""
-    _cuda_guard_or_exit
+    # NO guard here (v175): this block decides for itself before its first launch — the
+    # _sb_skip headroom check below skips the sweep on a tight budget, and every launch
+    # inside the loops is guarded.  The boundary guard above already ran on this same
+    # state, so a second refusal here could only discard a certification already taken.
     # Candidate TYPES, not only block sizes (2026-11-18).  ngram needs no model and stays
     # first; draft-mtp is offered only when the file carries the nextn head or a sidecar
     # mtp-*.gguf draft file (HAS_MTP), so a launch is never a guess.
@@ -4256,25 +4319,35 @@ PYEOF
 TTFT_MS=0; TTFT_PER_STEP=0
 if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
-    echo ""
-    # 1 sample (not 3): TTFT is a secondary latency metric; a single sample
-    echo "  TTFT probe at ctx=$(fmt "$BEST_CTX")  (workload ${WORKLOAD}, 1 sample)"
-    echo "  ---------------------"
-    _tt_samples=()
-    _ps_samples=()
-    _tt=$(ttft_probe "$BEST_CTX" "$BEST_B" "$BEST_U" "$EFFECTIVE_MMAP" "$WIN_NGL" "$WIN_KVK" "$WIN_KVV") || _tt=""
-    if [[ -n "$_tt" ]]; then
-        IFS='|' read -r _ttv _psv <<< "$_tt"
-        echo "  sample 1: ttft ${_ttv:-0} ms (per-step decode ${_psv:-0} ms/token)"
-        [[ "$_ttv" =~ ^[0-9]+$ ]] && _tt_samples+=("$_ttv")
-        [[ "$_psv" =~ ^[0-9]+(\.[0-9]+)?$ ]] && _ps_samples+=("$_psv")
+    if ! _cuda_budget_has_headroom "$_CERT_TAIL_RESERVE"; then
+        # TTFT and the second-position recheck are one launch each.  TTFT is a SECONDARY
+        # latency metric, so a budget that cannot pay for the pair spends nothing here and
+        # the row saves what it measured (v175).  The second position is gated the same way
+        # below and stamps the row INDICATIVE, so ttft stays unmeasured on an indicative row.
+        echo ""
+        echo "  TTFT probe: skipped to preserve CUDA cycle budget" \
+             "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) — ttft stays unmeasured"
     else
-        echo "  sample 1: failed"
-    fi
-    if [[ ${#_tt_samples[@]} -ge 1 ]]; then
-        TTFT_MS=$(printf '%s\n' "${_tt_samples[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.0f\n", (a[NR/2]+a[NR/2+1])/2 }')
-        TTFT_PER_STEP=$(printf '%s\n' "${_ps_samples[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.1f\n", (a[NR/2]+a[NR/2+1])/2 }')
-        echo "  ttft: ${TTFT_MS} ms (median)  per-step decode: ${TTFT_PER_STEP} ms/token"
+        echo ""
+        # 1 sample (not 3): TTFT is a secondary latency metric; a single sample
+        echo "  TTFT probe at ctx=$(fmt "$BEST_CTX")  (workload ${WORKLOAD}, 1 sample)"
+        echo "  ---------------------"
+        _tt_samples=()
+        _ps_samples=()
+        _tt=$(ttft_probe "$BEST_CTX" "$BEST_B" "$BEST_U" "$EFFECTIVE_MMAP" "$WIN_NGL" "$WIN_KVK" "$WIN_KVV") || _tt=""
+        if [[ -n "$_tt" ]]; then
+            IFS='|' read -r _ttv _psv <<< "$_tt"
+            echo "  sample 1: ttft ${_ttv:-0} ms (per-step decode ${_psv:-0} ms/token)"
+            [[ "$_ttv" =~ ^[0-9]+$ ]] && _tt_samples+=("$_ttv")
+            [[ "$_psv" =~ ^[0-9]+(\.[0-9]+)?$ ]] && _ps_samples+=("$_psv")
+        else
+            echo "  sample 1: failed"
+        fi
+        if [[ ${#_tt_samples[@]} -ge 1 ]]; then
+            TTFT_MS=$(printf '%s\n' "${_tt_samples[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.0f\n", (a[NR/2]+a[NR/2+1])/2 }')
+            TTFT_PER_STEP=$(printf '%s\n' "${_ps_samples[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.1f\n", (a[NR/2]+a[NR/2+1])/2 }')
+            echo "  ttft: ${TTFT_MS} ms (median)  per-step decode: ${TTFT_PER_STEP} ms/token"
+        fi
     fi
 fi
 
@@ -4463,14 +4536,30 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # remaining terms, not the load alone.
         # 1a — the POSITION term.  The winner above is a median of 5 taken at ONE point in
         _meas_drift_pct=""
-        rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$"
-        _apply_win_spec
-        _meas_pos2=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" \
-            "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _meas_pos2=""
-        _clear_bench_spec
-        [[ -n "$_meas_pos2" ]] \
-            && _meas_drift_pct=$(__autotune_position_drift "${BEST_TPS:-0}" "$_meas_pos2")
-        if [[ -z "$_meas_drift_pct" ]]; then
+        _meas_pos2=""
+        _pos2_skipped=0
+        if ! _cuda_budget_has_headroom 1; then
+            # The TTFT gate above already decided the PAIR was affordable; this is the last
+            # launch and it needs one cycle.  A budget that cannot pay for it is NOT a
+            # failed probe, so the row is stamped INDICATIVE with the BUDGET named as the
+            # reason (v175) — FAIL CLOSED is kept (v85): one position is not evidence of
+            # stability either way.
+            echo "  second-position recheck: skipped to preserve CUDA cycle budget" \
+                 "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) — stamping this row INDICATIVE"
+            _pos2_skipped=1
+        else
+            rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$"
+            _apply_win_spec
+            _meas_pos2=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" \
+                "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _meas_pos2=""
+            _clear_bench_spec
+            [[ -n "$_meas_pos2" ]] \
+                && _meas_drift_pct=$(__autotune_position_drift "${BEST_TPS:-0}" "$_meas_pos2")
+        fi
+        if (( _pos2_skipped == 1 )); then
+            _meas_state="indicative"
+            _append_verdict_reason "second-position recheck skipped (cycle budget)"
+        elif [[ -z "$_meas_drift_pct" ]]; then
             # FAIL CLOSED (v85): an unmeasurable second position is not evidence of stability.
             echo "  the second-position re-measurement produced no figure — stamping this row INDICATIVE"
             _meas_state="indicative"
@@ -4543,6 +4632,13 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             else
                 echo "  clocks.sm could not be read — the clock terms are skipped for this row"
             fi
+        fi
+        if [[ "${WORKLOAD:-chat}" != "chat" ]]; then
+            # The contract probe is a launch of its own (a chat row's probe spawns nothing).
+            # A spent budget cannot pay for it and an UNVERIFIED contract is not a
+            # certification, so this boundary keeps the pre-v175 refusal for a non-chat
+            # row: only a row whose contract needs no launch saves at the ceiling.
+            _cuda_guard_or_exit
         fi
         if ! __autotune_task_quality_check; then
             __autotune_quality_error "task-quality contract was not verified — the winner was NOT saved"

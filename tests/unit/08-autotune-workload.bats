@@ -796,6 +796,26 @@ _selftest_run() {
     [[ "$output" == *"winner:"* ]]
 }
 
+@test "autotune-dxg: a certification that takes the last cycle is SAVED, not discarded" {
+    # Measured 2026-12-03 18:13-18:20 GMT (`model autotune 1 5 13 15 16 17`): the run
+    # started at ledger 53/60 with seven cycles left.  Row 1's ctx walk, four beam anchors
+    # and the filled bench took six, and the median-of-5 certification took the seventh —
+    # so the guard AFTER the certification read 60 >= 60 and discarded a healthy 28.73 tps
+    # row with "nothing was certified this run"; the batch then halted having certified
+    # nothing (exit 4).  Catches: a spent budget refusing a measurement already taken.
+    # The canned curve spends no cycles by itself, so the certification seam is stated.
+    local sb="$BATS_TEST_TMPDIR/cert-at-ceiling"
+    mkdir -p "$sb"
+    printf '53\n' > "$sb/cycles"
+    : > "$sb/stalls"
+    run _selftest_run "$sb" CUDA_CYCLE_FILE="$sb/cycles" CUDA_STALL_FILE="$sb/stalls" \
+        _SELFTEST_CERT_TAKES_LAST_CYCLE=1
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SAVING this row"* ]]
+    [[ "$output" == *"winner:"* ]]
+    [[ "$output" != *"nothing was certified this run"* ]]
+}
+
 # The (p2_ctx, p2_tps) pair written to the registry must describe ONE real
 # measurement. Applying the ctx clamp after the certification rewrote P2_CTX
 # while leaving P2_TPS measured at the un-clamped ctx, so a row could carry a
