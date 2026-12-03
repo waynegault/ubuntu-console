@@ -14,7 +14,19 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 33
+# Module Version: 35
+#   v35 (2026-12-03): the Continuation-Comment Guard joins the --staged chain as well, by
+#     invoking tools/check-continuation-comments.sh — the fixed tool — rather than a helper.  A commit-time omission would let the defect it
+#     exists for (`timeout` with no command) pass bash -n and shellcheck on the very commit
+#     that adds a probe — the shape that produced 31 errors in one autotune log.
+#   v34 (2026-12-03): the Continuation-Comment Guard joins the whole-repo chain.  A comment
+#   placed between a statement's backslash-continued lines is joined INTO the logical line,
+#   so the statement loses everything after the `#` and the next line runs as a NEW command
+#   — measured 2026-12-03 in scripts/autotune-model.sh, where `timeout -k 2 10 \` + a
+#   `# swallow-ok` comment gave timeout NO command (31 errors in one autotune log) and the
+#   clocks read ran unbounded.  `bash -n` and shellcheck both accept the shape.  The guard
+#   is tools/check-continuation-comments.sh; a file named on the command line must exist
+#   (exit 2), so a mistyped path cannot read as a clean pass.
 #   v33 (2026-11-22): the CI Verdict Gate hands the repo root to its child on PYTHONPATH.
 #   check_ci_status.py imports `tools.fsutil`, and a script-path run puts only the
 #   SCRIPT's directory on sys.path, so the import resolved locally only through
@@ -548,6 +560,30 @@ then
             rc=1
         fi
     done <<< "$staged"
+    # The continuation-comment guard judges the STAGED set too: the defect it exists for
+    # (`timeout` with no command) passed both bash -n and shellcheck, so a commit-time gate
+    # has to include it or the class returns on the next hand-written probe.  It is invoked
+    # as the TOOL, not an inlined helper: this mode also runs from a COPY of this script in a
+    # sandbox repo, where anything defined below the mode block does not exist yet (measured:
+    # `command not found` failing a clean tree).  Absolute paths, same reason.
+    _staged_cc=()
+    while IFS= read -r _f
+    do
+        [[ -n "$_f" ]] && _staged_cc+=("$REPO_ROOT/$_f")
+    done <<< "$staged"
+    # The tool ships WITH its tree: a copy of this script without it means the guard cannot
+    # run, and a guard that cannot run is reported as missing, never as a pass.
+    if [[ ! -x "$REPO_ROOT/tools/check-continuation-comments.sh" ]]
+    then
+        echo "  FAIL  continuation-comment guard (staged) — the tool is missing from $REPO_ROOT/tools"
+        rc=1
+    elif "$REPO_ROOT/tools/check-continuation-comments.sh" "${_staged_cc[@]}"
+    then
+        echo "  PASS  continuation-comment guard (staged)"
+    else
+        echo "  FAIL  continuation-comment guard (staged)"
+        rc=1
+    fi
     if (( _staged_graph == 1 ))
     then
         _tac_lint_graph || rc=1
@@ -807,6 +843,20 @@ then
     echo "  PASS  repository boundary guard"
 else
     echo "  FAIL  repository boundary guard"
+    rc=1
+fi
+
+echo ""
+echo "=== Continuation-Comment Guard ==="
+# A comment between a statement's backslash-continued lines is JOINED to the statement:
+# the words after the `#` vanish and the next line runs as a new command, so a `timeout`
+# received no command and ran unbounded (measured 2026-12-03 — see the tool's header).
+# Both parsers accept it, so it needs its own gate.
+if "$REPO_ROOT/tools/check-continuation-comments.sh"
+then
+    echo "  PASS  continuation-comment guard"
+else
+    echo "  FAIL  continuation-comment guard"
     rc=1
 fi
 

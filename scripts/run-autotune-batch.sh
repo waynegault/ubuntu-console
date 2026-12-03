@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 39
+# Module Version: 40
+#   v40 (2026-12-03): the batch reports what a row COST, and the tally distinguishes a
+#     certified row from an indicative one.  "ledger before/after" only printed across the
+#     whole run, so a 1-row run showed 34 -> 53 with no per-row figure; each row now prints
+#     "cycles: X -> Y (this row spent N; M of BUDGET remain)".  The finished line read
+#     "1/1 tuned, 0 failed" whether the row certified or was stamped INDICATIVE, so two runs
+#     could not be compared; it now reads meas_state (col 44) per row and names `N certified,
+#     M indicative, U unverified` — an unreadable row is UNVERIFIED, never folded into
+#     certified.
+#   v39 (2026-12-03): deleted the stray second module-version header, numbered 37 — the case
 #   v39 (2026-12-03): deleted the stray second module-version header, numbered 37 — the case
 #       refused the file for carrying two, and the version gate SUMS them, so it double-counted
 #       this module.  The v37 changelog entry below it is unchanged.
@@ -463,8 +472,16 @@ for ((i = 0; i < TOTAL; i++)); do
         printf "CONTENDED RUN: measuring %s while CI is live - the row is stamped indicative\n" "$m"
     fi
     _row_res="$(mktemp "${TMPDIR:-/tmp}/autotune-row-result.XXXXXX")"
+    _row_cyc_before=$(cuda_cycles)
     LLM_AUTOTUNE_RESULT_FILE="$_row_res" bash "$_SELF_DIR/autotune-model.sh" "$m" "${_contended[@]}" 2>&1 || _row_rc=$?
-    _e3_reason=""; _e3_detail=""; _row_cls=""
+    _e3_reason=""; _e3_detail=""; _row_cls=""; _row_state=""
+    if (( _row_rc == 0 )) && [[ -r "$_row_res" ]]; then
+        # The write path records the state it just stamped, so the row header can name it
+        # without a second registry read that a peer's row edit could already have moved.
+        # swallow-ok: an absent write path leaves the header bare, which is the old behaviour
+        _row_state=$(sed -n 's/^meas_state=//p' "$_row_res" 2>/dev/null | head -1) || _row_state=""
+        [[ "$_row_state" =~ ^(certified|indicative|refused|slow)$ ]] || _row_state=""
+    fi
     if (( _row_rc != 0 )) && [[ -r "$_row_res" ]]; then
         if (( _row_rc == 3 )); then
             # swallow-ok: an absent or partial result file leaves _e3_reason empty and uses the ledger check below
@@ -478,7 +495,9 @@ for ((i = 0; i < TOTAL; i++)); do
     # swallow-ok: best-effort cleanup of per-row temp result file
     rm -f "$_row_res" 2>/dev/null || true
     if (( _row_rc == 0 )); then
-        printf 'done\n'
+        # Name the state beside the verdict: an INDICATIVE row and a certified one both
+        # printed "done", so the log could not tell them apart (measured 2026-12-03).
+        printf 'done%s\n' "${_row_state:+ (${_row_state})}"
         TUNED_COUNT=$((TUNED_COUNT + 1))
         CONSECUTIVE_FAILURES=0
     else
@@ -526,6 +545,14 @@ for ((i = 0; i < TOTAL; i++)); do
         fi
     fi
     drain_vram
+    # The CUDA cycle ledger is the batch's SCARCEST resource: a halt comes from spending it,
+    # and "ledger before/after" only printed across the whole run.  Name this row's cost so a
+    # 1-row run still says what it consumed and what is left.
+    _row_cyc_after=$(cuda_cycles)
+    _row_cyc_spent=$(( _row_cyc_after - _row_cyc_before ))
+    printf '  cycles:  %s \u2192 %s  (this row spent %s; %s of %s remain)\n' \
+        "$_row_cyc_before" "$_row_cyc_after" "$_row_cyc_spent" \
+        "$(( CUDA_CYCLE_BUDGET - _row_cyc_after ))" "$CUDA_CYCLE_BUDGET"
     # WARN, do not halt: see the header.  Said once per batch, loudly.
     if (( _GPU_HEALTH_WARNED == 0 )) && wsl_gpu_health_suspect; then
         echo "WARN: the WSL2 GPU health probe reports a high dxg EOVERFLOW count." >&2
@@ -561,10 +588,32 @@ __rab_footer() {
     # Failed rows FIRST: they are owed a run.
     REMAINING=("${FAILED_ROWS[@]}" "${MODEL_ARRAY[@]:COUNT}")
 
+    # STATE OF THIS RUN'S TUNED ROWS — a tally that counts an INDICATIVE row as "tuned"
+    # cannot be compared with another run: "1/1 tuned, 0 failed" read the same on a certified
+    # row and on one the box could not certify (measured 2026-12-03).  Read each row's own
+    # meas_state (col 44) rather than infer it, and name an unreadable row UNVERIFIED — never
+    # fold it into certified.
+    local _tf _tr _ts _state_tally="" _n_cert=0 _n_ind=0 _n_unv=0
+    for _tf in "${MODEL_ARRAY[@]:0:COUNT}"; do
+        [[ " ${FAILED_ROWS[*]:-} " == *" $_tf "* ]] && continue
+        # swallow-ok: an unreadable row becomes UNVERIFIED, which is counted and printed, never a pass
+        _tr=$(__llm_registry_row_for_file "$_tf" 2>/dev/null) || _tr=""
+        _ts=""
+        [[ -n "$_tr" ]] && _ts=$(awk -F'|' '{print $44}' <<< "$_tr")
+        case "$_ts" in
+            certified)  _n_cert=$(( _n_cert + 1 )) ;;
+            indicative) _n_ind=$(( _n_ind + 1 )) ;;
+            *)          _n_unv=$(( _n_unv + 1 )) ;;
+        esac
+    done
+    _state_tally="${_n_cert} certified"
+    (( _n_ind > 0 )) && _state_tally+=", ${_n_ind} indicative"
+    (( _n_unv > 0 )) && _state_tally+=", ${_n_unv} unverified"
+
     if [[ -n "$_halt_reason" ]]; then
         echo "=== HALTED: ${_halt_reason} ==="
     else
-        echo "=== finished: ${TUNED_COUNT}/${TOTAL} tuned, ${#FAILED_ROWS[@]} failed ==="
+        echo "=== finished: ${TUNED_COUNT}/${TOTAL} tuned (${_state_tally}), ${#FAILED_ROWS[@]} failed ==="
     fi
     if [[ ${#FAILED_ROWS[@]} -gt 0 ]]; then
         echo "  FAILED (still untuned, and NOT counted as done): ${FAILED_ROWS[*]}"

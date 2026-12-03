@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-03): the pre-flight line says "card at start", not "card free before start" —
+#     it prints a USED figure, so the old label inverted its own direction.
 #   v15 (2026-12-03): refuse BEFORE the clean-room when another agent holds the investigator
 #     GPU lock, and honour the clean-room's own refusal (rc=5) as a backstop.  A holder that
 #     has not allocated yet is invisible to the census baseline, so the old order stopped the
@@ -208,7 +210,7 @@ if (( _baseline_rc != 0 )); then
     fi
     exit 1
 fi
-echo "=== card free before start: $(_tac_gpu_used_mib) MiB used" >> "$LOG"
+echo "=== card at start: $(_tac_gpu_used_mib) MiB used" >> "$LOG"
 
 # The repo's own non-interactive function runner; `model bench` accepts several rows.
 "$REPO/bin/tac-exec" model bench "$@" >> "$LOG" 2>&1

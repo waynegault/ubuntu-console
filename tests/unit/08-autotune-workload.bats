@@ -1434,14 +1434,18 @@ EOS
     [[ "$output" == *"SM clock 2700/3003 MHz (89%)"* ]] || { echo "must report the level it reached (got '$output')"; return 1; }
     [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "must send one warm-up request before the second read"; return 1; }
 
-    # A card that never reaches the floor is reported as such, and the helper answers 1 so the
-    # drift stamp that follows can name a clock rather than an unstable model.
+    # A card that never reaches the floor is reported as such, and the helper answers 1.  The
+    # sentence is a WARM-UP note, not a verdict on the position: v172 of the script stopped
+    # claiming the position "was measured below the clock floor" before it was measured, and the
+    # in-window sample now decides (re-measured 2026-12-03 against a log where the probe expired
+    # at 656 MHz and the row certified at 2421 MHz).
     rm -f "$dir/count" "$dir/curl"
     run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
         LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MAX_SECONDS=0 \
         bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p2"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"WARNING: warm-up p2 stopped at 650/3003 MHz (21%)"* ]] || { echo "a floor that is never reached must be named (got '$output')"; return 1; }
+    [[ "$output" == *"warm-up p2: SM clock 650/3003 MHz (21%) after 0s"* ]] || { echo "a floor that is never reached must be named (got '$output')"; return 1; }
+    [[ "$output" != *"was measured below the clock floor"* ]] || { echo "the warm-up must not pre-empt the in-window verdict (got '$output')"; return 1; }
 
     # An unreadable clock must not block the measurement (a box that cannot report clocks is not
     # made worse), and must say so rather than silently sampling a cold card.

@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 171
+# Module Version: 173
+#   v173 (2026-12-03): the review's report fixes.  Each line here was measured in the row-18
+#     log and printed something its own number contradicted:
+#       * `threads: 20 gave no material gain (0 tps)` printed the probe's sentinel beside a
+#         26.97 tps measurement — __autotune_thread_probe now returns "tps|keep";
+#       * `card free before start: … used` and `VRAM cleared: 12796 MiB free` (88 MiB LESS
+#         than the earlier read) inverted their own direction; `profile-missing` and
+#         `ngram blocks:` announced a state they did not state;
+#       * `prefill 1300.3889065749224` printed llama.cpp's JSON rate verbatim beside a
+#         rounded certified figure — every prefill now goes through fmtf;
+#       * `thermal at certification: GPU 0,2421` accepted a 0 °C die as a reading;
+#         `ttft … (median)` came from ONE sample; `time:` carried no zone;
+#       * the verdict reason never named the warm-up's expiry, and `saved:` never showed
+#         meas_state, so the row's certification was only in the log.
+#     Findings that SURVIVED review are named, not fixed: the ngram sweep announces four
+#     blocks and stops after two (that is its economy rule working), and the spec-decode
+#     baseline remains the per-request figure.
+#   v172 (2026-12-03): the warm-up probe's clocks read is bounded again, and its verdict is
+#     reconciled with the in-window sample (see v173's entry for the reader-facing half).
 #   v171 (2026-12-01): each drift position is taken only on a card at the clock floor
 #     (__autotune_warm_card, LLM_AUTOTUNE_WARM_FLOOR_PCT 80 of clocks.max.sm, bounded at 60 s).
 #     Measured Calme p1 26.30 against p2 44.48 (40.87%) twice, on a box at load 2.04 with CI
@@ -372,6 +390,10 @@ BENCH_NGL="${gpu_layers:-999}"
 # carries a few percent of error — and the narrower count leaves the box's cores for the
 # gateway and the embed lane.
 #
+# Prints "<measured_tps>|<keep>" — the measurement FIRST, so the caller can name the number
+# it is declining.  The old contract printed "0" on no-gain, and the caller's summary then
+# read "gave no material gain (0 tps)" beside a line that had just measured 26.97 tps.
+#
 # It is a FUNCTION, not inline, for two reasons: the 10.4 counter attributes top-level code
 # to the definition above it, and a probe that hides a launch failure inside an unquoted
 # `$( ... )` is how `${1:-0}` ends up being evaluated by the CALLER's shell (measured on the
@@ -389,11 +411,7 @@ __autotune_thread_probe() {
     [[ -n "$wide" ]] || wide=0
     gain=$(awk -v w="$wide" -v r="$reference" 'BEGIN{print (w>0 && r>0 && w>r*1.05) ? 1 : 0}')
     warn "  threads ${cap}: ${wide} tps (recorded ${reference}, keep=${gain})"
-    if [[ "$gain" == "1" ]]; then
-        printf '%s\n' "$wide"
-    else
-        printf '0\n'
-    fi
+    printf '%s|%s\n' "$wide" "$gain"
 }
 
 # WHERE THIS SKILL'S DEFAULT CAME FROM, captured before any probe replaces TUNE_THREADS.
@@ -572,7 +590,12 @@ __autotune_write_result() {
         if [[ "$_stage" == "certified" ]]; then
             printf 'config=ctx=%s batch=%s ubatch=%s tps=%s\n' \
                 "${BEST_CTX:-0}" "${BEST_B:-}" "${BEST_U:-}" "${BEST_TPS:-}"
+            # `state=` has always been written here, and no reader parsed it: the batch's
+            # tally looked only for exit3_reason= and classification=, so the one line that
+            # says whether the row CERTIFIED was inert.  It keeps its name and gains the
+            # key the batch reads, so both an old reader and the new one see the state.
             printf 'state=%s\n' "${_meas_state:-}"
+            printf 'meas_state=%s\n' "${_meas_state:-}"
         elif [[ "$_stage" == "launch" ]]; then
             sed -n 's/^config=//p' "/tmp/at-fail-$$" | head -1 | sed 's/^/config=/'
             sed -n 's/^log=//p' "/tmp/at-fail-$$" | head -1 | sed 's/^/log=/'
@@ -1200,6 +1223,14 @@ START_CTX=$(( (START_CTX / 1024) * 1024 ))
 
 # Comma-format numbers (standalone helpers — no outer-scope capture)
 fmt() { printf "%'d" "$1"; }
+# fmtf — comma-format a figure that may arrive with a fractional part, truncating it.  A
+# prefill rate reaches this script as "1504.5357246183094" from llama.cpp's JSON, and printing
+# thirteen decimals in a summary beside a rounded tps made the two numbers read as unrelated.
+fmtf() {
+    local _v="${1:-0}"
+    [[ "$_v" =~ ^[0-9]+([.][0-9]+)?$ ]] || { printf '%s' "$_v"; return 0; }
+    printf "%'d" "${_v%%.*}"
+}
 # fmts — comma-format each "batch:ubatch" combo passed as args.
 fmts() { local _c _out=""; for _c in "$@"; do _out+="$(printf "%'d:%'d " "${_c%%:*}" "${_c##*:}")"; done; printf '%s' "${_out% }"; }
 
@@ -1379,8 +1410,8 @@ __autotune_position_drift() {
 #
 # Returns 0 when the card is at the floor, or when the clock is unreadable (a box that cannot
 # report clocks is not made worse by this), and 1 when the floor was never reached inside the
-# bounded window — printing the level it stopped at, so the drift stamp that follows has its
-# cause on the same line rather than being read as an unstable model.
+# bounded window — recording the level it stopped at in __AUTOTUNE_WARM_NOTES, so the
+# in-window clock verdict can print it beside the term that actually decided the row.
 __autotune_warm_card() {
     local label="${1:-warm}"
     local floor_pct="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-80}"
@@ -1388,11 +1419,15 @@ __autotune_warm_card() {
     local url="${_BENCH_HEALTH_URL:-http://127.0.0.1:${AUTOTUNE_PORT:-18082}}"
     local _endpoint="$url/v1/chat/completions"
     local _payload='{"messages":[{"role":"user","content":"Warmup"}],"max_tokens":96,"temperature":0}'
+    local _smi="${TAC_SMI_BIN:-nvidia-smi}"
     local sm="" max="" pct=0 waited=0
     while :; do
-        IFS=',' read -r sm max < <(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-            # swallow-ok: an unreadable clocks field is handled by the "clocks unreadable" branch below
-            nvidia-smi --query-gpu=clocks.sm,clocks.max.sm --format=csv,noheader,nounits 2>/dev/null \
+        # The stderr suppression rides the statement's FIRST line, so the marker sits on the
+        # line directly above the statement the classifier names; a comment line between the
+        # continued lines would be joined into the read (the defect repaired in v172).
+        # swallow-ok: clocks unreadable is the "clocks unreadable" branch immediately below
+        IFS=',' read -r sm max < <(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" 2>/dev/null \
+            "$_smi" --query-gpu=clocks.sm,clocks.max.sm --format=csv,noheader,nounits \
             | head -1 | tr -d ' ')
         if ! [[ "$sm" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || (( max <= 0 )); then
             echo "  warm-up ${label}: clocks unreadable — measuring without a clock floor"
@@ -1404,7 +1439,13 @@ __autotune_warm_card() {
             return 0
         fi
         if (( waited >= max_s )); then
-            echo "  WARNING: warm-up ${label} stopped at ${sm}/${max} MHz (${pct}%) after ${waited}s — this position was measured below the clock floor"
+            # The note is the WARM-UP's own fact, not a verdict on the measurement: the
+            if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
+                __AUTOTUNE_WARM_NOTES+="; "
+            fi
+            __AUTOTUNE_WARM_NOTES+="${label} stopped at ${sm}/${max} MHz (${pct}%) after ${waited}s"
+            echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%) after ${waited}s" \
+                 "— the ${floor_pct}% floor was not reached before the launch"
             return 1
         fi
         # swallow-ok: a failed warm-up request is retried next turn; the WARNING below names a cold card
@@ -1563,7 +1604,7 @@ echo ""
 echo "  threads=$(fmt "$TUNE_THREADS")  cpu=$(fmt "$CPU_COUNT")"
 echo "  combos: $(fmts "${COMBOS[@]}")"
 echo "  probe:  start=$(fmt "$START_CTX") min_tps=${MIN_TPS}  workload=${WORKLOAD}"
-START_TS=$(date '+%H:%M:%S')
+START_TS=$(date -u '+%H:%M:%S')
 echo "  start:  ${START_TS}"
 echo ""
 START_EPOCH=$(date +%s)
@@ -2409,7 +2450,7 @@ bench_once() {
     if [[ ! -f $tag ]]; then
         local g; g=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
             nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-        echo "  VRAM cleared: $(fmt "${g:-?}") MiB free" >&2
+        echo "  VRAM after clear: $(fmt "${g:-?}") MiB free" >&2
         touch "$tag"
     fi
 
@@ -2454,7 +2495,7 @@ bench_once_multi() {
     if [[ ! -f $tag ]]; then
         local g; g=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
             nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-        echo "  VRAM cleared: $(fmt "${g:-?}") MiB free" >&2
+        echo "  VRAM after clear: $(fmt "${g:-?}") MiB free" >&2
         touch "$tag"
     fi
 
@@ -2470,7 +2511,7 @@ bench_once_multi() {
     local -a vals=()
     local _i _v _cold_metrics="" _clk_pid="" _clk_stat=""
     if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
-        _bench_clock_sampler nvidia-smi "/tmp/at-clock-raw-$$" &
+        _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
     for ((_i = 0; _i < samples; _i++)); do
@@ -3401,7 +3442,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
         _fp="0"
         IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
-        echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill ${_fp:-0} tok/s)"
+        echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
         BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
         _dok=0; _pok=0
         [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
@@ -3420,7 +3461,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
                 if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
                     IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
-                    echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill ${_fp:-0} tok/s)"
+                    echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
                     BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
                     _dok=0; _pok=0
                     [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
@@ -3469,7 +3510,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
             if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
-                echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill ${_fp:-0} tok/s)"
+                echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
                 BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
                 break
             fi
@@ -3516,7 +3557,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 continue
             fi
             IFS='|' read -r _cert_d _cert_p _cert_f < "/tmp/at-metrics-$$" 2>/dev/null || true
-            echo "  ctx $(fmt "$_cert_dc") - filled ${_cert_t} tps (prefill ${_cert_p:-0} tok/s)"
+            echo "  ctx $(fmt "$_cert_dc") - filled ${_cert_t} tps (prefill $(fmtf "${_cert_p:-0}") tok/s)"
             if [[ $(echo "$_cert_t >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 BEST_CTX=$_cert_dc; BEST_TPS=$_cert_t; BEST_PREFILL="${_cert_p:-0}"
                 _cert_served=$(cat "/tmp/at-served-ctx-$$" 2>/dev/null || true)
@@ -3545,17 +3586,26 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     _gpu_thermal=""
     if [[ -r "/tmp/at-clock-$$" ]]; then
         if IFS=, read -r _tc_d _tc_p _tc_t _tc_sm < "/tmp/at-clock-$$"; then
-            if [[ "${_tc_t:-0}" =~ ^[0-9]+$ && "${_tc_sm:-0}" =~ ^[0-9]+$ ]] && (( _tc_sm > 0 )); then
-                _gpu_thermal="${_tc_t},${_tc_sm}"
+            if [[ "${_tc_sm:-}" =~ ^[0-9]+$ ]] && (( _tc_sm > 0 )); then
+                # A 0 °C die is not a reading: the sampler writes 0 when it collected no
+                # temperature, so printing it as a figure claimed a value nothing measured.
+                if [[ "${_tc_t:-}" =~ ^[0-9]+$ ]] && (( _tc_t > 0 )); then
+                    _gpu_thermal="${_tc_t},${_tc_sm}"
+                else
+                    _gpu_thermal="?,${_tc_sm}"
+                fi
             fi
         fi
     fi
     if [[ -z "$_gpu_thermal" ]] && command -v nvidia-smi >/dev/null 2>&1; then
         # swallow-ok: fallback thermal read when loaded clock sample was not captured
-        _gpu_thermal=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-            nvidia-smi --query-gpu=temperature.gpu,clocks.sm --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+        # swallow-ok: an unreadable thermal read prints "?" below, never a fabricated figure
+        _gpu_thermal=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" \
+            --query-gpu=temperature.gpu,clocks.sm --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+        [[ "$_gpu_thermal" =~ ^0, ]] && _gpu_thermal="?,${_gpu_thermal#0,}"
     fi
-    echo "  thermal at certification: GPU ${_gpu_thermal:-n/a} (temp °C, SM MHz)"
+    IFS=, read -r _gt_temp _gt_sm <<< "${_gpu_thermal:-?,?}"
+    echo "  thermal at certification: temp ${_gt_temp:-?} °C, SM ${_gt_sm:-?} MHz"
 
     # tps-collapse guard (WSL2 dxgkrnl degradation).  Two baselines: the row's own best
     # quick probe (v144, works on a fresh row) and the registry's recorded figure (a
@@ -3700,7 +3750,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         else
             _sb_list="$SPEC_N_MAX_LIST"
         fi
-        echo "  ${_sb_type} blocks: [${_sb_list}]"
+        echo "  ${_sb_type} blocks (planned): [${_sb_list}]"
         _sb_zero=0
         for _sb_block in $_sb_list
         do
@@ -3823,13 +3873,16 @@ if [[ $ANY_OK == true && -n $BEST_COMBO && "${AUTOTUNE_THREAD_SWEEP:-1}" != "0" 
             echo "  -------------------------------------"
             _th_best_threads="$RECORDED_THREADS"
             _th_best_tps="${BEST_TPS:-0}"
+            _th_last_tps=""
             _apply_win_spec
             for _th_cand in "${_th_candidates[@]}"; do
-                _th_wide=$(__autotune_thread_probe "$_th_cand" "$_th_best_tps")
-                if [[ "$_th_wide" =~ ^[0-9] ]] && (( ${_th_wide%%.*} > 0 ))
+                _th_meas="" _th_keep=""
+                IFS='|' read -r _th_meas _th_keep <<< "$(__autotune_thread_probe "$_th_cand" "$_th_best_tps")"
+                [[ -n "$_th_meas" ]] && _th_last_tps="$_th_meas"
+                if [[ "$_th_keep" == "1" ]] && [[ "$_th_meas" =~ ^[0-9] ]] && (( ${_th_meas%%.*} > 0 ))
                 then
                     _th_best_threads="$_th_cand"
-                    _th_best_tps="$_th_wide"
+                    _th_best_tps="$_th_meas"
                 fi
             done
             _clear_bench_spec
@@ -3839,8 +3892,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO && "${AUTOTUNE_THREAD_SWEEP:-1}" != "0" 
                 echo "  threads winner: ${TUNE_THREADS} (${_th_best_tps} tps — a material gain over the"
                 echo "                  recorded count, so column 9 is rewritten below)"
             else
-                echo "  threads: ${_th_cap} gave no material gain (${_th_wide:-0} tps)"
-                echo "           keeping ${RECORDED_THREADS}"
+                echo "  threads: ${_th_cap} measured ${_th_last_tps:-?} tps against the recorded" \
+                     "${RECORDED_THREADS} — no material gain, keeping ${RECORDED_THREADS}"
             fi
         fi
     else
@@ -4208,7 +4261,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
     echo "      prefill: ${BEST_PREFILL:-0} tok/s"
     if [[ $MIN_PREFILL_TPS != 0 ]] && [[ $(echo "${BEST_PREFILL:-0} < $MIN_PREFILL_TPS" | bc 2>/dev/null || echo 0) == 1 ]]; then
-        echo "  ⚠ prefill ${BEST_PREFILL:-0} tok/s below prefill floor ${MIN_PREFILL_TPS}"
+        echo "  ⚠ prefill $(fmtf "${BEST_PREFILL:-0}") tok/s below prefill floor ${MIN_PREFILL_TPS}"
     fi
     if [[ $WIN_NGL != "$BENCH_NGL" ]]; then
         echo "  ✓ ngl swept: ${BENCH_NGL} -> ${WIN_NGL}"
@@ -4217,7 +4270,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         echo "  ✓ KV quant swept: cache k=$WIN_KVK v=$WIN_KVV"
     fi
     if [[ $P2_CTX -gt 0 ]]; then
-        echo "  profile 2: ctx=$(fmt "$P2_CTX")  batch=$(fmt "$P2_B")/$(fmt "$P2_U")  ${P2_TPS} tps (prefill ${P2_PREFILL:-0})"
+        echo "  profile 2: ctx=$(fmt "$P2_CTX")  batch=$(fmt "$P2_B")/$(fmt "$P2_U")  ${P2_TPS} tps (prefill $(fmtf "${P2_PREFILL:-0}"))"
     fi
 
     # Record what the server ACTUALLY served, not what we asked for.  llama.cpp clamps
@@ -4236,12 +4289,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         fi
     fi
 
-    END_TS=$(date '+%H:%M:%S')
+    END_TS=$(date -u '+%H:%M:%S')
     DURATION=$(( $(date +%s) - START_EPOCH ))
-    printf '  time:    %s \u2192 %s  (%dm %ds)\n' "$START_TS" "$END_TS" $((DURATION/60)) $((DURATION%60))
+    printf '  time:    %s \u2192 %s UTC  (%dm %ds)\n' "$START_TS" "$END_TS" $((DURATION/60)) $((DURATION%60))
     echo "  winner:  ctx=$(fmt "$BEST_CTX")  batch=$(fmt "$BEST_B")/$(fmt "$BEST_U")  ${BEST_TPS} tps  (workload ${WORKLOAD})"
     if [[ $TTFT_MS -gt 0 ]]; then
-        echo "  ttft:    ${TTFT_MS} ms at ctx=$(fmt "$BEST_CTX")  (per-step decode ${TTFT_PER_STEP} ms/token)"
+        echo "  ttft:    ${TTFT_MS} ms at ctx=$(fmt "$BEST_CTX")  (single sample, per-step decode ${TTFT_PER_STEP} ms/token)"
     fi
     echo "  envelope: ctx=$(fmt "$BEST_CTX") / parallel ${WIN_PARALLEL}"
 
@@ -4333,7 +4386,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             fi
             if (( _clock_rc == 0 )); then
                 IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                case "$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")" in
+                _clk_verdict=$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")
+                case "$_clk_verdict" in
                     floor) echo "  SM clock is ${_clock_of_max}% of its maximum — below the" \
                                 "${AUTOTUNE_CLOCK_FLOOR_PCT}% floor — stamping this row INDICATIVE:"
                            echo "  the card was clamped, so the number is a measurement of the clamp,"
@@ -4349,6 +4403,18 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     # ok, and unknown (the rc-2 path already reported an unreadable clock)
                     *) ;;
                 esac
+                # The pre-launch warm-up is an ATTEMPT; this window is the measurement.  Say
+                # which one decided, so a warm-up that expired on a clamped card is not read
+                # as a finding when the sample it precedes held the floor (measured 2026-12-03:
+                # warm-up capped at 656 MHz, in-window 2421 MHz, row certified).
+                if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
+                    if [[ "$_clk_verdict" == "ok" ]]; then
+                        echo "  warm-up notes: ${__AUTOTUNE_WARM_NOTES} — the in-window sample held the floor,"
+                        echo "                so the pre-launch level is not a finding"
+                    else
+                        echo "  warm-up notes: ${__AUTOTUNE_WARM_NOTES} — the in-window verdict above decides"
+                    fi
+                fi
             else
                 echo "  clocks.sm could not be read — the clock terms are skipped for this row"
             fi
@@ -4362,7 +4428,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _ctx_policy=$(__autotune_window_policy "$BEST_CTX" "$_row_avg_prompt")
         case "$_ctx_policy" in
             profile-missing)
-                echo "  profile-missing (no observed profile; max-ctx certification unchanged)" ;;
+                echo "  profile: not measured yet (cols 35-37 empty) — max-ctx certification unchanged" ;;
             profile-fits:*)
                 echo "  ${_ctx_policy}" ;;
             profile-over:*)
@@ -4413,7 +4479,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         echo "         The console's llm-manager helpers failed to load; look for 'missing sub-module' above." >&2
         exit 1
     fi
-    awk -F'|' -v f="$MODEL_FILE" '$3 == f {rp=($38==""?"none":$38); rln=($39==""?"none":$39); printf "  saved:   ctx=%s batch=%s/%s parallel=%s tps=%s prefill=%s autotuned=%s spec_type=%s spec_n_max=%s spec_accept_len=%s workload=%s ttft_ms=%s sampler=%s/%s\n", $8, $10, $11, $12, $17, $21, $18, $27, $29, $32, $33, $34, rp, rln}' "$LLM_REGISTRY"
+    awk -F'|' -v f="$MODEL_FILE" '$3 == f {rp=($38==""?"none":$38); rln=($39==""?"none":$39); printf "  saved:   ctx=%s batch=%s/%s parallel=%s tps=%s prefill=%s autotuned=%s spec_type=%s spec_n_max=%s spec_accept_len=%s workload=%s ttft_ms=%s sampler=%s/%s meas_state=%s\n", $8, $10, $11, $12, $17, $21, $18, $27, $29, $32, $33, $34, rp, rln, ($44==""?"?":$44)}' "$LLM_REGISTRY"
 
     # Measurement context (2026-09-16).  A certified tps is only comparable to another
     if [[ "$_row_load" =~ ^[0-9.]+$ && "$_row_cores" =~ ^[0-9]+$ ]] \

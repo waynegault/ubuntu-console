@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-03): the empty restore slot no longer says "no saved primary — nothing to
+#     restore".  Read beneath this batch's own "nothing to save" it claimed the fleet had no
+#     primary, when all it means is that no switch is left un-restored.  Behaviour unchanged;
+#     the sentence now states that the fleet is unchanged.
 #   v8 (2026-11-16): the baseline the recovery message names is PER HOST, not one literal.
 #       BASELINE_PRIMARY was `cuda-qwen3coder-30b/qwen3-coder-30b-gpu`, the arm64 box's CUDA
 #       row.  Measured 2026-11-16 on the x64 box: `status` read RED and told the operator to
@@ -155,7 +159,8 @@ case "${1:-status}" in
         ;;
     restore)
         if [[ ! -f "$STATE" ]]; then
-            echo 'fleet-model: no saved primary — nothing to restore'
+            # "no saved primary" read as "the fleet has no primary" — the state file is only
+            echo 'fleet-model: nothing to restore — the fleet is unchanged (no switch is left un-restored)'
             exit 0
         fi
         _saved="$(cat -- "$STATE")"

@@ -16,7 +16,12 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 42
+# Module Version: 43
+#   v43 (2026-12-03): _tac_suspend_held logs a HELD pid ONCE per process, not once per
+#     call.  The quiet gate, the pre-flight and the acquire all ask the same question, so a
+#     1-row autotune printed "suspend: HELD by live pid 2711803" three times before its first
+#     launch (measured 2026-12-03 14:45:30/33/34).  The first answer is the audit; a repeat
+#     of the same pid+file names nothing new, and the not-held/stale branches are untouched.
 #   v42 (2026-12-03): _tac_cleanroom_enter REFUSES to stand the box down for another
 #     tenant's run, and _tac_gpu_foreign_owner / _tac_gpu_lock_holder are the bin-side
 #     readers of the investigator's GPU lock.  Measured 2026-12-03 10:48-10:50 in
@@ -645,7 +650,13 @@ _tac_suspend_held() {
             "cleared the stale marker"
         return 1
     fi
-    log "suspend: HELD by live pid $_pid (state ${_state:-unknown}) ($_f)"
+    # ONE LINE PER HOLDER, not one per poll: the quiet gate, the wrapper's pre-flight and
+    # the acquire all ask this same question in the same process, so a 1-row run printed the
+    # same pid three times before its first launch (measured 2026-12-03).
+    if [[ "${_TAC_SUSPEND_LOGGED:-}" != "$_pid|$_f" ]]; then
+        log "suspend: HELD by live pid $_pid (state ${_state:-unknown}) ($_f)"
+        _TAC_SUSPEND_LOGGED="$_pid|$_f"
+    fi
     return 0
 }
 

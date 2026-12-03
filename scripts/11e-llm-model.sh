@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 159
+# Module Version: 160
+#   v160 (2026-12-03): the bench launch's stderr-suppression marker moved ABOVE the `{ setsid
+#     bash -lc … }` statement.  As a line inside the backslash continuation it joined the
+#     `bash -lc` call, so that call received no `$1`/`$2` (a repro printed `A1= A2=`) and the
+#     runner script ran as a separate backgrounded command — both ran, so nothing failed
+#     visibly, but the login-shell prelude was inert.  Same class as the clocks read in
+#     scripts/autotune-model.sh v172.
 #   v159 (2026-12-03): deleted the stray second module-version header, numbered 157.  It sat
 #     directly above the v157 CHANGELOG entry and made the file carry two version lines,
 #     so the module-version case refused it (the duplicate measured in CI run
@@ -3922,20 +3928,24 @@ function __bench_run_with_timeout() {
         then
             _bench_profile_path="${TACTICAL_REPO_ROOT:-}/env.sh"
         fi
-        # Shell functions cannot be exec'd by setsid directly.
-        # Run them in a dedicated shell process-group when available.
+        # Shell functions cannot be exec'd by setsid directly.  Run them in a dedicated shell
+        # process-group when available.  The launcher is BUILT, not branched, so the launch is
+        # ONE statement and its marker can sit on the line directly above it: a comment inside
+        # the group's backslash continuation is joined to the launch and strips the prelude's
+        # `$1`/`$2` (the defect repaired in v160), and a marker above the `if` is not read for
+        # a site two levels down.
         # swallow-ok: exporting a function into a subshell; the call below carries the outcome
         declare -fx "$1" 2>/dev/null || true
         (( _monitor_was_on == 1 )) && set +m
-        if command -v setsid >/dev/null 2>&1; then
-            { setsid bash -lc "__BENCH_MODE=${__BENCH_MODE:-1} \"\$1\" \"\$2\" \"\${@:3}\"" _ \
-                # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr
-                "$_bench_runner_script" "$_bench_profile_path" "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
-        else
-            { bash -lc "__BENCH_MODE=${__BENCH_MODE:-1} \"\$1\" \"\$2\" \"\${@:3}\"" _ \
-                # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr
-                "$_bench_runner_script" "$_bench_profile_path" "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
+        local -a _bwt_launch=()
+        if command -v setsid >/dev/null 2>&1
+        then
+            _bwt_launch=(setsid)
         fi
+        _bwt_launch+=(bash -lc "__BENCH_MODE=${__BENCH_MODE:-1} \"\$1\" \"\$2\" \"\${@:3}\"" _)
+        _bwt_launch+=("$_bench_runner_script" "$_bench_profile_path" "$@")
+        # swallow-ok: interactive bash job-start noise ([1] pid); child stderr kept on _bwt_err_fd
+        { "${_bwt_launch[@]}" 2>&"${_bwt_err_fd}" & } 2>/dev/null
     elif command -v setsid >/dev/null 2>&1; then
         (( _monitor_was_on == 1 )) && set +m
         # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr on _bwt_err_fd

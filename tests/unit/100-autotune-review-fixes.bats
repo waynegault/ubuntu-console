@@ -338,7 +338,11 @@ EOF
     [ "$status" -eq 1 ]
     [[ "$output" == *"per-model, continuing"* ]]
     [[ "$output" == *"OK:ok.gguf"* ]]
-    [[ "$output" == *"finished: 1/3 tuned, 2 failed"* ]]
+    # v40 of the batch names the meas_state mix after the count (re-measured 2026-12-03):
+    # "1/3 tuned (0 certified, 0 indicative, 1 unverified), 2 failed" — the stub writes no
+    # registry row, so the tuned row is UNVERIFIED rather than assumed certified.
+    [[ "$output" == *"finished: 1/3 tuned ("* ]]
+    [[ "$output" == *", 2 failed"* ]]
     [[ "$output" != *"HALTED:"* ]]
     [[ "$output" == *"FAILED"* ]] && [[ "$output" == *"lv1.gguf"* ]] && [[ "$output" == *"lv2.gguf"* ]]
 

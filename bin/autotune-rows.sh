@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 33
+# Module Version: 34
+#   v34 (2026-12-03): the pre-flight line says "card at start", not "card free before start".
+#     It prints a USED figure, so the old label inverted its own direction — the same defect
+#     as "VRAM cleared: 12796 MiB free" beneath an earlier, higher reading.  Behaviour
+#     unchanged.  (The batch now also prints each row's own CUDA cycle spend, named there.)
 #   v33 (2026-12-03): a FOREIGN GPU LOCK is refused BEFORE the clean-room stands anything
 #     down.  Measured 10:48-10:50: `model autotune 10 11` read a 6016 MiB hold under a
 #     6144 MiB census cap, so the baseline passed while an investigator ingest had held
@@ -495,7 +499,7 @@ if (( _baseline_rc != 0 )); then
     fi
     exit 1
 fi
-echo "=== card free before start: $(_tac_gpu_used_mib) MiB used" | tee -a "$LOG"
+echo "=== card at start: $(_tac_gpu_used_mib) MiB used" | tee -a "$LOG"
 
 # LIVE OUTPUT, not log-only (v27).  This line used `>> "$LOG" 2>&1`, so the terminal showed
 # nothing at all from here until the batch ended — measured 2026-11-17: after "baseline
