@@ -24,6 +24,10 @@
 # `tools/check-contracts.sh swallows --print-baseline` prints; re-run it after any
 # classification pass instead of hand-editing a row.
 #
+# 2026-12-03: scripts/13-init.sh went 8 -> 7 — v26 (3918b788) removed one unclassified
+# swallow when the loopback0 check moved to `lo`.  The row is LOWERED to the measured
+# population; the remaining seven stay unclassified, none reclassified.
+#
 unclassified	scripts/01-constants.sh	7
 unclassified	scripts/02-error-handling.sh	28
 unclassified	scripts/04-aliases.sh	8
@@ -42,7 +46,7 @@ unclassified	scripts/11d-llm-gpu.sh	85
 unclassified	scripts/11e-llm-model.sh	71
 unclassified	scripts/11f-llm-runtime.sh	20
 unclassified	scripts/12-dashboard-help.sh	13
-unclassified	scripts/13-init.sh	8
+unclassified	scripts/13-init.sh	7
 unclassified	scripts/14-wsl-extras.sh	9
 unclassified	scripts/_startup-env.sh	3
 unclassified	scripts/autotune-model.sh	152
