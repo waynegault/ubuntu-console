@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-03): both `exit 2` sites carry the reason the code is not 0/1 (§18.3 9.7 counts
+#     a literal non-0/1 exit with no comment on or above it; the pre-push ratchet refused the
+#     v1 commit for these two).  Behaviour unchanged: 2 still means "named a file that does not
+#     exist" or "cannot enumerate the corpus", never a pass.
 #   v1 (2026-12-03): the guard extracted from tools/lint.sh v34, so a suite can drive it
 #     on fixtures.  It sits in tools/ rather than nested in lint.sh for two measured
 #     reasons: the swallow classifier does not read `$( … )` bodies, so the first inline
@@ -112,6 +116,7 @@ then
         if [[ ! -f "$_f" ]]
         then
             warn "no such file: $_f"
+            # 2 = bad invocation: a mistyped path must not read as a clean pass
             exit 2
         fi
     done
@@ -131,6 +136,7 @@ else
     if (( ${#_files[@]} == 0 ))
     then
         warn "cannot enumerate the shell corpus (not a git work tree?)"
+        # 2 = cannot verify: judging nothing must not read as a clean pass
         exit 2
     fi
 fi
