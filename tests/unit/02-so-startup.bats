@@ -657,6 +657,46 @@ __so_test_prelude() {
     [[ "$output" == *"STARTED but not serving"* ]]
 }
 
+@test "so: the tailscale cycle reports a refused sudo instead of cycling silently" {
+    # Measured 2026-12-03 on the mirrored box: `sudo -n tailscale serve off` fails with
+    # no credential cached, and the old `>/dev/null 2>&1` discarded that line while the
+    # restore was skipped by `sudo -n … && __tac_info` short-circuiting.  Catches: a
+    # cycle that claims CYCLING over a claim it never turned off.
+    _ts_state="$TAC_TEST_TMPDIR/serve.json"
+    tailscale() {
+        case "$1 $2" in
+            "serve status") printf '{"Web":{"n.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%s"}}}}}\n' "$OC_PORT" ;;
+            "serve off")    touch "$TAC_TEST_TMPDIR/off_attempted"; echo "sudo: a password is required" >&2; return 1 ;;
+        esac
+    }
+    sudo() {
+        [[ "${1:-}" == "-n" ]] && shift
+        "$@"
+    }
+
+    __so_cycle_tailscale_serve 18789
+
+    [ -e "$TAC_TEST_TMPDIR/off_attempted" ] || { echo "the claim was found but off was never attempted"; return 1; }
+    [ "$_ts_serve_active" -eq 1 ] || { echo "the json claim was not read as active"; return 1; }
+    [ "$_ts_serve_denied" -eq 1 ] || { echo "a refused sudo must set _ts_serve_denied"; return 1; }
+}
+
+@test "so: the tailscale cycle reads the claim from --json, never the text form" {
+    # Measured 2026-12-03: `tailscale serve status` printed "No serve config" while
+    # --json showed the live :443 handler.  Catches: trusting the text form and
+    # reporting "no claim to cycle" over a live one.
+    tailscale() {
+        case "$1 $2" in
+            "serve status") echo "No serve config" ;;
+        esac
+    }
+
+    __so_cycle_tailscale_serve 18789
+
+    [ "$_ts_serve_active" -eq 0 ] || { echo "the text form is not evidence of a claim"; return 1; }
+    [ "$_ts_serve_denied" -eq 0 ] || { echo "nothing was attempted, so nothing was denied"; return 1; }
+}
+
 @test "so: a health probe that TIMES OUT is not reported as unhealthy, and names no restart" {
     # A budget that expires says "too slow to answer", NOT "unhealthy": measured
     # 2026-09-30, `openclaw gateway health` takes 3.0-4.6 s against a HEALTHY gateway

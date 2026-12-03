@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 42
+# Module Version: 43
+#   v43 (2026-12-03): the Tailscale Serve cycle no longer swallows a refused privilege
+#     step.  Measured on the mirrored box: `sudo -n tailscale serve off` fails whenever
+#     no credential is cached, and `>/dev/null 2>&1` discarded the one line that says
+#     so; the restore was then skipped because `sudo -n … && __tac_info` short-circuits,
+#     so the operator read a silent CYCLING with no RESTORED.  The claim is now read
+#     from `tailscale serve status --json` (measured 2026-12-03: the text form printed
+#     "No serve config" while --json showed the live :443 handler), a failed off/restore
+#     reports its own stderr, and the restore trap is armed only for a cycle that
+#     actually happened.  BATS: "the tailscale cycle reports a refused sudo instead of
+#     cycling silently".
 #   v42 (2026-11-11): one canonical version line; the historical entries below
 #     are changelog only, so the loader sums this file once (inspection 13.4.3).
 #   v41 (2026-10-29): the rows that name the production lane take its unit name from
@@ -217,19 +227,33 @@ function __so_free_port() {
 # Uses global _ts_serve_active variable.
 # ---------------------------------------------------------------------------
 function __so_cycle_tailscale_serve() {
-    local _port="$1"
+    local _port="$1" _serve_err="" _serve_json=""
     _ts_serve_active=0
+    # Set when the cycle was NEEDED but `sudo -n` could not act on it.  Measured
+    # 2026-12-03 on the mirrored box: `sudo -n` fails whenever no credential is
+    # cached, and the old `>/dev/null 2>&1` discarded the one line that says so.
+    _ts_serve_denied=0
     if command -v tailscale &>/dev/null
     then
-        if tailscale serve status 2>/dev/null | grep -q ":$_port\b"
+        # Read the CLAIM from --json, never the text form: measured 2026-12-03, the
+        # text output printed "No serve config" while --json showed a live handler.
+        # Match ":" and the port as a literal substring — a quote inside a grep pattern
+        # is read as a null field separator here (measured), and a trailing-boundary
+        # regex re-posed the question the quote was already the bug in.
+        _serve_json=$(tailscale serve status --json 2>/dev/null)
+        if [[ "$_serve_json" == *":$_port"* ]]
         then
             _ts_serve_active=1
             __tac_info "Tailscale Serve" "[CYCLING — port $_port proxy]" "$C_Dim"
-            sudo -n tailscale serve off 2>/dev/null
+            if ! _serve_err=$(sudo -n tailscale serve off 2>&1); then
+                _ts_serve_denied=1
+                __tac_info "Tailscale Serve" "[NOT CYCLED — no sudo credential: ${_serve_err%%$'\n'*}]" "$C_Error"
+            fi
             rm -f /tmp/openclaw-1000/gateway.*.lock 2>/dev/null
             sleep 1
         fi
     fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1021,6 +1045,7 @@ function so() {
     __so_ensure_shell_env
     local _svc="openclaw-gateway.service"
     local _ts_serve_active=0
+    local _ts_serve_denied=0
     local _gateway_already_running=0
 
     # Check if gateway is already running
@@ -1072,8 +1097,9 @@ function so() {
         # Pre-flight: cycle Tailscale Serve if conflicting
         __so_cycle_tailscale_serve "$OC_PORT"
 
-        # Set trap to restore Tailscale Serve on early exit
-        if (( _ts_serve_active ))
+        # Set trap to restore Tailscale Serve on early exit.  Restore only what we
+        # actually turned off: with no sudo credential the value is still tailscale's.
+        if (( _ts_serve_active && ! _ts_serve_denied ))
         then
             trap 'sudo -n tailscale serve --bg "http://127.0.0.1:$OC_PORT" >/dev/null 2>&1; trap - EXIT' EXIT
         fi
@@ -1097,10 +1123,17 @@ function so() {
         fi
 
         # Restore Tailscale Serve if we cycled it
-        if (( _ts_serve_active ))
+        if (( _ts_serve_active && ! _ts_serve_denied ))
         then
-            sudo -n tailscale serve --bg "http://127.0.0.1:$OC_PORT" >/dev/null 2>&1 \
-                && __tac_info "Tailscale Serve" "[RESTORED]" "$C_Success"
+            local _restore_err=""
+            if _restore_err=$(sudo -n tailscale serve --bg "http://127.0.0.1:$OC_PORT" 2>&1)
+            then
+                __tac_info "Tailscale Serve" "[RESTORED]" "$C_Success"
+            else
+                # Report, never swallow: the route we turned off stays off, and the
+                # one line that says why was previously discarded.
+                __tac_info "Tailscale Serve" "[NOT RESTORED — ${_restore_err%%$'\n'*}]" "$C_Error"
+            fi
             # Clear the EXIT trap now that we've restored manually
             trap - EXIT
         fi
