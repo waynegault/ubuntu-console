@@ -16,4 +16,13 @@
 # NEXT red instead of surfacing it.
 #
 # --- entries ---
-workflow=CI | owner=wayne | card=CI-RED-001 | expiry=2026-12-02 | main is red on run 46262638715 (BATS case 813, hostcap, from 48aa736d); the commit that carries this entry fixes it, and the entry is deleted once a green run for CI exists -- a red main blocks the very commit that fixes it.
+
+# 2026-12-03 — carrying the fix for the Nightly Full Suite red on f05aec20 (run 47029042578).
+# Two measured defects, both fixed by the commit that adds this entry:
+#   (1) BATS 120: bin/llama-xps15-server arrived 100644 in 8b453c50 and the suite requires every
+#       bin/* entry to be executable;
+#   (2) tests/test_check_ci_status.py: the CI exemption (card CI-RED-001, expiry 2026-12-02) was
+#       EXPIRED and the deletion condition its own text names is now met — CI run 46933808201 on
+#       f05aec20 succeeded 2026-12-02T17:34Z — so that entry is deleted, not renewed.
+# Delete this entry once a Nightly run on the carrying push is green.
+workflow=Nightly Full Suite | owner=hal | card=CI-RED-001 | expiry=2026-12-10 | RED run 47029042578 (nightly on f05aec20): bin/llama-xps15-server not executable, and an expired CI exemption; the carrying commit fixes both. Delete once the carrying push's Nightly run is green.
