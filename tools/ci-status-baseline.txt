@@ -25,4 +25,3 @@
 #       EXPIRED and the deletion condition its own text names is now met — CI run 46933808201 on
 #       f05aec20 succeeded 2026-12-02T17:34Z — so that entry is deleted, not renewed.
 # Delete this entry once a Nightly run on the carrying push is green.
-workflow=Nightly Full Suite | owner=hal | card=CI-RED-001 | expiry=2026-12-10 | RED run 47029042578 (nightly on f05aec20): bin/llama-xps15-server not executable, and an expired CI exemption; the carrying commit fixes both. Delete once the carrying push's Nightly run is green.
