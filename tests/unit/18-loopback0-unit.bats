@@ -229,4 +229,81 @@ _run_init() {
     [[ "$output" != *"127.0.0.2"* ]]
 }
 
+# ==============================================================================
+# __tac_fix_loopback — the MIRRORED half of the repair
+# ==============================================================================
+# The unit above is one box-independent shape; this box runs `networkingMode=nat`,
+# where no loopback0 exists at all, and the mirrored box is where the name is WSL's
+# own.  So the hazard the unit's v83 fixed cannot be reached by inspecting this
+# box — it is pinned here with an `ip`/`sudo` stand-in: `lo` can already carry
+# 127.0.0.2/8 while a leftover DUMMY named loopback0 still owns the name, and in
+# that state the forwarding rules are gone, so a repair that stops at the
+# idempotent return reports success over a broken link.
+#
+# Both cases assert the OUTCOME (rc, the refusal text, and the journal of what the
+# repair asked `ip` to do), never the shape of the source.
+_write_fix_stubs() {
+    cat > "$STUB_DIR/ip" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_IP_JOURNAL:?}"
+case "$*" in
+    "-d link show loopback0")
+        if [[ -z "${STUB_LB_LINK:-}" ]]; then
+            printf 'Device "loopback0" does not exist.\n' >&2
+            exit 1
+        fi
+        printf '%s\n' "$STUB_LB_LINK"
+        ;;
+    "addr show lo")
+        printf '%s\n' "${STUB_LO_ADDR:-}"
+        ;;
+    "addr add 127.0.0.2/8 dev lo")
+        ;;
+esac
+exit 0
+STUB
+    cat > "$STUB_DIR/sudo" <<'STUB'
+#!/usr/bin/env bash
+# `sudo -n true` is the passwordless probe; every other call runs the command.
+if [[ "${1:-}" == "-n" && "${2:-}" == "true" ]]; then
+    exit 0
+fi
+shift
+exec "$@"
+STUB
+    chmod +x "$STUB_DIR/ip" "$STUB_DIR/sudo"
+}
+
+@test "fix loopback: a mirrored box's vmbus loopback0 is left alone, and the repair stays quiet" {
+    _write_fix_stubs
+    local journal="$BATS_TEST_TMPDIR/ip.journal"
+    run env PATH="$STUB_DIR:$PATH" STUB_IP_JOURNAL="$journal" \
+        STUB_LB_LINK='4: loopback0: <BROADCAST,NOARP,UP,LOWER_UP> mtu 1500 link/ether 4e:ef:83:fc:60:0e ... vmbus addrgenmode eui64' \
+        STUB_LO_ADDR='    inet 127.0.0.2/8 scope host lo' \
+        ErrorLogPath="$BATS_TEST_TMPDIR/error.log" \
+        bash --noprofile --norc -c "source '$REPO_ROOT/scripts/08-maintenance.sh'; __tac_fix_loopback"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"DUMMY"* ]]
+    # WSL's own device is not this repair's to remove or re-add.
+    ! grep -qE 'link (del|add) loopback0' "$journal"
+    ! grep -q 'addr add' "$journal"
+}
+
+@test "fix loopback: a DUMMY loopback0 is REFUSED, never reported repaired over a broken link" {
+    _write_fix_stubs
+    local journal="$BATS_TEST_TMPDIR/ip.journal"
+    run env PATH="$STUB_DIR:$PATH" STUB_IP_JOURNAL="$journal" \
+        STUB_LB_LINK='4: loopback0: <BROADCAST,NOARP,UP,LOWER_UP> mtu 1500 link/ether 4e:ef:83:fc:60:0e brd ff:ff:ff:ff:ff:ff dummy addrgenmode eui64' \
+        STUB_LO_ADDR='    inet 127.0.0.2/8 scope host lo' \
+        ErrorLogPath="$BATS_TEST_TMPDIR/error.log" \
+        bash --noprofile --norc -c "source '$REPO_ROOT/scripts/08-maintenance.sh'; __tac_fix_loopback"
+    # `lo` already carries the address, so the pre-fix repair returned 0 here.
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"DUMMY"* ]]
+    [[ "$output" == *"41102"* ]]
+    # It names the removal, and does not perform it: another actor's link is not ours.
+    ! grep -qE 'link (del|add) loopback0' "$journal"
+    grep -q 'LOOPBACK-FAILED' "$BATS_TEST_TMPDIR/error.log"
+}
+
 # end of file

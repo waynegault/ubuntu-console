@@ -2,7 +2,12 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 83
+# Module Version: 84
+#   v84 (2026-12-03): __tac_fix_loopback refuses a DUMMY `loopback0` BEFORE its idempotent
+#     return — on a mirrored box `lo` can already carry 127.0.0.2/8 while a leftover dummy
+#     still owns the name, so the repair reported success over broken host<->WSL forwarding.
+#     Inert on a `nat` box (no loopback0) and on a mirrored box's own vmbus device; the link
+#     is never deleted, another actor's interface is not this repair's to remove.
 #   v83 (2026-12-03): __tac_fix_loopback adds 127.0.0.2/8 to `lo` instead of creating a dummy
 #     `loopback0`, which collided with WSL mirrored networking's own loopback0 and broke
 #     host<->WSL localhost forwarding (Qwen Code could not reach its daemon).
@@ -1669,7 +1674,30 @@ function __up_npm_cache() {
 # logging the latter to ErrorLogPath.
 # ---------------------------------------------------------------------------
 function __tac_fix_loopback() {
-    # Idempotent FIRST: when 127.0.0.2/8 is already configured (the systemd unit
+    # A DUMMY NAMED loopback0 IS THE COLLISION ITSELF, so it is asked FIRST, before the
+    # idempotent return below.  On a mirrored box `lo` can already carry 127.0.0.2/8
+    # while a leftover dummy still owns the name, and the repair would then report
+    # success over broken host<->WSL forwarding.  A `nat` box has no loopback0 at all
+    # (WSL creates none), and a mirrored box's own is a vmbus device, so this is inert
+    # on both.  The link is never deleted here: another actor's interface is not this
+    # repair's to remove.
+    local _lb_dev=""
+    # swallow-ok: no loopback0 (nat) or an unreadable link line is the no-collision state
+    _lb_dev="$(command ip -d link show loopback0 2>/dev/null || true)"
+    if [[ -n "$_lb_dev" ]] && printf '%s\n' "$_lb_dev" | grep -qw dummy
+    then
+        printf '%s\n' \
+            "[loopback] REFUSING — an interface named loopback0 is a DUMMY, not WSL's vmbus device." \
+            "  A dummy of that name removes the rules that forward host<->WSL 127.0.0.1" \
+            "  (microsoft/WSL#41102, #40343), so 127.0.0.2 on lo is not the whole repair." \
+            "  Remove it and re-run: sudo ip link del loopback0" >&2
+        # swallow-ok: a durable COPY of an alarm that already reached stderr, and the destination defaults to /dev/null — failing to also write it cannot hide it
+        echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] dummy loopback0 owns the name" \
+            >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already on stderr
+        return 1
+    fi
+
+    # Idempotent next: when 127.0.0.2/8 is already configured (the systemd unit
     # adds it at boot), there is nothing to repair — and no sudo is needed to
     # say so.  Only reach for sudo when the address is actually absent.
     # swallow-ok: an unreadable `ip` is the "needs repair" state, not an error — the grep decides it

@@ -225,3 +225,49 @@ EOF
         return 1
     }
 }
+
+# THE LANE IS THE PROFILE'S, NEVER A LITERAL (measured 2026-12-03).  The two boxes name
+# different lanes — asus: the 30B coder lane, intel: the Xe lane — so a case that pins one
+# name passes on one box only, and a fallback in code names the wrong machine's unit on any
+# shell whose profile did not load (v28's defect).  Asserted by OUTCOME: the log's own
+# "lane to hold down" line equals the lane the profile resolves, read FROM the profile
+# rather than re-typed here.  A profile that names no lane is a failure of the suite, not
+# a skip: the package this check exists in is shared by both boxes.
+@test "lane: the log names the lane its own profile declares, under both boxes' profiles" {
+    local root="$BATS_TEST_TMPDIR/tree"
+    mkdir -p "$root/bin"
+    cp "$ENTRY" "$root/bin/autotune-rows.sh"
+    cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/_tac-bin-lib.sh"
+    cat >> "$root/bin/_tac-bin-lib.sh" <<EOF
+
+_tac_cleanroom_restore() { return 0; }
+_tac_cleanroom_enter() { return 0; }
+_tac_gpu_foreign_owner() { return 1; }
+_tac_gpu_wait_baseline() { printf 'reason=test-refused\n'; return 1; }
+_tac_gpu_used_mib() { return 0; }
+_tac_adapter_health_check() { return 0; }
+EOF
+    chmod +x "$root/bin/autotune-rows.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$BATS_TEST_TMPDIR/gate-ok"
+    chmod +x "$BATS_TEST_TMPDIR/gate-ok"
+
+    local prof want
+    for prof in asus-n1n-rtx-spark intel-xe-cuda; do
+        want="$(LLM_HOST_PROFILE="$prof" bash --noprofile --norc -c \
+            "source '$REPO_ROOT/tools/host-profile.sh' 2>/dev/null; tac_host_profile_apply 2>/dev/null; printf '%s' \"\${LLAMA_CUDA_LANE_UNIT:-}\"" 2>/dev/null)" || want=""
+        [ -n "$want" ] || {
+            echo "profile $prof names no CUDA lane; the two boxes must declare one each"
+            return 1
+        }
+        run env REPO="$REPO_ROOT" LLM_HOST_PROFILE="$prof" HEAVY_JOB_HELD=1 \
+            AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
+            CUDA_CYCLE_FILE="$BATS_TEST_TMPDIR/ledger" \
+            LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/suspend" \
+            "$root/bin/autotune-rows.sh" some-model.gguf
+        [[ "$output" == *"lane to hold down: $want"* ]] || {
+            echo "profile $prof: the log did not name its own lane '$want'"
+            echo "output=$output"
+            return 1
+        }
+    done
+}
