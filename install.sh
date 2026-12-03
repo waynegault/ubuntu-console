@@ -697,9 +697,8 @@ then
 fi
 
 # ── System units (/etc/systemd/system) ───────────────────────────────────────
-# The user units above run as wayne.  Some host facts need root: loopback0 — the
-# dummy interface WSL2 mirrored networking does not create, which OpenClaw's
-# node-to-node 127.0.0.2 traffic needs — cannot be brought up by a user unit.
+# The user units above run as wayne.  Some host facts need root: 127.0.0.2 on lo,
+# which OpenClaw's node-to-node traffic needs, cannot be brought up by a user unit.
 # Those units live in systemd/system/ and are COPIED (not symlinked) into
 # /etc/systemd/system: a root-owned unit pointing into a user's home is a
 # boot-time dependency on that home being mounted and readable.
@@ -709,7 +708,7 @@ fi
 #   * with no passwordless sudo (CI, a container) it SKIPS with the commands to
 #     run by hand, so an unprivileged install still completes;
 #   * it enables AND starts each unit, so re-running install.sh repairs a machine
-#     whose loopback0 is missing without needing a reboot.
+#     whose 127.0.0.2 is missing without needing a reboot.
 _sys_units=()
 for f in "$REPO"/systemd/system/*
 do

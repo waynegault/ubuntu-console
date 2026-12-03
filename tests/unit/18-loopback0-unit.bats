@@ -1,10 +1,10 @@
 #!/usr/bin/env bats
 # ==============================================================================
-# Unit — systemd/system/tac-loopback0.service (boot repair for 127.0.0.2)
+# Unit — systemd/system/tac-loopback0.service (boot repair: 127.0.0.2 on lo)
 # ==============================================================================
-# Why this unit is a SYSTEM unit: WSL2 mirrored networking does not create the
-# loopback0 dummy interface, OpenClaw's node-to-node traffic needs 127.0.0.2 on
-# it, and a USER unit cannot create a host interface.  Before it existed the
+# Why this unit is a SYSTEM unit: OpenClaw's node-to-node traffic needs 127.0.0.2
+# on lo, and a USER unit cannot change a host address.  It must never create an
+# interface named loopback0 — WSL mirrored networking owns that name.  Before it existed the
 # repair was on-demand only (__tac_fix_loopback, via `up`), so every restart
 # brought the warning back.
 #
@@ -44,13 +44,15 @@ setup() {
     [ "$status" -eq 0 ]
 }
 
-@test "loopback0 unit: the ip steps tolerate an existing interface, the guard does not" {
-    # Every ExecStart is `-`-prefixed because each fails harmlessly on an
-    # interface that already exists ("File exists" / "Address already
-    # assigned") — and a mid-session `up` or a re-run of install.sh must not
-    # leave a failed unit behind.
-    run grep -c '^ExecStart=-/usr/sbin/ip ' "$UNIT"
-    [ "$output" = "3" ]
+@test "loopback0 unit: adds the address to lo and never creates a loopback0 interface" {
+    # A dummy named loopback0 collides with WSL mirrored networking's own and
+    # breaks Windows<->WSL localhost forwarding (measured 2026-12-03).
+    run grep -c '^ExecStart=-/usr/sbin/ip addr add 127.0.0.2/8 dev lo$' "$UNIT"
+    [ "$output" = "1" ]
+    run grep -E '^ExecStart.*(link add|dev loopback0)' "$UNIT"
+    [ "$status" -ne 0 ]
+    run grep -c '^ExecStart=' "$UNIT"
+    [ "$output" = "1" ]
 
     # The guard is the opposite: it is the only thing that makes those ignored
     # failures safe, so it must be able to fail the unit.
@@ -79,16 +81,16 @@ STUB
 
     # Absent — the state a fresh boot starts in.  The guard must FAIL, or the
     # unit would report success having created nothing.
-    run env STUB_IP_OUTPUT='Device "loopback0" does not exist.' bash -c "$guard"
+    run env STUB_IP_OUTPUT='Device "lo" does not exist.' bash -c "$guard"
     [ "$status" -ne 0 ]
 
     # A neighbouring address must not satisfy it: the trailing "/" in the pattern
     # is what keeps 127.0.0.20 out.
-    run env STUB_IP_OUTPUT='    inet 127.0.0.20/8 scope host loopback0' bash -c "$guard"
+    run env STUB_IP_OUTPUT='    inet 127.0.0.20/8 scope host lo' bash -c "$guard"
     [ "$status" -ne 0 ]
 
     # Present — the state the ExecStart steps are supposed to reach.
-    run env STUB_IP_OUTPUT='    inet 127.0.0.2/8 scope host loopback0' bash -c "$guard"
+    run env STUB_IP_OUTPUT='    inet 127.0.0.2/8 scope host lo' bash -c "$guard"
     [ "$status" -eq 0 ]
 }
 
@@ -130,7 +132,7 @@ if [[ "${STUB_LINK_PRESENT:-0}" != "1" ]]; then
     exit 1
 fi
 if [[ "${1:-}" == "addr" ]]; then
-    printf '    inet 127.0.0.2/8 scope host loopback0\n'
+    printf '    inet 127.0.0.2/8 scope host lo\n'
 fi
 exit 0
 STUB
@@ -169,12 +171,12 @@ _run_init() {
 }
 
 @test "13-init loopback0: a shell that starts before systemd finishes says NOT CREATED YET" {
-    # Catches the pre-fix wording: it called this race "loopback0 missing" and
+    # Catches the pre-fix wording: it called this race "127.0.0.2 missing" and
     # told the reader to run a repair the boot unit was already performing.
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE=starting
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 not created yet"* ]]
-    [[ "$output" != *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 not configured yet"* ]]
+    [[ "$output" != *"127.0.0.2 missing"* ]]
 }
 
 @test "13-init loopback0: once the boot has finished, a genuine absence keeps the ALARM" {
@@ -182,7 +184,7 @@ _run_init() {
     # reporting a real fault on a box that has been up for hours.
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE=running
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 missing"* ]]
     [[ "$output" != *"not created yet"* ]]
 }
 
@@ -193,20 +195,20 @@ _run_init() {
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE= STUB_SYSTEM_EXIT=1 \
         STUB_PID1_COMM=init
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 missing"* ]]
 }
 
 @test "13-init loopback0: an unreadable state on a systemd box is the RACE, not the alarm" {
     # The 2026-10-24 defect, measured: boot 19:02:56, the unit ran 19:03:43,
     # "Startup finished in 53.181s" at 19:03:49, and the shell started 19:03:06 —
     # systemd was mid-start, the probe answered nothing usable, and the banner
-    # claimed "loopback0 missing".  Catches that: "could not ask" must not be
+    # claimed "127.0.0.2 missing".  Catches that: "could not ask" must not be
     # reported as a measured absence while systemd is the init.
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE= STUB_SYSTEM_EXIT=1 \
         STUB_PID1_COMM=systemd
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 not created yet"* ]]
-    [[ "$output" != *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 not configured yet"* ]]
+    [[ "$output" != *"127.0.0.2 missing"* ]]
 }
 
 @test "13-init loopback0: an unreadable state is never reported as FINE" {
@@ -216,7 +218,7 @@ _run_init() {
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE= STUB_SYSTEM_EXIT=1 \
         STUB_PID1_COMM=systemd
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0"* ]]
+    [[ "$output" == *"127.0.0.2"* ]]
 }
 
 @test "13-init loopback0: an interface that exists says nothing at all" {
@@ -224,7 +226,7 @@ _run_init() {
     # a notice on every shell of a healthy box.
     run _run_init STUB_LINK_PRESENT=1 STUB_SYSTEM_STATE=running
     [ "$status" -eq 0 ]
-    [[ "$output" != *"loopback0"* ]]
+    [[ "$output" != *"127.0.0.2"* ]]
 }
 
 # end of file

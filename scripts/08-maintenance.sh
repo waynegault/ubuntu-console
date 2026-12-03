@@ -2,7 +2,10 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 82
+# Module Version: 83
+#   v83 (2026-12-03): __tac_fix_loopback adds 127.0.0.2/8 to `lo` instead of creating a dummy
+#     `loopback0`, which collided with WSL mirrored networking's own loopback0 and broke
+#     host<->WSL localhost forwarding (Qwen Code could not reach its daemon).
 #   v82 (2026-11-10): removed __plugin_drift_check — it outlived its only caller
 #     when path-installed plugins were retired; __up_oc_plugins no longer calls it.
 #   v81 (2026-11-01): the R step feeds Rscript via stdin (`-`) instead of a multi-line
@@ -1650,23 +1653,27 @@ function __up_npm_cache() {
 }
 
 # ---------------------------------------------------------------------------
-# __tac_fix_loopback — create the WSL mirrored-networking loopback (privileged).
+# __tac_fix_loopback — add 127.0.0.2/8 to `lo` for OpenClaw node-to-node traffic (privileged).
 #
 # Moved here on 2026-09-18 out of scripts/13-init.sh, which runs at source time in
 # every interactive shell: privileged work does not belong in the startup path
 # (item 2.3.1 of docs/inspection.md).  13-init still CHECKS and warns; this is the
 # repair, reachable from `up` and from `tac-exec __tac_fix_loopback`.
 #
+# The address goes on `lo`, never on an interface named loopback0: WSL mirrored
+# networking creates its own loopback0, and a dummy of that name removes the routing
+# rules that forward host<->WSL 127.0.0.1 (measured 2026-12-03).
+#
 # Idempotent and quiet.  Returns 0 when 127.0.0.2/8 is present afterwards, and 1
-# when it cannot get there (no passwordless sudo, or the interface refuses),
+# when it cannot get there (no passwordless sudo, or the address is refused),
 # logging the latter to ErrorLogPath.
 # ---------------------------------------------------------------------------
 function __tac_fix_loopback() {
     # Idempotent FIRST: when 127.0.0.2/8 is already configured (the systemd unit
-    # installs it at boot), there is nothing to repair — and no sudo is needed to
+    # adds it at boot), there is nothing to repair — and no sudo is needed to
     # say so.  Only reach for sudo when the address is actually absent.
-    # swallow-ok: an absent loopback0 is the "needs repair" state, not an error — the grep below decides it
-    if command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
+    # swallow-ok: an unreadable `ip` is the "needs repair" state, not an error — the grep decides it
+    if command ip addr show lo 2>/dev/null | grep -q '127\.0\.0\.2/'
     then
         return 0
     fi
@@ -1679,26 +1686,14 @@ function __tac_fix_loopback() {
         printf '%s\n' "[loopback] cannot repair without passwordless sudo (sudo -n failed)" >&2
         return 1
     fi
-    if ! command ip link show loopback0 >/dev/null 2>&1
-    then
-        # swallow-ok: the verification below covers both loopback writes and reports their failure on stderr, to the log, and as rc 1
-        sudo ip link add loopback0 type dummy 2>/dev/null
-        # swallow-ok: NOT swallowed — the effect of both commands is verified by the ip-addr check below, whose failure is printed, logged and returned
-        # swallow-ok: the same verification follows both loopback writes and reports their failure on stderr, to the log, and as rc 1
-        sudo ip link set loopback0 up 2>/dev/null
-    fi
-    # swallow-ok: this IS the verification — a probe whose failure is the branch taken
-    if ! command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
-    then
-        # swallow-ok: the same verification follows it, and reports the result
-        sudo ip addr add 127.0.0.2/8 dev loopback0 2>/dev/null
-    fi
-    # swallow-ok: the verification the two writes above are judged by
-    if ! command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
+    # swallow-ok: the verification below judges this write and reports its failure on stderr, to the log, and as rc 1
+    sudo ip addr add 127.0.0.2/8 dev lo 2>/dev/null
+    # swallow-ok: the verification the write above is judged by
+    if ! command ip addr show lo 2>/dev/null | grep -q '127\.0\.0\.2/'
     then
         printf '%s\n' "[loopback] 127.0.0.2 unavailable — OpenClaw node-to-node traffic may fail" >&2
         # swallow-ok: a durable COPY of an alarm that already reached stderr, and the destination defaults to /dev/null — failing to also write it cannot hide it
-        echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] could not set up loopback0/127.0.0.2" \
+        echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] could not add 127.0.0.2 to lo" \
             >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already on stderr
         return 1
     fi

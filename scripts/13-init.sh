@@ -2,7 +2,12 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-03): the 127.0.0.2 check reads `lo`, not a `loopback0` dummy.  A dummy named
+#   loopback0 collides with the loopback0 WSL mirrored networking creates for itself, which
+#   left the host<->WSL 127.0.0.1 forwarding without its routing rules (measured 2026-12-03:
+#   Windows could not reach any WSL localhost port; the Qwen Code extension showed "Failed to
+#   load workspace").  127.0.0.2/8 is a local address on `lo` and needs no extra interface.
 #   v25 (2026-12-01): carries the qwen lane PATH marker a machine-local installer appended
 #   (bin/install-qwen-lane-marker.sh, which is not in this repo), moved ABOVE the end marker
 #   so the file still ends on "# end of file marker" — the installer had appended it after
@@ -171,9 +176,9 @@ then
     fi
 fi
 
-# Loopback for WSL Mirrored Networking — CHECKED here, REPAIRED on demand.
-# WSL2 mirrored networking mode doesn't create a loopback0 dummy interface, and
-# without it OpenClaw's node-to-node communication on 127.0.0.2 fails.
+# 127.0.0.2 for OpenClaw node-to-node traffic — CHECKED here, REPAIRED on demand.
+# The address lives on `lo`.  Never create an interface named loopback0: WSL mirrored
+# networking owns that name, and a dummy of the same name breaks host<->WSL localhost.
 #
 # This runs at source time in every interactive shell, so it no longer REPAIRS:
 # privileged work does not belong in the startup path (item 2.3.1 of
@@ -182,7 +187,8 @@ fi
 # a path that every shell executes).  The repair is __tac_fix_loopback below; here
 # we only read state and say what is missing.
 # Uses 'command ip' to call /usr/bin/ip directly, avoiding any function shadow.
-if ! command ip link show loopback0 >/dev/null 2>&1
+# swallow-ok: an unreadable `ip` is the "address absent" branch, which reports below
+if ! command ip addr show lo 2>/dev/null | grep -q '127\.0\.0\.2/'
 then
     # A shell can start BEFORE systemd finishes booting, and this box's
     # tac-loopback0.service only runs once sysinit has been reached — measured
@@ -224,14 +230,14 @@ then
     if [[ "$_tac_system_state" == starting || "$_tac_system_state" == initializing ]]
     then
         printf '%s\n' "${C_Info}[Tactical Profile]${C_Reset}" \
-            "loopback0 not created yet — systemd is still booting; it should appear within a few seconds"
+            "127.0.0.2 not configured yet — systemd is still booting; it should appear within a few seconds"
     elif [[ -z "$_tac_system_state" && "$_tac_pid1" == systemd ]]
     then
         printf '%s\n' "${C_Info}[Tactical Profile]${C_Reset}" \
-            "loopback0 not created yet — systemd has not answered yet; run 'up' if it does not appear"
+            "127.0.0.2 not configured yet — systemd has not answered yet; run 'up' if it does not appear"
     else
         printf '%s\n' "${C_Warning}[Tactical Profile]${C_Reset}" \
-            "loopback0 missing — OpenClaw node-to-node traffic may fail; run 'up' or 'tac-exec __tac_fix_loopback' to create it"
+            "127.0.0.2 missing — OpenClaw node-to-node traffic may fail; run 'up' or 'tac-exec __tac_fix_loopback' to add it"
     fi
     # Keep the probe's own words: the 2026-10-24 occurrence could not be explained
     # afterwards because stderr was discarded and no rc/state/PID 1 was recorded.
@@ -245,11 +251,6 @@ then
             >>"${ErrorLogPath:-/dev/null}"
     fi
     unset _tac_system_state _tac_system_probe _tac_system_rc _tac_pid1
-elif ! command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
-then
-    # Interface exists but the address is missing (e.g. after a network reset)
-    printf '%s\n' "${C_Warning}[Tactical Profile]${C_Reset}" \
-        "loopback0 is up but 127.0.0.2/8 is missing — OpenClaw node-to-node traffic may fail; run 'up' or 'tac-exec __tac_fix_loopback'"
 fi
 # The repair itself (__tac_fix_loopback) lives in scripts/08-maintenance.sh: this
 # module is excluded from the library loader, so a definition here would be

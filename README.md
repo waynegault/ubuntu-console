@@ -1329,7 +1329,7 @@ where it was last present.)
 │   └── integration/                   # BATS integration tests (170 tests: 14+50+10+64+3+29)
 ├── systemd/
     ├── system/                        #   SYSTEM scope: copied to /etc/systemd/system (root)
-    │   └── tac-loopback0.service      #     WSL mirrored-networking 127.0.0.2, at boot
+    │   └── tac-loopback0.service      #     127.0.0.2/8 on lo, at boot
     ├── openclaw-refresh-keys.service  #   Re-bridge credentials into the manager env, once per boot
     ├── gpu-watch-selfcheck.service    #   Is the GPU-passthrough Watch automation still firing?
     ├── gpu-watch-selfcheck.timer      #   Runs that self-check hourly
@@ -1364,7 +1364,7 @@ sampler report only ports this host can serve.
 | `~/.local/bin/import-windows-env.sh` | `tools/import-windows-env.sh` — the Windows env bridge `load-vault-env.sh` execs, probed by absolute path from that installed copy |
 | `~/.openclaw/workspace/scripts/oc-health-check.py` | `scripts/oc-health-check.py` — the "enhanced" checker `oc health` prefers; the probe reads that path specifically, so the file is linked there rather than left in the repo |
 | `~/.config/systemd/user/<unit>` | Every file in `systemd/`, plus **relative** legacy-name symlinks (`llama-server.service` → `llama-xe-minicpm5-1b-chat.service`, …). Relative on purpose: an absolute alias makes systemd load a second unit for the same service. `install.sh` links and `daemon-reload`s but **never enables** — enabling any unit stays an explicit act, and `openclaw-refresh-keys.service` / `gpu-watch-selfcheck.timer` each need one `systemctl --user enable` (`enable --now gpu-watch-selfcheck.timer` also starts the clock) |
-| `/etc/systemd/system/<unit>` | Every file in `systemd/system/` — **copied**, not symlinked, then enabled by `install.sh` (its only `sudo` step). Copied because a root-owned unit pointing into a user's home is a boot-time dependency on that home being mounted and readable. Currently `tac-loopback0.service`, which provides `loopback0`/`127.0.0.2` at boot |
+| `/etc/systemd/system/<unit>` | Every file in `systemd/system/` — **copied**, not symlinked, then enabled by `install.sh` (its only `sudo` step). Copied because a root-owned unit pointing into a user's home is a boot-time dependency on that home being mounted and readable. Currently `tac-loopback0.service`, which adds `127.0.0.2/8` to `lo` at boot |
 
 ---
 
@@ -1383,8 +1383,9 @@ exec bash        # reload profile
 `/etc/systemd/system` and enables them — its only privileged step. It uses
 `sudo -n` (it never prompts), and with no passwordless sudo it skips that step
 with the commands to run by hand, so an unprivileged install still completes.
-`tac-loopback0.service` is what keeps the WSL mirrored-networking interface
-(`loopback0` / `127.0.0.2`) present after a restart; without it that repair is
+`tac-loopback0.service` is what keeps `127.0.0.2/8` on `lo` after a restart (never an
+interface named `loopback0` — WSL mirrored networking owns that name, and a dummy of it
+breaks Windows↔WSL localhost forwarding); without it that repair is
 on-demand only (`up`, `tac-exec __tac_fix_loopback`).
 
 ### Workflow
