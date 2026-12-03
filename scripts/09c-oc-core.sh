@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 67
+# Module Version: 68
 #   v67 (2026-12-02): "transcript empty" is now measured, and made true. `sessions.reset` is the
 #   only reset verb the gateway has, and measured 2026-12-02 it returns ok while keeping the SAME
 #   session id and leaving every event in place (hal: 169,768 events before the call, 171,015
@@ -2433,7 +2433,16 @@ function __oc_purge_owns_cgroup() {
     # swallow-ok: as above; the same || return 1 handles it
     _unit=$(systemctl --user show openclaw-gateway.service -p ControlGroup --value 2>/dev/null) \
         || return 1
-    [[ -n "$_mine" && -n "$_unit" && "$_mine" == "$_unit" ]]
+    [[ -n "$_mine" && -n "$_unit" ]]
+    # NOT an equality test: a process in the unit's cgroup reads the unit's path with a CHILD
+    # appended (`.../openclaw-gateway.service/gateway` for an agent exec), so `==` answered NO
+    # for the co-located case it was written to detect -- the guard never fired in production,
+    # and the window it exists to refuse was never refused. Measured 2026-12-03: `_mine` was
+    # `.../openclaw-gateway.service/gateway`, `_unit` `.../openclaw-gateway.service`. The `/*`
+    # arm covers a child; the plain arm covers a unit that runs its command directly. The glob
+    # cannot over-match a NEIGHBOUR: `openclaw-gateway.service2` fails it, because a child's
+    # path continues with `/` immediately after the unit name, which the pattern requires.
+    [[ "$_mine" == "$_unit" || "$_mine" == "$_unit"/* ]]
 }
 
 # __oc_purge_store_census — count readable agent stores, and FAIL when the census is

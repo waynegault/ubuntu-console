@@ -1100,22 +1100,49 @@ EOS
 
 @test "cgroup: co-location is DETECTED, so the window cannot be opened unknowingly" {
     # The positive reading, from the real /proc and the real unit -- the same two sources the
-    # function uses in production.  If this box ever stops co-locating the run with the unit,
-    # this case goes red rather than the guard silently never firing.
+    # function uses in production.
+    #
+    # 2026-12-03: THE PREVIOUS FORM OF THIS CASE WAS THE BUG'S ACCOMPLICE. It stubbed
+    # `systemctl` to return `sed -n 's/^0:://p' /proc/self/cgroup`, i.e. THE SAME STRING the
+    # function reads for `_mine`, so the comparison it exercised was `x == x` and could not
+    # fail however the equality was written. Production shows a child cgroup instead --
+    # `_mine` `/user.slice/.../openclaw-gateway.service/gateway`, `_unit` `...service` -- so
+    # the live guard answered NO and D7 never fired. The case now pins the CHILD shape: the
+    # unit path must be a strict PREFIX of the process's cgroup, not equal to it.
     command -v systemctl >/dev/null 2>&1 || skip "systemctl not available"
-    # The unit's ControlGroup is stubbed to THIS process's real cgroup, so the case asserts
-    # the comparison rather than a property of the harness.  Asserting the live pair made
-    # the case pass only where the tests run inside the gateway's cgroup: measured
-    # 2026-11-27, /proc/self/cgroup read `/non-systemd` under an agent exec, so the case went
-    # red on a box where nothing was wrong (the guard's own comment records the real
-    # co-location, which is a fact about that exec, not about this code).
     systemctl() {
         case "$*" in
-            *ControlGroup*) sed -n 's/^0:://p' /proc/self/cgroup | head -n 1 ;;
+            *ControlGroup*) printf '%s\n' '/user.slice/user-1000.slice/user@1000.service/app.slice/openclaw-gateway.service' ;;
             *) return 0 ;;
         esac
     }
+    sed() {
+        case "$*" in
+            */proc/self/cgroup*) printf '%s\n' '/user.slice/user-1000.slice/user@1000.service/app.slice/openclaw-gateway.service/gateway' ;;
+            *) command sed "$@" ;;
+        esac
+    }
     __oc_purge_owns_cgroup
+}
+
+@test "cgroup: a co-located run with a NEIGHBOUR unit name is not the gateway" {
+    # The falsifier for the `/*` glob: `openclaw-gateway.service2` shares the prefix but is a
+    # different unit, and a prefix test written as `${_mine#$_unit}` without the `/` would call
+    # it co-located. A guard that fires on neighbours is as wrong as one that never fires.
+    [ "$(type -t __oc_purge_owns_cgroup)" = "function" ]
+    systemctl() {
+        case "$*" in
+            *ControlGroup*) printf '%s\n' '/user.slice/user-1000.slice/user@1000.service/app.slice/openclaw-gateway.service' ;;
+            *) return 0 ;;
+        esac
+    }
+    sed() {
+        case "$*" in
+            */proc/self/cgroup*) printf '%s\n' '/user.slice/user-1000.slice/user@1000.service/app.slice/openclaw-gateway.service2/gateway' ;;
+            *) command sed "$@" ;;
+        esac
+    }
+    ! __oc_purge_owns_cgroup
 }
 
 @test "cgroup: a different cgroup is NOT co-location, so the guard cannot always fire" {
