@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 38
+#   v38 (2026-12-03): the banner names the SCOPE it was asked for, and the resume hint names
+#       this checkout.  `model autotune 10 11` printed `model autotune all` / `models: 2
+#       untuned` while the wrapper above it printed `=== autotune 2 row(s): 10 11` (measured
+#       10:50:06) — a false scope in the log a reader quotes afterwards.  An explicit list now
+#       prints the list and "rows: N requested"; only the no-argument default says "all".  The
+#       resume line also printed `~/github-wsl/ubuntu-console/bin/autotune-rows.sh`, which
+#       contradicts v30's own rule that this batch runs the tree it was invoked from.
 # Module Version: 37
 #   v37 (2026-12-01): a halt that arms a restart now WRITES the resume plan, not only prints it.
 #       The footer computed REMAINING and the arm path rebooted, so autotune-resume.service woke
@@ -127,6 +135,7 @@ if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
 fi
 
 _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_BATCH_ROOT="$(cd "$_SELF_DIR/.." && pwd)"
 cd "$_SELF_DIR/.." || exit 1
 # swallow-ok: env.sh failure is handled by the explicit exit 1 and TAC_LOAD_DEGRADED check below
 source env.sh 2>/dev/null || { echo "Failed to source env.sh"; exit 1; }
@@ -147,6 +156,7 @@ source "$_SELF_DIR/../bin/_tac-bin-lib.sh"
 # different model by the time its turn comes (2026-09-16: one new model moved every row
 # after it).  Numbers are still accepted from the caller — autotune-model.sh resolves
 # them once and then works from the file name throughout.
+_scope_explicit=0
 if [ $# -eq 0 ]; then
     # "slow" is TERMINAL (a row measured below the floor at every ctx) and the
     # tombstone retires a row by name — the same two rules autotune-rows.sh applies.
@@ -165,6 +175,7 @@ if [ $# -eq 0 ]; then
     fi
     MODELS="${MODEL_ARRAY[*]:-}"
 else
+    _scope_explicit=1
     MODELS="$*"
     read -r -a MODEL_ARRAY <<< "$MODELS"
 fi
@@ -272,8 +283,17 @@ keep_lane_down() {
     systemctl --user stop "$_lane_unit" >/dev/null
 }
 
-echo "model autotune all"
-echo "  models: ${TOTAL} untuned"
+# The banner names the SCOPE it was actually asked for (v38).  It printed "model autotune
+# all" unconditionally, so a wrapper run for two named rows (`model autotune 10 11`) logged
+# a claim about all 39 — measured 2026-12-03 10:50:06, the log read `model autotune all` /
+# `models: 2 untuned` directly under the wrapper's own `=== autotune 2 row(s): 10 11`.
+if (( _scope_explicit == 1 )); then
+    echo "model autotune ${MODELS}"
+    echo "  rows: ${TOTAL} requested"
+else
+    echo "model autotune all"
+    echo "  models: ${TOTAL} untuned"
+fi
 echo "  cycle budget: ${CUDA_CYCLE_BUDGET} (current $(cuda_cycles))"
 echo "  start:  $(date '+%H:%M')"
 echo ""
@@ -535,7 +555,7 @@ echo ""
 # contract can be exercised without a GPU (see tests/unit/12-gpu-exclusivity.bats).
 # ---------------------------------------------------------------------------
 __rab_footer() {
-    local _halt_reason="$1" _needs_restart="$2" _plan=""
+    local _halt_reason="$1" _needs_restart="$2" _plan="" _resume_root=""
     # Failed rows FIRST: they are owed a run.
     REMAINING=("${FAILED_ROWS[@]}" "${MODEL_ARRAY[@]:COUNT}")
 
@@ -554,7 +574,19 @@ __rab_footer() {
         else
             echo "  resume:"
         fi
-        echo "    bash ~/github-wsl/ubuntu-console/bin/autotune-rows.sh ${REMAINING[*]}"
+        # The batch's OWN tree, never the main clone's path: v30 made this script run the
+        # tree it was invoked from (worktrees, secondary clones), so a printed resume that
+        # hardcoded ~/github-wsl/ubuntu-console would hand the next run to a different
+        # checkout than the one that just measured.  Resolved without depending on the
+        # top-level _BATCH_ROOT, so a harness that extracts this function and sets only the
+        # row bookkeeping still runs (the extraction contract in tests/unit/12).
+        _resume_root="${_BATCH_ROOT:-}"
+        if [[ -z "$_resume_root" ]]; then
+            # swallow-ok: a failed resolve leaves the printed path wrong, never the run; the
+            # caller is a human who can read the log's own name
+            _resume_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || _resume_root=""
+        fi
+        echo "    bash ${_resume_root:-.}/bin/autotune-rows.sh ${REMAINING[*]}"
         echo "  (through the WRAPPER, never this batch alone: only the wrapper takes the"
         echo "   box lock and holds the CUDA lane down, so the card is free enough for a"
         echo "   row to pass its VRAM baseline; a bare batch launch refuses on VRAM)"
