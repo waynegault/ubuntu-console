@@ -1,13 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 158
+# Module Version: 159
+#   v159 (2026-12-03): deleted the stray second module-version header, numbered 157.  It sat
+#     directly above the v157 CHANGELOG entry and made the file carry two version lines,
+#     so the module-version case refused it (the duplicate measured in CI run
+#     47116343549 at 13:36:51Z); the v157 entry below it is unchanged.
 #   v158 (2026-12-03): __model_bench honours the clean-room's REFUSAL (rc=5, the GPU belongs
 #     to another tenant's run) and stops before the baseline instead of measuring beside it.
 #     The enter records no stop on a refusal, so the restore is already a no-op; what was
 #     missing is the caller reading the answer.  Same rule as bin/autotune-rows.sh v33,
 #     bin/bench-rows.sh v15 and bin/bench-spec-ab.sh v5.
-# Module Version: 157
 #   v157 (2026-12-02): a clamped row WAITS for the host instead of aborting. The guest cannot set
 #     this card clock (--lock and --reset both refused), and the clamp lifted by itself within
 #     minutes, so the attempt repeats every LLM_BENCH_CLAMP_RETRY_SECONDS (300) until the loaded

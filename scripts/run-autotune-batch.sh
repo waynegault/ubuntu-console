@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 38
+# Module Version: 39
+#   v39 (2026-12-03): deleted the stray second module-version header, numbered 37 — the case
+#       refused the file for carrying two, and the version gate SUMS them, so it double-counted
+#       this module.  The v37 changelog entry below it is unchanged.
 #   v38 (2026-12-03): the banner names the SCOPE it was asked for, and the resume hint names
 #       this checkout.  `model autotune 10 11` printed `model autotune all` / `models: 2
 #       untuned` while the wrapper above it printed `=== autotune 2 row(s): 10 11` (measured
@@ -8,7 +11,6 @@
 #       prints the list and "rows: N requested"; only the no-argument default says "all".  The
 #       resume line also printed `~/github-wsl/ubuntu-console/bin/autotune-rows.sh`, which
 #       contradicts v30's own rule that this batch runs the tree it was invoked from.
-# Module Version: 37
 #   v37 (2026-12-01): a halt that arms a restart now WRITES the resume plan, not only prints it.
 #       The footer computed REMAINING and the arm path rebooted, so autotune-resume.service woke
 #       with no plan and answered "nothing to resume" — the halted row left the campaign silently
