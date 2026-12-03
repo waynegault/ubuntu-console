@@ -37,6 +37,12 @@ setup() {
     mkdir -p "$TAC_TEST_TMPDIR"
     # No config file -> the fleet-model sweep block is skipped entirely.
     export OPENCLAW_CONFIG="$SANDBOX/absent-openclaw.json"
+    # THE LOCK PATH IS THE SANDBOX'S (2026-12-03).  The clean-room now refuses BEFORE any
+    # stop when a foreign run holds the investigator GPU lock, and an unset path resolves
+    # to the production one — so this suite judged the BOX: with a live ingest holding
+    # gpu.lock, every case here exited 5 while its own assertions were right.  The
+    # nonexistent path is the same hermeticity 82/58 already use: absence is "free".
+    export INVESTIGATOR_GPU_LOCK="$SANDBOX/nonexistent-gpu.lock"
     export SYS_LOG="$SANDBOX/systemctl.log"
     : > "$SYS_LOG"
     unset TAC_CLEANROOM_ALLOW_STOPS

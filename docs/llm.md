@@ -1102,6 +1102,16 @@ boot-scoped ledger in `/dev/shm` and halt with a resume hint when:
   on"; and not 0, which is what these two gates fell through to until 2026-10-16 —
   a batch that measured NOTHING read as a completed chunk.
 
+`bin/autotune-rows.sh` asks the foreign-owner question **before** its clean-room, and a
+refused clean-room is the same exit 5: the census baseline judges BYTES, so a holder that
+has not allocated yet is invisible to it. Measured 2026-12-03 10:48–10:50: the baseline
+read a 6016 MiB hold under a 6144 MiB cap while an investigator ingest had held `gpu.lock`
+since 00:13; the clean-room stopped both census tenants, three CI runners, the watchdog
+timers and the chat lane, switched the fleet model, and the batch then halted at its
+per-row gate having measured nothing. A refused clean-room records **no** stop and does not
+switch the fleet, so its restore is a no-op. `bin/bench-rows.sh`, `bin/bench-spec-ab.sh`
+and `model bench` honour the same refusal.
+
 The first two were both exit 3 until 2026-10-15, which is why an unattended resume
 could not tell "carry on" from "stop and look" and read the designed halt as a
 failure.

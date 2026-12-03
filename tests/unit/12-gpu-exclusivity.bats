@@ -227,6 +227,47 @@ _detach() {
     [[ "$output" == "HELD" ]]
 }
 
+# ANOTHER TENANT'S LOCK IS NOT OURS TO STAND DOWN FOR (measured 2026-12-03
+# 10:48-10:50 in ubuntu-console).  `model autotune 10 11` read a 6016 MiB hold under a
+# 6144 MiB census cap, so the baseline gate PASSED while an investigator ingest had held
+# gpu.lock since 00:13; the clean-room then stopped both census tenants, three CI
+# runners, the watchdog timers and the chat lane, switched the fleet model, and the batch
+# halted at its per-row gate (exit 5) having measured nothing.  The census judges BYTES —
+# a holder that has not allocated yet is invisible to it — so the clean-room must ask the
+# lock itself, BEFORE the fleet switch and BEFORE the first stop.
+#
+# The assertion is by OUTCOME: rc=5 and an EMPTY stop journal.  A clean-room that printed
+# the refusal and stood the box down anyway would pass a message-only check.
+@test "gpu-exclusivity: a foreign GPU lock refuses the clean-room before any stop" {
+    command -v flock >/dev/null || skip "flock unavailable"
+    local _journal="$TAC_TEST_TMPDIR/stops.log"
+    : > "$_journal"
+    export SYS_LOG="$_journal"
+    _hold_lock || skip "could not take the lock in this environment"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() { printf "%s\n" "$*" >> "$SYS_LOG"; return 0; }
+        _tac_cleanroom_switch_fleet() { printf "SWITCHED\n" >> "$SYS_LOG"; }
+        LLM_AUTOTUNE_CENSUS="llama-cuda-qwen3embedding-embed.service"
+        _tac_cleanroom_enter "$1" "llama-cuda-qwen3coder-30b-chat.service" "" --quiet
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 5 ]
+    [ ! -s "$_journal" ] || {
+        echo "a refused clean-room stopped or switched something: $(cat "$_journal")"
+        return 1
+    }
+    [[ "$output" == *"REFUSING"* ]] || {
+        echo "the refusal was not said (--quiet must not silence it): $output"
+        return 1
+    }
+    [[ "$output" == *"nothing was stood down"* ]] || {
+        echo "the refusal did not say nothing was stood down: $output"
+        return 1
+    }
+}
+
 # --- drift guards: the two copies of the path rule must stay identical -------
 @test "gpu-exclusivity: both copies resolve the lock path identically" {
     local _expr='${INVESTIGATOR_GPU_LOCK:-${INVESTIGATOR_PRODUCTION_OUTPUT:-$HOME/investigator/production}/runtime/gpu.lock}'

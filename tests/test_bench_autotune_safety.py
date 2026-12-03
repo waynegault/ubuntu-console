@@ -289,6 +289,12 @@ def test_worktree_wrappers_use_their_own_checkout(tmp_path: Path) -> None:
             "AUTOTUNE_QUIET_GATE": str(gate),
             "CUDA_CYCLE_FILE": str(tmp_path / "ledger"),
             "LLAMA_WATCHDOG_CUDA_SUSPEND_FILE": str(tmp_path / "suspend"),
+            # THE FOREIGN-OWNER SEAM (2026-12-03).  bin/autotune-rows.sh now refuses BEFORE
+            # its clean-room when another agent's run holds the investigator GPU lock, and
+            # an unset path resolves to the PRODUCTION one — so this case measured the box,
+            # not the wrapper, and exited 5 on a live ingest.  A nonexistent sandbox path is
+            # the same hermeticity 12/58/68/82/88/92 already use: absence is "free".
+            "INVESTIGATOR_GPU_LOCK": str(tmp_path / "nonexistent-gpu.lock"),
             "BENCH_RESUME_PLAN": str(tmp_path / "bench-resume.rows"),
         }
     )

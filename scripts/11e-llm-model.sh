@@ -1,6 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 158
+#   v158 (2026-12-03): __model_bench honours the clean-room's REFUSAL (rc=5, the GPU belongs
+#     to another tenant's run) and stops before the baseline instead of measuring beside it.
+#     The enter records no stop on a refusal, so the restore is already a no-op; what was
+#     missing is the caller reading the answer.  Same rule as bin/autotune-rows.sh v33,
+#     bin/bench-rows.sh v15 and bin/bench-spec-ab.sh v5.
 # Module Version: 157
 #   v157 (2026-12-02): a clamped row WAITS for the host instead of aborting. The guest cannot set
 #     this card clock (--lock and --reset both refused), and the clamp lifted by itself within
@@ -4485,10 +4491,21 @@ function __model_bench() {
 
     # Enter clean-room when this bench owns the card so declared tenants (e.g. embedding
     # lane), watchdogs, CI runners, unsupervised CUDA servers, and the primary lane are
-    # stopped before any autotune or benchmark probe runs.
+    # stopped before any autotune or benchmark probe runs.  A REFUSAL (5 = the GPU is
+    # another tenant's) must stop the bench HERE: the enter records no stop, but continuing
+    # would measure beside a live foreign run and fail its baseline after the spawn.
+    local _bench_cleanroom_rc=0
     if (( _bench_acquired_suspend == 1 )) && declare -f _tac_cleanroom_enter &>/dev/null
     then
-        _tac_cleanroom_enter "${TAC_ROOT:-}" "${LLAMA_CUDA_LANE_UNIT:-}" "" --quiet
+        _tac_cleanroom_enter "${TAC_ROOT:-}" "${LLAMA_CUDA_LANE_UNIT:-}" "" --quiet \
+            || _bench_cleanroom_rc=$?
+        if (( _bench_cleanroom_rc != 0 ))
+        then
+            __tac_info "Error" \
+                "[the clean-room refused (rc=${_bench_cleanroom_rc}) — NOT benchmarking]" "$C_Error"
+            __bench_cleanup
+            return 1
+        fi
         _bench_cleanroom_entered=1
     fi
 

@@ -1,5 +1,18 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 33
+#   v33 (2026-12-03): a FOREIGN GPU LOCK is refused BEFORE the clean-room stands anything
+#     down.  Measured 10:48-10:50: `model autotune 10 11` read a 6016 MiB hold under a
+#     6144 MiB census cap, so the baseline passed while an investigator ingest had held
+#     gpu.lock since 00:13 (pid 4041945); both census tenants, three CI runners, the
+#     watchdog timers and the chat lane were stopped, the fleet model was switched, and
+#     the batch halted at its own per-row gate with exit 5 and nothing measured.  The
+#     baseline judges bytes — a holder that has not allocated yet is invisible to it — so
+#     the question is asked HERE, before the tear-down, and a clean-room refusal is now a
+#     backstop for the same race.  Also: the header says "lane to hold down" rather than
+#     "lane held down" (the marker is acquired after it, and the acquire's first line read
+#     "suspend: NOT HELD"), and the summary names exit 5's meaning instead of only the
+#     timestamp.
 # Module Version: 32
 #   v32 (2026-11-23): truncate pre-flight boot_id to 12 chars to match batch/row ledger files;
 #     re-select indicative slow rows in --all-but-done; default AUTOTUNE_AUTO_RESTART=0 on
@@ -350,7 +363,11 @@ cd "$REPO" || exit 1
     echo "=== started $(date -Iseconds)"
     # swallow-ok: the ledger is boot-scoped and absent before the first autotune of a boot; absent means zero cycles, and this only reports it
     echo "=== ledger before: $(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)"
-    echo "=== lane held down: $LANE   suspend: $SUSPEND"
+    # Intended, not asserted: the suspend marker is acquired BELOW this block, and the
+    # acquire's own first act logs "suspend: NOT HELD — no marker".  A line that said
+    # "held down" here read as a contradiction of that very next line (measured
+    # 2026-12-03 10:48:13).
+    echo "=== lane to hold down: $LANE   suspend: $SUSPEND"
     echo "=== log: $LOG"
 } | tee -a "$LOG"
 
@@ -393,6 +410,30 @@ else
     _autotune_preflight_ok=1
 fi
 
+# ── PRE-FLIGHT: another tenant's lock is not ours to stand down for (v33) ───
+# Measured 2026-12-03 10:48-10:50: `model autotune 10 11` read a 6016 MiB hold under a
+# 6144 cap, so the census baseline below PASSED while an investigator ingest held
+# gpu.lock since 00:13 (pid 4041945).  The clean-room then stopped both census tenants,
+# three CI runners, the watchdog timers and the chat lane, switched the fleet model, and
+# the batch halted at its own per-row tenancy gate (exit 5) having measured nothing.  The
+# baseline judges BYTES; a lock holder that has not allocated yet is invisible to it, so
+# the question is asked here, BEFORE anything is stopped.  Same exit as the batch's own
+# gate (5): a restart does not remove another tenant, so this is not a re-arm.
+if [[ "${_autotune_preflight_ok:-0}" == "1" ]] && _tac_gpu_foreign_owner; then
+    _gpu_foreign_holder=""
+    # swallow-ok: the recorded pid is diagnostic detail; the refusal below does not depend on it
+    _gpu_foreign_holder="$(_tac_gpu_lock_holder 2>/dev/null || true)"
+    {
+        echo "=== PRE-FLIGHT: GPU owned by another agent's run" \
+             "(investigator GPU lock, pid ${_gpu_foreign_holder:-unknown}) —"
+        echo "    nothing was stood down and nothing was measured.  This is not a halt a restart fixes;"
+        echo "    re-run when the holder exits."
+    } | tee -a "$LOG"
+    _tac_suspend_release "$SUSPEND"
+    rc=5
+    _autotune_preflight_ok=0
+fi
+
 if [[ "${_autotune_preflight_ok:-0}" == "1" ]]; then
 
 # ── Clean-room tenants (shared in bin/_tac-bin-lib.sh) ─────────────────────
@@ -415,7 +456,22 @@ trap '_autotune_exit_prologue' EXIT
 trap '{ echo "=== WRAPPER KILLED by a signal — the rows were NOT measured to a verdict" \
             | tee -a "$LOG"
         exit 130; }' TERM INT
-_tac_cleanroom_enter "$REPO" "$LANE" "$LOG"
+_cleanroom_rc=0
+_tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
+if (( _cleanroom_rc != 0 )); then
+    # The clean-room refused (5 = the GPU is another tenant's): it records NO stop and does
+    # not switch the fleet on a refusal, so the EXIT trap's restore is a no-op.  The lock can
+    # also be taken between the pre-flight above and here, which is why this backstop exists.
+    echo "=== ABORT: the clean-room refused (rc=${_cleanroom_rc}) — NOT launching the batch" \
+        | tee -a "$LOG"
+    _tac_suspend_release "$SUSPEND"
+    rc=5
+fi
+
+# Skipped when the clean-room refused above: the baseline would judge a card another tenant
+# owns, and the batch would halt at its own per-row gate after the same tear-down this
+# pre-flight exists to prevent.
+if (( _cleanroom_rc == 0 )); then
 
 # Require a TRUSTWORTHY baseline before launching the batch — through the SHARED
 # verdict (bin/_tac-bin-lib.sh), never a hand-rolled free-VRAM threshold.  The byte
@@ -488,11 +544,14 @@ bash "$REPO/scripts/run-autotune-batch.sh" "${ROWS[@]}" 2>&1 | tee -a "$LOG"
 rc=${PIPESTATUS[0]}
 # swallow-ok: a heartbeat already gone is the state sought, and the EXIT trap stops it again
 kill "$_HEARTBEAT_PID" 2>/dev/null || :
+fi   # end: the clean-room was entered (a refusal skips the baseline and the batch)
 fi   # end: _autotune_preflight_ok (a pre-flight refusal skips the batch, not the arm)
 
 {
     case "$rc" in
         4) echo "=== batch exited 4 (cycle budget spent — one boot's measuring is done)" ;;
+        5) echo "=== batch exited 5 (the GPU belongs to another TENANT — not ours to take," \
+                "and a restart will not fix it; re-run when the holder exits)" ;;
         3) echo "=== batch exited 3 (row halted with cycle budget UNSPENT —" \
                 "inspect halt reason above before rebooting)" ;;
         129|130|137|143)

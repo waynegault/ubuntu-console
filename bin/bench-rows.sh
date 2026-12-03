@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 15
+#   v15 (2026-12-03): refuse BEFORE the clean-room when another agent holds the investigator
+#     GPU lock, and honour the clean-room's own refusal (rc=5) as a backstop.  A holder that
+#     has not allocated yet is invisible to the census baseline, so the old order stopped the
+#     fleet, the watchdog timers, the census tenants and the CI runners for a bench that would
+#     then abort on VRAM.  Same shared predicate (bin/_tac-bin-lib.sh::_tac_gpu_foreign_owner)
+#     and same exit 5 as the autotune batch's tenancy gate.
 # Module Version: 14
 #   v14 (2026-11-19): derive REPO, bin/heavy-job, and bin/tac-exec from this script's realpath
 #   instead of hardcoding /home/wayne/github-wsl/ubuntu-console or ~/.local/bin/tac-exec, so
@@ -140,6 +147,20 @@ cd "$REPO" || exit 1
     echo "=== log: $LOG"
 } | tee -a "$LOG"
 
+# ── PRE-FLIGHT: another tenant's lock is not ours to stand down for (v15) ───
+# Same rule and same measured shape as bin/autotune-rows.sh v33: a foreign holder of the
+# investigator GPU lock makes every row refuse its VRAM baseline, so a clean-room entered
+# for that run only stops the fleet, the watchdogs and CI runners for nothing.  The
+# predicate is the shared bin-side reader (bin/_tac-bin-lib.sh), never a second copy.
+if _tac_gpu_foreign_owner; then
+    _foreign_holder=""
+    # swallow-ok: the recorded pid is diagnostic detail; the refusal below does not depend on it
+    _foreign_holder="$(_tac_gpu_lock_holder 2>/dev/null || true)"
+    echo "bench-rows: REFUSING — the GPU belongs to another agent's run" \
+        "(investigator GPU lock, pid ${_foreign_holder:-unknown}) — nothing was stood down" >&2
+    exit 5   # 5 = another tenant owns the card: not ours to take, and not a restart's to fix
+fi
+
 # Measure the configuration the row was CERTIFIED with.  Bench mode otherwise fits by
 # default (--fit on), which shrinks the served window on the 4 GB card — measured
 # 2026-09-16: advertised 8192, served 2048, tps 9.9 against the autotune's 29.13.  With
@@ -155,7 +176,15 @@ fi
 # Release only when THIS run owns the hold (card 7d3e7b95): the old trap removed a
 # hold it may not have set, releasing another run's hold mid-sweep.
 trap '_tac_suspend_release "$SUSPEND"; _tac_cleanroom_restore' EXIT
-_tac_cleanroom_enter "$REPO" "$LANE" "$LOG"
+_cleanroom_rc=0
+_tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
+if (( _cleanroom_rc != 0 )); then
+    # 5 = the GPU is another tenant's.  The enter records NO stop on a refusal, so the EXIT
+    # trap's restore is a no-op; this backstop covers a lock taken after the pre-flight.
+    echo "bench-rows: REFUSING — the clean-room refused (rc=${_cleanroom_rc}); nothing was measured" \
+        | tee -a "$LOG"
+    exit 5   # 5 = another tenant owns the card (the enter records no stop on a refusal)
+fi
 
 # Require a TRUSTWORTHY baseline before launching the bench — through the SHARED
 # verdict (bin/_tac-bin-lib.sh), never a hand-rolled free-VRAM threshold.  The byte

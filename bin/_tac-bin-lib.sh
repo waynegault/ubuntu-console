@@ -16,6 +16,18 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 42
+#   v42 (2026-12-03): _tac_cleanroom_enter REFUSES to stand the box down for another
+#     tenant's run, and _tac_gpu_foreign_owner / _tac_gpu_lock_holder are the bin-side
+#     readers of the investigator's GPU lock.  Measured 2026-12-03 10:48-10:50 in
+#     ubuntu-console: `model autotune 10 11` passed the census baseline (6016 MiB held,
+#     cap 6144), stood down both census tenants, three CI runners, the watchdog timers,
+#     and the chat lane, and THEN the batch halted on exit 5 — "GPU owned by another
+#     agent's run (investigator GPU lock, pid 4041945)", an ingest that had been live
+#     since 00:13.  The baseline judges VRAM; it cannot see a lock whose holder has not
+#     allocated yet, so the tear-down was spent for a run that could never measure.
+#     A refused enter returns 5 and records NOTHING as entered, so restore() is a no-op
+#     and the fleet-model switch never happens.
 # Module Version: 41
 #   v41 (2026-12-02): _tac_cuda_lane_units' CONTRACT is now stated as what it does.  It lists
 #     the primary lane WHATEVER TIER IT IS, then the CUDA-tier tail: intel-xe-cuda declares an
@@ -283,6 +295,35 @@ _free_mib() {
 # it is existence-gated because `flock -n` also fails on a missing path.
 _inv_gpu_lock_path() {
     printf '%s\n' "${INVESTIGATOR_GPU_LOCK:-${INVESTIGATOR_PRODUCTION_OUTPUT:-$HOME/investigator/production}/runtime/gpu.lock}"
+}
+
+# _tac_gpu_lock_holder — the pid the investigator recorded in its lock file, or empty.
+# The body is ADVISORY: ownership is decided by the flock below, never by this record,
+# because the file outlives the process that wrote it (measured 2026-11-22).
+_tac_gpu_lock_holder() {
+    local _lock_path
+    _lock_path="$(_inv_gpu_lock_path)"
+    [[ -r "$_lock_path" ]] || return 0
+    # A lock file that vanished between the -r test and here yields no pid,
+    # swallow-ok: and empty IS "unknown holder" for the caller — the flock decides
+    tr -dc '0-9' < "$_lock_path" 2>/dev/null || true
+}
+
+# _tac_gpu_foreign_owner — 0 when a FOREIGN process holds the investigator's GPU lock.
+# The module carries the same rule (scripts/11d-llm-gpu.sh::__llm_gpu_foreign_owner) for
+# the console's function tree; this is the reader for bin/ scripts, which source this
+# library and not that module.  Both are existence-gated — `flock -n` also fails on a
+# missing path, so a failed probe with no file is NOT "held" — and both probe with the
+# same non-blocking flock, pinned together by tests/unit/12-gpu-exclusivity.bats.
+_tac_gpu_foreign_owner() {
+    local _lock_path
+    _lock_path="$(_inv_gpu_lock_path)"
+    [[ -e "$_lock_path" ]] || return 1
+    # swallow-ok: a failed flock IS the "held by another owner" answer this predicate reports
+    if flock -n "$_lock_path" -c true 2>/dev/null; then
+        return 1   # we took it, so nobody else holds it
+    fi
+    return 0
 }
 
 # ── requested-stop attribution — WHO asked for a lane to go down ─────────────
@@ -1581,10 +1622,36 @@ _tac_cleanroom_runner_busy() {
     [[ -n "$_work" ]]
 }
 
+# _tac_cleanroom_foreign_tenant — 0 when the GPU belongs to another agent's run, after
+# SAYING so; 1 when the card is free.
+#
+# A FOREIGN TENANT IS NOT OURS TO STAND DOWN FOR (measured 2026-12-03 10:48-10:50 in
+# ubuntu-console).  The VRAM baseline every caller asks AFTER the clean-room judges BYTES,
+# and a lock holder that has not allocated yet is invisible to it: an investigator ingest
+# held gpu.lock (pid 4041945) while the card read 6016 MiB, under the 6144 MiB census cap,
+# so the census PASSED and the clean-room stopped two tenants, three CI runners, the
+# watchdog timers and the chat lane, switched the fleet model — and the batch then halted
+# at its own per-row tenancy gate (exit 5) without measuring a single row.
+_tac_cleanroom_foreign_tenant() {
+    local _holder=""
+    _tac_gpu_foreign_owner || return 1
+    # swallow-ok: the recorded pid is diagnostic detail; the refusal below does not depend on it
+    _holder="$(_tac_gpu_lock_holder 2>/dev/null || true)"
+    _tac_cleanroom_warn \
+        "=== clean-room: REFUSING — the GPU belongs to another agent's run"
+    _tac_cleanroom_warn \
+        "    (investigator GPU lock, pid ${_holder:-unknown}); nothing was stood down and"
+    _tac_cleanroom_warn \
+        "    nothing was measured.  A restart will not fix it; re-run when the holder exits."
+    return 0
+}
+
 # _tac_cleanroom_enter [lane] — take the box exclusive for a measurement sweep.  Stops the
 # clean-room set (watchdogs, census tenants, CI runner holds, unsupervised CUDA servers, the
 # lane), records every stop for restore(), and journals each hold so a killed sweep is
-# recoverable by bin/ci-runner-guard.sh.  Returns 0 on entry, 1 when the box could not be cleared.
+# recoverable by bin/ci-runner-guard.sh.  Returns 0 on entry, 1 when the box could not be
+# cleared, and 5 when the GPU belongs to another tenant — in which case NOTHING is stopped
+# or switched, because a run that cannot measure must not stand the fleet down for nothing.
 _tac_cleanroom_enter() {
     local _default_repo
     _default_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -1602,6 +1669,14 @@ _tac_cleanroom_enter() {
     _TAC_CLEANROOM_TENANTS_STOPPED=()
     _TAC_CLEANROOM_RUNNERS_STOPPED=()
     _TAC_CLEANROOM_FLEET_SWITCHED=0
+
+    # THE CARD MUST BE OURS BEFORE ANYTHING IS STOOD DOWN (v42): the baseline judges bytes,
+    # so a holder that has not allocated yet is invisible to it.  See the helper's header.
+    if _tac_cleanroom_foreign_tenant; then
+        _TAC_CLEANROOM_ENTERED=0
+        return 5   # 5 = another tenant owns the card; nothing stood down, nothing measured
+    fi
+
     _TAC_CLEANROOM_ENTERED=1
 
     _tac_cleanroom_switch_fleet "$_lane"

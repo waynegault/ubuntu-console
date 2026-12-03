@@ -108,6 +108,11 @@ run_wrapper() {
     # The wrapper writes its run log under $LLM_STATE_DIR/autotune-logs, so without
     # this pin every arm left a rows-999 log in the LIVE store (286 measured
     # 2026-11-19).  Same class as the tenancy seam documented above.
+    #
+    # INVESTIGATOR_GPU_LOCK is the FOREIGN-OWNER seam (2026-12-03): the wrapper now
+    # refuses before the clean-room when another agent's run holds that lock, and an
+    # unset path resolves to the production one — so the HEALTHY control judged the box
+    # and printed PRE-FLIGHT while its own assertion was right.
     "$@" env PATH="$SANDBOX/bin:$PATH" \
         HEAVY_JOB_HELD=1 \
         LLM_STATE_DIR="$SANDBOX/.llm" \
@@ -116,6 +121,7 @@ run_wrapper() {
         TAC_RESUME_RESTART_TOOL="$RECORDER" \
         CUDA_CYCLE_FILE="$ledger_file" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$SANDBOX/suspend" \
+        INVESTIGATOR_GPU_LOCK="$SANDBOX/nonexistent-gpu.lock" \
         AUTOTUNE_RESTART_DELAY=3 \
         bash "$REPO_ROOT/bin/autotune-rows.sh" --force-live-fleet 999 2>&1
 }
@@ -137,6 +143,7 @@ run_scope() {
         TAC_RESUME_RESTART_TOOL="$RECORDER" \
         CUDA_CYCLE_FILE="$ledger_file" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$SANDBOX/suspend" \
+        INVESTIGATOR_GPU_LOCK="$SANDBOX/nonexistent-gpu.lock" \
         AUTOTUNE_RESTART_DELAY=3 \
         bash "$REPO_ROOT/bin/autotune-rows.sh" --force-live-fleet --all-but-done 2>&1
 }

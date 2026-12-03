@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 5
+#   v5 (2026-12-03): honour the clean-room's refusal (rc=5, another tenant owns the GPU) and
+#     exit 5 before the baseline instead of measuring beside it.  Same contract as
+#     bin/autotune-rows.sh v33 and bin/bench-rows.sh v15.
 # Module Version: 4
 #   v4 (2026-11-18): add the trailing `# end of file` marker required by the hygiene gate.
 #   v3 (2026-11-18): the cross-arm verdict the header promised is now produced —
@@ -338,7 +342,15 @@ trap '_tac_suspend_release "$SUSPEND"; _tac_cleanroom_restore' EXIT
     echo "=== suspend: $SUSPEND  lane: $UNIT"
 } | tee -a "$LOG"
 
-_tac_cleanroom_enter "$REPO" "$UNIT" "$LOG"
+_cleanroom_rc=0
+_tac_cleanroom_enter "$REPO" "$UNIT" "$LOG" || _cleanroom_rc=$?
+if (( _cleanroom_rc != 0 )); then
+    # 5 = the GPU is another tenant's.  The enter records NO stop on a refusal, so the EXIT
+    # trap's restore is a no-op and the fleet model was never switched.
+    echo "bench-spec-ab: REFUSING — the clean-room refused (rc=${_cleanroom_rc}); nothing was measured" \
+        | tee -a "$LOG"
+    exit 5   # 5 = another tenant owns the card: the enter records no stop on a refusal
+fi
 _baseline_rc=0
 _baseline_out="$(_tac_gpu_wait_baseline 90 2)" || _baseline_rc=$?
 printf '%s\n' "$_baseline_out" | tee -a "$LOG"
