@@ -1,7 +1,29 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 68
+# Module Version: 69
+#   v69 (2026-12-04): two defects from the 2026-12-04 purge run, one in each destructive phase.
+#   (1) THE ORPHAN REPAIR COULD EMPTY A MAIN OUTSIDE THE FLUSH GATE. `__oc_purge_retire_orphan_rows`
+#   deleted every `session_nodes` row with `entry_valid = -1` in ONE statement, so an invalid MAIN
+#   (or a cron JOB the owner keeps) lost its `session_windows` and `transcript_events` to the
+#   schema's cascade -- a write to a main that phase 1's flush gate, and phase 3's reset proof,
+#   exist to prevent. Measured in the 2026-12-04 run: the delete phase counted FIVE mains kept,
+#   phase 3 reset THREE and named ONE failed, and the fifth (nexus) was never seen again -- its
+#   store now holds 0 nodes, 0 windows, 0 events. The repair now selects the invalid rows,
+#   classifies them with `__oc_purge_classify_key` (the one definition of "kept"), deletes only
+#   the deletable classes by exact key, and NAMES every row it retires or keeps. That also stops
+#   it removing an invalid cron JOB, which the delete arm has kept since v4.
+#   (2) A 900 s BACKFILL CAP WAS REPORTED AS A REFUSAL. `jarvis` (90,945 transcript events) spent
+#   the whole cap on 2026-12-04; `timeout` SIGTERMed the CLI, which printed "Command interrupted
+#   by SIGTERM" and an aborted-RPC body, and the run called that "session-backfill FAILED". The
+#   cap is now OC_PURGE_BACKFILL_S (default 900, per call), the day window is
+#   OC_PURGE_BACKFILL_DAYS (default 7, `--limit-days`), and the loop is bounded by
+#   OC_PURGE_BACKFILL_CHUNKS (default 16): a large history drains in bounded chunks that each
+#   get a fresh budget instead of one call that can only ever time out. Exit 124 is named
+#   "BUDGET EXHAUSTED ... NOT a refusal", the per-agent block prints the event/session counts and
+#   the cap before spending it, and a chunk bound that stops with days left refuses the reset and
+#   says so. The serial fallback in `__oc_purge_flush_all` also flushed the LAST queued agent
+#   once per queued agent (it looped `_k` and read `_fk`); it now reads its own loop variable.
 #   v67 (2026-12-02): "transcript empty" is now measured, and made true. `sessions.reset` is the
 #   only reset verb the gateway has, and measured 2026-12-02 it returns ok while keeping the SAME
 #   session id and leaving every event in place (hal: 169,768 events before the call, 171,015
@@ -923,6 +945,93 @@ function __oc_purge_delete_keys() {
 # when the backfill ran AND at least one of: the index grew, DREAMS.md changed, or the backfill
 # reported zero candidates (history already distilled -- backfill is idempotent, measured: a
 # second --apply over processed days returns days:[] candidateCount 0).  Anything else refuses.
+# __oc_purge_backfill_parse — read ONE session-backfill capture, or refuse it.
+#
+# WHY THIS IS ITS OWN FUNCTION (v69).  The capture carries `[secrets]` chatter ahead of the JSON
+# (v50), so the body starts at the first line that begins with `{`; a body carrying `error`, or
+# one without `applied`, is not a success even when the CLI exited 0 (v46/v50).  The loop that
+# drains a large agent needs the SAME judgement at every chunk, and a second copy is the drift
+# this file has already paid for.  Publishes three counts for its caller:
+#   _OC_BF_CANDS   candidates this chunk reported (-1 when unreadable; the caller refuses)
+#   _OC_BF_STAGED  staged entries this chunk reported
+#   _OC_BF_DAYS    days this chunk covered (0 = no unprocessed day is left, the loop's stop)
+# Returns 0 on a success body, 1 otherwise.
+function __oc_purge_backfill_parse() {
+    local _agent="${1:?__oc_purge_backfill_parse needs an agent id}"
+    local _capture="$2"
+    _OC_BF_CANDS=-1
+    _OC_BF_STAGED=0
+    _OC_BF_DAYS=0
+    local _bj
+    _bj=$(printf '%s\n' "$_capture" | sed -n '/^{/,$p')
+    if printf '%s' "$_bj" | jq -e '.error != null' >/dev/null 2>&1 \
+        || ! printf '%s' "$_bj" | jq -e 'has("applied")' >/dev/null 2>&1
+    then
+        __tac_info "Memory" \
+            "[$_agent: session-backfill body is not a success - refusing its RESET]" "$C_Error"
+        __oc_purge_stderr "$_capture"
+        return 1
+    fi
+    local _q='.candidateCount // ([.days[]?.candidateCount // 0] | add) // 0'
+    # swallow-ok: a failed parse reads -1, and the gate below refuses that as unreadable
+    _OC_BF_CANDS=$(printf '%s' "$_bj" | jq -r "$_q" 2>/dev/null)
+    # swallow-ok: as above; an unreadable staged count is reported as 0
+    _OC_BF_STAGED=$(printf '%s' "$_bj" | jq -r '.stagedEntries // 0' 2>/dev/null)
+    # swallow-ok: as above; a body without `days` covered no day the loop can name
+    _OC_BF_DAYS=$(printf '%s' "$_bj" | jq -r '(.days // []) | length' 2>/dev/null)
+    [[ "$_OC_BF_CANDS" =~ ^[0-9]+$ ]] || _OC_BF_CANDS=-1
+    [[ "$_OC_BF_STAGED" =~ ^[0-9]+$ ]] || _OC_BF_STAGED=0
+    [[ "$_OC_BF_DAYS" =~ ^[0-9]+$ ]] || _OC_BF_DAYS=0
+    if (( _OC_BF_CANDS < 0 ))
+    then
+        __tac_info "Memory" \
+            "[$_agent: body applied but candidateCount unreadable - refusing its RESET]" "$C_Error"
+        __oc_purge_stderr "$_capture"
+        return 1
+    fi
+    return 0
+}
+
+# __oc_purge_backfill_chunk — run ONE bounded backfill call and NAME a budget exhaustion.
+#
+# WHY THE CAP IS A PARAMETER (v69).  Measured 2026-12-02: `jarvis` (90,945 transcript events)
+# spent the whole 900 s and `timeout` SIGTERMed the CLI, which printed "Command interrupted by
+# SIGTERM" and an aborted-RPC body -- and the run called that "session-backfill FAILED", the
+# same wording a real refusal gets.  The two are different: a refusal means the backfill said
+# no, a budget means this command did not give it long enough, and only one of them is fixed by
+# a bigger number.  The cap is OC_PURGE_BACKFILL_S (default 900, PER CALL) and the day window is
+# OC_PURGE_BACKFILL_DAYS (default 7, passed as `--limit-days`), so a large history drains in
+# chunks that each get their own budget instead of one call that can only ever time out.
+# Returns 0 on a success body, 4 on a timeout, 1 on any other failure.
+function __oc_purge_backfill_chunk() {
+    local _agent="${1:?__oc_purge_backfill_chunk needs an agent id}"
+    local _cap="${OC_PURGE_BACKFILL_S:-900}"
+    local _days="${OC_PURGE_BACKFILL_DAYS:-7}"
+    [[ "$_cap" =~ ^[0-9]+$ ]] || _cap=900
+    (( _cap < 1 )) && _cap=1
+    [[ "$_days" =~ ^[0-9]+$ ]] || _days=7
+    (( _days < 1 )) && _days=1
+    local _bf="" _rc=0
+    _bf=$(timeout -k 10 "$_cap" openclaw memory session-backfill \
+        --agent "$_agent" --apply --limit-days "$_days" --json 2>&1) || _rc=$?
+    if (( _rc == 124 ))
+    then
+        local _budget_msg="[$_agent: session-backfill BUDGET EXHAUSTED at ${_cap}s - NOT a refusal;"
+        _budget_msg+=" raise OC_PURGE_BACKFILL_S or lower OC_PURGE_BACKFILL_DAYS]"
+        __tac_info "Memory" "$_budget_msg" "$C_Warning"
+        __oc_purge_stderr "$_bf"
+        return 4   # 4 = budget exhausted; distinct from a CLI refusal (1)
+    fi
+    if (( _rc != 0 ))
+    then
+        __tac_info "Memory" "[$_agent: session-backfill FAILED - refusing its RESET]" "$C_Error"
+        __oc_purge_stderr "$_bf"
+        return 1
+    fi
+    __oc_purge_backfill_parse "$_agent" "$_bf" || return 1
+    return 0
+}
+
 function __oc_purge_memory_flush() {
     local _agent="${1:?__oc_purge_memory_flush needs an agent id}"
     local _ws="$HOME/.openclaw/workspace-$_agent"
@@ -937,51 +1046,64 @@ function __oc_purge_memory_flush() {
     _idx_before=$(__oc_purge_memory_index_rows "$_db")
     [[ -f "$_ws/DREAMS.md" ]] && _dreams_before=$(sha256sum "$_ws/DREAMS.md" | cut -d' ' -f1)
 
-    local _bf="" _cands=0 _staged=0
-    if ! _bf=$(timeout -k 10 900 openclaw memory session-backfill --agent "$_agent" --apply --json 2>&1)
-    then
-        __tac_info "Memory" "[$_agent: session-backfill FAILED - refusing its RESET]" "$C_Error"
-        __oc_purge_stderr "$_bf"
-        return 1
-    fi
+    # THE WORKLOAD IS SAID BEFORE THE CAP IS SPENT (v69).  A fixed budget against an unbounded
+    # store is a wall the operator cannot see; these two counts are cheap and make the mismatch
+    # visible in the per-agent block, beside the cap that has to cover them.
+    local _events="?" _windows="?"
+    # swallow-ok: an unreadable store reads "?", which the checks below refuse as a count
+    _events=$(__oc_purge_store_read "$_db" "select count(*) from transcript_events;") || _events="?"
+    # swallow-ok: as above
+    _windows=$(__oc_purge_store_read "$_db" \
+        "select count(distinct session_key) from session_windows;") || _windows="?"  # swallow-ok: as above
+    [[ "$_events" =~ ^[0-9]+$ ]] || _events="?"
+    [[ "$_windows" =~ ^[0-9]+$ ]] || _windows="?"
+    local _cap="${OC_PURGE_BACKFILL_S:-900}"
+    local _days="${OC_PURGE_BACKFILL_DAYS:-7}"
+    local _max="${OC_PURGE_BACKFILL_CHUNKS:-16}"
+    [[ "$_cap" =~ ^[0-9]+$ ]] || _cap=900
+    [[ "$_days" =~ ^[0-9]+$ ]] || _days=7
+    [[ "$_max" =~ ^[0-9]+$ ]] || _max=16
+    (( _max < 1 )) && _max=1
+    __tac_info "Memory" \
+        "[$_agent: $_events event(s), $_windows session(s); $_days day(s)/chunk, ${_cap}s cap, max $_max chunk(s)]" \
+        "$C_Dim"
 
-    # ASSERT THE BODY IS A SUCCESS BEFORE READING ANY COUNT (v46), BUT ASSERT THE SPELLING THE
-    # COMMAND ACTUALLY USES (v50).  Measured 2026-11-26 in a real purge run: a SUCCESSFUL
-    # `session-backfill --apply --json` body is
-    #   {agentId, workspaceDir, applied, rem, days, candidateCount, stagedEntries,
-    #    writtenDiaryEntries, replacedDiaryEntries, batchCount, batches}
-    # -- IT HAS NO `ok` FIELD EITHER.  So v46's `.ok == true` was FALSE on every HEALTHY lane and
-    # the run refused all 14 resets with "memory flush not proven".  The defect is one level up
-    # from where v46 fixed it: RC says nothing, and `ok` is emitted only on the ERROR path.
-    #   error body   -> {"ok":false,"error":{...}}      (printed by the CLI's own error handler)
-    #   success body -> no `ok` key at all
-    # The success spelling is therefore `applied` present and `error` absent.  Both are required:
-    # a body with neither is unreadable and REFUSES.
-    # THE BODY IS NOT THE WHOLE CAPTURE (v50).  `2>&1` merges the CLI's `[secrets]` chatter into
-    # the same variable, so `jq` on the raw capture fails to PARSE and every test below reads as
-    # "not a success".  Measured 2026-11-26: this is what made a real purge skip all 14 resets
-    # even after the `.ok` defect was fixed -- a direct call filtered the chatter and returned 2,
-    # while the same call inside the run returned 1.  The JSON starts at the first line that
-    # begins with `{`.  Same extraction as the promote gate, for the same reason.
-    local _bj
-    _bj=$(printf '%s\n' "$_bf" | sed -n '/^{/,$p')
-    if printf '%s' "$_bj" | jq -e '.error != null' >/dev/null 2>&1 \
-        || ! printf '%s' "$_bj" | jq -e 'has("applied")' >/dev/null 2>&1
+    # ONE CALL WAS THE WALL (v69).  A history larger than the cap could only ever time out, and
+    # the day window is the unit the backfill itself stages by, so the loop asks for the next
+    # `--limit-days` window until a chunk covers ZERO days.  Every chunk's body is parsed by the
+    # SAME helper, and a chunk that times out leaves the earlier chunks' staging durable.
+    local _cands=0 _staged=0 _chunks=0 _drained=0
+    while (( _chunks < _max ))
+    do
+        _chunks=$(( _chunks + 1 ))
+        local _brc=0
+        __oc_purge_backfill_chunk "$_agent" || _brc=$?
+        if (( _brc == 4 ))
+        then
+            # A BUDGET IS NOT PROOF EITHER: the days this chunk did not reach would be destroyed
+            # by the reset, so the reset is refused and the line says which arm stopped it.
+            __tac_info "Memory" \
+                "[$_agent: $_chunks chunk(s), $_cands candidate(s) before the cap; the rest is DEFERRED - re-run purge to continue]" \
+                "$C_Warning"
+            return 1
+        fi
+        (( _brc == 0 )) || return 1
+        _cands=$(( _cands + _OC_BF_CANDS ))
+        _staged=$(( _staged + _OC_BF_STAGED ))
+        if (( _OC_BF_DAYS == 0 ))
+        then
+            _drained=1
+            break
+        fi
+    done
+    if (( _drained == 0 ))
     then
-        __tac_info "Memory" "[$_agent: session-backfill body is not a success - refusing its RESET]" "$C_Error"
-        __oc_purge_stderr "$_bf"
-        return 1
-    fi
-    # swallow-ok: a failed jq parse reads -1 on the next line, which the gate refuses
-    _cands=$(printf '%s' "$_bj" | jq -r '.candidateCount // ([.days[]?.candidateCount // 0] | add) // 0' 2>/dev/null)
-    # swallow-ok: as above; coerced to 0 on the next line
-    _staged=$(printf '%s' "$_bj" | jq -r '.stagedEntries // 0' 2>/dev/null)
-    [[ "$_cands" =~ ^[0-9]+$ ]] || _cands=-1
-    [[ "$_staged" =~ ^[0-9]+$ ]] || _staged=0
-    if (( _cands < 0 ))
-    then
-        __tac_info "Memory" "[$_agent: ok:true but candidateCount unreadable - refusing its RESET]" "$C_Error"
-        __oc_purge_stderr "$_bf"
+        # THE BOUND IS SAID OUT LOUD (v69).  A chunk bound that stops the loop while days remain
+        # would otherwise read as a completed flush, and the reset would destroy the days it
+        # never reached.
+        __tac_info "Memory" \
+            "[$_agent: $_chunks chunk(s), $_cands candidate(s); CHUNK BOUND reached - more history may remain]" \
+            "$C_Warning"
         return 1
     fi
 
@@ -1055,7 +1177,7 @@ function __oc_purge_flush_all() {
     [[ "$_fjobs" =~ ^[0-9]+$ ]] || _fjobs=4
     (( _fjobs < 1 )) && _fjobs=1
     local -a _fq=()
-    local _fk
+    local _fk _k
     while IFS= read -r _fk
     do
         [[ -n "$_fk" ]] && _fq+=("$_fk")
@@ -1079,10 +1201,13 @@ function __oc_purge_flush_all() {
         for _k in "${_fq[@]}"
         do
             _frc=0
-            __oc_purge_memory_flush "$_fk" || _frc=$?
+            # THE LOOP VARIABLE IS _k, NOT _fk (v69): _fk held the LAST key the reader above
+            # consumed, so this fallback flushed that one agent once per queued agent and
+            # recorded it as OK each time -- a report that claimed a pool it never ran.
+            __oc_purge_memory_flush "$_k" || _frc=$?
             case "$_frc" in
-                0|2) _OC_FLUSH_OK+=("$_fk") ;;
-                *)   _OC_FLUSH_SKIP+=("$_fk") ;;
+                0|2) _OC_FLUSH_OK+=("$_k") ;;
+                *)   _OC_FLUSH_SKIP+=("$_k") ;;
             esac
         done
         (( _mon )) && set -m
@@ -1174,30 +1299,56 @@ function __oc_purge_flush_all() {
 # for the banner. Exit 1 when a store could not be cleaned, so a partial repair is never
 # reported as "nothing left".
 function __oc_purge_retire_orphan_rows() {
-    local _db _agent _n _left _fk _total=0 _bad=0
+    local _db _agent _key _cls _esc _raw _list _left _fk _total=0 _bad=0
     OC_PURGE_ORPHANS_RETIRED=0
     for _db in "$OC_AGENTS"/*/agent/openclaw-agent.sqlite
     do
         [[ -f "$_db" ]] || continue
         _agent=$(basename "$(dirname "$(dirname "$_db")")")
-        if ! _n=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
-            "select count(*) from session_nodes where entry_valid = -1;")
+        if ! _raw=$(__oc_purge_store_read "$_db" \
+            "select session_key from session_nodes where entry_valid = -1;")
         then
             _bad=$(( _bad + 1 )); continue
         fi
-        [[ "$_n" =~ ^[0-9]+$ ]] || { _bad=$(( _bad + 1 )); continue; }
-        (( _n > 0 )) || continue
-        if ! timeout -k 10 60 sqlite3 "$_db" <<'SQL'
+        # THE DELETE SET IS DERIVED, NOT RESTATED IN SQL (v69).  This function used to issue
+        # `delete from session_nodes where entry_valid = -1` with no key-class filter, so an
+        # invalid MAIN lost its session_windows and transcript_events to the schema's cascade --
+        # a destructive write to a main that phase 1's flush gate exists to prevent.  The
+        # classifier is the ONE definition of "kept", so the rows are selected, classified, and
+        # only the deletable classes are passed; a kept row is NAMED rather than removed.
+        local -a _dead=()
+        while IFS= read -r _key
+        do
+            [[ -n "$_key" ]] || continue
+            _cls=$(__oc_purge_classify_key "$_key")
+            case "$_cls" in
+                main|cronjob)
+                    __tac_info "Memory" \
+                        "[$_agent: $_key is $_cls - KEPT, not retired]" "$C_Warning"
+                    ;;
+                *) _dead+=("$_key") ;;
+            esac
+        done <<< "$_raw"
+        (( ${#_dead[@]} > 0 )) || continue
+        _list=""
+        for _key in "${_dead[@]}"
+        do
+            _esc=${_key//\'/\'\'}
+            _list+="${_list:+,}'$_esc'"
+        done
+        if ! timeout -k 10 60 sqlite3 "$_db" <<SQL
 PRAGMA foreign_keys = ON;
 BEGIN;
-delete from session_nodes where entry_valid = -1;
+delete from session_nodes where entry_valid = -1 and session_key in ($_list);
 COMMIT;
 SQL
         then
             _bad=$(( _bad + 1 )); continue
         fi
+        # THE COUNT IS RE-READ OVER THE SAME KEY SET: a blanket count could be zero because the
+        # delete took a row it was not given.
         if ! _left=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
-            "select count(*) from session_nodes where entry_valid = -1;")
+            "select count(*) from session_nodes where entry_valid = -1 and session_key in ($_list);")
         then
             _bad=$(( _bad + 1 )); continue
         fi
@@ -1222,9 +1373,12 @@ SQL
                 "$C_Error"
             continue
         fi
-        _total=$(( _total + _n ))
-        __tac_info "Memory" \
-            "[$_agent: $_n orphan store row(s) retired - no session stood behind them]" "$C_Dim"
+        _total=$(( _total + ${#_dead[@]} ))
+        for _key in "${_dead[@]}"
+        do
+            __tac_info "Memory" \
+                "[$_agent: $_key orphan store row retired - no session stood behind it]" "$C_Dim"
+        done
     done
     OC_PURGE_ORPHANS_RETIRED=$_total
     if (( _bad > 0 ))

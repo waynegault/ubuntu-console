@@ -1576,3 +1576,154 @@ esac"
         [ ! -e "$TAC_CACHE_DIR/$_f" ] || { echo "$_f was not cleared"; return 1; }
     done
 }
+
+# ---------------------------------------------------------------------------
+# v69: the run of 2026-12-04 measured two defects, one in each destructive phase.
+# ---------------------------------------------------------------------------
+
+@test "orphan store rows: an invalid MAIN or cron JOB is KEPT and named, never cascaded away" {
+    # The repair used to issue ONE `delete from session_nodes where entry_valid = -1`, with no
+    # key-class filter.  The schema cascades from session_nodes to session_windows to
+    # transcript_events, so an invalid MAIN (or the cron state purge keeps) lost its history to
+    # the repair -- before phase 3, whose phase-1 flush gate exists to stop exactly that.
+    # Measured 2026-12-04: five mains kept by the delete, three reset, one named failed, and the
+    # fifth (nexus) never seen again: 0 nodes, 0 windows, 0 events.
+    # What this case would catch: the repair emptying a main outside the gate, removing a kept
+    # cron JOB, and a line that names an agent and a count but not the row it removed.
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    local _db="$TAC_TEST_TMPDIR/agents/hal/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (session_key text primary key, entry_valid integer);
+create table session_windows (
+  session_key text primary key references session_nodes(session_key) on delete cascade
+);
+create table transcript_events (
+  rowid integer primary key,
+  session_id text references session_windows(session_key) on delete cascade
+);
+insert into session_nodes values ('agent:hal:main', -1);
+insert into session_nodes values ('agent:hal:cron:j1', -1);
+insert into session_nodes values ('agent:hal:cron:j1:run:r1', -1);
+insert into session_windows values ('agent:hal:main');
+insert into session_windows values ('agent:hal:cron:j1');
+insert into session_windows values ('agent:hal:cron:j1:run:r1');
+insert into transcript_events values (1, 'agent:hal:main');
+insert into transcript_events values (2, 'agent:hal:cron:j1');
+insert into transcript_events values (3, 'agent:hal:cron:j1:run:r1');
+SQL
+    OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+
+    local _log="$TAC_TEST_TMPDIR/retire.kept"
+    : > "$_log"
+    # The setup's stub is silent; these assertions read what the repair SAYS, so the renderer
+    # writes the same lines the function's stdout carries.
+    __tac_info() { printf '%s %s\n' "$1" "$2"; }
+    __oc_purge_retire_orphan_rows > "$_log"
+    [ "$?" -eq 0 ]
+    [ "$OC_PURGE_ORPHANS_RETIRED" -eq 1 ]
+    # The main and the cron JOB keep both their node and their transcript.
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_nodes where session_key='agent:hal:main';")" -eq 1 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from transcript_events where session_id='agent:hal:main';")" -eq 1 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from transcript_events where session_id='agent:hal:cron:j1';")" -eq 1 ]
+    grep -q 'agent:hal:main is main - KEPT' "$_log"
+    grep -q 'agent:hal:cron:j1 is cronjob - KEPT' "$_log"
+    # And the one deletable row is GONE, by name, with its children.
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_nodes where session_key='agent:hal:cron:j1:run:r1';")" -eq 0 ]
+    [ -z "$(sqlite3 "file:$_db?mode=ro" 'pragma foreign_key_check;')" ]
+}
+
+@test "flush: a TIMEOUT is named as a budget, not reported as a refusal" {
+    # Measured 2026-12-02: jarvis (90,945 transcript events) spent the 900 s cap and `timeout`
+    # SIGTERMed the CLI mid-backfill.  The run printed "session-backfill FAILED", the same line a
+    # real refusal gets, so an operator could not tell a lane that said no from a lane this
+    # command never gave enough time.  What this case would catch: rc 124 folded into the
+    # refusal arm, and a message that does not name the cap that stopped it.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _log="$TAC_TEST_TMPDIR/flush.budget"
+    : > "$_log"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    timeout() { return 124; }        # the cap fired; NO command ran
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 1 ]
+    grep -q 'BUDGET EXHAUSTED' "$_log"
+    grep -q 'NOT a refusal' "$_log"
+    grep -q 'OC_PURGE_BACKFILL_S' "$_log"
+    # And it is not the refusal spelling: the two outcomes must stay distinguishable.
+    ! grep -q 'session-backfill FAILED' "$_log"
+}
+
+@test "flush: a body that covered a day asks for the next chunk, and stops when none is left" {
+    # ONE CALL WAS THE WALL (v69).  A history larger than the cap could only ever time out; the
+    # day window is the unit the backfill stages by, so the flush asks for the next window until
+    # a chunk covers ZERO days.  What this case would catch: a loop that stops after one body,
+    # and a stop that treats "days remain" as a drained history.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    printf 'unchanged\n' > "$HOME/.openclaw/workspace-hal/MEMORY.md"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { :; }
+    stub_timeout
+    local _calls="$TAC_TEST_TMPDIR/chunks.calls"
+    : > "$_calls"
+    openclaw() {
+        local _n
+        _n=$(wc -l < "$_calls")
+        printf 'call\n' >> "$_calls"
+        if (( _n == 0 ))
+        then
+            printf '%s\n' '{"agentId":"hal","workspaceDir":"/w","applied":true,"days":[{"day":"d1"}],"candidateCount":0,"stagedEntries":0}'
+        else
+            printf '%s\n' '{"agentId":"hal","workspaceDir":"/w","applied":true,"days":[],"candidateCount":0,"stagedEntries":0}'
+        fi
+        return 0
+    }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 2 ]
+    [ "$(wc -l < "$_calls")" -eq 2 ]
+}
+
+@test "flush: a chunk bound that stops with days left REFUSES the reset and says so" {
+    # The falsifier for the loop: a bound that stopped silently would read as a completed flush,
+    # and phase 3 would destroy days the backfill never reached.  The body below ALWAYS covers a
+    # day, so the bound is the only way the loop ends.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _log="$TAC_TEST_TMPDIR/flush.bound"
+    : > "$_log"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    stub_timeout
+    export OC_PURGE_BACKFILL_CHUNKS=2
+    openclaw() {
+        printf '%s\n' '{"agentId":"hal","workspaceDir":"/w","applied":true,"days":[{"day":"d1"}],"candidateCount":0,"stagedEntries":0}'
+        return 0
+    }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 1 ]
+    grep -q 'CHUNK BOUND reached' "$_log"
+    unset OC_PURGE_BACKFILL_CHUNKS
+}
+
+@test "phase 1 pool: with no scratch directory the SERIAL fallback flushes each agent once" {
+    # v69: the fallback looped `_k` and read `_fk`, the LAST key the reader above had consumed,
+    # so it flushed that one agent once per queued agent and recorded it as OK each time -- a
+    # report claiming a pool it never ran.  What this case would catch: the loop variable
+    # drifting from the one the flush is handed, which no count of "OK" would reveal.
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { :; }
+    local _log="$TAC_TEST_TMPDIR/serial.agents"
+    : > "$_log"
+    __oc_purge_memory_flush() { printf '%s\n' "$1" >> "$_log"; return 2; }
+    mktemp() { return 0; }         # prints nothing: no scratch dir, so the serial arm is the path
+    __oc_purge_flush_all <<< "$(printf '%s\n' aris del)"
+    [ "$?" -eq 0 ]
+    [ "$(wc -l < "$_log")" -eq 2 ]
+    [ "$(sort "$_log" | tr '\n' ' ')" = "aris del " ]
+    [ "${#_OC_FLUSH_OK[@]}" -eq 2 ]
+}

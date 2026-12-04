@@ -458,9 +458,9 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory, reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
-    version: 8
-    updated: 2026-12-01
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    version: 9
+    updated: 2026-12-04
     status: active
     scope: both
     effect: mutate
@@ -533,6 +533,24 @@ commands:
     #   now lives in the helper rather than only in its caller, and an unset `TAC_CACHE_DIR` no
     #   longer aborts the run at its first cache clear.  The three nodes below were added for the
     #   new behaviour; every pre-v8 node still holds.
+    # v9 (2026-12-04) — the 2026-12-04 run measured one defect in each destructive phase.
+    #   (1) The ORPHAN-ROW REPAIR issued one `delete from session_nodes where entry_valid = -1`
+    #   with no key-class filter.  The schema cascades from session_nodes to session_windows to
+    #   transcript_events, so an invalid MAIN — or a cron JOB, which purge keeps since v4 — lost
+    #   its history to the repair, outside phase 1's flush gate and phase 3's reset proof.  The
+    #   run kept five mains in the delete phase, reset three, named one failed, and never saw the
+    #   fifth again (nexus: 0 nodes, 0 windows, 0 events).  The repair now derives its delete set
+    #   from the same `__oc_purge_classify_key` the delete arm uses, passes only the deletable
+    #   classes by exact key, and names every row it retires or keeps.
+    #   (2) A 900 s BACKFILL CAP READ AS A REFUSAL.  jarvis (90,945 transcript events) spent the
+    #   cap, `timeout` SIGTERMed the CLI mid-backfill, and the run reported "session-backfill
+    #   FAILED" — the same line a real refusal gets.  The cap is now OC_PURGE_BACKFILL_S (default
+    #   900, per call), the day window OC_PURGE_BACKFILL_DAYS (default 7, `--limit-days`), and
+    #   the loop OC_PURGE_BACKFILL_CHUNKS (default 16); exit 124 is named "BUDGET EXHAUSTED …
+    #   NOT a refusal", the workload and cap are printed before the first call, and a chunk bound
+    #   that stops with days left refuses the reset.  `__oc_purge_flush_all`'s serial fallback
+    #   also flushed the last queued agent once per queued agent (it looped `_k` and read `_fk`);
+    #   it now reads its own loop variable.
     verified_by:
       - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
       - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
@@ -547,6 +565,10 @@ commands:
       - "tests/unit/02-so-startup.bats::oc purge: a failed step is a NON-ZERO exit, not a zero with a FAILED row"
       - "tests/unit/02-so-startup.bats::oc purge: cron sessions are KEPT and the configured main is RESET, not deleted"
       - "tests/unit/02-so-startup.bats::oc purge: a main whose tombstone names a missing successor is REPAIRED"
+      - "tests/unit/09c-purge-scope.bats::orphan store rows: an invalid MAIN or cron JOB is KEPT and named, never cascaded away"
+      - "tests/unit/09c-purge-scope.bats::flush: a TIMEOUT is named as a budget, not reported as a refusal"
+      - "tests/unit/09c-purge-scope.bats::flush: a body that covered a day asks for the next chunk, and stops when none is left"
+      - "tests/unit/09c-purge-scope.bats::flush: a chunk bound that stops with days left REFUSES the reset and says so"
     read_back:
       - witness: __oc_purge_ensure_serving
         file: scripts/09c-oc-core.sh
@@ -589,6 +611,35 @@ commands:
           archivedAt and mainRestartRecovery gone — a body with ok != true fails even when the
           CLI exits 0.  `__oc_purge_broken_tombstones` feeds the same arm only for a tombstone
           whose recovered successor is absent, so a recoverable cycle is left to the gateway.
+      - witness: __oc_purge_memory_flush
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the ONLINE flush prints the store's event and session counts beside the cap that has
+          to cover them, then drains the history in bounded `--limit-days` chunks
+          (OC_PURGE_BACKFILL_DAYS, default 7; OC_PURGE_BACKFILL_CHUNKS, default 16), each with
+          its own budget (OC_PURGE_BACKFILL_S, default 900).  A `timeout` exit of 124 is named
+          "BUDGET EXHAUSTED … NOT a refusal" and is kept apart from a CLI refusal; a chunk bound
+          that stops with days left refuses the reset and says so; and the gate passes only on a
+          measured index growth, a changed DREAMS.md hash, or a success body reporting zero
+          candidates — never on the exit code alone.
+      - witness: __oc_purge_retire_orphan_rows
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the dead `session_nodes` rows (`entry_valid = -1`) are SELECTED and CLASSIFIED by
+          `__oc_purge_classify_key` — the same definition of "kept" the delete arm uses — and
+          only `cronrun`/`subagent`/`ephemeral` rows are passed to a single `delete … where
+          session_key in (…)` with `PRAGMA foreign_keys = ON`.  A `main` or `cronjob` row is
+          NAMED as kept, never deleted.  The count is re-read over the same key set and
+          `pragma foreign_key_check` must come back empty before the store is called clean, so
+          the schema's cascades are the mechanism verified rather than assumed.
+      - witness: __oc_purge_clear_main_transcripts
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          each flushed main's CURRENT session events are deleted at rest inside the offline
+          window with `PRAGMA foreign_keys = ON`, cascading to transcript_event_identities and
+          session_transcript_active_events; the count is re-read for that session id, the other
+          sessions' events are untouched, and `pragma foreign_key_check` must come back empty.
+          A main whose flush was not proven is not passed to this arm at all.
     contract:
       args:
         - --dry-run
