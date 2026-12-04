@@ -1,7 +1,21 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 78
+# Module Version: 79
+#   v79 (2026-12-04): emptying a main left `session_pending_inputs` and sibling main-scoped leaf
+#   tables intact, so the chat UI kept showing cancelled updates and messages after `oc purge`.
+#   OpenClaw's `sessions.reset` reuses the same `session_id` and leaves `session_pending_inputs`
+#   in place, and `chat.history` / `chat.startup` render every non-dismissed `cancelled`/`queued`
+#   row there directly in the conversation pane.  Measured live right after `oc purge`: 364
+#   leftover `session_pending_inputs` rows across all 4 active mains (sarah: 78, hal: 280,
+#   jarvis: 5, finn: 1), plus 4,831 `trajectory_runtime_events`, 2,319 `session_input_completions`,
+#   and 1 `session_progress_cards` row.  `__oc_purge_clear_main_transcripts` now clears every
+#   window and key of each flushed main across `transcript_events`, `session_pending_inputs`,
+#   `session_input_completions`, `session_reactions`, `trajectory_runtime_events`,
+#   `acp_parent_stream_events`, `session_transcript_fts_rows`, `session_suggestions`, and
+#   `session_progress_cards` (skipping tables absent in older fixtures, never skipping when
+#   `transcript_events` is already 0 if pending/auxiliary rows remain), verifies 0 remaining
+#   before leaving the offline window, and Phase 3 warns if any `session_pending_inputs` remain.
 #   v78 (2026-12-04): the promote pass could not tell an OUTSIDE signal from its own budget or
 #   from a refusal.  Measured on the 17:58 run: jarvis's `openclaw memory promote` printed
 #   "Command interrupted by SIGTERM" and the pass reported "CLI refused (rc 143)".  Nothing
@@ -1587,48 +1601,165 @@ function __oc_purge_main_session_ids() {
     fi
 }
 
-# __oc_purge_clear_main_transcripts — empty each main's transcript, inside the offline window.
+# __oc_purge_store_has_table <db> <table> — 0 when table exists, 2 when absent, 1 on read error.
+function __oc_purge_store_has_table() {
+    local _db="$1" _tbl="${2//\'/\'\'}" _n
+    _n=$(__oc_purge_store_read "$_db" \
+        "select count(*) from sqlite_master where type='table' and name='$_tbl';") || return 1
+    [[ "$_n" =~ ^[0-9]+$ ]] || return 1
+    [[ "$_n" == "1" ]] && return 0
+    return 2   # 2 = table absent in an older or minimal fixture
+}
+
+# __oc_purge_main_sid_sql_list <key> — format all main session ids as SQL literals ('id1','id2').
+function __oc_purge_main_sid_sql_list() {
+    local _ids _sid _list=""
+    _ids=$(__oc_purge_main_session_ids "$1") || return 1
+    while IFS= read -r _sid
+    do
+        [[ -n "$_sid" ]] || continue
+        _sid=${_sid//\'/\'\'}
+        _list+="${_list:+,}'$_sid'"
+    done <<< "$_ids"
+    printf '%s\n' "$_list"
+}
+
+# __oc_purge_main_table_where <mode> <key_esc> <sid_list> — SQL WHERE clause for one main scope.
+function __oc_purge_main_table_where() {
+    local _mode="$1" _key_esc="$2" _list="$3"
+    case "$_mode" in
+        key_or_sid)
+            if [[ -n "$_list" ]]
+            then
+                printf "session_key='%s' or session_id in (%s)" "$_key_esc" "$_list"
+            else
+                printf "session_key='%s'" "$_key_esc"
+            fi ;;
+        sid_only)
+            if [[ -n "$_list" ]]
+            then
+                printf "session_id in (%s)" "$_list"
+            fi ;;
+        key_only)
+            printf "session_key='%s'" "$_key_esc" ;;
+        *) return 1 ;;
+    esac
+}
+
+# __oc_purge_main_aux_counts <db> <key> <sid_list> — echo "<pending> <aux>" for one main key.
+function __oc_purge_main_aux_counts() {
+    local _db="$1" _key_esc="${2//\'/\'\'}" _list="$3"
+    local _pending=0 _aux=0 _spec _tbl _mode _where _n _rc=0
+    local -a _specs=(
+        "session_pending_inputs:key_or_sid"
+        "session_input_completions:key_or_sid"
+        "session_reactions:key_or_sid"
+        "trajectory_runtime_events:sid_only"
+        "acp_parent_stream_events:sid_only"
+        "session_transcript_fts_rows:sid_only"
+        "session_suggestions:key_only"
+        "session_progress_cards:key_only"
+    )
+    for _spec in "${_specs[@]}"
+    do
+        _tbl="${_spec%%:*}"
+        _mode="${_spec#*:}"
+        _rc=0
+        __oc_purge_store_has_table "$_db" "$_tbl" || _rc=$?
+        (( _rc == 2 )) && continue
+        (( _rc == 0 )) || return 1
+        _where=$(__oc_purge_main_table_where "$_mode" "$_key_esc" "$_list") || return 1
+        [[ -n "$_where" ]] || continue
+        _n=$(__oc_purge_store_read "$_db" "select count(*) from $_tbl where $_where;") || return 1
+        [[ "$_n" =~ ^[0-9]+$ ]] || return 1
+        if [[ "$_tbl" == "session_pending_inputs" ]]
+        then
+            _pending=$(( _pending + _n ))
+        else
+            _aux=$(( _aux + _n ))
+        fi
+    done
+    printf '%s %s\n' "$_pending" "$_aux"
+}
+
+# __oc_purge_build_main_clear_sql <db> <key> <sid_list> — SQL statements to clear one main's rows.
+function __oc_purge_build_main_clear_sql() {
+    local _db="$1" _key_esc="${2//\'/\'\'}" _list="$3"
+    local _spec _tbl _mode _where _rc=0
+    local -a _specs=(
+        "session_pending_inputs:key_or_sid"
+        "session_input_completions:key_or_sid"
+        "session_reactions:key_or_sid"
+        "trajectory_runtime_events:sid_only"
+        "acp_parent_stream_events:sid_only"
+        "session_transcript_fts_rows:sid_only"
+        "session_suggestions:key_only"
+        "session_progress_cards:key_only"
+    )
+    if [[ -n "$_list" ]]
+    then
+        printf 'delete from transcript_events where session_id in (%s);\n' "$_list"
+    fi
+    for _spec in "${_specs[@]}"
+    do
+        _tbl="${_spec%%:*}"
+        _mode="${_spec#*:}"
+        _rc=0
+        __oc_purge_store_has_table "$_db" "$_tbl" || _rc=$?
+        (( _rc == 2 )) && continue
+        (( _rc == 0 )) || return 1
+        _where=$(__oc_purge_main_table_where "$_mode" "$_key_esc" "$_list") || return 1
+        [[ -n "$_where" ]] || continue
+        printf 'delete from %s where %s;\n' "$_tbl" "$_where"
+    done
+}
+
+# __oc_purge_clear_main_transcripts — empty each main's transcript and leaf state offline.
 #
-# WHY (v67).  The reset line claimed "transcript empty" and nothing made that true:
+# WHY (v67/v79).  The reset line claimed "transcript empty" and nothing made that true:
 # `sessions.reset` is the only reset verb the gateway offers, and measured 2026-12-02 it returns
 # ok while keeping the SAME session id and leaving every event in place (hal: 169,768 events
-# before the call, 171,015 after).  `sessions.compact` summarises rather than removes, and the
-# CLI refuses to delete a main.  So a main's history can only be emptied at rest -- here, with
-# the gateway stopped, exactly like the orphan-row retirement beside it.
+# before the call, 171,015 after).  It also leaves `session_pending_inputs` and sibling main
+# leaf tables intact, so the chat UI kept showing cancelled updates/messages after a reset
+# (measured 2026-12-04: 364 rows across finn, hal, jarvis, sarah).
 #
 # Deleting `transcript_events` for EVERY session id the main key owns cascades to
-# transcript_event_identities and session_transcript_active_events (both ON DELETE CASCADE,
-# read from the schema, not assumed), `PRAGMA foreign_keys = ON` is set in the same session, and
-# `PRAGMA foreign_key_check` must come back empty before the store is called clean.
+# transcript_event_identities and session_transcript_active_events (both ON DELETE CASCADE),
+# while `session_pending_inputs` and sibling main-scoped leaf tables are deleted explicitly in
+# the same `PRAGMA foreign_keys = ON` transaction and verified by zero read-back and empty
+# `PRAGMA foreign_key_check`.
 #
-# Takes agent ids.  Publishes the event total in OC_PURGE_TRANSCRIPTS_CLEARED; exit 1 when a
-# store could not be cleared, so a partial clear is never reported as "empty".
+# Takes agent ids.  Publishes totals in OC_PURGE_TRANSCRIPTS_CLEARED / OC_PURGE_PENDING_CLEARED;
+# exit 1 when a store could not be cleared, so a partial clear is never reported as "empty".
 function __oc_purge_clear_main_transcripts() {
-    local _agent _db _ids _list _sid _n _left _fk _total=0 _bad=0
+    local _agent _db _key _list _n _p _aux _aux_out _left _left_p _left_aux _fk _del_sql _msg
+    local _total=0 _ptotal=0 _bad=0
+    local -a _parts=()
     OC_PURGE_TRANSCRIPTS_CLEARED=0
+    OC_PURGE_PENDING_CLEARED=0
     for _agent in "$@"
     do
         _db="$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite"
         [[ -f "$_db" ]] || continue
-        _ids=$(__oc_purge_main_session_ids "agent:$_agent:main") \
+        _key="agent:$_agent:main"
+        _list=$(__oc_purge_main_sid_sql_list "$_key") \
             || { _bad=$(( _bad + 1 )); continue; }
-        [[ -n "$_ids" ]] || continue
-        _list=""
-        while IFS= read -r _sid
-        do
-            [[ -n "$_sid" ]] || continue
-            _sid=${_sid//\'/\'\'}
-            _list+="${_list:+,}'$_sid'"
-        done <<< "$_ids"
+        [[ -n "$_list" ]] || continue
         _n=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
             "select count(*) from transcript_events where session_id in ($_list);") \
             || { _bad=$(( _bad + 1 )); continue; }
         [[ "$_n" =~ ^[0-9]+$ ]] || { _bad=$(( _bad + 1 )); continue; }
-        (( _n > 0 )) || continue
+        _aux_out=$(__oc_purge_main_aux_counts "$_db" "$_key" "$_list") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        read -r _p _aux <<< "$_aux_out" || { _bad=$(( _bad + 1 )); continue; }
+        [[ "$_p" =~ ^[0-9]+$ && "$_aux" =~ ^[0-9]+$ ]] || { _bad=$(( _bad + 1 )); continue; }
+        (( _n == 0 && _p == 0 && _aux == 0 )) && continue
+        _del_sql=$(__oc_purge_build_main_clear_sql "$_db" "$_key" "$_list") \
+            || { _bad=$(( _bad + 1 )); continue; }
         if ! timeout -k 10 120 sqlite3 "$_db" <<SQL
 PRAGMA foreign_keys = ON;
 BEGIN;
-delete from transcript_events where session_id in ($_list);
+$_del_sql
 COMMIT;
 SQL
         then
@@ -1644,6 +1775,18 @@ SQL
                 "[$_agent: $_left transcript event(s) STILL there after the clear]" "$C_Error"
             continue
         fi
+        _aux_out=$(__oc_purge_main_aux_counts "$_db" "$_key" "$_list") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        read -r _left_p _left_aux <<< "$_aux_out" || { _bad=$(( _bad + 1 )); continue; }
+        if [[ ! "$_left_p" =~ ^[0-9]+$ || ! "$_left_aux" =~ ^[0-9]+$ ]] \
+            || (( _left_p > 0 || _left_aux > 0 ))
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Memory" \
+                "[$_agent: $_left_p pending input(s), $_left_aux aux record(s) STILL stored]" \
+                "$C_Error"
+            continue
+        fi
         if ! _fk=$(timeout -k 10 60 sqlite3 "file:$_db?mode=ro" "pragma foreign_key_check;")
         then
             _bad=$(( _bad + 1 )); continue
@@ -1656,9 +1799,16 @@ SQL
             continue
         fi
         _total=$(( _total + _n ))
-        __tac_info "Memory" "[$_agent: $_n transcript event(s) cleared]" "$C_Dim"
+        _ptotal=$(( _ptotal + _p ))
+        _parts=()
+        (( _n > 0 )) && _parts+=("$_n transcript event(s)")
+        (( _p > 0 )) && _parts+=("$_p pending input(s)")
+        (( _aux > 0 )) && _parts+=("$_aux auxiliary record(s)")
+        _msg=$(printf ', %s' "${_parts[@]}")
+        __tac_info "Memory" "[$_agent: ${_msg#, } cleared]" "$C_Dim"
     done
     OC_PURGE_TRANSCRIPTS_CLEARED=$_total
+    OC_PURGE_PENDING_CLEARED=$_ptotal
     if (( _bad > 0 ))
     then
         __tac_info "Memory" "[$_bad agent transcript(s) could not be cleared]" "$C_Error"
@@ -1675,27 +1825,35 @@ SQL
 # existed only after that function had run in the same shell, and a run that skipped phase 2
 # read "?" where the count should be.
 function __oc_purge_main_event_count() {
-    local _key="$1"
-    local _db
-    local _ids
-    local _sid
-    local _list=""
+    local _key="$1" _db _list
     _db=$(__oc_purge_agent_store "$_key") || return 1
     [[ -n "$_db" && -f "$_db" ]] || return 1
-    _ids=$(__oc_purge_main_session_ids "$_key") || return 1
-    if [[ -z "$_ids" ]]
+    _list=$(__oc_purge_main_sid_sql_list "$_key") || return 1
+    if [[ -z "$_list" ]]
     then
         printf '0\n'
         return 0
     fi
-    while IFS= read -r _sid
-    do
-        [[ -n "$_sid" ]] || continue
-        _sid=${_sid//\'/\'\'}
-        _list+="${_list:+,}'$_sid'"
-    done <<< "$_ids"
     __oc_purge_store_read "$_db" \
         "select count(*) from transcript_events where session_id in ($_list);"
+}
+
+# __oc_purge_main_pending_count <key> — count session_pending_inputs rows for one main key.
+# Returns 2 when the store file is absent (mocked runs), 1 on read error, 0 with count on stdout.
+function __oc_purge_main_pending_count() {
+    local _key="$1" _key_esc="${1//\'/\'\'}" _db _list="" _where _rc=0
+    _db=$(__oc_purge_agent_store "$_key") || return 1
+    [[ -n "$_db" && -f "$_db" ]] || return 2   # 2 = no store file (e.g. mocked unit tests)
+    __oc_purge_store_has_table "$_db" "session_pending_inputs" || _rc=$?
+    if (( _rc == 2 ))
+    then
+        printf '0\n'
+        return 0
+    fi
+    (( _rc == 0 )) || return 1
+    _list=$(__oc_purge_main_sid_sql_list "$_key") || return 1
+    _where=$(__oc_purge_main_table_where "key_or_sid" "$_key_esc" "$_list") || return 1
+    __oc_purge_store_read "$_db" "select count(*) from session_pending_inputs where $_where;"
 }
 
 # __oc_purge_promote_run <agent> <cap> — one bounded `memory promote --apply`; body on stdout.
@@ -3661,6 +3819,7 @@ function oc-purge() {
     OC_PURGE_ORPHANS_RETIRED=0
     OC_PURGE_ORPHANS_RC=0
     OC_PURGE_TRANSCRIPTS_CLEARED=0
+    OC_PURGE_PENDING_CLEARED=0
     OC_PURGE_TRANSCRIPTS_RC=0
     if (( ${#_flush_ok[@]} > 0 )) && (( ! _dry_run ))
     then
@@ -3784,6 +3943,19 @@ function oc-purge() {
                        __tac_info "Sessions" \
                            "[$_reset_key reset - context restarted, $_reset_events event(s) still stored - the clear did not prove 0]" \
                            "$C_Warning"
+                   fi
+                   local _reset_pending="" _pend_rc=0 _pend_msg=""
+                   _reset_pending=$(__oc_purge_main_pending_count "$_reset_key") || _pend_rc=$?
+                   if (( _pend_rc == 1 ))
+                   then
+                       __tac_info "Sessions" \
+                           "[$_reset_key: could not read pending inputs back from the store]" \
+                           "$C_Warning"
+                   elif [[ "$_reset_pending" =~ ^[1-9][0-9]*$ ]]
+                   then
+                       _pend_msg="[$_reset_key: $_reset_pending pending input(s) STILL stored"
+                       _pend_msg+=" - chat UI will still show them]"
+                       __tac_info "Sessions" "$_pend_msg" "$C_Warning"
                    fi ;;
                 3) : ;;
                 4) _tombstoned=$(( _tombstoned + 1 ))
@@ -4013,6 +4185,10 @@ function oc-purge() {
     if (( ${OC_PURGE_TRANSCRIPTS_CLEARED:-0} > 0 ))
     then
         _extra+=", ${OC_PURGE_TRANSCRIPTS_CLEARED} transcript event(s) cleared"
+    fi
+    if (( ${OC_PURGE_PENDING_CLEARED:-0} > 0 ))
+    then
+        _extra+=", ${OC_PURGE_PENDING_CLEARED} pending input(s) cleared"
     fi
     if (( ${_invisible_left:-0} > 0 ))
     then
