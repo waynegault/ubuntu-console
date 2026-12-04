@@ -378,3 +378,67 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
     # and the kept lane must NOT be named among the unlisted
     [[ "$output" != *"llama-cuda-qwen3embedding-embed.service:llama-server"* ]]
 }
+
+# ── The banner must state what the census PROVED (2026-12-04) ──────────────────
+# Measured in the row-2 run (autotune-20261204-124829-rows-2_to_2.log): the baseline
+# banner printed "no declared tenant resident …; readings are single-tenant" while the
+# SAME run's save stamped "single-tenancy was not proved" — 3659 MiB was held by an
+# in-flight CI job the census cannot name, and the drain had warned "still moving".
+# Two lines of one report disagreeing is the defect; the weaker true fact wins.
+_am_fn() {
+    awk -v n="$1" '
+        index($0, n "() {") != 1 { if (!on) next }
+        { on = 1; print }
+        on && /^}/ { exit }
+    ' "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
+@test "census: an unsettled drain NEVER prints 'readings are single-tenant'" {
+    # CATCHES the row-2 contradiction above.  Behavioural: the banner is CALLED, not
+    # grepped, so a reworded but still-lying line fails here.
+    local fn="$BATS_TEST_TMPDIR/banner.sh"
+    _am_fn __autotune_census_banner > "$fn"
+    [ -s "$fn" ]
+
+    run env AUTOTUNE_DRAIN_UNSETTLED=1 bash -c '
+        warn() { printf "%s\n" "$*"; }
+        source "$1"
+        __autotune_census_banner 0 "llama-cuda-qwen3coder-30b-chat.service"' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no declared tenant resident"* ]]
+    [[ "$output" == *"NOT proved"* ]]
+    [[ "$output" != *"readings are single-tenant"* ]]
+}
+
+@test "census: a SETTLED drain still names single-tenancy (the control)" {
+    # CATCHES a guard so blunt it never claims single-tenancy again: on a drain that
+    # settled, the banner must keep its old, stronger statement.
+    local fn="$BATS_TEST_TMPDIR/banner.sh"
+    _am_fn __autotune_census_banner > "$fn"
+    [ -s "$fn" ]
+
+    run bash -c '
+        warn() { printf "%s\n" "$*"; }
+        source "$1"
+        __autotune_census_banner 0 "llama-cuda-qwen3coder-30b-chat.service"' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"readings are single-tenant"* ]]
+    [[ "$output" != *"NOT proved"* ]]
+}
+
+@test "census: a declared tenant resident is still CONTENDED, drain or not" {
+    # The tenant arm must not be swallowed by the drain branch: a declared tenant is
+    # contention whether or not the drain settled.
+    local fn="$BATS_TEST_TMPDIR/banner.sh"
+    _am_fn __autotune_census_banner > "$fn"
+    [ -s "$fn" ]
+
+    run env AUTOTUNE_DRAIN_UNSETTLED=1 bash -c '
+        warn() { printf "%s\n" "$*"; }
+        source "$1"
+        __autotune_census_banner 1 "llama-cuda-qwen3embedding-embed.service"' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"declared tenants resident"* ]]
+    [[ "$output" == *"CONTENDED"* ]]
+    [[ "$output" != *"single-tenant"* ]]
+}

@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 177
+# Module Version: 178
+#   v178 (2026-12-04): a TTFT stream that ends without a token is a failed probe, not a
+#     measurement.  Measured in the row-2 log of 2026-12-04: llama-server aborted with
+#     `CUDA error: unknown error` mid-prefill, the framed stream closed cleanly with a
+#     0-byte body, and the probe printed `ttft 0 ms (per-step decode 0 ms/token)` — then
+#     the row SAVED ttft_ms=0.  Zero is the probe's unmeasured sentinel and 0 ms/step is
+#     impossible beside a 36.30 tps row, but the caller accepted it as a sample.
+#     ttft_probe now exits 1 and names the stream's end when no content token arrives
+#     (the same refusal tools/llm_benchmark.py makes), and TTFT_MS starts EMPTY rather
+#     than 0, so an unmeasured probe saves a blank column instead of a false best-case.
+#     The census banner also stops claiming "readings are single-tenant" when
+#     AUTOTUNE_DRAIN_UNSETTLED says the drain never settled; the same run printed that
+#     claim beside "single-tenancy was not proved" at the save.
 #   v177 (2026-12-04): the saved-row report and the avg-prompt read follow gguf_ctx (8);
 #     tps is 18, tps->autotuned is 19, workload 34, ttft 35, avg prompt 38, meas_state 45.
 #   v176 (2026-12-04): the row-5 halt of 2026-12-03 is read as what it was, not as a wedge
@@ -982,14 +994,31 @@ if (( _vram_rc != 0 )); then
     _preflight_refuse resource_exhausted 1 \
         "VRAM baseline not cleared — ${BASELINE_GAP} MiB still held by another process (${_BASELINE_REASON})"
 fi
-if [[ "$_BASELINE_MODE" == "census" ]]; then
-    # A CENSUS does not mean CONTENDED.  Measured 2026-11-06 14:22: the clean-room had just
-    if [[ "${_BASELINE_TENANT_COUNT:-0}" == "0" ]]; then
-        warn "baseline: CENSUS — no declared tenant resident (${_BASELINE_TENANTS}); readings are single-tenant"
-    else
-        warn "baseline: CENSUS — declared tenants resident: ${_BASELINE_TENANTS}"
+
+# __autotune_census_banner <tenant_count> <tenants> — what the census actually PROVED.
+# A CENSUS does not mean CONTENDED.  Measured 2026-11-06 14:22: the clean-room had just
+# closed and byte accounting alone read as clean.
+# A FUNCTION, not an inline block: the claim this line makes is the thing that must be
+# tested, and an inline banner is only testable by matching the script's source.  The
+# weaker true fact is stated ONCE — measured 2026-12-04, the row-2 run printed "readings
+# are single-tenant" here and "single-tenancy was not proved" at the save, because
+# 3659 MiB was held by an in-flight CI job the census cannot name.  The drain above is
+# the term that proves single-tenancy; when it did not settle, the banner says so.
+__autotune_census_banner() {
+    local count="$1" tenants="$2"
+    if [[ "$count" != "0" ]]; then
+        warn "baseline: CENSUS — declared tenants resident: ${tenants}"
         warn "baseline: TPS from this run are CONTENDED, not clean-room."
+    elif [[ "${AUTOTUNE_DRAIN_UNSETTLED:-0}" == "1" ]]; then
+        warn "baseline: CENSUS — no declared tenant resident (${tenants}), but the" \
+             "clean-room drain did not settle — single-tenancy was NOT proved"
+    else
+        warn "baseline: CENSUS — no declared tenant resident (${tenants}); readings are single-tenant"
     fi
+}
+
+if [[ "$_BASELINE_MODE" == "census" ]]; then
+    __autotune_census_banner "${_BASELINE_TENANT_COUNT:-0}" "${_BASELINE_TENANTS:-}"
     warn "baseline: ${_BASELINE_HELD} MiB held of ${_BASELINE_CAP} allowed (${_BASELINE_AS_OF})"
 fi
 
@@ -4491,14 +4520,16 @@ req = urllib.request.Request(
     headers={"Content-Type": "application/json"},
     method="POST",
 )
-ttft_ms = 0
+ttft_ms = -1
 count = 0
+bytes_read = 0
 buf = b""
 try:
     with urllib.request.urlopen(req, timeout=1200) as resp:
         with open(body_path, "wb") as out:
             for raw in resp:
                 out.write(raw)
+                bytes_read += len(raw)
                 # SSE events are newline-delimited, but socket reads are NOT
                 buf += raw
                 while b"\n" in buf:
@@ -4517,7 +4548,7 @@ try:
                     delta = (obj.get("choices") or [{}])[0].get("delta") or {}
                     # AUTOTUNE-003: reasoning models (R1 distills,
                     if delta.get("content") or delta.get("reasoning_content"):
-                        if ttft_ms == 0:
+                        if ttft_ms < 0:
                             ttft_ms = (time.time_ns() - start_ns) // 1_000_000
                         count += 1
                 else:
@@ -4525,6 +4556,16 @@ try:
                 break
 except Exception as exc:
     print(f'[autotune] warning: ttft probe stream failed: {exc}', file=sys.stderr)
+    sys.exit(1)
+if count == 0 or ttft_ms < 0:
+    # A framed stream CAN close cleanly with no token: llama-server aborts the CUDA
+    # context mid-prefill (measured 2026-12-04: `CUDA error: unknown error`, 0-byte body)
+    # and the response ends without raising.  0 is this probe's unmeasured sentinel, so
+    # printing it saved the BEST POSSIBLE ttft for a probe that produced nothing (and a
+    # 0 ms/step beside a 36.30 tps row, which is 27.5 ms/step, contradicts itself).
+    # Refuse it here, where the byte count and the token count are both known.
+    print(f'[autotune] warning: ttft probe stream ended without a content token '
+          f'({bytes_read} bytes read, {count} tokens) — not a measurement', file=sys.stderr)
     sys.exit(1)
 print("%s|%s" % (ttft_ms, count))
 PYEOF
@@ -4551,7 +4592,9 @@ PYEOF
 }
 
 # ── AUTOTUNE-003: time-to-first-token at the winning config ─────────────────
-TTFT_MS=0; TTFT_PER_STEP=0
+# EMPTY, not 0: 0 is a real number to the registry writer, so a probe that never measured
+# would be saved as the best possible latency.  A blank column is the honest unmeasured.
+TTFT_MS=""; TTFT_PER_STEP=""
 if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
     if ! _cuda_budget_has_headroom "$_CERT_TAIL_RESERVE"; then
@@ -4726,7 +4769,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     DURATION=$(( $(date +%s) - START_EPOCH ))
     printf '  time:    %s \u2192 %s UTC  (%dm %ds)\n' "$START_TS" "$END_TS" $((DURATION/60)) $((DURATION%60))
     echo "  winner:  ctx=$(fmt "$BEST_CTX")  batch=$(fmt "$BEST_B")/$(fmt "$BEST_U")  ${BEST_TPS} tps  (workload ${WORKLOAD})"
-    if [[ $TTFT_MS -gt 0 ]]; then
+    if [[ -n "$TTFT_MS" ]]; then
         echo "  ttft:    ${TTFT_MS} ms at ctx=$(fmt "$BEST_CTX")  (single sample, per-step decode ${TTFT_PER_STEP} ms/token)"
     fi
     echo "  envelope: ctx=$(fmt "$BEST_CTX") / parallel ${WIN_PARALLEL}"

@@ -1782,3 +1782,133 @@ EOS
     [[ "$output" == *"unacceptable"* ]]
     [[ "$output" != *"unacceptab "* ]]
 }
+
+# ==============================================================================
+# AUTOTUNE-003, 2026-12-04: a TTFT probe that produced no token is NOT a measurement.
+# Measured in the row-2 log (autotune-20261204-124829-rows-2_to_2.log): llama-server
+# aborted mid-prefill with `CUDA error: unknown error`, /tmp/at-ttft-body-557409 stayed
+# 0 bytes, and the run printed `sample 1: ttft 0 ms (per-step decode 0 ms/token)` — then
+# SAVED ttft_ms=0.  0 ms/step is impossible beside a 36.30 tps row (27.5 ms/step), and 0
+# is the probe's unmeasured sentinel, so a crash read as the best possible latency.
+# ==============================================================================
+
+# _ttft_probe_src — the embedded probe exactly as autotune-model.sh runs it (the python
+# between `parsed=$(...<< 'PYEOF'` and its PYEOF).  Measured against the real file so the
+# case cannot pass on a copy that drifted.
+_ttft_probe_src() {
+    awk '/^    parsed=\$\(/{on=1; next} on && /^PYEOF$/{exit} on{print}' \
+        "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
+# _ttft_server <portfile> — a local completions endpoint with two arms:
+#   /silent  a cleanly framed 200 text/event-stream with a zero-byte body (the crash)
+#   /token   one content delta then [DONE] (the control)
+# Binds port 0 and writes the chosen port to <portfile>, so no free-port race.
+_ttft_server() {
+    "$TAC_PYTHON" - "$1" <<'PY' &
+import http.server, socketserver, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self.path == "/silent":
+            body = b""
+        else:
+            body = (b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+                    b"data: [DONE]\n\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+    with open(sys.argv[1], "w") as handle:
+        handle.write(str(server.server_address[1]))
+    server.serve_forever()
+PY
+}
+
+# _ttft_port <portfile> — the bound port, or empty when the server never announced one.
+_ttft_port() {
+    local file="$1" i=0
+    while (( i < 200 )); do
+        if [[ -s "$file" ]]; then
+            head -1 "$file"
+            return 0
+        fi
+        sleep 0.05
+        i=$(( i + 1 ))
+    done
+    return 1
+}
+
+@test "autotune-003: a TTFT stream with NO content token is a failed probe, never 0 ms" {
+    # CATCHES exactly the row-2 defect: a framed 200 whose body is empty.  The old probe
+    # printed `0|0` and exited 0, so the caller stored ttft_ms=0.
+    local src="$TMPDIR_BATS/probe.py" payload="$TMPDIR_BATS/payload.json"
+    local portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
+    _ttft_probe_src > "$src"
+    printf '%s\n' '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":true}' \
+        > "$payload"
+    _ttft_server "$portfile"
+    local srv=$!
+    local port; port=$(_ttft_port "$portfile")
+    run "$TAC_PYTHON" "$src" "http://127.0.0.1:${port:-1}/silent" "$payload" \
+        "$(date +%s%N)" "$body"
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null || true
+    [[ -n "$port" ]]
+    [ "$status" -eq 1 ]
+    # The refusal names what it saw, where the evidence is: bytes read and tokens.
+    [[ "$output" == *"without a content token"* ]]
+    [[ "$output" != *"0|0"* ]]
+}
+
+@test "autotune-003 CONTROL: a stream WITH a content token still yields a figure" {
+    # CATCHES a guard so blunt it refuses a healthy probe (the failure mode would be a
+    # blank ttft column on every row).
+    local src="$TMPDIR_BATS/probe.py" payload="$TMPDIR_BATS/payload.json"
+    local portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
+    _ttft_probe_src > "$src"
+    printf '%s\n' '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":true}' \
+        > "$payload"
+    _ttft_server "$portfile"
+    local srv=$!
+    local port; port=$(_ttft_port "$portfile")
+    run "$TAC_PYTHON" "$src" "http://127.0.0.1:${port:-1}/token" "$payload" \
+        "$(date +%s%N)" "$body"
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null || true
+    [[ -n "$port" ]]
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ ^[0-9]+\|1$ ]]
+}
+
+@test "autotune-003: an UNMEASURED ttft saves a blank column, not 0" {
+    # The writer treats "" as unmeasured and 0 as a real number (col 35, v6 schema), so
+    # the caller's default is what decides whether a skipped or failed probe can be read
+    # afterwards as the best possible latency.
+    local src
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'TTFT_MS=""; TTFT_PER_STEP=""'* ]]
+
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
+1|Model One|model-one.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|4096|6|1024|256|1|1024|llama_server|auto|on|0|no|no|no
+EOF
+    __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
+        "" "" "" "" "" "" "" "Q4_K_M/q8_0/q8_0" "24" \
+        "" "" "" "" "" "" "legal" ""
+    local row
+    row=$(grep "^1|" "$LLM_REGISTRY")
+    [[ -z "$(echo "$row" | cut -d'|' -f35)" ]]
+    # The zero above is what the row-2 log proved wrong; make sure it stays gone.
+    [[ "$(echo "$row" | cut -d'|' -f35)" != "0" ]]
+}
