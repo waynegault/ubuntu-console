@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 36
+#   v36 (2026-12-04): the heartbeat is backgrounded with its stdout and stderr on /dev/null.
+#     Its `sleep 60` child inherited fd 1, the EXIT kill reaped only the subshell, and the
+#     orphan held the caller's pipe open — so a capturing caller read a 20 s TimeoutExpired
+#     that named nothing (measured in tests/test_bench_autotune_safety.py::
+#     test_worktree_wrappers_use_their_own_checkout), and ONLY on a box with a controlling
+#     terminal, because a tty-less box never starts the loop.  fd 3, which carries the rows,
+#     is opened by the function itself and is untouched.  (A v34-era repair of this line was
+#     reverted on Wayne's order; this one carries the reason beside it.)
 # Module Version: 35
 #   v35 (2026-12-04): the --all-but-done selector reads autotuned at 19 and meas_state
 #     at 45 (gguf_ctx 8 was inserted left of ctx).
@@ -536,7 +545,13 @@ _heartbeat() {
             "${_ledger}" "${_pid:+autotune-model pid $_pid}" >&3
     done
 }
-_heartbeat &
+# The heartbeat's own streams go to /dev/null; its rows still reach the terminal through
+# fd 3, which it opens itself.  Without this the `sleep 60` child inherits fd 1, the EXIT
+# handler's `kill` reaps only the subshell, and the orphan holds the CALLER's pipe open —
+# measured 2026-12-04: a capturing caller (`subprocess.run(capture_output=True)` in
+# tests/test_bench_autotune_safety.py) read a 20 s TimeoutExpired that named nothing, and
+# only on a box WITH a controlling terminal, because a tty-less box runs no loop at all.
+_heartbeat >/dev/null 2>&1 &
 _HEARTBEAT_PID=$!
 # The heartbeat must never outlive the batch, however the batch ends.  It CANNOT have its own
 # `trap ... EXIT`: that REPLACES the release trap installed above rather than chaining to it,
