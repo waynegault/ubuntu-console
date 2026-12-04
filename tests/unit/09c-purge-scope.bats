@@ -1430,6 +1430,79 @@ SQL
     [ "$(sqlite3 "file:$_db?mode=ro" 'select count(*) from transcript_event_identities;')" -eq 0 ]
     [ -z "$(sqlite3 "file:$_db?mode=ro" 'pragma foreign_key_check;')" ]
 }
+
+@test "main transcripts: a rolled-over window of the same main is cleared too" {
+    # Measured 2026-12-04: agent:jarvis:main held 57,566 events on a window created
+    # 2026-10-23 beside the current id's 2, while the run reported "2547 cleared" and the reset
+    # line "2 event(s) written by the reset".  What this case would catch: a clear (or a
+    # read-back) that keys on session_nodes.current_session_id alone, so a main that rolled
+    # over keeps its older history forever and every later purge reports it as empty.
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    local _db="$TAC_TEST_TMPDIR/agents/vigil/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (
+  session_key text primary key,
+  entry_valid integer,
+  current_session_id text
+);
+create table session_windows (session_id text primary key, session_key text);
+create table transcript_events (rowid integer primary key, session_id text, seq integer);
+insert into session_nodes values ('agent:vigil:main', 1, 'sid-new');
+insert into session_windows values ('sid-new', 'agent:vigil:main');
+insert into session_windows values ('sid-old', 'agent:vigil:main');
+insert into session_windows values ('sid-other', 'agent:vigil:cron:j1');
+insert into transcript_events values (1, 'sid-new', 1);
+insert into transcript_events values (2, 'sid-old', 1);
+insert into transcript_events values (3, 'sid-old', 2);
+insert into transcript_events values (4, 'sid-other', 1);
+SQL
+    OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+
+    __oc_purge_clear_main_transcripts vigil > "$TAC_TEST_TMPDIR/clear.out"
+    [ "$?" -eq 0 ]
+    # Both windows of the main are cleared, and the count is the whole key's.
+    [ "$OC_PURGE_TRANSCRIPTS_CLEARED" -eq 3 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" \
+        "select count(*) from transcript_events where session_id in ('sid-new','sid-old');")" -eq 0 ]
+    # The cron job's transcript is untouched -- this clears a MAIN, not a store.
+    [ "$(sqlite3 "file:$_db?mode=ro" \
+        "select count(*) from transcript_events where session_id='sid-other';")" -eq 1 ]
+    # The read-back uses the same population: an empty main reads 0, not the current id alone.
+    [ "$(__oc_purge_main_event_count agent:vigil:main)" -eq 0 ]
+}
+
+@test "the reset phase NAMES agents that have no main session" {
+    # Measured 2026-12-04: ten of fourteen agents held no session row, the reset loop printed
+    # nothing for them, and the banner's "4 main(s) reset" read as fourteen-of-fourteen under a
+    # header claiming every agent main.  What this case would catch: a scope derived from the
+    # mains that exist, which silently omits an agent that has none.
+    export __TAC_OPENCLAW_OK=1
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET
+    export OC_PURGE_SELF_AGENT=
+    local _out="$TAC_TEST_TMPDIR/absent.out"
+    : > "$_out"
+    __tac_info() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$_out"; }
+    __oc_purge_store_census() { return 0; }
+    __oc_purge_agent_ids() { printf '%s\n' aris finn hal; }
+    __oc_purge_session_keys() { printf '%s\n' agent:finn:main agent:hal:main; }
+    __oc_purge_broken_tombstones() { :; }
+    __oc_purge_memory_flush() { return 0; }
+    __oc_purge_memory_promote_all() { return 0; }
+    __oc_purge_ensure_serving() { return 0; }
+    __oc_purge_delete_sessions() { printf '%s' "0"; }
+    __oc_purge_prune_orphans() { printf '%s' "0"; }
+    __oc_purge_store_left_count() { printf '%s' "0"; return 0; }
+    __oc_purge_reset_main() { return 0; }
+    __oc_purge_main_event_count() { printf '0\n'; }
+    openclaw() { printf '%s\n' '{"sessions":[],"stores":[]}'; return 0; }
+    stub_timeout
+    run oc-purge
+    [ "$status" -eq 0 ]
+    grep -q 'agent(s) have NO main session to empty: aris' "$_out"
+    # The two that DO have a main are not named as absent.
+    ! grep -q 'NO main session to empty: .*finn' "$_out"
+}
 # ---------------------------------------------------------------------------
 # v58: D7 one layer down.  `__oc_purge_owns_cgroup` was written to guard a CALLER, and one
 # caller (oc-purge) obeys it.  The function it protects still stopped the unit unconditionally,

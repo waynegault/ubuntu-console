@@ -1,7 +1,22 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 76
+# Module Version: 77
+#   v77 (2026-12-04): two gaps the 2026-12-04 17:27 run left visible.  (1) A MAIN WAS NOT EMPTIED.
+#   The clear and the read-back both keyed on `session_nodes.current_session_id`, so a main that
+#   had rolled over kept its older `session_windows` events forever: measured `agent:jarvis:main`
+#   with 57,566 events on a window created 2026-10-23 (last write 2026-11-04) beside the current
+#   id's 2, while the run printed "2547 transcript event(s) cleared" and the reset line "2
+#   event(s) written by the reset".  `__oc_purge_main_session_ids` is now the ONE derivation of
+#   a main's ids (session_windows for the key, plus the node's current id for a store old enough
+#   to lack that row), and both the clear and `__oc_purge_main_event_count` read it.  (2) TEN OF
+#   FOURTEEN AGENTS HAD NO MAIN AND THE REPORT DID NOT SAY SO.  The reset loop walks the mains
+#   that exist, so aris, chief, del, juno, kai, lyra, marlowe, nexus, rook and vigil produced no
+#   line at all under a header claiming "every agent main".  The reset phase -- and its preview --
+#   now reads the roster's own `stores[]` and NAMES each agent with no main session, saying a main
+#   is created when that lane next runs; an unreadable agent list is named as a reporting gap,
+#   never assumed empty.
+#   The suite gains a rolled-over-window case and an absent-main case.
 #   v76 (2026-12-04): the v75 deferral read only `in_progress`, but a QUEUED push run is the same
 #   contender -- measured 2026-12-04, CI 47339029106 and Secret Scan 47339029217 read `queued`
 #   for over ten minutes while `wsl-console-arm64` was online but not picking them up.  The
@@ -1532,6 +1547,36 @@ SQL
     return 0
 }
 
+# __oc_purge_main_session_ids — every session id a main key owns, one per line.
+#
+# WHY (v77).  The clear and its read-back both read `session_nodes.current_session_id`, so a main
+# that had ROLLED OVER kept the events of its older `session_windows` row forever.  Measured
+# 2026-12-04: agent:jarvis:main held 57,566 events on a window created 2026-10-23 beside the
+# current id's 2, and the run reported "2547 cleared" and "2 event(s) written by the reset" --
+# both true of the current id only, and no future purge could ever reach the older one because
+# every run re-derives "current".  The window table is the definition of a key's ids; the node's
+# current id is UNIONed in for a store old enough to carry no window row for it (and is the only
+# source when the table is absent, as in an older fixture).
+function __oc_purge_main_session_ids() {
+    local _key="$1"
+    local _db
+    local _has_windows
+    _db=$(__oc_purge_agent_store "$_key") || return 1
+    [[ -n "$_db" && -f "$_db" ]] || return 1
+    _has_windows=$(__oc_purge_store_read "$_db" \
+        "select count(*) from sqlite_master where type='table' and name='session_windows';") || return 1
+    if [[ "$_has_windows" == "1" ]]
+    then
+        __oc_purge_store_read "$_db" "
+            select distinct session_id from session_windows where session_key='$_key'
+            union
+            select current_session_id from session_nodes where session_key='$_key';" || return 1
+    else
+        __oc_purge_store_read "$_db" \
+            "select current_session_id from session_nodes where session_key='$_key';" || return 1
+    fi
+}
+
 # __oc_purge_clear_main_transcripts — empty each main's transcript, inside the offline window.
 #
 # WHY (v67).  The reset line claimed "transcript empty" and nothing made that true:
@@ -1541,7 +1586,7 @@ SQL
 # CLI refuses to delete a main.  So a main's history can only be emptied at rest -- here, with
 # the gateway stopped, exactly like the orphan-row retirement beside it.
 #
-# Deleting `transcript_events` for the main's current session id cascades to
+# Deleting `transcript_events` for EVERY session id the main key owns cascades to
 # transcript_event_identities and session_transcript_active_events (both ON DELETE CASCADE,
 # read from the schema, not assumed), `PRAGMA foreign_keys = ON` is set in the same session, and
 # `PRAGMA foreign_key_check` must come back empty before the store is called clean.
@@ -1549,32 +1594,38 @@ SQL
 # Takes agent ids.  Publishes the event total in OC_PURGE_TRANSCRIPTS_CLEARED; exit 1 when a
 # store could not be cleared, so a partial clear is never reported as "empty".
 function __oc_purge_clear_main_transcripts() {
-    local _agent _db _sid _n _left _fk _total=0 _bad=0
+    local _agent _db _ids _list _sid _n _left _fk _total=0 _bad=0
     OC_PURGE_TRANSCRIPTS_CLEARED=0
     for _agent in "$@"
     do
         _db="$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite"
         [[ -f "$_db" ]] || continue
-        _sid=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
-            "select current_session_id from session_nodes where session_key='agent:$_agent:main';") \
+        _ids=$(__oc_purge_main_session_ids "agent:$_agent:main") \
             || { _bad=$(( _bad + 1 )); continue; }
-        [[ -n "$_sid" ]] || continue
+        [[ -n "$_ids" ]] || continue
+        _list=""
+        while IFS= read -r _sid
+        do
+            [[ -n "$_sid" ]] || continue
+            _sid=${_sid//\'/\'\'}
+            _list+="${_list:+,}'$_sid'"
+        done <<< "$_ids"
         _n=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
-            "select count(*) from transcript_events where session_id='$_sid';") \
+            "select count(*) from transcript_events where session_id in ($_list);") \
             || { _bad=$(( _bad + 1 )); continue; }
         [[ "$_n" =~ ^[0-9]+$ ]] || { _bad=$(( _bad + 1 )); continue; }
         (( _n > 0 )) || continue
         if ! timeout -k 10 120 sqlite3 "$_db" <<SQL
 PRAGMA foreign_keys = ON;
 BEGIN;
-delete from transcript_events where session_id='$_sid';
+delete from transcript_events where session_id in ($_list);
 COMMIT;
 SQL
         then
             _bad=$(( _bad + 1 )); continue
         fi
         _left=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
-            "select count(*) from transcript_events where session_id='$_sid';") \
+            "select count(*) from transcript_events where session_id in ($_list);") \
             || { _bad=$(( _bad + 1 )); continue; }
         if [[ ! "$_left" =~ ^[0-9]+$ ]] || (( _left > 0 ))
         then
@@ -1606,6 +1657,38 @@ SQL
     return 0
 }
 
+# __oc_purge_main_event_count — how many transcript events the main key holds.
+# Read-only; used by the reset report so "transcript empty" is a measurement, not a claim.
+# EVERY id the key owns is counted (v77), not just the current one: the report said
+# "2 event(s) written by the reset" over a key that still held 57,566 on an older window.
+# Defined at top level (v77): it used to sit INSIDE __oc_purge_memory_promote_all's body, so it
+# existed only after that function had run in the same shell, and a run that skipped phase 2
+# read "?" where the count should be.
+function __oc_purge_main_event_count() {
+    local _key="$1"
+    local _db
+    local _ids
+    local _sid
+    local _list=""
+    _db=$(__oc_purge_agent_store "$_key") || return 1
+    [[ -n "$_db" && -f "$_db" ]] || return 1
+    _ids=$(__oc_purge_main_session_ids "$_key") || return 1
+    if [[ -z "$_ids" ]]
+    then
+        printf '0\n'
+        return 0
+    fi
+    while IFS= read -r _sid
+    do
+        [[ -n "$_sid" ]] || continue
+        _sid=${_sid//\'/\'\'}
+        _list+="${_list:+,}'$_sid'"
+    done <<< "$_ids"
+    __oc_purge_store_read "$_db" \
+        "select count(*) from transcript_events where session_id in ($_list);"
+}
+
+# __oc_purge_memory_promote_all — promote every agent's staged candidates, for the agents
 # that will be reset, inside ONE offline window (one stop, one guaranteed restart).
 #
 # This is the step that makes backfill's staged candidates DURABLE in MEMORY.md.  Without it a
@@ -1852,25 +1935,6 @@ function __oc_purge_memory_promote_all() {
         OC_PURGE_TRANSCRIPTS_RC=$?
         return $_prc
     }
-
-# __oc_purge_main_event_count — how many transcript events the main's current session holds.
-# Read-only; used by the reset report so "transcript empty" is a measurement, not a claim.
-function __oc_purge_main_event_count() {
-    local _key="$1"
-    local _db
-    local _sid
-    _db=$(__oc_purge_agent_store "$_key") || return 1
-    [[ -n "$_db" && -f "$_db" ]] || return 1
-    _sid=$(__oc_purge_store_read "$_db" \
-        "select current_session_id from session_nodes where session_key='$_key';") || return 1
-    if [[ -z "$_sid" ]]
-    then
-        printf '0\n'
-        return 0
-    fi
-    __oc_purge_store_read "$_db" \
-        "select count(*) from transcript_events where session_id='$_sid';"
-}
 
     # A CI RUN IS A STATE-ROOT CONTENDER (v75).  Measured 2026-12-04: this window stopped the
     # gateway while CI run 47330722245 was in flight, and finn's promote then refused with
@@ -2205,6 +2269,50 @@ function __oc_purge_session_keys() {
                 "select distinct session_key from session_windows;"
         done
     } | sed '/^[[:space:]]*$/d' | sort -u
+}
+
+# __oc_purge_agent_ids — every CONFIGURED agent's id, one per line, from the roster's own
+# `stores[]`.  Exit 1 when the body is not the roster shape, so "could not tell" is never
+# reported as an empty fleet.
+#
+# WHY (v77).  The reset loop walks the mains that exist, not the agents that should have one:
+# measured 2026-12-04, ten of fourteen agents (aris, chief, del, juno, kai, lyra, marlowe,
+# nexus, rook, vigil) held no session row at all and produced no line, under a header that
+# claimed "every agent main".  The roster is already this command's source for keys, and its
+# `stores[]` names every agent, including one whose store is empty.
+function __oc_purge_agent_ids() {
+    local _body
+    # swallow-ok: a failed or silent roster answers the shape check on the next line
+    _body=$(timeout -k 10 60 openclaw sessions --all-agents --json 2>/dev/null) || return 1
+    printf '%s\n' "$_body" \
+        | jq -e 'has("stores") and (.stores | type == "array")' >/dev/null 2>&1 || return 1
+    printf '%s\n' "$_body" | jq -r '.stores[]?.agentId | select(. != null and . != "")'
+}
+
+# __oc_purge_report_absent_mains — NAME every configured agent that has no main session.
+# Prints nothing when every agent has one; names an unreadable agent list as a reporting gap.
+# ONE place, so the preview and the real run cannot disagree about who is missing a main.
+function __oc_purge_report_absent_mains() {
+    local _fleet="" _has_main="" _absent="" _absent_n=0 _absent_list="" _msg=""
+    if ! _fleet=$(__oc_purge_agent_ids)
+    then
+        __tac_info "Sessions" \
+            "[the agent list could not be read - agents with no main session cannot be named]" \
+            "$C_Warning"
+        return 0
+    fi
+    _has_main=$(__oc_purge_session_keys \
+        | sed -n 's/^agent:\(.*\):main$/\1/p' | sort -u)
+    _absent=$(comm -23 \
+        <(printf '%s\n' "$_fleet" | sed '/^[[:space:]]*$/d' | sort -u) \
+        <(printf '%s\n' "$_has_main" | sed '/^[[:space:]]*$/d' | sort -u))
+    [[ -n "$_absent" ]] || return 0
+    _absent_n=$(printf '%s\n' "$_absent" | wc -l)
+    _absent_list=$(printf '%s\n' "$_absent" | paste -sd ' ' -)
+    _msg="[$_absent_n agent(s) have NO main session to empty: $_absent_list]"
+    __tac_info "Sessions" "$_msg" "$C_Warning"
+    __tac_info "Sessions" \
+        "[a main is created when each of those lanes next runs - no reset was owed]" "$C_Dim"
 }
 
 # __oc_purge_delete_sessions — delete every stored session through the serving gateway.
@@ -3195,6 +3303,9 @@ function oc-purge() {
                 [[ -n "$_self" && "$_dry_key" == "agent:$_self:main" ]] && continue
                 __tac_info "Session" "[WOULD RESET] $_dry_key" "$C_Dim"
             done < <(__oc_purge_session_keys | grep -E ':main$' | sort -u)
+            # An agent with no main has nothing to empty, and the preview says so rather than
+            # leaving a reader to count the WOULD RESET lines against fourteen agents (v77).
+            [[ "$_reset_scope" == "all" ]] && __oc_purge_report_absent_mains
         else
             __tac_info "Sessions" "[reset DISABLED - OC_PURGE_RESET_MAIN is set and empty]" "$C_Dim"
         fi
@@ -3499,6 +3610,16 @@ function oc-purge() {
     if [[ -n "$_reset_scope" ]]
     then
         __tac_info "Sessions" "[resetting every agent main to empty]" "$C_Dim"
+        # EVERY CONFIGURED AGENT IS IN THE SCOPE, NOT ONLY THE MAINS THAT HAPPEN TO EXIST (v77).
+        # Measured 2026-12-04: ten of fourteen agents held no session row, so this loop printed
+        # nothing for them under a header claiming every main, and the banner's "4 main(s) reset"
+        # read as fourteen-of-fourteen.  A main is created by a lane's first run, not by purge, so
+        # the honest report NAMES the agents that have none instead of inventing a reset for them.
+        # ONE derivation (the helper), so a narrowed scope is never reported against the fleet.
+        if [[ "$_reset_scope" == "all" ]]
+        then
+            __oc_purge_report_absent_mains
+        fi
         while IFS= read -r _reset_key
         do
             [[ "$_reset_key" == *:main ]] || continue
