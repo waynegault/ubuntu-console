@@ -596,7 +596,9 @@ commands:
     #   open", and finn's promote then refused with "Cannot admit memory.cli ... requires exclusive
     #   offline state ownership" -- the run's integration tests held the state root, and
     #   wsl-console-arm64 was the only busy runner.  A CI run is a state-root contender, so
-    #   `__oc_purge_ci_in_flight` reads `gh run list --status in_progress` for a push run and
+    #   `__oc_purge_ci_in_flight` reads every non-completed push run (queued and in progress are
+    #   the same contender: measured 2026-12-04, both runs read `queued` for over ten minutes
+    #   while the runner was online but not picking them up) and
     #   `__oc_purge_memory_promote_all` DEFERS the promote, naming `<id> <sha>`, instead of
     #   stopping the gateway into a window the run owns; the resets proceed and the staged memory
     #   survives.  The pass's own ownership refusal is named "WINDOW NOT EXCLUSIVE - the state root
@@ -740,11 +742,15 @@ commands:
         file: scripts/09c-oc-core.sh
         asserts: >-
           a push-triggered CI run in flight is a state-root contender and is named as
-          "<run id> <sha[0:12]>" from `gh run list --status in_progress` (only `.event == "push"`
-          matches, because nightly is schedule/dispatch-driven and produces no push run by
-          design).  No push run, or a gh that is absent or unreadable, answers empty ("no known
-          holder") -- never a fabricated holder and never a claim that the state root is free;
-          the pass's own admission check inside the window still refuses and is named.
+          "<run id> <sha[0:12]>" from `gh run list` -- every non-completed push run, because a
+          QUEUED run starts as soon as the runner frees and is the same contender as an
+          in-progress one (only `.event == "push"` matches, because nightly is
+          schedule/dispatch-driven and produces no push run by design).  A body without
+          `event`/`status` reads as a holder, never as a clean worker: an older stub and a
+          truncated read both lack the fields, and "unknown" must not read as "completed".  No
+          push run, or a gh that is absent or unreadable, answers empty ("no known holder") --
+          never a fabricated holder and never a claim that the state root is free; the pass's own
+          admission check inside the window still refuses and is named.
       - witness: __oc_purge_memory_backfill_origin_rows
         file: scripts/09c-oc-core.sh
         asserts: >-

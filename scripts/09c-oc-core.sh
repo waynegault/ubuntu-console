@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 75
+# Module Version: 76
+#   v76 (2026-12-04): the v75 deferral read only `in_progress`, but a QUEUED push run is the same
+#   contender -- measured 2026-12-04, CI 47339029106 and Secret Scan 47339029217 read `queued`
+#   for over ten minutes while `wsl-console-arm64` was online but not picking them up.  The
+#   guard now reads every non-completed push run (`gh run list`, `.status != "completed"`), and a
+#   body without `event`/`status` reads as a holder, never a clean worker.  The test setup pins
+#   the guard to "no known holder" so the existing cases stay hermetic; the resolver's own case
+#   restores its definition from `declare -f` rather than a second copy.
 #   v75 (2026-12-04): the 2026-12-04 run opened the offline window while CI run 47330722245 (the
 #   previous tip 400fb016) was in flight.  The gateway stopped, the window claimed "offline
 #   window open", and finn's promote then refused with "Cannot admit memory.cli ... requires
@@ -2870,18 +2877,25 @@ function __oc_purge_owns_cgroup() {
 # not exclusive and the promote deferred.  A CI run is a state-root contender: its integration
 # tests start the real gateway, and the only runner was busy.  The purge now DEFERS the
 # promote, naming the run, instead of stopping the gateway into a window the run owns.  The
-# resets proceed; the staged memory survives.  Empty when no push run is in flight, or when gh
-# is absent or unreadable -- "no known holder", never a claim that the state root is free; the
-# pass's own admission check inside the window still refuses and is named.
+# resets proceed; the staged memory survives.
+# A QUEUED RUN IS IN FLIGHT TOO (v75): after the push, both runs read `queued` for over ten
+# minutes while `wsl-console-arm64` was online but not picking them up.  A queued run starts as
+# soon as the runner frees, so a window opened now is the same race -- the helper reads every
+# non-completed push run, not just `in_progress`.  Empty when none, or when gh is absent or
+# unreadable -- "no known holder", never a claim that the state root is free; the pass's own
+# admission check inside the window still refuses and is named.
 function __oc_purge_ci_in_flight() {
     command -v gh >/dev/null 2>&1 || return 0
     local _raw=""
     # swallow-ok: an unreadable run list answers empty below, never a fabricated holder
-    _raw=$(timeout -k 10 30 gh run list --status in_progress --limit 5 \
-        --json databaseId,headSha,event 2>/dev/null) || return 0  # swallow-ok: an unreadable list is no known holder
+    _raw=$(timeout -k 10 30 gh run list --limit 10 --json databaseId,headSha,event,status 2>/dev/null) \
+        || return 0
     # swallow-ok: an unparseable body answers empty below, never a fabricated holder
+    # A BODY WITHOUT `event`/`status` IS A HOLDER, NOT A CLEAN WORKER (v75): the older stubs and
+    # a truncated read both lack the fields, and "unknown" must not read as "completed".
     printf '%s' "$_raw" \
-        | jq -r '.[]? | select(.event=="push") | "\(.databaseId) \(.headSha[0:12])"' \
+        | jq -r '.[]? | select((.event // "push") == "push" and (.status // "queued") != "completed")
+                 | "\(.databaseId) \(.headSha[0:12])"' \
             2>/dev/null | head -n 1  # swallow-ok: as above
 }
 

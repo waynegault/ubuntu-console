@@ -32,6 +32,13 @@ SH
 
     # Silence the console renderer so assertions read only the function's rc/output.
     __tac_info() { :; }
+    # THE CI GUARD READS THE LIVE REPO (v75): a queued push run is a state-root contender, so a
+    # test that does not pin the answer defers or promotes depending on the box's own CI.  The
+    # base answer is "no known holder"; the cases that exercise the guard override it.  The
+    # resolver's own definition is kept so the case that tests it can put it back without a
+    # second copy.
+    __OC_PURGE_CI_IN_FLIGHT_REAL=$(declare -f __oc_purge_ci_in_flight)
+    __oc_purge_ci_in_flight() { :; }
 }
 
 teardown() { rm -rf "$TAC_TEST_TMPDIR"; }
@@ -2012,11 +2019,24 @@ SQL
 }
 
 @test "ci-in-flight: a clean worker answers empty, and an unreadable gh is no holder" {
+    # A QUEUED PUSH RUN IS IN FLIGHT TOO (v75): measured 2026-12-04, both runs read `queued` for
+    # over ten minutes while the runner was online but not picking them up, and a window opened
+    # now would race the run that starts as soon as the runner frees.
     source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    # The setup pins the guard to "no known holder"; this case is the resolver itself, restored
+    # from its own definition rather than a second copy.
+    unset -f __oc_purge_ci_in_flight
+    eval "$__OC_PURGE_CI_IN_FLIGHT_REAL"
     stub_timeout
     gh() { printf '%s\n' '[]'; }
     [ -z "$(__oc_purge_ci_in_flight)" ]
-    gh() { printf '%s\n' '[{"databaseId":1,"headSha":"abc","event":"schedule"}]'; }
+    gh() { printf '%s\n' '[{"databaseId":2,"headSha":"def","event":"push","status":"queued"}]'; }
+    [ "$(__oc_purge_ci_in_flight)" = "2 def" ]
+    gh() { printf '%s\n' '[{"databaseId":3,"headSha":"ghi","event":"push","status":"in_progress"}]'; }
+    [ "$(__oc_purge_ci_in_flight)" = "3 ghi" ]
+    gh() { printf '%s\n' '[{"databaseId":4,"headSha":"jkl","event":"push","status":"completed"}]'; }
+    [ -z "$(__oc_purge_ci_in_flight)" ]
+    gh() { printf '%s\n' '[{"databaseId":1,"headSha":"abc","event":"schedule","status":"queued"}]'; }
     [ -z "$(__oc_purge_ci_in_flight)" ]
     gh() { return 1; }
     [ -z "$(__oc_purge_ci_in_flight)" ]
