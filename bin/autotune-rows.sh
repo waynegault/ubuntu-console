@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 36
+# Module Version: 38
+#   v38 (2026-12-04): fix _heartbeat phase breadcrumb read by replacing
+#     `$(< "$_pfile" 2>/dev/null)` (which bash evaluates empty when 2>/dev/null is attached)
+#     with `IFS= read -r _phase < "$_pfile" 2>/dev/null || _phase=""`.
+#   v37 (2026-12-04): wait briefly for in-flight CI workers before tearing down clean-room
+#     (_autotune_wait_ci_idle, skipped under tests/contended/opt-out), and read the live
+#     LLM_AUTOTUNE_PHASE_FILE breadcrumb inside the 60s _heartbeat line.
 #   v36 (2026-12-04): the heartbeat is backgrounded with its stdout and stderr on /dev/null.
 #     Its `sleep 60` child inherited fd 1, the EXIT kill reaped only the subshell, and the
 #     orphan held the caller's pipe open — so a capturing caller read a 20 s TimeoutExpired
@@ -449,18 +455,60 @@ if [[ "${_autotune_preflight_ok:-0}" == "1" ]] && _tac_gpu_foreign_owner; then
     _autotune_preflight_ok=0
 fi
 
+# _autotune_wait_ci_idle — wait briefly for in-flight CI jobs before clean-room tear-down.
+_autotune_wait_ci_idle() {
+    local max_w="${AUTOTUNE_CI_WAIT_SECONDS:-}"
+    if [[ -z "$max_w" ]]; then
+        if [[ -n "${TAC_TEST_TMPDIR:-}" || -n "${BATS_TEST_TMPDIR:-}" \
+              || -n "${PYTEST_CURRENT_TEST:-}" || -n "${GITHUB_ACTIONS:-}" \
+              || "${TAC_CONTENDED:-0}" == "1" || "${FORCE_LIVE_FLEET:-0}" == "1" ]]; then
+            max_w=0
+        else
+            max_w=300
+        fi
+    fi
+    [[ "$max_w" =~ ^[0-9]+$ ]] || max_w=0
+    local poll_s="${AUTOTUNE_CI_POLL_SECONDS:-15}"
+    [[ "$poll_s" =~ ^[0-9]+$ ]] || poll_s=15
+    local ci=0 waited=0 step=0
+    # swallow-ok: pgrep exit 1 means no CI workers running, which is the quiet state
+    ci=$(pgrep -fc '[R]unner\.Worker' 2>/dev/null) || ci=0
+    (( ci > 0 )) || return 0
+    if (( max_w > 0 )); then
+        echo "=== PRE-FLIGHT: ${ci} CI runner worker(s) active — waiting up to ${max_w}s for CI" \
+             "to finish so rows can certify (set AUTOTUNE_CI_WAIT_SECONDS=0 to skip)" | tee -a "$LOG"
+        while (( ci > 0 && waited < max_w )); do
+            step=$poll_s
+            (( step > max_w - waited )) && step=$(( max_w - waited ))
+            (( step > 0 )) && sleep "$step"
+            waited=$(( waited + (step > 0 ? step : 1) ))
+            # swallow-ok: pgrep exit 1 means no CI workers running, which is the quiet state
+            ci=$(pgrep -fc '[R]unner\.Worker' 2>/dev/null) || ci=0
+        done
+        if (( ci == 0 )); then
+            echo "=== PRE-FLIGHT: CI runner idle after ${waited}s — proceeding with clean-room" | tee -a "$LOG"
+            return 0
+        fi
+    fi
+    echo "=== WARN: ${ci} CI runner worker(s) still active — measurements will be stamped INDICATIVE" \
+         "(re-run when CI is idle for certified results)" | tee -a "$LOG"
+    return 0
+}
+
 if [[ "${_autotune_preflight_ok:-0}" == "1" ]]; then
 
 # ── Clean-room tenants (shared in bin/_tac-bin-lib.sh) ─────────────────────
 # Every declared tenant, watchdog, CI runner, and unsupervised CUDA server is stopped
 # for the sweep and restored on exit, however it ends.  AUTOTUNE_CLEAN_ROOM=0 opts out.
 AUTOTUNE_CLEAN_ROOM="${AUTOTUNE_CLEAN_ROOM:-1}"
+export LLM_AUTOTUNE_PHASE_FILE="${LLM_AUTOTUNE_PHASE_FILE:-/tmp/at-phase-$$}"
 # The ONE EXIT handler in this file.  Everything that must happen however the script ends goes
 # here, chained through _autotune_exit_prologue — never as a second `trap ... EXIT` further
 # down, which would replace this one (see the heartbeat below, measured 2026-11-17).
 _autotune_exit_prologue() {
     _tac_suspend_release "$SUSPEND"
     _tac_cleanroom_restore
+    rm -f "${LLM_AUTOTUNE_PHASE_FILE:-}"
     # swallow-ok: no heartbeat yet on the exits above its start, and one already gone is the state sought
     [[ -z "${_HEARTBEAT_PID:-}" ]] || kill "$_HEARTBEAT_PID" 2>/dev/null
 }
@@ -471,6 +519,7 @@ trap '_autotune_exit_prologue' EXIT
 trap '{ echo "=== WRAPPER KILLED by a signal — the rows were NOT measured to a verdict" \
             | tee -a "$LOG"
         exit 130; }' TERM INT
+_autotune_wait_ci_idle
 _cleanroom_rc=0
 _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
 if (( _cleanroom_rc != 0 )); then
@@ -531,7 +580,8 @@ echo "=== card at start: $(_tac_gpu_used_mib) MiB used" | tee -a "$LOG"
 _heartbeat() {
     # swallow-ok: no controlling terminal (cron, CI) is the "no heartbeat" answer, not a failure
     exec 3<>/dev/tty 2>/dev/null || return 0
-    local _start _now _ledger _pid
+    local _start _now _ledger _pid _phase _pfile
+    _pfile="${LLM_AUTOTUNE_PHASE_FILE:-/tmp/at-phase-$$}"
     _start=$(date +%s)
     while :; do
         sleep 60
@@ -540,9 +590,12 @@ _heartbeat() {
         _pid=$(pgrep -f 'scripts/autotune-model\.sh' | head -1)
         # swallow-ok: an absent ledger before the first probe reads as 0, its true value
         _ledger=$(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)
-        printf '    … still running: %dm%02ds elapsed, ledger %s, %s\n' \
+        _phase=""
+        # swallow-ok: an absent phase breadcrumb simply omits the phase label from the heartbeat
+        [[ -r "$_pfile" ]] && { IFS= read -r _phase < "$_pfile" 2>/dev/null || _phase=""; }
+        printf '    … still running: %dm%02ds elapsed, ledger %s%s%s\n' \
             "$(( (${_now} - ${_start}) / 60 ))" "$(( (${_now} - ${_start}) % 60 ))" \
-            "${_ledger}" "${_pid:+autotune-model pid $_pid}" >&3
+            "${_ledger}" "${_phase:+, $_phase}" "${_pid:+ (autotune-model pid $_pid)}" >&3
     done
 }
 # The heartbeat's own streams go to /dev/null; its rows still reach the terminal through

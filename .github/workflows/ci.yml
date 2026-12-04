@@ -432,6 +432,7 @@ jobs:
                tests/unit/100-autotune-review-fixes.bats \
                tests/unit/101-uncovered-pure-helpers.bats \
                tests/unit/102-autotune-report-fixes.bats \
+               tests/unit/103-autotune-hardening-and-ux.bats \
             2>&1 | tee "$RUNNER_TEMP/unit-tests.tap"
 
       - name: Upload the unit suite's output

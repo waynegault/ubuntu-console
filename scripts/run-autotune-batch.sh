@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 41
+# Module Version: 42
+#   v42 (2026-12-04): fix __rab_footer meas_state tally (_rab_row_meas_state reads col 45
+#     from __llm_registry_entry_by_num / __llm_registry_entry_by_file and falls back to
+#     per-row result meas_state rather than passing a row number to awk -F'|' $45).
 #   v41 (2026-12-04): the owed-row selector reads autotuned at 19 and meas_state at 45
 #     (gguf_ctx 8 was inserted left of ctx).
 #   v40 (2026-12-03): the batch reports what a row COST, and the tally distinguishes a
@@ -206,6 +209,7 @@ HALT_NEEDS_WSL_RESTART=0
 FAILED_ROWS=()
 TUNED_COUNT=0
 CONSECUTIVE_FAILURES=0
+declare -A _ROW_STATES=()
 # Fail-fast (Wayne, 2026-09-10): after this many consecutive row failures, stop and
 # fix the cause instead of grinding on — consecutive failures mean something is
 # broken, and every further row spends GPU time reproducing it.  Chunk 2 is the
@@ -483,6 +487,7 @@ for ((i = 0; i < TOTAL; i++)); do
         # swallow-ok: an absent write path leaves the header bare, which is the old behaviour
         _row_state=$(sed -n 's/^meas_state=//p' "$_row_res" 2>/dev/null | head -1) || _row_state=""
         [[ "$_row_state" =~ ^(certified|indicative|refused|slow)$ ]] || _row_state=""
+        [[ -n "$_row_state" ]] && _ROW_STATES["$m"]="$_row_state"
     fi
     if (( _row_rc != 0 )) && [[ -r "$_row_res" ]]; then
         if (( _row_rc == 3 )); then
@@ -585,6 +590,23 @@ echo ""
 # It reads global state rather than arguments for the row bookkeeping, so the
 # contract can be exercised without a GPU (see tests/unit/12-gpu-exclusivity.bats).
 # ---------------------------------------------------------------------------
+# _rab_row_meas_state <row_or_file> — resolve col 45 (meas_state) from registry or per-row result.
+_rab_row_meas_state() {
+    local _ref="${1:-}" _tr="" _ts=""
+    if [[ "$_ref" =~ ^[0-9]+$ ]] && declare -f __llm_registry_entry_by_num &>/dev/null; then
+        # swallow-ok: an unreadable row falls back to _ROW_STATES or empty (unverified)
+        _tr=$(__llm_registry_entry_by_num "$_ref" 2>/dev/null) || _tr=""
+    elif declare -f __llm_registry_entry_by_file &>/dev/null; then
+        # swallow-ok: an unreadable row falls back to _ROW_STATES or empty (unverified)
+        _tr=$(__llm_registry_entry_by_file "$_ref" 2>/dev/null) || _tr=""
+    fi
+    [[ -n "$_tr" ]] && _ts=$(awk -F'|' '{print $45}' <<< "$_tr")
+    if [[ -z "$_ts" ]] && declare -p _ROW_STATES &>/dev/null; then
+        _ts="${_ROW_STATES[$_ref]:-}"
+    fi
+    printf '%s' "$_ts"
+}
+
 __rab_footer() {
     local _halt_reason="$1" _needs_restart="$2" _plan="" _resume_root=""
     # Failed rows FIRST: they are owed a run.
@@ -593,15 +615,15 @@ __rab_footer() {
     # STATE OF THIS RUN'S TUNED ROWS — a tally that counts an INDICATIVE row as "tuned"
     # cannot be compared with another run: "1/1 tuned, 0 failed" read the same on a certified
     # row and on one the box could not certify (measured 2026-12-03).  Read each row's own
-    # meas_state (col 44) rather than infer it, and name an unreadable row UNVERIFIED — never
+    # meas_state (col 45) rather than infer it, and name an unreadable row UNVERIFIED — never
     # fold it into certified.
-    local _tf _tr _ts _state_tally="" _n_cert=0 _n_ind=0 _n_unv=0
+    local _tf _ts _state_tally="" _n_cert=0 _n_ind=0 _n_unv=0
     for _tf in "${MODEL_ARRAY[@]:0:COUNT}"; do
         [[ " ${FAILED_ROWS[*]:-} " == *" $_tf "* ]] && continue
-        # swallow-ok: an unreadable row becomes UNVERIFIED, which is counted and printed, never a pass
-        _tr=$(__llm_registry_row_for_file "$_tf" 2>/dev/null) || _tr=""
         _ts=""
-        [[ -n "$_tr" ]] && _ts=$(awk -F'|' '{print $45}' <<< "$_tr")
+        if declare -F _rab_row_meas_state >/dev/null 2>&1; then
+            _ts=$(_rab_row_meas_state "$_tf")
+        fi
         case "$_ts" in
             certified)  _n_cert=$(( _n_cert + 1 )) ;;
             indicative) _n_ind=$(( _n_ind + 1 )) ;;

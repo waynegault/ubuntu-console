@@ -1,6 +1,34 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 180
+# Module Version: 183
+#   v183 (2026-12-04): faster convergence, certified-row early stop, thread floor & UX:
+#     (1) Fallback legacy _thr_init lift to LLAMA_CPU_THREADS when LLAMA_CPU_THREADS_BASE is
+#         empty (asus-n1n-rtx-spark derives LLAMA_CPU_THREADS=10 in 01-constants.sh).
+#     (2) Early exit right after Phase 1/2 when a certified row already outranks this run
+#         and no draft head (MTP/dflash) exists, skipping 20-30 min of futile Phases 3-6.
+#     (3) Early stop in Phase 5a spec-decode sweep after an acceptance knee (>5% slower than
+#         the type's peak TPS AND strictly lower acceptance rate), logging untested blocks.
+#     (4) Format spec-decode recheck margin/drift to %.1f% and suppress duplicate bare `done`
+#         when invoked under run-autotune-batch.sh (LLM_AUTOTUNE_RESULT_FILE set).
+#   v182 (2026-12-04): unify Preflight memory reporting and remove duplicate split-model
+#     Preflight banner: move the single Preflight banner ahead of baseline:, show free/total
+#     carve beside held MiB, show unified pool / reserve / kv budget in pools:, clarify
+#     unified-memory weight vs cpu-only 0 MiB footprint in host budget:, and clarify GPU
+#     carve vs unified pool in _bench_log_vram_after_clear.
+#   v181 (2026-12-04): harden GPU warm-up, speed up beam/Phase-4 convergence, and order
+#     console output chronologically:
+#     (1) Move __autotune_warm_card_twice inside bench_once_multi (against the live server,
+#         not before _bench_spawn), fail fast after 2 unreachable curls, remove post-curl
+#         sleep 2 cooldown, and calibrate default LLM_AUTOTUNE_WARM_FLOOR_PCT to 65 (above
+#         the 21-31% Modern Standby clamp and below the 79% p50 loaded clock).
+#     (2) Beam search expands only top-1 when top-2 are within 2%, checks cycle headroom,
+#         and converges early when a round gains <2%; Phase 4 fast-paths >=2x-floor models
+#         directly into 5-sample filled-cache certification and explicitly prints the
+#         certified p1 result and quick-vs-filled note.
+#     (3) Add sequential Phase 1/2/3/4/5a/5b/5c/6/Summary headers and phase breadcrumb for
+#         the live heartbeat, move Summary (time/winner/saved) after Phase 6 drift/clock/
+#         quality verification, format prefill with fmtf, fix single-sample TTFT label,
+#         suppress duplicate single-note spec sweep record, and fix columns 39/40 label.
 #   v180 (2026-12-04): a CERTIFIED row is no longer replaced by a slower re-tune, and the
 #     walk stops at the rung that proves it.  Measured on row 5 (73.3 GiB, certified 13.57
 #     tps at ctx 40960, batch 4096/4096): this run measured 10.21 at ctx 146432, batch
@@ -459,6 +487,10 @@ if [[ "${LLAMA_CPU_THREADS_BASE:-0}" =~ ^[0-9]+$ ]] && (( LLAMA_CPU_THREADS_BASE
     if [[ ! "$_thr_init" =~ ^[0-9]+$ ]] || (( _thr_init < LLAMA_CPU_THREADS_BASE )); then
         _thr_init="$LLAMA_CPU_THREADS_BASE"
     fi
+elif [[ "${LLAMA_CPU_THREADS:-0}" =~ ^[0-9]+$ ]] && (( LLAMA_CPU_THREADS > 0 )); then
+    if [[ ! "$_thr_init" =~ ^[0-9]+$ ]] || (( _thr_init < LLAMA_CPU_THREADS )); then
+        _thr_init="$LLAMA_CPU_THREADS"
+    fi
 fi
 if [[ "$_thr_init" =~ ^[0-9]+$ ]] && [[ $_thr_init -gt 0 ]] && [[ $_thr_init -le $CPU_COUNT ]]; then
     TUNE_THREADS=$(__llm_thread_cap "$_thr_init")
@@ -558,7 +590,7 @@ LLM_AUTOTUNE_MAX_DRIFT_MIB="${LLM_AUTOTUNE_MAX_DRIFT_MIB:-1536}"
 # Drift positions are taken only on a card at or above this share of clocks.max.sm, and the
 # warm-up that gets it there is bounded (see __autotune_warm_card).  Measured 2026-12-01:
 # p1 26.30 vs p2 44.48 on an otherwise idle box, which is a cold first position, not a model.
-LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-80}"
+LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}"
 LLM_AUTOTUNE_WARM_MAX_SECONDS="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
 # Consecutive launches that stall (health never ready, process still alive, no
 CUDA_DEGRADE_CONSECUTIVE_STALLS="${CUDA_DEGRADE_CONSECUTIVE_STALLS:-2}"
@@ -572,6 +604,13 @@ AT_WINDOW_S="${AT_WINDOW_S:-300}"
 # the parent PID inside a subshell, so every launch of this row shares one file pair.
 _AT_LAST_READY_FILE="${LLM_AUTOTUNE_LAST_READY_FILE:-/tmp/at-last-ready-$$}"
 _AT_LOADED_SIGS_FILE="${LLM_AUTOTUNE_LOADED_SIGS_FILE:-/tmp/at-loaded-sigs-$$}"
+_AT_PHASE_FILE="${LLM_AUTOTUNE_PHASE_FILE:-/tmp/at-phase-${_AUTOTUNE_BOOT_ID:-unknown}}"
+# _autotune_set_phase <label> — publish current tuning phase for live heartbeat display.
+_autotune_set_phase() {
+    # swallow-ok: phase breadcrumb is advisory for the live heartbeat
+    printf '%s\n' "${1:-}" > "$_AT_PHASE_FILE" 2>/dev/null || true
+}
+_autotune_set_phase "Preflight"
 # swallow-ok: an uncreatable state file is the pre-launch state — every reader defaults to 0
 : > "$_AT_LAST_READY_FILE" 2>/dev/null || true
 # swallow-ok: the signature list is empty until a launch lands, which is that same state
@@ -585,6 +624,8 @@ _CERT_SPREAD_VALS=""
 # invalid drift anchor (v176).
 _P1_WARM_COLD=0
 _P2_WARM_COLD=0
+_P2_PROF_WARM_COLD=0
+_BENCH_WARM_LABEL=""
 # Hard ceiling on one launch's readiness poll, however slow the load measured.  A wedged
 # adapter must still reach its verdict inside a bounded wall clock.
 LLM_AUTOTUNE_WINDOW_MAX_S="${LLM_AUTOTUNE_WINDOW_MAX_S:-1800}"
@@ -741,7 +782,8 @@ __autotune_exit_trap() {
     # swallow-ok: temp per-run state cleanup is best-effort
     rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-remedy-$$" \
         "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" \
-        "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_CUDA_STALL_SIG_FILE" 2>/dev/null || true
+        "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$" \
+        "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_AT_PHASE_FILE" "$_CUDA_STALL_SIG_FILE" 2>/dev/null || true
     # swallow-ok: temp spread sample list cleanup is best-effort
     rm -f "/tmp/at-spread-vals-$$" 2>/dev/null || true
     exit "$_rc"
@@ -1041,9 +1083,11 @@ __autotune_census_banner() {
     fi
 }
 
+echo "  ── Preflight: hardware, memory & file layout ──"
 if [[ "$_BASELINE_MODE" == "census" ]]; then
     __autotune_census_banner "${_BASELINE_TENANT_COUNT:-0}" "${_BASELINE_TENANTS:-}"
-    warn "baseline: ${_BASELINE_HELD} MiB held of ${_BASELINE_CAP} allowed (${_BASELINE_AS_OF})"
+    warn "baseline: ${_BASELINE_HELD} MiB held of ${_BASELINE_CAP} allowed" \
+         "(${FREE_VRAM}/${VRAM_TOTAL} MiB gpu free, ${_BASELINE_AS_OF})"
 fi
 
 # Refuse before the first spawn if the dxgkrnl ledger is already exhausted.
@@ -1279,9 +1323,15 @@ _moe_descent_next() {
     fi
     printf '%s\n' "$step"
 }
-if [[ "$_HOST_AVAIL_MB" =~ ^[0-9]+$ ]]
-then
-    echo "  pools: gpu ${VRAM_TOTAL} MiB (free ${FREE_VRAM}) | host avail ${_HOST_AVAIL_MB} MiB | model ${MODEL_MB} MiB"
+if [[ "$_HOST_AVAIL_MB" =~ ^[0-9]+$ ]]; then
+    if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]; then
+        echo "  pools: unified ${EFFECTIVE_POOL_MB} MiB (host avail ${_HOST_AVAIL_MB}" \
+             "- ${_keep_reserve_mb:-12288} reserve; gpu carve ${VRAM_TOTAL}, free ${FREE_VRAM})" \
+             "| model ${MODEL_MB} MiB | kv budget ${BUDGET} MiB"
+    else
+        echo "  pools: gpu ${VRAM_TOTAL} MiB (free ${FREE_VRAM}) | host avail" \
+             "${_HOST_AVAIL_MB} MiB | model ${MODEL_MB} MiB | kv budget ${BUDGET} MiB"
+    fi
 else
     warn "  pools: gpu ${VRAM_TOTAL} MiB (free ${FREE_VRAM}) | host avail UNREADABLE | model ${MODEL_MB} MiB"
 fi
@@ -1365,8 +1415,23 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
                          "(the GPU pool was still measured)"
                     ;;
                 *)
-                    echo "  host budget: footprint ${_host_need_mb} MiB vs MemAvailable" \
-                         "${_HOST_AVAIL_MB} MiB (factor ${_host_factor}%) — fits"
+                    if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] && (( _host_need_mb == 0 )); then
+                        if (( MODEL_MB <= EFFECTIVE_POOL_MB )); then
+                            echo "  host budget: unified memory — ${MODEL_MB} MiB weights in unified pool" \
+                                 "(of ${_HOST_AVAIL_MB} MiB host avail; cpu-only footprint 0 MiB) — fits"
+                        else
+                            echo "  host budget: unified memory — ${MODEL_MB} MiB weights exceed" \
+                                 "${EFFECTIVE_POOL_MB} MiB reserved pool (${_HOST_AVAIL_MB} MiB host avail;" \
+                                 "cpu-only footprint 0 MiB)"
+                        fi
+                    elif (( _host_need_mb == 0 )); then
+                        echo "  host budget: cpu-only footprint 0 MiB vs MemAvailable" \
+                             "${_HOST_AVAIL_MB} MiB (all layers on GPU) — fits"
+                    else
+                        echo "  host budget: footprint ${_host_need_mb} MiB (weights ${_host_weights_mb}" \
+                             "MiB + staging ${_staging_mb} MiB) vs MemAvailable ${_HOST_AVAIL_MB} MiB" \
+                             "(factor ${_host_factor}%) — fits"
+                    fi
                     ;;
             esac
         fi
@@ -1572,6 +1637,35 @@ __autotune_certified_outranks() {
     awk -v r="$recorded" -v m="$measured" 'BEGIN{exit !(r > 0 && m > 0 && m < r)}'
 }
 
+# __autotune_should_keep_certified_early <p1_outranked> <state> <rec> <best> <mtp> <dflash>
+# Returns 0 when Phase 1 already stopped below a certified row, Phase 2 did not beat it,
+# and no draft head (MTP/dflash) is present that could lift filled-cache decode above it.
+__autotune_should_keep_certified_early() {
+    local p1_flag="${1:-0}" state="${2:-}" rec="${3:-}" best="${4:-}"
+    local has_mtp="${5:-0}" has_dflash="${6:-0}"
+    [[ "$p1_flag" == "1" ]] || return 1
+    [[ "$has_mtp" != "1" && "$has_dflash" != "1" ]] || return 1
+    __autotune_certified_outranks "$state" "$rec" "$best"
+}
+
+# _autotune_print_saved_row — print the compact saved= summary line for $MODEL_FILE.
+_autotune_print_saved_row() {
+    if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && [[ -r "${LLM_REGISTRY:-}" ]]; then
+        awk -F'|' -v f="$MODEL_FILE" '
+            $3 == f {
+                rp = ($39 == "" ? "none" : $39)
+                rln = ($40 == "" ? "none" : $40)
+                ms = ($45 == "" ? "?" : $45)
+                printf "  saved:   ctx=%s batch=%s/%s parallel=%s tps=%s prefill=%s",
+                    $9, $11, $12, $13, $18, $22
+                printf " autotuned=%s spec_type=%s spec_n_max=%s spec_accept_len=%s",
+                    $19, $28, $30, $33
+                printf " workload=%s ttft_ms=%s sampler=%s/%s meas_state=%s\n",
+                    $34, $35, rp, rln, ms
+            }' "$LLM_REGISTRY"
+    fi
+}
+
 # ── 1a: the position term ────────────────────────────────────────────────────
 AUTOTUNE_DRIFT_WARN_PCT=25
 
@@ -1692,13 +1786,14 @@ __autotune_capture_cert_spread() {
 # in-window clock verdict can print it beside the term that actually decided the row.
 __autotune_warm_card() {
     local label="${1:-warm}"
-    local floor_pct="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-80}"
+    local floor_pct="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}"
     local max_s="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
     local url="${_BENCH_HEALTH_URL:-http://127.0.0.1:${AUTOTUNE_PORT:-18082}}"
     local _endpoint="$url/v1/chat/completions"
     local _payload='{"messages":[{"role":"user","content":"Warmup"}],"max_tokens":96,"temperature":0}'
     local _smi="${TAC_SMI_BIN:-nvidia-smi}"
-    local sm="" max="" pct=0 waited=0
+    local sm="" max="" pct=0 waited=0 _fail_streak=0 _curl_rc=0 _t0=0 _dt=0
+    __AUTOTUNE_WARM_UNREACHABLE=0
     while :; do
         # The stderr suppression rides the statement's FIRST line, so the marker sits on the
         # line directly above the statement the classifier names; a comment line between the
@@ -1726,10 +1821,30 @@ __autotune_warm_card() {
                  "— the ${floor_pct}% floor was not reached before the launch"
             return 1
         fi
-        # swallow-ok: a failed warm-up request is retried next turn; the WARNING below names a cold card
-        curl -sS --max-time 20 "$_endpoint" -H 'Content-Type: application/json' -d "$_payload" >/dev/null 2>&1 || true
-        sleep 2
-        waited=$(( waited + 2 ))
+        _t0=$(date +%s)
+        _curl_rc=0
+        # swallow-ok: a failed warm-up request is retried once or aborted as unreachable below
+        curl -fsS --max-time 20 "$_endpoint" -H 'Content-Type: application/json' \
+            -d "$_payload" >/dev/null 2>&1 || _curl_rc=$?
+        if (( _curl_rc == 0 )); then
+            _fail_streak=0
+            _dt=$(( $(date +%s) - _t0 ))
+            (( _dt < 1 )) && _dt=1
+            waited=$(( waited + _dt ))
+        else
+            _fail_streak=$(( _fail_streak + 1 ))
+            if (( _fail_streak >= 2 )); then
+                __AUTOTUNE_WARM_UNREACHABLE=1
+                if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
+                    __AUTOTUNE_WARM_NOTES+="; "
+                fi
+                __AUTOTUNE_WARM_NOTES+="${label} aborted: endpoint unreachable after ${waited}s"
+                echo "  warm-up ${label}: endpoint unreachable — aborting warm-up (server not listening)"
+                return 1
+            fi
+            sleep 1
+            waited=$(( waited + 1 ))
+        fi
     done
 }
 
@@ -1745,7 +1860,9 @@ __autotune_warm_card() {
 # makes the drift comparison one-sided.
 __autotune_warm_card_twice() {
     local label="${1:-warm}" bound
+    __AUTOTUNE_WARM_UNREACHABLE=0
     __autotune_warm_card "$label" && return 0
+    [[ "${__AUTOTUNE_WARM_UNREACHABLE:-0}" == "1" ]] && return 1
     bound="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
     [[ "$bound" =~ ^[0-9]+$ ]] || bound=60
     LLM_AUTOTUNE_WARM_MAX_SECONDS="$(( bound * 2 ))" \
@@ -2753,6 +2870,22 @@ PYEOF
     return "$(( _quality_failed == 0 ? 0 : 1 ))"
 }
 
+# _bench_log_vram_after_clear <tag_file> — report free GPU carve (and unified pool when shared) once per ctx.
+_bench_log_vram_after_clear() {
+    local _tag="${1:-}" _g=""
+    [[ -n "$_tag" && ! -f "$_tag" ]] || return 0
+    # swallow-ok: an unreadable free-VRAM figure logs '?' below rather than failing the bench
+    _g=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
+        nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+    if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]; then
+        warn "  VRAM after clear: $(fmt "${_g:-?}") MiB free" \
+             "(gpu carve of $(fmt "$VRAM_TOTAL"); unified pool $(fmt "$EFFECTIVE_POOL_MB") MiB)"
+    else
+        warn "  VRAM after clear: $(fmt "${_g:-?}") MiB free (of $(fmt "$VRAM_TOTAL") MiB)"
+    fi
+    touch "$_tag"
+}
+
 # bench_once — start server, run one benchmark, return decode TPS on stdout.
 bench_once() {
     local c="$1" b="$2" u="$3" mmap_mode="${4:-auto}" override_ngl="${5:-}"
@@ -2762,12 +2895,7 @@ bench_once() {
     _BENCH_FAIL_TYPE=""  # global: "load_fail" or "oom"; reset before each bench
     cleanup_gpu >&2 || { echo "0|0|oom" > "/tmp/at-metrics-$$"; echo ""; return 1; }
 
-    if [[ ! -f $tag ]]; then
-        local g; g=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-            nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-        echo "  VRAM after clear: $(fmt "${g:-?}") MiB free" >&2
-        touch "$tag"
-    fi
+    _bench_log_vram_after_clear "$tag"
 
     local pf_info; pf_info=$(_bench_resolve_payload "$c" "$mode")
     local payload_file bench_timeout
@@ -2789,6 +2917,44 @@ bench_once() {
     return 0
 }
 
+# _bench_multi_warm_card — warm the live server inside bench_once_multi when _BENCH_WARM_LABEL is set.
+_bench_multi_warm_card() {
+    rm -f "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
+    [[ -n "${_BENCH_WARM_LABEL:-}" && "${AUTOTUNE_SELFTEST:-0}" != "1" ]] || return 0
+    __AUTOTUNE_WARM_NOTES=""
+    if __autotune_warm_card_twice "$_BENCH_WARM_LABEL" >&2; then
+        printf '0\n' > "/tmp/at-warm-cold-$$"
+    else
+        printf '1\n' > "/tmp/at-warm-cold-$$"
+    fi
+    if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
+        printf '%s\n' "$__AUTOTUNE_WARM_NOTES" > "/tmp/at-warm-notes-$$"
+    fi
+    return 0
+}
+
+# _autotune_absorb_warm_state <flag_var> — absorb warm-up cold flag and notes from bench_ctx subshell.
+_autotune_absorb_warm_state() {
+    local _var="${1:-}" _cold="0" _note=""
+    if [[ -r "/tmp/at-warm-cold-$$" ]]; then
+        _cold=$(< "/tmp/at-warm-cold-$$")
+    fi
+    [[ "$_cold" == "1" ]] || _cold=0
+    if [[ -n "$_var" ]]; then
+        printf -v "$_var" '%s' "$_cold"
+    fi
+    if [[ -r "/tmp/at-warm-notes-$$" ]]; then
+        _note=$(< "/tmp/at-warm-notes-$$")
+        if [[ -n "$_note" ]]; then
+            if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
+                __AUTOTUNE_WARM_NOTES+="; "
+            fi
+            __AUTOTUNE_WARM_NOTES+="$_note"
+        fi
+    fi
+    rm -f "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
+}
+
 # bench_once_multi — single-server multi-sample bench (WSL2 dxgkrnl fix).
 bench_once_multi() {
     local samples="$1" c="$2" b="$3" u="$4" mmap_mode="${5:-auto}" override_ngl="${6:-}"
@@ -2807,12 +2973,7 @@ bench_once_multi() {
         echo ""; return 1
     fi
 
-    if [[ ! -f $tag ]]; then
-        local g; g=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-            nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-        echo "  VRAM after clear: $(fmt "${g:-?}") MiB free" >&2
-        touch "$tag"
-    fi
+    _bench_log_vram_after_clear "$tag"
 
     local pf_info; pf_info=$(_bench_resolve_payload "$c" "$mode")
     local payload_file bench_timeout
@@ -2822,6 +2983,7 @@ bench_once_multi() {
         _bench_stop "$_BENCH_PID"
         echo ""; return 1
     }
+    _bench_multi_warm_card
 
     local -a vals=()
     local _i _v _cold_metrics="" _clk_pid="" _clk_stat=""
@@ -3213,9 +3375,9 @@ _log_sampler_policy_once() {
         local -a _policy_args=()
         mapfile -t _policy_args < <(_sampler_args "$MODEL_PATH")
         if (( ${#_policy_args[@]} > 0 )); then
-            echo "  sampler: ${_policy_args[*]}   (registry columns 38/39)"
+            echo "  sampler: ${_policy_args[*]}   (registry columns 39/40)"
         else
-            echo "  sampler: none configured (registry columns 38/39 blank) — llama.cpp defaults apply"
+            echo "  sampler: none configured (registry columns 39/40 blank) — llama.cpp defaults apply"
         fi
     fi
 }
@@ -3246,6 +3408,15 @@ __autotune_beam_anchors_flat() {
     _BEAM_MIN_TPS="${_res%%|*}"
     _BEAM_MAX_TPS="${_res##*|}"
     return 0
+}
+
+# __autotune_beam_round_improved <before_tps> <after_tps> [min_gain_pct] — 0 when after beats before by > min_gain_pct%.
+__autotune_beam_round_improved() {
+    local _before="${1:-0}" _after="${2:-0}" _pct="${3:-2}"
+    [[ "$_pct" =~ ^[0-9]+([.][0-9]+)?$ ]] || _pct=2
+    awk -v b="$_before" -v a="$_after" -v p="$_pct" '
+        BEGIN { exit !(a + 0 > 0 && (b + 0 <= 0 || a + 0 > (b + 0) * (1 + p / 100.0))) }
+    '
 }
 
 # probe_upward — bounded ctx re-climb for a fixed config (quick benches).
@@ -3292,6 +3463,10 @@ probe_upward() {
     return 0
 }
 
+_P1_CERT_OUTRANKED=0
+_autotune_set_phase "Phase 1: ctx probe"
+echo ""
+echo "  ── Phase 1: context probe (empty-cache quick scan) ──"
 for combo in "${COMBOS[@]}"; do
     IFS=':' read -r b u <<< "$combo"
     echo ""
@@ -3364,6 +3539,7 @@ for combo in "${COMBOS[@]}"; do
         if __autotune_certified_outranks "$_row_meas_state" "$_tps" "$tps"; then
             echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is BELOW the certified ${_tps} tps" \
                  "at ctx $(fmt "$_ctx") — the larger window already costs throughput; stopping the climb"
+            _P1_CERT_OUTRANKED=1
             break
         fi
 
@@ -3468,7 +3644,11 @@ probe_no_mmap() {
     echo ""
     _ALL_LOAD_FAIL=true
     local _abort_no_mmap=0
-    for combo in "${COMBOS[@]}"; do
+    _P1_CERT_OUTRANKED=0
+_autotune_set_phase "Phase 1: ctx probe"
+echo ""
+echo "  ── Phase 1: context probe (empty-cache quick scan) ──"
+for combo in "${COMBOS[@]}"; do
         IFS=':' read -r b u <<< "$combo"
         echo "  batch $(fmt "$b")/$(fmt "$u")  (--load-mode none)"
         echo "  ---------------------"
@@ -3524,9 +3704,10 @@ EFFECTIVE_MMAP="auto"
 if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]] \
     && (( MODEL_MB >= 65536 )) && [[ "${LLM_AUTOTUNE_BEAM_LARGE:-0}" != "1" ]]; then
     IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
+    _autotune_set_phase "Phase 2: beam search (skipped)"
     echo ""
-    echo "  beam search: skipped for ${MODEL_MB} MiB model (keeping ${BEST_B}/${BEST_U};" \
-         "set LLM_AUTOTUNE_BEAM_LARGE=1 to override)"
+    echo "  ── Phase 2: beam search: skipped for ${MODEL_MB} MiB model (keeping ${BEST_B}/${BEST_U};" \
+         "set LLM_AUTOTUNE_BEAM_LARGE=1 to override) ──"
 elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
     IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
 
@@ -3571,8 +3752,9 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
     BEAM=()
     FRONTIER=()
 
+    _autotune_set_phase "Phase 2: beam search"
     echo ""
-    echo "  beam search at ctx=$(fmt "$BEST_CTX")  (batch/ubatch)"
+    echo "  ── Phase 2: beam search at ctx=$(fmt "$BEST_CTX")  (batch/ubatch, empty-cache) ──"
     echo "  ---------------------"
 
     beam_eval() {
@@ -3636,6 +3818,7 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
     for _a2 in "${FILTERED_ANCHORS[@]}"; do beam_eval "$_a2"; done
 
     _beam_flat_pct="${LLM_AUTOTUNE_BEAM_FLAT_PCT:-5}"
+    _beam_min_gain_pct="${LLM_AUTOTUNE_BEAM_MIN_GAIN_PCT:-2}"
     _BEAM_MIN_TPS=""; _BEAM_MAX_TPS=""
     if (( ${#COMBO_TPS[@]} >= 2 )) && __autotune_beam_anchors_flat "$_beam_flat_pct" "${COMBO_TPS[@]}"; then
         echo "  beam search: anchors flat (${_BEAM_MIN_TPS}-${_BEAM_MAX_TPS} tps," \
@@ -3644,10 +3827,21 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
         mapfile -t BEAM < <(beam_top)
         _round=0
         while [[ $_round -lt $BEAM_ROUNDS ]] && [[ ${#BEAM[@]} -gt 0 ]]; do
+            if ! _cuda_budget_has_headroom "$(( _POST_CERT_RESERVE + 2 ))"; then
+                echo "  beam search: stopping neighbor rounds to preserve CUDA cycle budget"
+                break
+            fi
             _round=$((_round + 1))
+            _round_best_before="${BEST_TPS:-0}"
+            _seed_beam=("${BEAM[@]}")
+            if (( ${#BEAM[@]} >= 2 )) \
+                && ! __autotune_beam_round_improved "${COMBO_TPS[${BEAM[1]}]:-0}" \
+                    "${COMBO_TPS[${BEAM[0]}]:-0}" "$_beam_min_gain_pct"; then
+                _seed_beam=("${BEAM[0]}")
+            fi
             FRONTIER=()
             _bk=""; _nk=""; _in=0; _dup=0
-            for _bk in "${BEAM[@]}"; do
+            for _bk in "${_seed_beam[@]}"; do
                 while IFS= read -r _nk; do
                     [[ -n $_nk ]] || continue
                     _in=0
@@ -3661,8 +3855,14 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
                     FRONTIER+=("$_nk")
                 done < <(beam_neighbors "$_bk")
             done
+            (( ${#FRONTIER[@]} > 0 )) || break
             _nk2=""
             for _nk2 in "${FRONTIER[@]}"; do beam_eval "$_nk2"; done
+            if ! __autotune_beam_round_improved "$_round_best_before" "${BEST_TPS:-0}" "$_beam_min_gain_pct"; then
+                echo "  beam search: converged at ${BEST_COMBO//:/\/} (${BEST_TPS} tps" \
+                     "— <${_beam_min_gain_pct}% gain in round ${_round})"
+                break
+            fi
             _nb2=()
             while IFS= read -r _nk3; do _nb2+=("$_nk3"); done < <(beam_top)
             if [[ "${_nb2[*]:-}" == "${BEAM[*]}" ]]; then break; fi
@@ -3673,6 +3873,8 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
     # The beam winner may enable a higher ctx ceiling (smaller ubatch → less
     if [[ -n $BEST_COMBO ]]; then
         IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
+        echo "  beam winner: batch $(fmt "$BEST_B")/$(fmt "$BEST_U") at ctx $(fmt "$BEST_CTX")" \
+             "— ${BEST_TPS} tps (empty-cache quick probe)"
         _log_sampler_policy_once
         if (( BEST_CTX < MAX_CTX )); then
             echo "  re-climbing ctx for combo $(fmt "$BEST_B")/$(fmt "$BEST_U")"
@@ -3681,6 +3883,27 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
             echo "  re-climbing ctx: skipped — already at max ctx $(fmt "$MAX_CTX")"
         fi
     fi
+fi
+
+if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && [[ $ANY_OK == true ]] \
+    && __autotune_should_keep_certified_early "$_P1_CERT_OUTRANKED" "$_row_meas_state" \
+        "$_tps" "$BEST_TPS" "${HAS_MTP:-0}" "${HAS_DFLASH:-0}"; then
+    _autotune_set_phase "Summary"
+    echo ""
+    echo "  ── Summary & save ──"
+    echo "  --------------------"
+    echo "  keeping the certified row early: best this run ${BEST_TPS} tps at ctx $(fmt "$BEST_CTX")" \
+         "is slower than the certified ${_tps} tps at ctx $(fmt "$_ctx")" \
+         "— skipping Phases 3-6 to save time & CUDA cycles"
+    END_TS=$(date -u '+%H:%M:%S')
+    DURATION=$(( $(date +%s) - START_EPOCH ))
+    printf '  time:    %s \u2192 %s UTC  (%dm %ds)\n' \
+        "$START_TS" "$END_TS" $((DURATION/60)) $((DURATION%60))
+    _autotune_print_saved_row
+    echo ""
+    echo "============================================="
+    [[ -z "${LLM_AUTOTUNE_RESULT_FILE:-}" ]] && echo "  done"
+    exit 0
 fi
 
 _cuda_guard_or_exit
@@ -3702,6 +3925,7 @@ fi
 WIN_NGL="$BENCH_NGL"; WIN_KVK="q8_0"; WIN_KVV="q8_0"
 BAND_MIN_MB=$(awk -v f="$EFFECTIVE_POOL_MB" -v fr="$NGL_BAND_FRAC" 'BEGIN{printf "%d", f*fr}')
 if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $MODEL_MB -ge $BAND_MIN_MB ]]; then
+    _autotune_set_phase "Phase 3: ngl/kv sweep"
     IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
 
     # ngl candidates: skip completely on shared-memory hosts (full_only) and when
@@ -3792,123 +4016,196 @@ _cuda_guard_or_exit
 # --- Phase 4: filled-cache TPS floor recovery ---
 if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
+    _autotune_set_phase "Phase 4: filled cert (p1)"
     echo ""
-    echo "  Phase 4: filled-cache TPS floor recovery"
+    echo "  ── Phase 4: filled-cache TPS floor recovery & certification ──"
     echo "  ---------------------"
     _dc=$BEST_CTX
     _ft=""
     # 1 = Phase 4 itself concluded the row is below the floor at every rung it walked (flat
     # curve or min ctx reached).  The post-certification descent below must not re-walk it.
     _P4_TOO_SLOW=0
-    # TPS-first (2026-08-29, Wayne): the certified ctx is the highest ctx
-    _FAST_REJECT=1
-    _ft=$(_bench_ctx_batch_descend "$_dc" "$BEST_B" "$BEST_U" 1 \
-        "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
-    if _adopt_batch_win BEST_B BEST_U; then
-        BEST_COMBO="${BEST_B}:${BEST_U}"
-    fi
-    if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
-        _fp="0"
-        IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
-        echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
-        BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
-        _dok=0; _pok=0
-        [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
-        if [[ $MIN_PREFILL_TPS == 0 ]] \
-            || [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
-            _pok=1
+    _P4_CERT_DONE=0
+    _cert=""
+    _p4_fast_path=0
+    if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] \
+        && awk -v t="${BEST_TPS:-0}" -v m="${MIN_TPS:-10}" 'BEGIN{exit !(t+0 >= m*2)}'; then
+        _p4_fast_path=1
+        echo "  fast-path: quick probe ${BEST_TPS} tps >= 2x floor (${MIN_TPS})" \
+             "— running 5-sample filled certification directly"
+        _FAST_REJECT=0
+        _P1_WARM_COLD=0
+        rm -f "/tmp/at-served-ctx-$$"
+        _BENCH_WARM_LABEL="p1"
+        _cert=$(_bench_ctx_batch_descend "$_dc" "$BEST_B" "$BEST_U" 5 \
+            "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _cert=""
+        _BENCH_WARM_LABEL=""
+        _autotune_absorb_warm_state _P1_WARM_COLD
+        if _adopt_batch_win BEST_B BEST_U; then
+            BEST_COMBO="${BEST_B}:${BEST_U}"
         fi
-        if [[ $_dok == 0 || $_pok == 0 ]]; then
-            echo "  below TPS floor at capacity ctx $(fmt "$_dc") — descending to the highest ctx that sustains ${MIN_TPS} tps"
-            # Candidates are pre-built (descending, and including this row's PREVIOUS
-            _flat=0 _prev_tps=$_ft
-            # The ladder is computed ONCE, from the ctx that failed, so capture it before the
+        if [[ -n "$_cert" ]] && awk -v a="$_cert" 'BEGIN{exit !(a+0 > 0)}'; then
+            _served_now=""
+            [[ -r "/tmp/at-served-ctx-$$" ]] && _served_now=$(< "/tmp/at-served-ctx-$$")
+            _fd2="" _fp2="" _ff2="" _fa2="" _fr2="" _fb2="" _served2=""
+            if [[ -r "/tmp/at-metrics-$$" ]]; then
+                # swallow-ok: EOF or short read on metrics file leaves trailing fields empty
+                IFS='|' read -r _fd2 _fp2 _ff2 _fa2 _fr2 _fb2 _served2 < "/tmp/at-metrics-$$" || true
+            fi
+            [[ -n "${_served_now:-}" ]] && _served2="$_served_now"
+            if [[ "${_served2:-}" =~ ^[0-9]+$ ]] && (( _served2 > 0 )); then
+                AUTOTUNE_SERVED_CTX=$_served2
+            fi
+            BEST_CTX=$_dc; BEST_TPS=$_cert; BEST_PREFILL="${_fp2:-0}"
+            __autotune_capture_cert_spread
+            _pok=0
+            if [[ $MIN_PREFILL_TPS == 0 ]] \
+                || awk -v p="${BEST_PREFILL:-0}" -v m="$MIN_PREFILL_TPS" 'BEGIN{exit !(p+0 >= m+0)}'; then
+                _pok=1
+            fi
+            if (( _pok == 1 )); then
+                _P4_CERT_DONE=1
+            else
+                _ft="$_cert"
+            fi
+        fi
+    fi
+
+    if (( _P4_CERT_DONE == 0 )); then
+        if (( _p4_fast_path == 0 )) || [[ -n "$_ft" ]]; then
+            # TPS-first (2026-08-29, Wayne): the certified ctx is the highest ctx
+            if [[ -z "$_ft" ]]; then
+                _FAST_REJECT=1
+                _ft=$(_bench_ctx_batch_descend "$_dc" "$BEST_B" "$BEST_U" 1 \
+                    "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
+                if _adopt_batch_win BEST_B BEST_U; then
+                    BEST_COMBO="${BEST_B}:${BEST_U}"
+                fi
+            fi
+        fi
+        if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+            _fp="0"
+            IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
+            echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
+            BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
+            _dok=0; _pok=0
+            [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
+            if [[ $MIN_PREFILL_TPS == 0 ]] \
+                || [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
+                _pok=1
+            fi
+            if [[ $_dok == 0 || $_pok == 0 ]]; then
+                echo "  below TPS floor at capacity ctx $(fmt "$_dc")" \
+                 "— descending to the highest ctx that sustains ${MIN_TPS} tps"
+                # Candidates are pre-built (descending, and including this row's PREVIOUS
+                _flat=0 _prev_tps=$_ft
+                # The ladder is computed ONCE, from the ctx that failed, so capture it before the
+                _dc_from=$_dc
+                while IFS= read -r _dc; do
+                    _cuda_guard_or_exit
+                    _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+                        "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
+                    if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+                        IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
+                        echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
+                        BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
+                        _dok=0; _pok=0
+                        [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
+                        if [[ $MIN_PREFILL_TPS == 0 ]] \
+                            || [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
+                            _pok=1
+                        fi
+                        if [[ $_dok == 1 && $_pok == 1 ]]; then
+                            echo "  ✓ floor met at ctx $(fmt "$_dc") — certifying this as the usable ctx"
+                            break
+                        fi
+                        if [[ $_dok == 0 ]]; then
+                            # swallow-ok: bc's own failure is the "no improvement" answer below, which fails safe (the walk continues)
+                            if [[ $(echo "$_ft > $_prev_tps * 1.10" | bc -l 2>/dev/null || echo "0") == 1 ]]
+                            then
+                                _flat=0
+                            else
+                                _flat=$((_flat + 1))
+                            fi
+                            _prev_tps=$_ft
+                            if (( _flat >= 2 )); then
+                                echo "  tps is flat across ctx (no >10% gain in 2 descents) — stopping the walk early"
+                                break
+                            fi
+                        fi
+                    fi
+                done < <(__autotune_descent_candidates "$_dc_from" "$MIN_CTX" "$PREV_CERT_CTX")
+                if [[ $_dok == 0 || $_pok == 0 ]]; then
+                    _P4_TOO_SLOW=1
+                    if (( _flat >= 2 )); then
+                        echo "  ⚠ below floor and flat across ctx — too slow (walk stopped early)"
+                        echo "    recording best-effort config (max TPS) for capability profiling"
+                    else
+                        echo "  ⚠ below floor even at min ctx — too slow for our purposes; recording best-effort config"
+                    fi
+                fi
+            fi
+        else
+            _FAST_REJECT=0
+            fail_label=$(_last_fail_label)
+            echo "  ctx $(fmt "$_dc") - filled ${fail_label} (capacity ctx failed the filled load — descending once)"
+            # The capacity ctx failed the FILLED load (memory pressure at fill) — fall back to a
             _dc_from=$_dc
             while IFS= read -r _dc; do
                 _cuda_guard_or_exit
-                _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
+                _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+                    "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
                 if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
                     IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
                     echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
                     BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
-                    _dok=0; _pok=0
-                    [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
-                    if [[ $MIN_PREFILL_TPS == 0 ]] \
-                        || [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
-                        _pok=1
-                    fi
-                    if [[ $_dok == 1 && $_pok == 1 ]]; then
-                        echo "  ✓ floor met at ctx $(fmt "$_dc") — certifying this as the usable ctx"
-                        break
-                    fi
-                    if [[ $_dok == 0 ]]; then
-                        # swallow-ok: bc's own failure is the "no improvement" answer below, which fails safe (the walk continues)
-                        if [[ $(echo "$_ft > $_prev_tps * 1.10" | bc -l 2>/dev/null || echo "0") == 1 ]]
-                        then
-                            _flat=0
-                        else
-                            _flat=$((_flat + 1))
-                        fi
-                        _prev_tps=$_ft
-                        if (( _flat >= 2 )); then
-                            echo "  tps is flat across ctx (no >10% gain in 2 descents) — stopping the walk early"
-                            break
-                        fi
-                    fi
+                    break
                 fi
             done < <(__autotune_descent_candidates "$_dc_from" "$MIN_CTX" "$PREV_CERT_CTX")
-            if [[ $_dok == 0 || $_pok == 0 ]]; then
-                _P4_TOO_SLOW=1
-                if (( _flat >= 2 )); then
-                    echo "  ⚠ below floor and flat across ctx — too slow (walk stopped early)"
-                    echo "    recording best-effort config (max TPS) for capability profiling"
-                else
-                    echo "  ⚠ below floor even at min ctx — too slow for our purposes; recording best-effort config"
-                fi
-            fi
         fi
-    else
+
+        # Final certification: multi-sample (median) at the winner for the
+        # This is a spawn of its own and it is the row's one ESSENTIAL launch, so it gets the
+        # same pre-spawn gate every phase boundary has (v175): a ledger already at the ceiling
+        # must refuse here, where nothing has been certified yet, instead of overshooting with
+        # the last sample of a row it would then have to discard.
+        _cuda_guard_or_exit
         _FAST_REJECT=0
-        fail_label=$(_last_fail_label)
-        echo "  ctx $(fmt "$_dc") - filled ${fail_label} (capacity ctx failed the filled load — descending once)"
-        # The capacity ctx failed the FILLED load (memory pressure at fill) — fall back to a
-        _dc_from=$_dc
-        while IFS= read -r _dc; do
-            _cuda_guard_or_exit
-            _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
-            if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
-                IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
-                echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
-                BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
-                break
-            fi
-        done < <(__autotune_descent_candidates "$_dc_from" "$MIN_CTX" "$PREV_CERT_CTX")
+        # The p1 sample becomes the drift anchor, so warm the live server inside bench_once_multi
+        # before sampling begins (v181 — previously ran before _bench_spawn with no server listening).
+        _P1_WARM_COLD=0
+        : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
+        _BENCH_WARM_LABEL="p1"
+        _cert=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+            "filled" "$WIN_KVK" "$WIN_KVV") || _cert=""
+        _BENCH_WARM_LABEL=""
+        _autotune_absorb_warm_state _P1_WARM_COLD
+        # The ctx the server ACTUALLY served, captured by bench_ctx from its live server.
+        _served_now=$(cat "/tmp/at-served-ctx-$$" 2>/dev/null || true)
+        IFS='|' read -r _fd2 _fp2 _ff2 _fa2 _fr2 _fb2 _served2 < "/tmp/at-metrics-$$" 2>/dev/null || true
+        [[ -n "${_served_now:-}" ]] && _served2="$_served_now"
+        if [[ "${_served2:-}" =~ ^[0-9]+$ ]] && (( _served2 > 0 )); then
+            AUTOTUNE_SERVED_CTX=$_served2
+        fi
+        if [[ -n $_cert ]] && [[ $(echo "$_cert > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+            BEST_TPS=$_cert
+            BEST_PREFILL="${_fp2:-0}"
+            __autotune_capture_cert_spread
+        fi
     fi
 
-    # Final certification: multi-sample (median) at the winner for the
-    # This is a spawn of its own and it is the row's one ESSENTIAL launch, so it gets the
-    # same pre-spawn gate every phase boundary has (v175): a ledger already at the ceiling
-    # must refuse here, where nothing has been certified yet, instead of overshooting with
-    # the last sample of a row it would then have to discard.
-    _cuda_guard_or_exit
-    _FAST_REJECT=0
-    # The p1 sample becomes the drift anchor, so a card still below the floor is an
-    # INVALID anchor: retry the warm-up once with a doubled bound before taking it (v176).
-    _P1_WARM_COLD=0
-    __autotune_warm_card_twice "p1" || _P1_WARM_COLD=1
-    : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
-    _cert=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _cert=""
-    # The ctx the server ACTUALLY served, captured by bench_ctx from its live server.
-    _served_now=$(cat "/tmp/at-served-ctx-$$" 2>/dev/null || true)
-    IFS='|' read -r _fd2 _fp2 _ff2 _fa2 _fr2 _fb2 _served2 < "/tmp/at-metrics-$$" 2>/dev/null || true
-    [[ -n "${_served_now:-}" ]] && _served2="$_served_now"
-    if [[ "${_served2:-}" =~ ^[0-9]+$ ]] && (( _served2 > 0 )); then
-        AUTOTUNE_SERVED_CTX=$_served2
-    fi
-    if [[ -n $_cert ]] && [[ $(echo "$_cert > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
-        BEST_TPS=$_cert
-        BEST_PREFILL="${_fp2:-0}"
-        __autotune_capture_cert_spread
+    if [[ -n "$_cert" ]] && awk -v a="$_cert" 'BEGIN{exit !(a+0 > 0)}'; then
+        echo "  certified (p1, ${_CERT_SAMPLES_N:-5} samples, filled cache): ${BEST_TPS} tps" \
+             "(prefill $(fmtf "${BEST_PREFILL:-0}") tok/s${_CERT_SPREAD_PCT:+, spread ${_CERT_SPREAD_PCT}%})"
+        if [[ -n "${_CERT_SPREAD_VALS:-}" ]]; then
+            echo "    samples: ${_CERT_SPREAD_VALS}"
+        fi
+        if [[ "${_ROW_BEST_QUICK_TPS:-0}" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            && awk -v q="${_ROW_BEST_QUICK_TPS:-0}" -v c="${BEST_TPS:-0}" \
+                'BEGIN{exit !(q > 0 && c > 0 && (q - c > c * 0.03 || c - q > c * 0.03))}'; then
+            echo "    note: empty-cache quick peak was ${_ROW_BEST_QUICK_TPS} tps;" \
+                 "sustained filled-cache decode is ${BEST_TPS} tps"
+        fi
     fi
 
     # POST-CERTIFICATION FLOOR DESCENT (2026-09-17).  Phase 4's floor gate judges every rung
@@ -3926,8 +4223,11 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         while IFS= read -r _cert_dc; do
             _cuda_guard_or_exit
             : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
+            _BENCH_WARM_LABEL="p1"
             _cert_t=$(bench_ctx "$_cert_dc" "$BEST_B" "$BEST_U" 5 \
                 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _cert_t=""
+            _BENCH_WARM_LABEL=""
+            _autotune_absorb_warm_state _P1_WARM_COLD
             if [[ -z "$_cert_t" ]] || [[ $(echo "${_cert_t:-0} > 0" | bc 2>/dev/null || echo "0") != 1 ]]; then
                 echo "  ctx $(fmt "$_cert_dc") — filled load failed (cause=${_BENCH_FAIL_TYPE:-unclassified})," \
             "continuing down"
@@ -4051,9 +4351,11 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $P2_CTX -gt 0 ]]; then
             P2_TPS=$BEST_TPS; P2_PREFILL=$BEST_PREFILL
         else
             echo "  certifying profile 2 (interactive) at ctx=$(fmt "$P2_CTX")  $(fmt "$P2_B")/$(fmt "$P2_U")"
-            __autotune_warm_card_twice "p2" || :
             # 3 samples (2026-09-14, was 1).  The old "one sample keeps churn to a
+            _BENCH_WARM_LABEL="p2"
             _p2t=$(bench_ctx "$P2_CTX" "$P2_B" "$P2_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _p2t=""
+            _BENCH_WARM_LABEL=""
+            _autotune_absorb_warm_state _P2_PROF_WARM_COLD
             if [[ -n $_p2t ]] && [[ $(echo "$_p2t > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 P2_TPS=$_p2t
                 IFS='|' read -r _pd3 _pp3 _pf3 < "/tmp/at-metrics-$$" 2>/dev/null || true
@@ -4106,7 +4408,30 @@ _spec_sweep_note() {
     __AUTOTUNE_SPEC_SWEEP_NOTES="${__AUTOTUNE_SPEC_SWEEP_NOTES:+${__AUTOTUNE_SPEC_SWEEP_NOTES}; }${_m}"
 }
 
+# __autotune_spec_monotonic_stop <best_tps> <best_rate> <cur_tps> <cur_rate> — 0 when a
+# larger draft block dropped >5% below the type's peak TPS AND lost acceptance rate.
+__autotune_spec_monotonic_stop() {
+    local bt="${1:-0}" br="${2:-0}" ct="${3:-0}" cr="${4:-0}"
+    awk -v bt="$bt" -v br="$br" -v ct="$ct" -v cr="$cr" 'BEGIN {
+        exit !(bt + 0 > 0 && br + 0 > 0 && ct + 0 > 0 &&
+               ct + 0 < (bt + 0) * 0.95 && cr + 0 < br + 0)
+    }'
+}
+
+# _autotune_spec_untested <done_list> <planned_list> — return untested blocks space-prefixed.
+_autotune_spec_untested() {
+    local _done="${1:-}" _list="${2:-}" _left="" _b2
+    for _b2 in $_list; do
+        case " ${_done} " in
+            *" ${_b2} "*) ;;
+            *) _left="${_left} ${_b2}" ;;
+        esac
+    done
+    printf '%s' "$_left"
+}
+
 if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
+    _autotune_set_phase "Phase 5a: spec-decode"
     IFS=':' read -r _sb_b _sb_u <<< "$BEST_COMBO"
     echo ""
     # NO guard here (v175): this block decides for itself before its first launch — the
@@ -4123,7 +4448,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # assumed.  Cross-seam gap measured 2026-11-23: the argv branch alone was unreachable
     # because this list never named the type.
     [[ "${HAS_DFLASH:-0}" == "1" ]] && _sb_types="${_sb_types} draft-dflash"
-    echo "  spec-decode sweep (${_sb_types// /, })"
+    echo "  ── Phase 5a: spec-decode sweep (${_sb_types// /, }) ──"
     echo "  -------------------------------------"
     _sb_best_tps=$(awk -v b="${BEST_TPS:-0}" -v g="${SPEC_MIN_GAIN_PCT:-5}" 'BEGIN{
         if (b + 0 > 0) printf "%.4f", b * (1.0 + g / 100.0); else print "0"
@@ -4155,6 +4480,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         echo "  ${_sb_type} blocks (planned): [${_sb_list}]"
         _sb_zero=0
         _sb_done=""; _sb_stop=""
+        _sb_type_best_tps="0"; _sb_type_best_ar="0"
         for _sb_block in $_sb_list
         do
             if [[ ! "$_sb_block" =~ ^[0-9]+$ ]] || (( _sb_block <= 0 )); then
@@ -4198,16 +4524,23 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 # v174: name the blocks the economy rule left untested — "planned:
                 # [4 8 16 32]" must not read as "swept".  A longer draft is strictly
                 # harder to accept, so the stop is a declared ceiling, not a fault.
-                _sb_left=""
-                for _sb_b2 in $_sb_list; do
-                    case " ${_sb_done} " in
-                        *" ${_sb_b2} "*) ;;
-                        *) _sb_left="${_sb_left} ${_sb_b2}" ;;
-                    esac
-                done
+                _sb_left=$(_autotune_spec_untested "$_sb_done" "$_sb_list")
                 echo "  ${_sb_type}: stopped after ${_sb_zero} consecutive zero-accept blocks" \
                      "(economy rule, not a failure); untested:${_sb_left:- none}"
                 _sb_stop="economy rule (${_sb_zero} consecutive zero-accept)"
+                break
+            fi
+            if awk -v t="$_sb_t" -v bt="$_sb_type_best_tps" 'BEGIN{exit !(t+0 > bt+0)}' \
+                && __autotune_spec_worth_keeping "${_sb_al:-0}" "${_sb_ar:-0}"; then
+                _sb_type_best_tps="$_sb_t"
+                _sb_type_best_ar="${_sb_ar:-0}"
+            elif __autotune_spec_monotonic_stop "$_sb_type_best_tps" "$_sb_type_best_ar" \
+                "$_sb_t" "${_sb_ar:-0}"; then
+                _sb_left=$(_autotune_spec_untested "$_sb_done" "$_sb_list")
+                echo "  ${_sb_type}: stopped past acceptance knee (${_sb_t} tps / rate" \
+                     "${_sb_ar:-0} < peak ${_sb_type_best_tps} tps / rate ${_sb_type_best_ar});" \
+                     "untested:${_sb_left:- none}"
+                _sb_stop="past acceptance knee"
                 break
             fi
             if [[ $(echo "$_sb_t > $_sb_best_tps" | bc 2>/dev/null || echo "0") == 1 ]]; then
@@ -4293,6 +4626,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     "BEGIN{m=(g+0>d+0?g+0:d+0); printf \"%.4f\", m}")
                 _rc_need=$(awk -v b="$_rc_base" -v m="$_rc_margin" \
                     "BEGIN{printf \"%.4f\", b*(1+m/100)}")
+                _rc_margin_fmt=$(awk -v m="$_rc_margin" 'BEGIN{printf "%.1f", m+0}')
+                _rc_drift_fmt=$(awk -v d="$_rc_drift" 'BEGIN{printf "%.1f", d+0}')
                 if awk -v a="$_rc_arm" -v n="$_rc_need" "BEGIN{exit !(a+0 > n+0)}"; then
                     _rc_ok=1
                     BEST_TPS="$_rc_arm"
@@ -4301,13 +4636,17 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                         P2_TPS="$BEST_TPS"
                     fi
                     echo "  spec-decode winner confirmed in-window: ${_rc_tag}" \
-                         "(${_rc_arm} tps vs no-spec ${_rc_base}; margin ${_rc_margin}% required)"
-                    _rc_msg="sweep ${_rc_tag} confirmed in-window: ${_rc_arm} vs ${_rc_base} tps, margin ${_rc_margin}%"
+                         "(${_rc_arm} tps vs no-spec ${_rc_base};" \
+                         "margin ${_rc_margin_fmt}% required)"
+                    printf -v _rc_msg \
+                        'sweep %s confirmed in-window: %s vs %s tps, margin %s%%' \
+                        "$_rc_tag" "$_rc_arm" "$_rc_base" "$_rc_margin_fmt"
                     _spec_sweep_note "$_rc_msg"
                 else
                     echo "  spec-decode winner ${_rc_tag} FAILED same-window recheck:" \
                          "${_rc_arm} tps < required ${_rc_need} (baseline ${_rc_base} +" \
-                         " ${_rc_margin}% margin; drift ${_rc_drift}%) — leaving spec-decode off"
+                         " ${_rc_margin_fmt}% margin; drift ${_rc_drift_fmt}%) —" \
+                         "leaving spec-decode off"
                     _rc_msg="sweep ${_rc_tag} rejected at recheck: ${_rc_arm} < ${_rc_need} tps"
                     _spec_sweep_note "$_rc_msg"
                 fi
@@ -4334,7 +4673,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             echo "   conversion that dropped it cannot use MTP at all; re-convert to gain it)"
         fi
     fi
-    if [[ -n "${__AUTOTUNE_SPEC_SWEEP_NOTES:-}" ]]; then
+    if [[ -n "${__AUTOTUNE_SPEC_SWEEP_NOTES:-}" && "${__AUTOTUNE_SPEC_SWEEP_NOTES}" == *"; "* ]]; then
         echo "  spec sweep record: ${__AUTOTUNE_SPEC_SWEEP_NOTES}"
     fi
 fi
@@ -4368,7 +4707,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO && "${AUTOTUNE_THREAD_SWEEP:-1}" != "0" 
                  "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) — keeping ${RECORDED_THREADS}"
         else
             _cuda_guard_or_exit
-            echo "  threads probe: ${TUNE_THREADS} (recorded) vs ${_th_candidates[*]} (ceiling)"
+            _autotune_set_phase "Phase 5b: threads"
+            echo "  ── Phase 5b: threads probe: ${TUNE_THREADS} (recorded) vs ${_th_candidates[*]} (ceiling) ──"
             echo "  -------------------------------------"
             _th_best_threads="$RECORDED_THREADS"
             _th_best_tps="${BEST_TPS:-0}"
@@ -4681,9 +5021,10 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         echo "  TTFT probe: skipped to preserve CUDA cycle budget" \
              "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) — ttft stays unmeasured"
     else
+        _autotune_set_phase "Phase 5c: TTFT"
         echo ""
         # 1 sample (not 3): TTFT is a secondary latency metric; a single sample
-        echo "  TTFT probe at ctx=$(fmt "$BEST_CTX")  (workload ${WORKLOAD}, 1 sample)"
+        echo "  ── Phase 5c: TTFT probe at ctx=$(fmt "$BEST_CTX")  (workload ${WORKLOAD}, 1 sample) ──"
         echo "  ---------------------"
         _tt_samples=()
         _ps_samples=()
@@ -4699,7 +5040,11 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         if [[ ${#_tt_samples[@]} -ge 1 ]]; then
             TTFT_MS=$(printf '%s\n' "${_tt_samples[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.0f\n", (a[NR/2]+a[NR/2+1])/2 }')
             TTFT_PER_STEP=$(printf '%s\n' "${_ps_samples[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.1f\n", (a[NR/2]+a[NR/2+1])/2 }')
-            echo "  ttft: ${TTFT_MS} ms (median)  per-step decode: ${TTFT_PER_STEP} ms/token"
+            if (( ${#_tt_samples[@]} == 1 )); then
+                echo "  ttft: ${TTFT_MS} ms (single sample)  per-step decode: ${TTFT_PER_STEP} ms/token"
+            else
+                echo "  ttft: ${TTFT_MS} ms (median)  per-step decode: ${TTFT_PER_STEP} ms/token"
+            fi
         fi
     fi
 fi
@@ -4789,41 +5134,6 @@ echo ""
 if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     IFS=':' read -r BEST_B BEST_U <<< "$BEST_COMBO"
 
-    # Capability verdict relative to the floor (filled-cache decode TPS). We
-    if [[ $(echo "$BEST_TPS >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
-        echo "  ✓ meets floor: ${BEST_TPS} tps >= ${MIN_TPS} at ctx $(fmt "$BEST_CTX")"
-    else
-        echo "  ⚠ below floor: ${BEST_TPS} tps < ${MIN_TPS} even at min ctx — too slow for our purposes"
-        echo "    recording best-effort config (max TPS) for capability profiling"
-        # Name the ceiling the file size implies, so "slow" is read as the hardware rather
-        # than as a search that gave up.  Dense only: a MoE streams its ACTIVE experts, so
-        # size x tps is not its bandwidth and the arithmetic would be a lie there.
-        if [[ ${HAS_MOE:-0} != 1 ]] && (( MODEL_MB > 0 )); then
-            _ceil=$(awk -v mb="$MODEL_MB" -v bw="$MEM_BW_GB_S" 'BEGIN{printf "%.1f", bw*1000/mb}')
-            _stream=$(awk -v mb="$MODEL_MB" -v tps="$BEST_TPS" 'BEGIN{printf "%.0f", mb*tps/1000}')
-            echo "    hardware ceiling: ${MODEL_MB} MiB streamed per token at ~${MEM_BW_GB_S} GB/s" \
-                 "≈ ${_ceil} tps; this row measured ${_stream} GB/s of it"
-            echo "    (a dense model cannot beat bandwidth/size — the lever is a smaller quant,"
-            echo "     not another flag; LLM_MEM_BW_GB_S overrides the bus figure)"
-        fi
-        echo "    NOTE: below-floor can also be WSL2 GPU degradation (dxgkrnl tps collapse,"
-        echo "          not just model slowness) — if the tps is implausibly low for this"
-        echo "          model, restart WSL (wsl --shutdown) and re-tune to disambiguate."
-    fi
-    echo "      prefill: ${BEST_PREFILL:-0} tok/s"
-    if [[ $MIN_PREFILL_TPS != 0 ]] && [[ $(echo "${BEST_PREFILL:-0} < $MIN_PREFILL_TPS" | bc 2>/dev/null || echo 0) == 1 ]]; then
-        echo "  ⚠ prefill $(fmtf "${BEST_PREFILL:-0}") tok/s below prefill floor ${MIN_PREFILL_TPS}"
-    fi
-    if [[ $WIN_NGL != "$BENCH_NGL" ]]; then
-        echo "  ✓ ngl swept: ${BENCH_NGL} -> ${WIN_NGL}"
-    fi
-    if [[ "$WIN_KVK:$WIN_KVV" != "q8_0:q8_0" ]]; then
-        echo "  ✓ KV quant swept: cache k=$WIN_KVK v=$WIN_KVV"
-    fi
-    if [[ $P2_CTX -gt 0 ]]; then
-        echo "  profile 2: ctx=$(fmt "$P2_CTX")  batch=$(fmt "$P2_B")/$(fmt "$P2_U")  ${P2_TPS} tps (prefill $(fmtf "${P2_PREFILL:-0}"))"
-    fi
-
     # Record what the server ACTUALLY served, not what we asked for.  llama.cpp clamps
     if [[ $BEST_CTX -gt 0 ]]
     then
@@ -4839,15 +5149,6 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             echo "  WARNING: the served ctx was never captured from a live server — recording the requested ctx=$(fmt "$BEST_CTX"), which may be larger than this server serves" >&2
         fi
     fi
-
-    END_TS=$(date -u '+%H:%M:%S')
-    DURATION=$(( $(date +%s) - START_EPOCH ))
-    printf '  time:    %s \u2192 %s UTC  (%dm %ds)\n' "$START_TS" "$END_TS" $((DURATION/60)) $((DURATION%60))
-    echo "  winner:  ctx=$(fmt "$BEST_CTX")  batch=$(fmt "$BEST_B")/$(fmt "$BEST_U")  ${BEST_TPS} tps  (workload ${WORKLOAD})"
-    if [[ -n "$TTFT_MS" ]]; then
-        echo "  ttft:    ${TTFT_MS} ms at ctx=$(fmt "$BEST_CTX")  (single sample, per-step decode ${TTFT_PER_STEP} ms/token)"
-    fi
-    echo "  envelope: ctx=$(fmt "$BEST_CTX") / parallel ${WIN_PARALLEL}"
 
     # Profile-2 fields only when profile 2 exists (BEST exists ⇒ P2 exists).
     _P2ARGS=("" "" "" "" "")
@@ -4884,6 +5185,10 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             echo "  Re-run on a quiet box, or pass --allow-contended to save it as meas_state=indicative."
             exit 1
         fi
+        _autotune_set_phase "Phase 6: drift check (p2)"
+        echo ""
+        echo "  ── Phase 6: certification verification (drift, clocks, quality) ──"
+        echo "  ---------------------------------------------------------------"
         # A collapse never reaches here: the guard above exits 3 before the save, so a
         # collapsed row is not written at all (v144).  The verdict is the WEAKEST of the
         # remaining terms, not the load alone.
@@ -4901,15 +5206,15 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                  "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) — stamping this row INDICATIVE"
             _pos2_skipped=1
         else
-            # Warm the SECOND position too (v176): the old file never did, so p2 could be
-            # a cold sample compared against a warm p1 and the drift bound fired on the
-            # difference in clock rather than in the model.
+            # Warm the SECOND position on the live server inside bench_once_multi (v181).
             _P2_WARM_COLD=0
-            __autotune_warm_card_twice "drift-p2" || _P2_WARM_COLD=1
             rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$"
             _apply_win_spec
+            _BENCH_WARM_LABEL="drift-p2"
             _meas_pos2=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" \
                 "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _meas_pos2=""
+            _BENCH_WARM_LABEL=""
+            _autotune_absorb_warm_state _P2_WARM_COLD
             _clear_bench_spec
             [[ -n "$_meas_pos2" ]] \
                 && _meas_drift_pct=$(__autotune_position_drift "${BEST_TPS:-0}" "$_meas_pos2")
@@ -4929,7 +5234,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 # 2026-12-03 false INDICATIVE: p1 at 21% of max against a warm p2.
                 echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
                      "the ${AUTOTUNE_DRIFT_WARN_PCT}% bound, but a warm-up expired below the" \
-                     "${LLM_AUTOTUNE_WARM_FLOOR_PCT:-80}% clock floor for that position —"
+                     "${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}% clock floor for that position —"
                 echo "  the drift measures the CLAMP, not the model, so it does not demote; the" \
                      "certification's own spread and the in-window clock term still decide."
                 _drift_note="position drift ${_meas_drift_pct}% not comparable (warm-up below clock floor)"
@@ -5092,7 +5397,57 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         echo "         The console's llm-manager helpers failed to load; look for 'missing sub-module' above." >&2
         exit 1
     fi
-    awk -F'|' -v f="$MODEL_FILE" '$3 == f {rp=($39==""?"none":$39); rln=($40==""?"none":$40); printf "  saved:   ctx=%s batch=%s/%s parallel=%s tps=%s prefill=%s autotuned=%s spec_type=%s spec_n_max=%s spec_accept_len=%s workload=%s ttft_ms=%s sampler=%s/%s meas_state=%s\n", $9, $11, $12, $13, $18, $22, $19, $28, $30, $33, $34, $35, rp, rln, ($45==""?"?":$45)}' "$LLM_REGISTRY"
+
+    _autotune_set_phase "Summary"
+    echo ""
+    echo "  ── Summary & save ──"
+    echo "  --------------------"
+
+    # Capability verdict relative to the floor (filled-cache decode TPS). We
+    if [[ $(echo "$BEST_TPS >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
+        echo "  ✓ meets floor: ${BEST_TPS} tps >= ${MIN_TPS} at ctx $(fmt "$BEST_CTX")"
+    else
+        echo "  ⚠ below floor: ${BEST_TPS} tps < ${MIN_TPS} even at min ctx — too slow for our purposes"
+        echo "    recording best-effort config (max TPS) for capability profiling"
+        # Name the ceiling the file size implies, so "slow" is read as the hardware rather
+        # than as a search that gave up.  Dense only: a MoE streams its ACTIVE experts, so
+        # size x tps is not its bandwidth and the arithmetic would be a lie there.
+        if [[ ${HAS_MOE:-0} != 1 ]] && (( MODEL_MB > 0 )); then
+            _ceil=$(awk -v mb="$MODEL_MB" -v bw="$MEM_BW_GB_S" 'BEGIN{printf "%.1f", bw*1000/mb}')
+            _stream=$(awk -v mb="$MODEL_MB" -v tps="$BEST_TPS" 'BEGIN{printf "%.0f", mb*tps/1000}')
+            echo "    hardware ceiling: ${MODEL_MB} MiB streamed per token at ~${MEM_BW_GB_S} GB/s" \
+                 "≈ ${_ceil} tps; this row measured ${_stream} GB/s of it"
+            echo "    (a dense model cannot beat bandwidth/size — the lever is a smaller quant,"
+            echo "     not another flag; LLM_MEM_BW_GB_S overrides the bus figure)"
+        fi
+        echo "    NOTE: below-floor can also be WSL2 GPU degradation (dxgkrnl tps collapse,"
+        echo "          not just model slowness) — if the tps is implausibly low for this"
+        echo "          model, restart WSL (wsl --shutdown) and re-tune to disambiguate."
+    fi
+    echo "      prefill: $(fmtf "${BEST_PREFILL:-0}") tok/s"
+    if [[ $MIN_PREFILL_TPS != 0 ]] && [[ $(echo "${BEST_PREFILL:-0} < $MIN_PREFILL_TPS" | bc 2>/dev/null || echo 0) == 1 ]]; then
+        echo "  ⚠ prefill $(fmtf "${BEST_PREFILL:-0}") tok/s below prefill floor ${MIN_PREFILL_TPS}"
+    fi
+    if [[ $WIN_NGL != "$BENCH_NGL" ]]; then
+        echo "  ✓ ngl swept: ${BENCH_NGL} -> ${WIN_NGL}"
+    fi
+    if [[ "$WIN_KVK:$WIN_KVV" != "q8_0:q8_0" ]]; then
+        echo "  ✓ KV quant swept: cache k=$WIN_KVK v=$WIN_KVV"
+    fi
+    if [[ $P2_CTX -gt 0 ]]; then
+        echo "  profile 2: ctx=$(fmt "$P2_CTX")  batch=$(fmt "$P2_B")/$(fmt "$P2_U")  ${P2_TPS} tps (prefill $(fmtf "${P2_PREFILL:-0}"))"
+    fi
+
+    END_TS=$(date -u '+%H:%M:%S')
+    DURATION=$(( $(date +%s) - START_EPOCH ))
+    printf '  time:    %s \u2192 %s UTC  (%dm %ds)\n' "$START_TS" "$END_TS" $((DURATION/60)) $((DURATION%60))
+    echo "  winner:  ctx=$(fmt "$BEST_CTX")  batch=$(fmt "$BEST_B")/$(fmt "$BEST_U")  ${BEST_TPS} tps  (workload ${WORKLOAD})"
+    if [[ -n "$TTFT_MS" ]]; then
+        echo "  ttft:    ${TTFT_MS} ms at ctx=$(fmt "$BEST_CTX")  (single sample, per-step decode ${TTFT_PER_STEP} ms/token)"
+    fi
+    echo "  envelope: ctx=$(fmt "$BEST_CTX") / parallel ${WIN_PARALLEL}"
+
+    _autotune_print_saved_row
 
     # Measurement context (2026-09-16).  A certified tps is only comparable to another
     if [[ "$_row_load" =~ ^[0-9.]+$ && "$_row_cores" =~ ^[0-9]+$ ]] \
@@ -5109,7 +5464,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
     echo ""
     echo "============================================="
-    echo "  done"
+    [[ -z "${LLM_AUTOTUNE_RESULT_FILE:-}" ]] && echo "  done"
     exit 0
 else
     # ── DEF-024: say WHY, and never call an unqualified failure "unsupported" ────

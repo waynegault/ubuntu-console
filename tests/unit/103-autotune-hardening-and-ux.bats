@@ -1,0 +1,368 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# Unit — 2026-12-04 autotune hardening, faster convergence, and UX logging
+# ==============================================================================
+# Verifies every fix from v181-v183 of scripts/autotune-model.sh, v42 of
+# scripts/run-autotune-batch.sh, and v37-v38 of bin/autotune-rows.sh:
+#   1. Warm-up fails fast on an unreachable endpoint without retrying 2x bound.
+#   2. Warm-up runs inside bench_once_multi (against live server), default floor is 65%.
+#   3. Beam search stops early when a round gains <2%.
+#   4. Phase 4 fast-path skips redundant _FAST_REJECT when quick TPS >= 2x floor,
+#      while preserving _FAST_REJECT descent for slow/borderline rows, and logs p1.
+#   5. run-autotune-batch.sh footer accurately tallies certified/indicative/unverified
+#      for both row numbers and filenames.
+#   6. bin/autotune-rows.sh _autotune_wait_ci_idle waits until CI clears or skips when 0.
+#   7. Console UX invariants: sequential Phase headers, drift-p2 before Summary,
+#      fmtf prefill, single-sample TTFT label, columns 39/40, no duplicate single note.
+# ==============================================================================
+
+REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
+
+setup() {
+    SANDBOX="$(mktemp -d)"
+    export TAC_TEST_TMPDIR="$SANDBOX"
+}
+
+teardown() {
+    rm -rf "$SANDBOX"
+}
+
+# _fn <file> <name> — extract one top-level shell function.
+_fn() {
+    local _file="$1" _name="$2"
+    awk -v n="$_name" '
+        index($0, n "() {") != 1 { if (!on) next }
+        { on = 1; print }
+        on && /^}/ { exit }
+    ' "$_file"
+}
+
+@test "warm-up: unreachable endpoint fails fast after 2 curl misses and skips 2x retry" {
+    local dir="$SANDBOX/warm" bin="$SANDBOX/warm/bin"
+    mkdir -p "$bin"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+printf '650, 3003\n'
+EOS
+    cat > "$bin/curl" <<'EOS'
+#!/usr/bin/env bash
+printf 'miss\n' >> "$WARM_CURL_MISS"
+exit 7
+EOS
+    chmod +x "$bin/nvidia-smi" "$bin/curl"
+
+    {
+        _fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_warm_card
+        _fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_warm_card_twice
+        echo '__AUTOTUNE_WARM_NOTES=""'
+        echo '_BENCH_HEALTH_URL="http://127.0.0.1:9"'
+        echo "TAC_SMI_BIN='$bin/nvidia-smi'"
+        echo "TAC_SMI_TIMEOUT=2"
+        echo "LLM_AUTOTUNE_WARM_FLOOR_PCT=65"
+        echo "LLM_AUTOTUNE_WARM_MAX_SECONDS=60"
+        echo '__autotune_warm_card_twice p1; printf "RC=%s\n" "$?"'
+        echo 'printf "UNREACH=%s\n" "${__AUTOTUNE_WARM_UNREACHABLE:-0}"'
+        echo 'printf "NOTES=%s\n" "$__AUTOTUNE_WARM_NOTES"'
+    } > "$SANDBOX/unreach.sh"
+
+    run env PATH="$bin:$PATH" WARM_CURL_MISS="$dir/misses" bash "$SANDBOX/unreach.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"endpoint unreachable — aborting warm-up"* ]]
+    [[ "$output" == *"RC=1"* ]]
+    [[ "$output" == *"UNREACH=1"* ]]
+    [[ "$output" == *"NOTES=p1 aborted: endpoint unreachable"* ]]
+    [[ "$output" != *"p1-retry"* ]]
+    [ "$(wc -l < "$dir/misses")" -eq 2 ]
+}
+
+@test "warm-up: default floor is 65% and warm-up runs inside bench_once_multi" {
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    grep -q 'LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}"' "$am"
+    # bench_once_multi calls _bench_multi_warm_card right after _bench_spawn
+    local multi
+    multi=$(_fn "$am" bench_once_multi)
+    [[ "$multi" == *"_bench_spawn"* ]]
+    [[ "$multi" == *"_bench_multi_warm_card"* ]]
+    # No pre-spawn __autotune_warm_card_twice calls remain outside its definition
+    local calls
+    calls=$(grep -n '__autotune_warm_card_twice' "$am" | grep -vE '^[0-9]+:[[:space:]]*#|\(\) \{' || true)
+    # Only the definition call site inside _bench_multi_warm_card
+    [ "$(printf '%s\n' "$calls" | grep -c .)" -eq 1 ]
+    [[ "$calls" == *"_bench_multi_warm_card"* ]] || {
+        local _line
+        _line=$(_fn "$am" _bench_multi_warm_card)
+        [[ "$_line" == *"__autotune_warm_card_twice"* ]]
+    }
+}
+
+@test "beam search: __autotune_beam_round_improved stops on <2% gain and continues on >=2%" {
+    {
+        _fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_beam_round_improved
+        echo '__autotune_beam_round_improved 41.78 41.78 2; echo "EQ=$?"'
+        echo '__autotune_beam_round_improved 41.78 42.10 2; echo "SMALL=$?"'
+        echo '__autotune_beam_round_improved 41.78 43.00 2; echo "BIG=$?"'
+        echo '__autotune_beam_round_improved 0 38.50 2; echo "INIT=$?"'
+    } > "$SANDBOX/beam.sh"
+
+    run bash "$SANDBOX/beam.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"EQ=1"* ]]
+    [[ "$output" == *"SMALL=1"* ]]
+    [[ "$output" == *"BIG=0"* ]]
+    [[ "$output" == *"INIT=0"* ]]
+}
+
+@test "Phase 4: fast-path skips _FAST_REJECT when quick >= 2x floor and logs p1 certification" {
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    grep -q 'fast-path: quick probe' "$am"
+    grep -q 'certified (p1,' "$am"
+    grep -q 'sustained filled-cache decode is' "$am"
+    # Selftest (where _FAST_REJECT=1 is needed for below-floor fixtures) still keeps _FAST_REJECT=1
+    grep -q 'AUTOTUNE_SELFTEST:-0.*!= "1"' "$am"
+}
+
+@test "batch footer: tallies certified and indicative rows accurately for row numbers and filenames" {
+    local root="$SANDBOX/batch_tally"
+    mkdir -p "$root/scripts" "$root/bin"
+    cp "$REPO_ROOT/scripts/run-autotune-batch.sh" "$root/scripts/"
+    cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/"
+
+    local reg="$SANDBOX/models.conf"
+    cat > "$reg" <<'EOF'
+#|name|file|size_gb
+1|Model One|m1.gguf|5G|Q4_K_M/q8_0/q8_0|qwen2|999|32768|32768|10|1024|256|1|1024|native|auto|on|35.0|yes|no|no|1000|||||||||||||||||||||||certified|||||
+2|Model Two|m2.gguf|16G|Q4_K_M/q8_0/q8_0|qwen2|999|1048576|1048576|10|2048|512|1|1024|native|auto|on|38.22|yes|no|no|1171|||||||||||||||||||||||indicative|||||
+EOF
+    cat > "$root/scripts/01-constants.sh" <<EOF
+export LLM_REGISTRY="$reg"
+export LLM_STATE_DIR="$SANDBOX/.llm"
+export TAC_STATE_DIR="$SANDBOX/tac"
+EOF
+    cat > "$root/env.sh" <<EOF
+export TAC_LOAD_DEGRADED=0
+export LLM_REGISTRY="$reg"
+export LLM_STATE_DIR="$SANDBOX/.llm"
+export TAC_STATE_DIR="$SANDBOX/tac"
+export TAC_SMI_TIMEOUT=2
+__llm_gpu_foreign_owner() { return 1; }
+__llm_kill_cuda_llama_servers() { :; }
+_tac_dxg_health_check() { return 0; }
+_tac_gpu_free_mib() { echo 80000; }
+__llm_registry_entry_by_num() { awk -F'|' -v n="\$1" '\$1 == n {print; exit}' "\$LLM_REGISTRY"; }
+__llm_registry_entry_by_file() { awk -F'|' -v f="\$1" '\$3 == f {print; exit}' "\$LLM_REGISTRY"; }
+__llm_registry_row_for_file() { awk -F'|' -v f="\$1" '\$3 == f {print \$1; exit}' "\$LLM_REGISTRY"; }
+EOF
+    cat > "$root/scripts/autotune-model.sh" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    1|m1.gguf) printf 'meas_state=certified\n' > "$LLM_AUTOTUNE_RESULT_FILE" ;;
+    2|m2.gguf) printf 'meas_state=indicative\n' > "$LLM_AUTOTUNE_RESULT_FILE" ;;
+esac
+exit 0
+EOF
+    chmod +x "$root/scripts/autotune-model.sh"
+    cat > "$SANDBOX/nvidia-smi" <<EOF
+#!/usr/bin/env bash
+_f="$SANDBOX/smi_n"
+_n=\$(cat "\$_f" 2>/dev/null || echo 0)
+printf '%s\n' "\$(( 20000 - _n ))"
+printf '%s\n' "\$(( _n + 1 ))" > "\$_f"
+EOF
+    chmod +x "$SANDBOX/nvidia-smi"
+    printf '0\n' > "$SANDBOX/cycles"
+
+    # Numeric row args: 1 (certified) and 2 (indicative)
+    run env PATH="$SANDBOX:$PATH" HEAVY_JOB_HELD=1 \
+        LLM_REGISTRY="$reg" CUDA_CYCLE_FILE="$SANDBOX/cycles" CUDA_CYCLE_BUDGET=60 \
+        TAC_HOST_PRIMARY_LANE="llama-cuda-test.service" \
+        bash "$root/scripts/run-autotune-batch.sh" 1 2
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"finished: 2/2 tuned (1 certified, 1 indicative), 0 failed"* ]]
+
+    # Filename arg: m2.gguf (indicative)
+    run env PATH="$SANDBOX:$PATH" HEAVY_JOB_HELD=1 \
+        LLM_REGISTRY="$reg" CUDA_CYCLE_FILE="$SANDBOX/cycles" CUDA_CYCLE_BUDGET=60 \
+        TAC_HOST_PRIMARY_LANE="llama-cuda-test.service" \
+        bash "$root/scripts/run-autotune-batch.sh" m2.gguf
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"finished: 1/1 tuned (0 certified, 1 indicative), 0 failed"* ]]
+}
+
+@test "autotune-rows: _autotune_wait_ci_idle waits until CI clears and skips when AUTOTUNE_CI_WAIT_SECONDS=0" {
+    local bin="$SANDBOX/cibin"
+    mkdir -p "$bin"
+    cat > "$bin/pgrep" <<'EOS'
+#!/usr/bin/env bash
+n=0; [[ -f "$CI_COUNT_FILE" ]] && n=$(cat "$CI_COUNT_FILE")
+n=$((n + 1)); printf '%s\n' "$n" > "$CI_COUNT_FILE"
+if (( n <= 2 )); then echo 1; exit 0; fi
+echo 0; exit 1
+EOS
+    chmod +x "$bin/pgrep"
+
+    {
+        _fn "$REPO_ROOT/bin/autotune-rows.sh" _autotune_wait_ci_idle
+        echo "LOG='$SANDBOX/wait.log'"
+        echo ': > "$LOG"'
+        echo 'AUTOTUNE_CI_WAIT_SECONDS=5 AUTOTUNE_CI_POLL_SECONDS=0 _autotune_wait_ci_idle'
+    } > "$SANDBOX/wait.sh"
+
+    run env PATH="$bin:$PATH" CI_COUNT_FILE="$SANDBOX/ci_calls" bash "$SANDBOX/wait.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"waiting up to 5s for CI to finish"* ]]
+    [[ "$output" == *"CI runner idle after"* ]]
+
+    # With AUTOTUNE_CI_WAIT_SECONDS=0 it immediately warns and proceeds without polling
+    printf '0\n' > "$SANDBOX/ci_calls2"
+    {
+        _fn "$REPO_ROOT/bin/autotune-rows.sh" _autotune_wait_ci_idle
+        echo "LOG='$SANDBOX/wait2.log'"
+        echo ': > "$LOG"'
+        echo 'AUTOTUNE_CI_WAIT_SECONDS=0 _autotune_wait_ci_idle'
+    } > "$SANDBOX/wait2.sh"
+
+    run env PATH="$bin:$PATH" CI_COUNT_FILE="$SANDBOX/ci_calls2" bash "$SANDBOX/wait2.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"still active — measurements will be stamped INDICATIVE"* ]]
+    [ "$(cat "$SANDBOX/ci_calls2")" -eq 1 ]
+}
+
+@test "console UX: sequential Phase headers, drift-p2 before Summary, fmtf prefill, and column fixes" {
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    grep -q '── Phase 1: context probe' "$am"
+    grep -q '── Phase 2: beam search at ctx=' "$am"
+    grep -q 'Phase 4: filled-cache TPS floor recovery' "$am"
+    grep -q '── Phase 5a: spec-decode sweep' "$am"
+    grep -q '── Phase 5b: threads probe' "$am"
+    grep -q '── Phase 5c: TTFT probe' "$am"
+    grep -q '── Phase 6: certification verification' "$am"
+    grep -q '── Summary & save ──' "$am"
+
+    # drift-p2 and __llm_autotune_profile_save must appear BEFORE winner: and time:
+    local p6_line sum_line win_line time_line
+    p6_line=$(grep -n '── Phase 6: certification verification' "$am" | head -1 | cut -d: -f1)
+    sum_line=$(grep -n '── Summary & save ──' "$am" | head -1 | cut -d: -f1)
+    win_line=$(grep -n 'echo "  winner:' "$am" | head -1 | cut -d: -f1)
+    time_line=$(grep -n "printf '  time:" "$am" | head -1 | cut -d: -f1)
+    (( p6_line < sum_line ))
+    (( sum_line < win_line ))
+    (( sum_line < time_line ))
+
+    # Formatting and label fixes
+    grep -q 'prefill: \$(fmtf' "$am"
+    grep -q 'ttft: \${TTFT_MS} ms (single sample)' "$am"
+    grep -q 'registry columns 39/40' "$am"
+    ! grep -q 'registry columns 38/39' "$am"
+}
+
+@test "preflight: single banner precedes baseline and clarifies unified vs discrete memory pools" {
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    local pre_count pre_line base_line
+    pre_count=$(grep -c '── Preflight: hardware, memory & file layout ──' "$am")
+    [ "$pre_count" -eq 1 ]
+    pre_line=$(grep -n '── Preflight: hardware, memory & file layout ──' "$am" | head -1 | cut -d: -f1)
+    base_line=$(grep -n 'warn "baseline: \${_BASELINE_HELD}' "$am" | head -1 | cut -d: -f1)
+    (( pre_line < base_line ))
+
+    # Unified-memory pools and host budget clarify weights in unified pool vs cpu-only footprint
+    grep -q 'pools: unified \${EFFECTIVE_POOL_MB} MiB' "$am"
+    grep -q 'host budget: unified memory — \${MODEL_MB} MiB weights' "$am"
+    grep -q 'cpu-only footprint 0 MiB' "$am"
+
+    # _bench_log_vram_after_clear differentiates shared vs discrete hosts
+    local dir="$SANDBOX/vram" bin="$SANDBOX/vram/bin"
+    mkdir -p "$bin"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+printf '13814\n'
+EOS
+    chmod +x "$bin/nvidia-smi"
+    {
+        _fn "$am" fmt
+        _fn "$am" _bench_log_vram_after_clear
+        echo 'warn() { printf "%s\n" "$*" >&2; }'
+        echo 'VRAM_TOTAL=16384 EFFECTIVE_POOL_MB=77259 TAC_SMI_TIMEOUT=2'
+        echo "TAC_HOST_PROFILE_SHARED_MEMORY=1 _bench_log_vram_after_clear '$SANDBOX/tag1'"
+        echo "TAC_HOST_PROFILE_SHARED_MEMORY=0 _bench_log_vram_after_clear '$SANDBOX/tag2'"
+    } > "$SANDBOX/vram.sh"
+
+    run env PATH="$bin:$PATH" bash "$SANDBOX/vram.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VRAM after clear: 13"*"814 MiB free (gpu carve of 16"*"384; unified pool 77"*"259 MiB)"* ]]
+    [[ "$output" == *"VRAM after clear: 13"*"814 MiB free (of 16"*"384 MiB)"* ]]
+}
+
+@test "heartbeat: phase breadcrumb uses IFS= read instead of empty-in-bash redir command sub" {
+    local ar="$REPO_ROOT/bin/autotune-rows.sh"
+    ! grep -qF '$(< "$_pfile" 2>/dev/null)' "$ar"
+    grep -qF 'IFS= read -r _phase < "$_pfile" 2>/dev/null' "$ar"
+
+    printf 'Phase 2: beam search\n' > "$SANDBOX/phase"
+    local _phase=""
+    IFS= read -r _phase < "$SANDBOX/phase" 2>/dev/null || _phase=""
+    [ "$_phase" = "Phase 2: beam search" ]
+}
+
+@test "early-keep: __autotune_should_keep_certified_early gates on p1 flag and draft heads" {
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    {
+        _fn "$am" __autotune_certified_outranks
+        _fn "$am" __autotune_should_keep_certified_early
+        echo '__autotune_should_keep_certified_early 1 certified 13.57 10.80 0 0; echo "KEEP=$?"'
+        echo '__autotune_should_keep_certified_early 1 certified 13.57 10.80 1 0; echo "MTP=$?"'
+        echo '__autotune_should_keep_certified_early 1 certified 13.57 10.80 0 1; echo "DF=$?"'
+        echo '__autotune_should_keep_certified_early 0 certified 13.57 10.80 0 0; echo "P10=$?"'
+        echo '__autotune_should_keep_certified_early 1 indicative 13.57 10.80 0 0; echo "IND=$?"'
+        echo '__autotune_should_keep_certified_early 1 certified 13.57 14.00 0 0; echo "BEAT=$?"'
+    } > "$SANDBOX/early.sh"
+
+    run bash "$SANDBOX/early.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"KEEP=0"* ]]
+    [[ "$output" == *"MTP=1"* ]]
+    [[ "$output" == *"DF=1"* ]]
+    [[ "$output" == *"P10=1"* ]]
+    [[ "$output" == *"IND=1"* ]]
+    [[ "$output" == *"BEAT=1"* ]]
+}
+
+@test "spec-decode: __autotune_spec_monotonic_stop catches acceptance knee without false positives" {
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    {
+        _fn "$am" __autotune_spec_monotonic_stop
+        echo '__autotune_spec_monotonic_stop 82.08 0.57 72.77 0.41; echo "STOP=$?"'
+        echo '__autotune_spec_monotonic_stop 82.08 0.57 80.50 0.55; echo "NOISE=$?"'
+        echo '__autotune_spec_monotonic_stop 82.08 0.57 72.77 0.60; echo "HILEN=$?"'
+        echo '__autotune_spec_monotonic_stop 0 0 72.77 0.41; echo "ZERO=$?"'
+    } > "$SANDBOX/spec_stop.sh"
+
+    run bash "$SANDBOX/spec_stop.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STOP=0"* ]]
+    [[ "$output" == *"NOISE=1"* ]]
+    [[ "$output" == *"HILEN=1"* ]]
+    [[ "$output" == *"ZERO=1"* ]]
+}
+
+@test "threads & UX: lifts legacy 6-thread row to LLAMA_CPU_THREADS and formats margin cleanly" {
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    grep -qF 'elif [[ "${LLAMA_CPU_THREADS:-0}"' "$am"
+    grep -qF '[[ -z "${LLM_AUTOTUNE_RESULT_FILE:-}" ]] && echo "  done"' "$am"
+    grep -qF 'margin ${_rc_margin_fmt}%' "$am"
+
+    local blk
+    blk=$(sed -n '/^_thr_init="/,/^fi$/p' "$am")
+    {
+        echo '_thr=6; LLAMA_CPU_THREADS_BASE=""; LLAMA_CPU_THREADS=10'
+        printf '%s\n' "$blk"
+        echo 'echo "SPARK=$_thr_init"'
+        echo '_thr=6; LLAMA_CPU_THREADS_BASE=6; LLAMA_CPU_THREADS=6'
+        printf '%s\n' "$blk"
+        echo 'echo "XPS=$_thr_init"'
+    } > "$SANDBOX/thr.sh"
+
+    run bash "$SANDBOX/thr.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"SPARK=10"* ]]
+    [[ "$output" == *"XPS=6"* ]]
+}
