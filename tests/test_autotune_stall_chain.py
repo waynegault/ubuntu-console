@@ -38,17 +38,36 @@ def _registry_header() -> str:
     return res.stdout
 
 
-def _stub_pkill(tmp_path: Path) -> Path:
-    """A no-op `pkill`: the script kills local embedding workers unconditionally.
+def _stub_side_commands(tmp_path: Path) -> Path:
+    """Stub the commands that touch the box: `pkill` and `nvidia-smi`.
 
     A test must not tear down a live worker, and the kill is a real side effect rather
-    than the behaviour under test, so the command is stubbed for the run.
+    than the behaviour under test, so `pkill` is a no-op for the run.
+
+    `nvidia-smi` is the script's VRAM probe, and the box's own card is NOT the subject:
+    measured 2026-12-04, the probe read total='' free='' at rc=0 on this box, so
+    autotune-model.sh failed closed at "cannot read VRAM" before the stall chain the
+    case is about was ever reached.  The card state is a box fact with its own coverage
+    (tests/test_dxg_health.py), so the probe is stubbed with a steady 32 GiB card.
     """
     stub = tmp_path / "bin"
     stub.mkdir()
     pkill = stub / "pkill"
     pkill.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     pkill.chmod(0o755)
+    smi = stub / "nvidia-smi"
+    smi.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *memory.total*) echo 32768 ;;\n"
+        "  *memory.free*) echo 32000 ;;\n"
+        "  *memory.used*) echo 768 ;;\n"
+        "  *pstate*) echo P0 ;;\n"
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    smi.chmod(0o755)
     return stub
 
 
@@ -70,11 +89,14 @@ def test_a_full_stall_chain_does_not_refuse_the_next_row(tmp_path: Path) -> None
     stalls.write_text("3\n", encoding="utf-8")
     cycles = tmp_path / "cycles"
     cycles.write_text("0\n", encoding="utf-8")
-    stub = _stub_pkill(tmp_path)
+    stub = _stub_side_commands(tmp_path)
 
     env = {
         **os.environ,
         "HOME": str(tmp_path),
+        # The probe is resolved through PATH; TAC_SMI_BIN pins the samplers that name it
+        # directly, so an inherited box value cannot reintroduce the real card.
+        "TAC_SMI_BIN": str(stub / "nvidia-smi"),
         # THE STORE IS A BOX FACT. The ASUS profile derives it from $HOME; the XPS derives
         # it from LLAMA_DRIVE_ROOT (/mnt/m by default), so a throwaway HOME alone left the
         # fixture invisible there and the run died on "/mnt/m/active/dummy.gguf" (measured
@@ -138,11 +160,12 @@ def test_a_spec_sweep_winner_must_survive_the_same_window_recheck(tmp_path: Path
     stalls.write_text("0\n", encoding="utf-8")
     cycles = tmp_path / "cycles"
     cycles.write_text("0\n", encoding="utf-8")
-    stub = _stub_pkill(tmp_path)
+    stub = _stub_side_commands(tmp_path)
 
     env = {
         **os.environ,
         "HOME": str(tmp_path),
+        "TAC_SMI_BIN": str(stub / "nvidia-smi"),
         "LLAMA_DRIVE_ROOT": str(tmp_path / "models"),
         "PATH": str(stub) + ":" + os.environ["PATH"],
         "AUTOTUNE_SELFTEST": "1",
