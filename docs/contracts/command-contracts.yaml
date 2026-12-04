@@ -458,8 +458,8 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
-    version: 9
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, and a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    version: 10
     updated: 2026-12-04
     status: active
     scope: both
@@ -551,6 +551,17 @@ commands:
     #   that stops with days left refuses the reset.  `__oc_purge_flush_all`'s serial fallback
     #   also flushed the last queued agent once per queued agent (it looped `_k` and read `_fk`);
     #   it now reads its own loop variable.
+    # v10 (2026-12-04) — the promote half of the same run.  Phase 2 printed "0 written, 3 nothing
+    #   qualified, 1 FAILED of 4 - body+sha" with no agent and no reason, and the banner said
+    #   "PROMOTE DID NOT RUN" although the probe passed and the pass evaluated three agents and
+    #   terminated one.  `_oc_promote_pass` now prefixes every failure with the agent and its
+    #   reason, captures the `timeout` status instead of folding it into `_bad`, and keeps a
+    #   budget (rc 124, "BUDGET EXHAUSTED … NOT a refusal") apart from a CLI refusal; the cap is
+    #   OC_PURGE_PROMOTE_S (default 300, per agent).  The banner's memory clause moved into
+    #   `__oc_purge_memory_clause`, which tells a written count, a named PARTIAL failure ("the
+    #   staged memory survives; re-run offline promote") and the probe-refused "PROMOTE DID NOT
+    #   RUN" apart.  THE DEFERRAL IS UNCHANGED (owner's call, 2026-12-04): a failed promote is
+    #   named and counted, and it does not license a refusal to reset an agent whose flush landed.
     verified_by:
       - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
       - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
@@ -569,6 +580,9 @@ commands:
       - "tests/unit/09c-purge-scope.bats::flush: a TIMEOUT is named as a budget, not reported as a refusal"
       - "tests/unit/09c-purge-scope.bats::flush: a body that covered a day asks for the next chunk, and stops when none is left"
       - "tests/unit/09c-purge-scope.bats::flush: a chunk bound that stops with days left REFUSES the reset and says so"
+      - "tests/unit/09c-purge-scope.bats::promote: a TIMEOUT names the agent and is a budget, not a refusal"
+      - "tests/unit/09c-purge-scope.bats::promote: a CLI REFUSAL names the agent, apart from a budget"
+      - "tests/unit/09c-purge-scope.bats::banner: a partial promote names the agent, and an empty failure list is 'DID NOT RUN'"
     read_back:
       - witness: __oc_purge_ensure_serving
         file: scripts/09c-oc-core.sh
@@ -640,6 +654,26 @@ commands:
           session_transcript_active_events; the count is re-read for that session id, the other
           sessions' events are untouched, and `pragma foreign_key_check` must come back empty.
           A main whose flush was not proven is not passed to this arm at all.
+      - witness: _oc_promote_pass
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          each agent's `memory promote --apply --json` is bounded by OC_PURGE_PROMOTE_S
+          (default 300, per agent); a `timeout` exit of 124 is named "<agent>: BUDGET EXHAUSTED
+          at Ns (not a refusal)" in both the phase line and the published
+          OC_PURGE_PROMOTE_FAILED, a non-zero exit is named "<agent>: CLI refused (rc N)", and a
+          body that is not a success or names an error is named too.  The aggregate names every
+          failed agent, and the written count remains the MEMORY.md sha change, never a body
+          field.  THE DEFERRAL IS UNCHANGED: a failed promote is named and counted, and it does
+          not gate the reset of an agent whose flush landed.
+      - witness: __oc_purge_memory_clause
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the banner's memory clause is derived from (flushed, resets, promote_ok, written,
+          failed): a written count prints "N promoted", a zero write prints "0 promoted (below
+          threshold)", a non-empty failed list prints "promote PARTIAL - <agent: reason>" plus
+          "the staged memory survives; re-run offline promote", and ONLY an empty failed list
+          with promote_ok 0 prints "PROMOTE DID NOT RUN".  A partial pass can never read as a
+          pass that never ran.
     contract:
       args:
         - --dry-run

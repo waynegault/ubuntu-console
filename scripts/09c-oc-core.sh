@@ -1,7 +1,18 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 70
+# Module Version: 71
+#   v71 (2026-12-04): the 2026-12-04 run measured the promote half of the v69 defect.  Phase 2
+#   printed "0 written, 3 nothing qualified, 1 FAILED of 4 - body+sha" with no agent and no
+#   reason, and the banner said "PROMOTE DID NOT RUN" although the probe had passed and the pass
+#   had evaluated three agents and terminated one.  The promote is now NAMED: `_oc_promote_pass`
+#   prefixes every failure with the agent and its reason, captures the `timeout` status instead
+#   of folding it into `_bad`, and keeps a budget (rc 124, "BUDGET EXHAUSTED ... NOT a refusal")
+#   apart from a CLI refusal.  The cap is OC_PURGE_PROMOTE_S (default 300, per agent).  The
+#   banner's memory clause moved into `__oc_purge_memory_clause`, which tells a written count, a
+#   named PARTIAL failure ("the staged memory survives; re-run offline promote") and the
+#   probe-refused "PROMOTE DID NOT RUN" apart, so a partial pass can never read as one that
+#   never ran.  The deferral is unchanged: a failed promote still does not gate the resets.
 #   v70 (2026-12-04): the §18.3 count ratchet refused the v69 commit at push — one non-comment
 #   line over 120 characters (the DEFERRED message, now built in a variable beside its siblings)
 #   and one function definition with no comment directly above (`__oc_purge_memory_flush`, whose
@@ -1485,6 +1496,11 @@ SQL
 function __oc_purge_memory_promote_all() {
     local -a _agents=("$@")
     local _key _a
+    # PUBLISHED OUTCOME, INITIALIZED BEFORE THE WINDOW (v71): a probe-refused pass never runs
+    # _oc_promote_pass, so a stale value from an earlier purge must not make the banner read
+    # PARTIAL over a window that never opened.
+    OC_PURGE_PROMOTE_FAILED=""
+    OC_PURGE_PROMOTE_WRITTEN=0
     if [[ ${#_agents[@]} -eq 0 ]]
     then
         while IFS= read -r _key
@@ -1536,15 +1552,40 @@ function __oc_purge_memory_promote_all() {
     # a body that says ok:false as a failure even when the CLI exited 0.
     _oc_promote_pass() {
         local _ag _out _json _ok=0 _none=0 _bad=0
-        local _mem _sha_before _sha_after
+        local _mem _sha_before _sha_after _prc=0
+        # THE CAP IS A KNOB, AND IT IS NAMED (v71).  Measured 2026-12-04: one agent's promote
+        # spent the fixed 300 s, `timeout` SIGTERMed the CLI mid-pass, and the run reported
+        # "1 FAILED of 4 - body+sha" with no agent and no reason.  A budget and a refusal are
+        # different outcomes with different fixes, so the cap is OC_PURGE_PROMOTE_S (default
+        # 300, per agent) and rc 124 is named "BUDGET EXHAUSTED ... NOT a refusal".
+        local _cap="${OC_PURGE_PROMOTE_S:-300}"
+        local -a _failed_agents=()
+        [[ "$_cap" =~ ^[0-9]+$ ]] || _cap=300
+        (( _cap < 1 )) && _cap=1
+        OC_PURGE_PROMOTE_FAILED=""
         for _ag in "${_agents[@]}"
         do
             _mem="$HOME/.openclaw/workspace-$_ag/MEMORY.md"
             _sha_before=""
             [[ -f "$_mem" ]] && _sha_before=$(sha256sum "$_mem" | cut -d' ' -f1)
-            if ! _out=$(timeout -k 10 300 openclaw memory promote --agent "$_ag" --apply --json 2>&1)
+            _prc=0
+            # swallow-ok: the rc IS the verdict below, and the body is named on failure
+            _out=$(timeout -k 10 "$_cap" openclaw memory promote --agent "$_ag" --apply --json 2>&1) \
+                || _prc=$?
+            if (( _prc == 124 ))
             then
                 _bad=$(( _bad + 1 ))
+                _failed_agents+=("$_ag: BUDGET EXHAUSTED at ${_cap}s (not a refusal)")
+                __oc_purge_stderr \
+                    "[$_ag: memory promote BUDGET EXHAUSTED at ${_cap}s - NOT a refusal]"
+                __oc_purge_stderr "$_out"
+                continue
+            fi
+            if (( _prc != 0 ))
+            then
+                _bad=$(( _bad + 1 ))
+                _failed_agents+=("$_ag: CLI refused (rc $_prc)")
+                __oc_purge_stderr "[$_ag: memory promote FAILED - CLI refused (rc $_prc)]"
                 __oc_purge_stderr "$_out"
                 continue
             fi
@@ -1562,6 +1603,8 @@ function __oc_purge_memory_promote_all() {
                 | jq -e 'has("workspaceDir") and has("audit") and has("candidates")' >/dev/null 2>&1
             then
                 _bad=$(( _bad + 1 ))
+                _failed_agents+=("$_ag: body is not a success")
+                __oc_purge_stderr "[$_ag: memory promote body is not a success]"
                 __oc_purge_stderr "$_out"
                 continue
             fi
@@ -1569,6 +1612,8 @@ function __oc_purge_memory_promote_all() {
             if printf '%s' "$_json" | jq -e '.error != null' >/dev/null 2>&1
             then
                 _bad=$(( _bad + 1 ))
+                _failed_agents+=("$_ag: body names an error")
+                __oc_purge_stderr "[$_ag: memory promote body names an error]"
                 __oc_purge_stderr "$_out"
                 continue
             fi
@@ -1595,6 +1640,16 @@ function __oc_purge_memory_promote_all() {
         # summary claiming a write that did not happen.  Only the written count is published,
         # because it is the one the banner reads; a published-but-unread variable is SC2034.
         OC_PURGE_PROMOTE_WRITTEN=$_ok
+        # NAME THE FAILURE, NOT JUST THE COUNT (v71).  Measured 2026-12-04: the aggregate read
+        # "1 FAILED of 4 - body+sha" and the body carried no agentId, so the operator had to
+        # infer the lane from the flush order.  The list is published for the banner and said
+        # in the phase-2 line, with the reason that decides the fix: budget vs refusal.
+        local _failed_list=""
+        for _ag in "${_failed_agents[@]}"
+        do
+            _failed_list+="${_failed_list:+; }$_ag"
+        done
+        OC_PURGE_PROMOTE_FAILED="$_failed_list"
         if (( _bad > 0 ))
         then
             # ONE ARGUMENT PER MESSAGE.  __tac_info takes (title, message, colour); a message
@@ -1603,7 +1658,7 @@ function __oc_purge_memory_promote_all() {
             # "Memory  of 14 - below threshold, not an error][MEMORY.md promote: 0 written, 14
             # nothing qualified".  The counts were right and the line was unreadable.
             local _bad_msg="[MEMORY.md promote: $_ok written, $_none nothing qualified,"
-            _bad_msg+=" $_bad FAILED of ${#_agents[@]} - body+sha]"
+            _bad_msg+=" $_bad FAILED of ${#_agents[@]} - ${_failed_list}]"
             __tac_info "Memory" "$_bad_msg" "$C_Error"
             return 1
         fi
@@ -1683,6 +1738,42 @@ function __oc_purge_main_event_count() {
         __tac_info "Memory" "[promote pass INCOMPLETE - memory is staged but the prose was not written]" "$C_Error"
     fi
     return $_rc
+}
+
+# __oc_purge_memory_clause — build the banner's memory clause from the published outcome.
+#
+# WHY THIS IS ITS OWN FUNCTION (v71).  The banner said "PROMOTE DID NOT RUN" whenever
+# `_promote_ok` was 0, the arm written for the PROBE-REFUSED case (v46).  Measured 2026-12-04, a
+# PARTIAL pass (3 nothing qualified, 1 FAILED of 4) printed that same line while three agents had
+# been evaluated and one had been terminated, so the summary claimed nothing had run.  The
+# clause is derived here so a direct call can tell the three apart: a written count, a named
+# partial failure, and an empty failure list (the probe refused).
+# Takes (flushed, resets, promote_ok, written, failed) and prints the leading ", memory: …" or
+# nothing when there is no memory outcome to report.
+function __oc_purge_memory_clause() {
+    local _flushed="${1:-0}" _resets="${2:-0}" _promote_ok="${3:-0}"
+    local _written="${4:-0}" _failed="${5:-}"
+    if (( _flushed <= 0 )) || (( _resets <= 0 ))
+    then
+        return 0
+    fi
+    if (( _promote_ok == 1 ))
+    then
+        if (( _written > 0 ))
+        then
+            printf ', memory: %s flushed, %s promoted' "$_flushed" "$_written"
+        else
+            printf ', memory: %s flushed, 0 promoted (below threshold)' "$_flushed"
+        fi
+        return 0
+    fi
+    if [[ -n "$_failed" ]]
+    then
+        printf ', memory: %s flushed, promote PARTIAL - %s' "$_flushed" "$_failed"
+        printf '; the staged memory survives; re-run offline promote'
+        return 0
+    fi
+    printf ', memory: %s flushed, PROMOTE DID NOT RUN' "$_flushed"
 }
 
 # __oc_purge_promote_possible — 0 when `memory promote` can be admitted at all on this box.
@@ -3282,23 +3373,11 @@ function oc-purge() {
     # to the `[Purge Complete]` CANCEL.  `local` at function scope discards the global's value, so
     # a leaked string could never be printed, only lost.  Declared here, before the first use.
     local _extra=""
-    # MEMORY OUTCOME, said in the banner rather than buried (v46).  Last night's summary line was
-    # "store reset, 0 orphan(s) pruned, 1 FAILED", which is true and says nothing about the thing
-    # the command exists for.
-    if (( ${#_flush_ok[@]} > 0 )) && (( _resets > 0 ))
-    then
-        if (( _promote_ok == 1 ))
-        then
-            if (( ${OC_PURGE_PROMOTE_WRITTEN:-0} > 0 ))
-            then
-                _extra+=", memory: ${#_flush_ok[@]} flushed, ${OC_PURGE_PROMOTE_WRITTEN} promoted"
-            else
-                _extra+=", memory: ${#_flush_ok[@]} flushed, 0 promoted (below threshold)"
-            fi
-        else
-            _extra+=", memory: ${#_flush_ok[@]} flushed, PROMOTE DID NOT RUN"
-        fi
-    fi
+    # MEMORY OUTCOME, said in the banner rather than buried (v46).  The clause itself lives in
+    # __oc_purge_memory_clause (v71), where "did not run" and "ran with a named failure" are
+    # told apart; the banner must not call a partial pass a pass that never ran.
+    _extra+=$(__oc_purge_memory_clause "${#_flush_ok[@]}" "$_resets" "$_promote_ok" \
+        "${OC_PURGE_PROMOTE_WRITTEN:-0}" "${OC_PURGE_PROMOTE_FAILED:-}")
     if (( ${#_flush_skip[@]} > 0 ))
     then
         _extra+=", ${#_flush_skip[@]} reset(s) skipped (no durable flush)"

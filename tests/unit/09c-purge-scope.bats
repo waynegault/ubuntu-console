@@ -665,6 +665,66 @@ EOS
     [ "$_found" -eq 1 ] || { echo "no phase-2 promote line was reported"; return 1; }
 }
 
+@test "promote: a TIMEOUT names the agent and is a budget, not a refusal" {
+    # Measured 2026-12-04: the fixed 300 s promote cap SIGTERMed the CLI mid-pass and the
+    # aggregate read "1 FAILED of 4 - body+sha" with no agent and no reason.  A budget and a
+    # refusal have different fixes, so the line names the agent and says BUDGET, not refusal.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/workspace-hal"
+    printf 'unchanged\n' > "$HOME/.openclaw/workspace-hal/MEMORY.md"
+    local _log="$TAC_TEST_TMPDIR/promote.budget"
+    : > "$_log"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    __oc_purge_stderr() { printf '%s\n' "$1" >> "$_log"; }
+    __oc_purge_promote_possible() { return 0; }
+    __oc_purge_offline_window() { local fn="$1"; "$fn"; }
+    timeout() { return 124; }        # the cap fired; NO promote ran
+    export OC_PURGE_PROMOTE_S=45
+    local _rc=0
+    __oc_purge_memory_promote_all hal >/dev/null 2>&1 || _rc=$?
+    unset OC_PURGE_PROMOTE_S
+    [ "$_rc" -eq 1 ]
+    [ "$OC_PURGE_PROMOTE_FAILED" = "hal: BUDGET EXHAUSTED at 45s (not a refusal)" ]
+    grep -q 'hal: memory promote BUDGET EXHAUSTED at 45s - NOT a refusal' "$_log"
+    grep -q 'FAILED of 1 - hal: BUDGET EXHAUSTED at 45s (not a refusal)' "$_log"
+}
+
+@test "promote: a CLI REFUSAL names the agent, apart from a budget" {
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/workspace-hal"
+    printf 'unchanged\n' > "$HOME/.openclaw/workspace-hal/MEMORY.md"
+    local _log="$TAC_TEST_TMPDIR/promote.refused"
+    : > "$_log"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    __oc_purge_stderr() { printf '%s\n' "$1" >> "$_log"; }
+    __oc_purge_promote_possible() { return 0; }
+    __oc_purge_offline_window() { local fn="$1"; "$fn"; }
+    timeout() { return 7; }        # a refusal, not a deadline
+    local _rc=0
+    __oc_purge_memory_promote_all hal >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 1 ]
+    [ "$OC_PURGE_PROMOTE_FAILED" = "hal: CLI refused (rc 7)" ]
+    grep -q 'hal: memory promote FAILED - CLI refused (rc 7)' "$_log"
+}
+
+@test "banner: a partial promote names the agent, and an empty failure list is 'DID NOT RUN'" {
+    # The falsifier for the v71 wording: a named failure is PARTIAL, an empty one is the
+    # probe-refused arm.  A banner that printed DID NOT RUN for both would pass one case and
+    # hide the other, which is the defect the 2026-12-04 run measured.
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _partial="" _empty=""
+    _partial=$(__oc_purge_memory_clause 4 4 0 0 "jarvis: BUDGET EXHAUSTED at 300s (not a refusal)")
+    [[ "$_partial" == *"memory: 4 flushed"* ]]
+    [[ "$_partial" == *"promote PARTIAL"* ]]
+    [[ "$_partial" == *"jarvis: BUDGET EXHAUSTED"* ]]
+    [[ "$_partial" == *"the staged memory survives"* ]]
+    [[ "$_partial" != *"DID NOT RUN"* ]]
+    _empty=$(__oc_purge_memory_clause 4 4 0 0 "")
+    [[ "$_empty" == *"PROMOTE DID NOT RUN"* ]]
+}
+
 @test "flush: [secrets] chatter ahead of the JSON must not make a healthy body unreadable" {
     # THE DEFECT THAT SURVIVED THE .ok FIX (measured 2026-11-26). The module captures the
     # backfill with `2>&1`, and the CLI writes `[secrets] ...` lines to stderr BEFORE the JSON.
