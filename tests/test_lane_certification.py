@@ -117,6 +117,11 @@ def _row(path: Path, name: str) -> dict[str, str]:
     raise AssertionError(f"{name} is not a row of {path}")
 
 
+def _row_for(unit: Path) -> dict[str, str]:
+    """The row certifying *unit*'s model ON THIS BOX — the registry seam the teeth replace."""
+    return _row(_registry_path(), _model_file(unit))
+
+
 def _has_row(rows: list[str], name: str) -> bool:
     """True when this box's registry carries a row for *name*.
 
@@ -228,7 +233,14 @@ def test_the_embedding_lanes_are_the_only_ones_excluded() -> None:
     # 2026-12-02, nightly on XPS15-9520).  Naming two lanes made the check ASUS-shaped.
     # What must hold everywhere is that the exclusion does not swallow a chat lane --
     # and that at least one lane survived it, or the loop below proves nothing.
-    assert certified, "no lane serves a certified row -- the exclusion check is vacuous"
+    assert all_lanes, "no llama-cuda-*.service unit names a model -- the exclusion check is vacuous"
+    # ...and WHETHER one of them is certified is a box fact too.  Measured 2026-12-04: the
+    # model-store reshuffle removed all three GGUFs the tracked units name, so this box's
+    # registry holds no row for any of them and there is nothing here for the exclusion
+    # rule to swallow.  That is a SKIP, not a pass — the loop below would prove nothing —
+    # and not a defect of the repo, which the assertion above still catches.
+    if not certified:
+        pytest.skip("no tracked lane's model is a row of THIS box's registry -- nothing to exclude here")
     # A unit whose model has NO row in THIS box's registry is not "excluded by the arch
     # filter" -- it is simply not certified here, and the check has nothing to say about
     # it.  Measured 2026-12-02 on XPS15-9520: four tracked units, one row (3B), so the
@@ -253,7 +265,7 @@ def _model_file(unit: Path) -> str:
 
 @pytest.mark.parametrize("unit", _lane_units(), ids=lambda p: p.stem)
 def test_undeclared_deviations(unit: Path) -> None:
-    row = _row(_registry_path(), _model_file(unit))
+    row = _row_for(unit)
     served = _served(unit)
     declared = _declared(unit)
     undeclared = {
@@ -277,7 +289,7 @@ def test_declarations_match_what_is_served(unit: Path) -> None:
         assert field in served, f"{unit.name} declares {field} but does not serve it"
         assert served[field] == value, f"{unit.name} declares {field}={value} but serves {served[field]}"
         assert re.search(r"[A-Za-z]{3,}", reason), f"{unit.name} declares {field} with no reason: {reason!r}"
-        row = _row(_registry_path(), _model_file(unit))
+        row = _row_for(unit)
         certified = _certified(row, field)
         # A DECLARATION THAT EQUALS THIS BOX'S CERTIFIED VALUE IS NOT STALE, and this
         # assertion used to say it was.  Wayne's rule of 2026-12-02 — "certifications of
@@ -312,8 +324,16 @@ def test_declarations_match_what_is_served(unit: Path) -> None:
 
 
 def test_the_lane_set_is_not_empty() -> None:
-    # A glob that matched nothing would make every case above vacuous.
-    assert _lane_units(), "no llama-cuda-*.service units were found — the check is vacuous"
+    # A glob that matched nothing would make every case above vacuous, so a repo with no
+    # lane units still fails here.  Whether a unit's model is a row of THIS box's registry
+    # is a box fact — measured 2026-12-02: one row; 2026-12-04: none, after the model-store
+    # reshuffle — and with none, the parametrised cases are an empty set that pytest
+    # already skips.  Saying so is the honest verdict; red-ing the box for being the box
+    # it is, is the defect this file has already been repaired for twice.
+    tracked = [u for u in SYSTEMD.glob("llama-cuda-*.service") if "models/active/" in u.read_text(encoding="utf-8")]
+    assert tracked, "no llama-cuda-*.service unit names a model -- the check is vacuous"
+    if not _lane_units():
+        pytest.skip("no tracked lane's model is a row of THIS box's registry -- nothing to certify here")
 
 
 def _reasons(unit: Path, serving: dict[str, str], registry: dict[str, str], into: Path) -> Path:
@@ -351,6 +371,29 @@ def _served_text(text: str) -> dict[str, str]:
     return served
 
 
+# A FIXTURE lane and row for the gate's teeth.  Deriving the subject from THIS box's
+# registry has now failed twice — 2026-12-02 (one row, `declared == []` by the rule then
+# in force) and 2026-12-04 (no row at all: the store reshuffle removed the three GGUFs the
+# tracked units name) — and which models a box happens to hold is not what "an undeclared
+# change is caught" means.  `_row_for` is the seam; the gate's own functions run unaltered.
+_FIXTURE_ROW = {
+    "file": "fixture-q4_k_m.gguf",
+    "quant_cache": "Q4_K_M/q8_0/q8_0",
+    "gpu_layers": "24",
+    "ctx": "4096",
+    "threads": "6",
+    "batch": "512",
+    "ubatch": "256",
+    "parallel": "1",
+}
+_FIXTURE_UNIT = (
+    "[Unit]\nDescription=fixture lane for the certification gate\n\n"
+    "[Service]\n"
+    "ExecStart=/x/llama-server -m /srv/models/active/fixture-q4_k_m.gguf --n-gpu-layers 24"
+    " --ctx-size 4096 --batch-size 512 --ubatch-size 256 --threads 6 --parallel 1\n"
+)
+
+
 def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # The gate's teeth.  Every case above passes today, so nothing yet shows the check
     # can go red — and a gate that cannot fail is the failure mode this whole session
@@ -358,61 +401,37 @@ def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tm
     # ceiling and assert the gate names the field.  tmp_path is where the mutants are
     # written: `SYSTEMD` is parametrised at COLLECTION, so a mutant left in systemd/
     # would become a lane of its own on the next run.
-    unit = SYSTEMD / "llama-cuda-qwen3coder-30b-chat.service"
-    registry = _registry_path()
-    # THE LANE IS CHOSEN FROM THIS BOX'S CERTIFIED SET, not by name: the XPS registry does
-    # not hold the 30B row (measured 2026-12-02, nightly on XPS15-9520), so a hardcoded
-    # unit name made the gate's own teeth un-runnable there.  A lane qualifies when it
-    # declares BOTH fields the two mutations use, so each mutant is a real change.
-    # THE MUTATED FIELDS ARE CHOSEN FROM WHAT THE LANE DECLARES.  Requiring BOTH `batch`
-    # and `threads` made the teeth un-runnable on a box whose only certified lane declares
-    # neither `threads` nor a usable `batch` pair (measured 2026-12-02 on XPS15-9520: one
-    # certified lane, `declared == []` by that rule).  A lane qualifies when it declares at
-    # least one field whose value is not the value the mutation would write, which is all
-    # the two mutants below need.
-    _MUTANTS = {"batch": "4096", "threads": "7", "ubatch": "777", "ctx": "12345"}
-    candidates = [
-        u for u in _lane_units() if any(f in _declared(u) and _declared(u)[f][0] != v for f, v in _MUTANTS.items())
-    ]
-    assert candidates, "no certified lane can be mutated on this box -- the gate's teeth are untested"
-    unit = candidates[0]
-    row = _row(registry, _model_file(unit))
-    # Pick the two fields this lane actually declares, in a fixed preference order so the
-    # pair is reproducible run to run.
-    _usable = [
-        (f, _MUTANTS[f])
-        for f in ("batch", "threads", "ubatch", "ctx")
-        if f in _declared(unit) and _declared(unit)[f][0] != _MUTANTS[f]
-    ]
-    assert len(_usable) >= 2, f"{unit.stem} declares {sorted(_declared(unit))} -- the teeth need two mutable fields"
-    (field_a, mutant_a), (field_b, mutant_b) = _usable[0], _usable[1]
-    declared_batch = _declared(unit)[field_a][0]
-    declared_threads = _declared(unit)[field_b][0]
-    # What a careless edit looks like, in the two directions that matter:
-    #   * the value changes and the declaration does NOT — the served number is not the
-    #     declared one, which is the case a reader would be misled by;
-    #   * a parameter is introduced that neither the row nor any declaration covers.
-    # Changing BOTH value and declaration is not tested here: the gate reads the file,
-    # so a freshly written declaration is indistinguishable from a considered one.  No
-    # checker can tell a new decision from a lone edit; that is what review is for.
-    assert _reasons(unit, {field_a: mutant_a}, row, tmp_path).read_text(encoding="utf-8") != unit.read_text(
-        encoding="utf-8"
-    )
-    mutant = _reasons(unit, {field_a: mutant_a}, row, tmp_path)
-    monkeypatch.setattr("tests.test_lane_certification.SYSTEMD", tmp_path, raising=True)
-    # Point the parametrised helper at the mutant only.
-    monkeypatch.setattr("tests.test_lane_certification._lane_units", lambda: [mutant], raising=True)
-    # The mutation changes the SERVED value and leaves the declaration untouched, so the
-    # gate must name the field: the served number is not the declared one.  (A declaration
-    # kept in step with a changed value is invisible to any file-reading checker -- that is
-    # what review is for, and the case's own comment below says so.)
-    assert test_undeclared_deviations(mutant) is None
-    with pytest.raises(AssertionError, match=rf"declares {field_a}={declared_batch} but serves {mutant_a}"):
-        test_declarations_match_what_is_served(mutant)
+    # Patch THIS module object, not the dotted name: the file is collected as
+    # `test_lane_certification`, so "tests.test_lane_certification" can be a SECOND module
+    # object and the patch then lands on the copy nothing calls.
+    monkeypatch.setattr(sys.modules[__name__], "_row_for", lambda unit: dict(_FIXTURE_ROW), raising=True)
 
-    # ...and a lane line rewritten out of step with its own declaration.  The mutant's
-    # `--threads 7` IS in its text — that is the mutation — so the assertion belongs on
-    # the SERVED value, and on the gate naming it.
-    undeclared = _reasons(unit, {field_b: mutant_b}, row, tmp_path)
-    with pytest.raises(AssertionError, match=rf"declares {field_b}={declared_threads} but serves {mutant_b}"):
-        test_declarations_match_what_is_served(undeclared)
+    base = tmp_path / "llama-cuda-fixture-chat.service"
+    base.write_text(_FIXTURE_UNIT, encoding="utf-8")
+    assert test_undeclared_deviations(base) is None
+    assert test_declarations_match_what_is_served(base) is None
+
+    # A DECLARED deviation is accepted by BOTH checks — served == declared, and the field is
+    # named.  Without it the two `is None` above are vacuous: the base unit declares nothing,
+    # so the declarations check has no clause to exercise.
+    deviating = tmp_path / "llama-cuda-fixture-deviating.service"
+    deviating.write_text(
+        _FIXTURE_UNIT.replace("--batch-size 512", "--batch-size 4096")
+        + "# lane-deviation: batch 4096 — measured 4096 on the fixture lane\n",
+        encoding="utf-8",
+    )
+    assert test_undeclared_deviations(deviating) is None
+    assert test_declarations_match_what_is_served(deviating) is None
+
+    # ...and the two directions a careless edit takes.  A served value changed with NO
+    # declaration is the case this file exists for:
+    undeclared = _reasons(base, {"batch": "4096"}, dict(_FIXTURE_ROW), tmp_path)
+    with pytest.raises(AssertionError, match=r"deviates from its certified row"):
+        test_undeclared_deviations(undeclared)
+
+    # ...and a declaration left out of step with what the unit now serves.  Changing BOTH
+    # value and declaration is invisible to a file-reading checker — that is what review is
+    # for, and no case here pretends otherwise.
+    stale = _reasons(deviating, {"batch": "8192"}, dict(_FIXTURE_ROW), tmp_path)
+    with pytest.raises(AssertionError, match=r"declares batch=4096 but serves 8192"):
+        test_declarations_match_what_is_served(stale)
