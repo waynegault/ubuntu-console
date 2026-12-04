@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 69
+# Module Version: 70
+#   v70 (2026-12-04): the §18.3 count ratchet refused the v69 commit at push — one non-comment
+#   line over 120 characters (the DEFERRED message, now built in a variable beside its siblings)
+#   and one function definition with no comment directly above (`__oc_purge_memory_flush`, whose
+#   rationale block now sits above the helper it describes, so the function carries its own
+#   one-line header).  Comments and line breaks only; no behaviour change.
 #   v69 (2026-12-04): two defects from the 2026-12-04 purge run, one in each destructive phase.
 #   (1) THE ORPHAN REPAIR COULD EMPTY A MAIN OUTSIDE THE FLUSH GATE. `__oc_purge_retire_orphan_rows`
 #   deleted every `session_nodes` row with `entry_valid = -1` in ONE statement, so an invalid MAIN
@@ -1032,6 +1037,7 @@ function __oc_purge_backfill_chunk() {
     return 0
 }
 
+# __oc_purge_memory_flush — verify ONE agent's online flush, or refuse its reset.
 function __oc_purge_memory_flush() {
     local _agent="${1:?__oc_purge_memory_flush needs an agent id}"
     local _ws="$HOME/.openclaw/workspace-$_agent"
@@ -1082,9 +1088,9 @@ function __oc_purge_memory_flush() {
         then
             # A BUDGET IS NOT PROOF EITHER: the days this chunk did not reach would be destroyed
             # by the reset, so the reset is refused and the line says which arm stopped it.
-            __tac_info "Memory" \
-                "[$_agent: $_chunks chunk(s), $_cands candidate(s) before the cap; the rest is DEFERRED - re-run purge to continue]" \
-                "$C_Warning"
+            local _defer_msg="[$_agent: $_chunks chunk(s), $_cands candidate(s) before the cap;"
+            _defer_msg+=" the rest is DEFERRED - re-run purge to continue]"
+            __tac_info "Memory" "$_defer_msg" "$C_Warning"
             return 1
         fi
         (( _brc == 0 )) || return 1
