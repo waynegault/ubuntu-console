@@ -128,6 +128,76 @@ def test_a_critical_line_with_an_unreadable_stamp_is_refused(tmp_path: Path) -> 
     assert "-12" in res.stdout
 
 
+@pytest.mark.parametrize(
+    "stamp_line",
+    [
+        "[  152.418664] misc dxg: dxgk: dxgkio_reserve_gpu_va: Ioctl failed: -75",
+        "[  152.418664] dxgkrnl: wait_for_completion_interruptible_timeout failed",
+        "[  100.000001] misc dxg: dxgk: dxgkio_create_allocation: Ioctl failed: -12",
+    ],
+)
+def test_a_padded_stamp_older_than_the_load_is_stale(tmp_path: Path, stamp_line: str) -> None:
+    """printk pads a short-uptime stamp to five characters, so `$1` is a bare `[`.
+
+    Measured 2026-12-04 on XPS15-9520: six `-75` lines at boot+152..164 s refused
+    `model bench` at 16:19, 25 minutes after a 3B model had loaded cleanly at 16:15 and
+    while nvidia-smi read the card healthy — the remedy offered was a WSL restart.  The
+    pre-fix filter took `$1` (the `[`) as the stamp, read it as unparsable, and KEPT it
+    by design, so every padded line counted as current.  The older fixtures use
+    five-digit `[13909.570765]` stamps, which are unpadded, so they never exercised it.
+    """
+    dmesg = _fake_dmesg(tmp_path, stamp_line)
+    res = _run_gate(dmesg, _fake_journalctl(tmp_path, "4000.000000"))
+    assert res.returncode == 0, res.stdout
+    assert res.stdout.strip() == ""
+
+
+def test_a_padded_stamp_newer_than_the_load_is_still_refused(tmp_path: Path) -> None:
+    """Padding must not become a way to excuse a current failure."""
+    dmesg = _fake_dmesg(
+        tmp_path,
+        "[  152.418664] misc dxg: dxgk: dxgkio_reserve_gpu_va: Ioctl failed: -75",
+    )
+    res = _run_gate(dmesg, _fake_journalctl(tmp_path, "10.000000"))
+    assert res.returncode == 1
+    assert "-75" in res.stdout
+
+
+def test_the_oom_watermark_reads_a_padded_stamp_too(tmp_path: Path) -> None:
+    """The watermark filter had the same `$1` parse, so it was inert for short uptimes.
+
+    A padded -12 older than the watermark must be excused; one newer must stay fatal.
+    """
+    uptime = tmp_path / "uptime"
+    uptime.write_text("9500.50 600000.00\n", encoding="utf-8", errors="strict")
+    oom_stamp = tmp_path / "oom.ts"
+    no_journal = _fake_journalctl(tmp_path, None)
+    gate = (
+        "source '{lib}'"
+        " && TAC_DXG_OOM_STAMP_FILE='{oom}'"
+        " && TAC_DMESG_BIN='{dmesg}'"
+        " && TAC_JOURNALCTL_BIN='{journal}'"
+        " && _tac_dxg_health_check"
+    ).format(lib=TAC_BIN_LIB, oom=oom_stamp, dmesg=tmp_path / "fake_dmesg", journal=no_journal)
+    record = (
+        f"source '{TAC_BIN_LIB}'"
+        f" && TAC_UPTIME_FILE='{uptime}'"
+        f" && TAC_DXG_OOM_STAMP_FILE='{oom_stamp}'"
+        " && _tac_dxg_record_oom_refusal"
+    )
+    assert subprocess.run(["bash", "-c", record], capture_output=True, text=True, check=False).returncode == 0
+
+    _fake_dmesg(tmp_path, "[  9000.875190] misc dxg: dxgk: dxgkio_make_resident: Ioctl failed: -12")
+    res_old = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, check=False)
+    assert res_old.returncode == 0, res_old.stdout
+    assert res_old.stdout.strip() == ""
+
+    _fake_dmesg(tmp_path, "[  9600.000001] misc dxg: dxgk: dxgkio_make_resident: Ioctl failed: -12")
+    res_new = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, check=False)
+    assert res_new.returncode == 1
+    assert "-12" in res_new.stdout
+
+
 def test_witnessed_oom_stamp_supersedes_enomem_12_but_never_75_or_timeouts(tmp_path: Path) -> None:
     """Row 4 beam-search regression (2026-11-25): a candidate cudaMalloc OOM writes
     `dxgkio_make_resident: Ioctl failed: -12` into dmesg with no subsequent journalctl load.

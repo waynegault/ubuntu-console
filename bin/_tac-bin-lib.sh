@@ -16,6 +16,17 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 45
+#   v45 (2026-12-04): _tac_dxg_health_check reads the kernel stamp from the BRACKETED
+#     field, not from $1.  printk pads the seconds to five characters, so a line from the
+#     first ~2.7 h of a boot reads `[  152.418664]` and $1 is a bare `[`: the stamp parsed
+#     as 0, which the filter treats as unparsable and KEEPS, so the stale-after-load
+#     filter and the OOM watermark were both inert for short uptimes.  Measured on
+#     XPS15-9520: six `dxgkio_reserve_gpu_va: Ioctl failed: -75` lines at boot+152..164 s
+#     refused `model bench` at 16:19, 25 minutes after a 3B model had loaded cleanly at
+#     16:15 and while nvidia-smi read the card healthy — the remedy offered was a needless
+#     WSL restart.  The fixtures used five-digit `[13909.570765]` stamps, which are
+#     unpadded, so the suite could not disagree; padded cases are added beside them.
 # Module Version: 44
 #   v44 (2026-12-04): _tac_cleanroom_drain_card returns 1 when VRAM is still moving when
 #     its bounded window closes, and _tac_cleanroom_enter exports AUTOTUNE_DRAIN_UNSETTLED=1
@@ -1343,8 +1354,18 @@ _tac_dxg_health_check() {
     if [[ -n "$loaded_at" ]]; then
         # Keep a line NEWER than the load, and any line whose stamp cannot be read:
         # an unparsable stamp must not be silently promoted to "stale".
+        # The stamp is read from the BRACKETED field, not from $1: printk pads the
+        # seconds to five characters, so a short-uptime line is `[  152.418664]` and
+        # $1 is a bare `[` — every such line read as unparsable and was kept, which is
+        # the opposite of what this filter exists for (measured 2026-12-04 on
+        # XPS15-9520: six -75 lines at boot+152..164 s refused `model bench` 25 minutes
+        # after a 3B model had loaded cleanly; the fixtures used five-digit
+        # `[13909.570765]` stamps, which are unpadded, so nothing caught it).
         errs=$(printf '%s\n' "$errs" | awk -v t="$loaded_at" '
-            { ts = $1; gsub(/[^0-9.]/, "", ts) }
+            { ts = ""
+              if (match($0, /^[[:space:]]*\[[[:space:]]*[0-9]+(\.[0-9]+)?[[:space:]]*\]/)) {
+                  ts = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", ts) }
+            }
             ts + 0 <= 0 || ts + 0 > t + 0 { print }
         ')
     fi
@@ -1357,7 +1378,9 @@ _tac_dxg_health_check() {
     if [[ -n "$oom_at" ]]; then
         errs=$(printf '%s\n' "$errs" | awk -v oom="$oom_at" '
             {
-                ts = $1; gsub(/[^0-9.]/, "", ts)
+                ts = ""
+                if (match($0, /^[[:space:]]*\[[[:space:]]*[0-9]+(\.[0-9]+)?[[:space:]]*\]/)) {
+                    ts = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", ts) }
                 low = tolower($0)
                 is_12 = (index(low, "failed: -12") > 0)
                 is_severe = (index(low, "failed: -75") > 0 || low ~ /wait_for_completion.*timeout/)
