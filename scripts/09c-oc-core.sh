@@ -1,7 +1,21 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 79
+# Module Version: 80
+#   v80 (2026-12-04): make consecutive `oc purge` runs idempotent, split Phase 1 counts, and clear
+#   kept cron JOB history offline.  Measured after v79: Purge 1 emptied all 4 mains (364 pending
+#   inputs, 7,151 aux rows), yet Purge 2 still flushed, opened an offline window, deleted 8
+#   events, and re-reset all 4 mains because (1) Phase 1 counted all `transcript_events` in the
+#   DB (mostly 8,118 kept cron JOB events across 15 jobs: finn 9, sarah 634, hal 1,657,
+#   jarvis 5,818, plus kai 132), and (2) `sessions.reset` writes 2 structural markers
+#   (`session` + `reset`) that Purge 2 deleted and re-wrote in a loop.  `__oc_purge_main_is_clean`
+#   now recognizes an already-clean main (only `session`/`reset` markers, 0 pending/aux, not
+#   archived/tombstoned) and skips flushing, clearing, stopping the gateway, and resetting when
+#   nothing is dirty; `__oc_purge_agent_event_summary` splits Phase 1 counts into `main` vs
+#   `cron job` events; and `__oc_purge_clear_cron_transcripts` clears historical cron JOB
+#   transcripts, auxiliary leaf rows, `session_transcript_index_state`, and stale
+#   `session_windows.row_transcript_json` previews inside the offline window (after Phase 1
+#   flush, including cron-only agents like kai) while keeping cron `session_nodes`/`session_windows`.
 #   v79 (2026-12-04): emptying a main left `session_pending_inputs` and sibling main-scoped leaf
 #   tables intact, so the chat UI kept showing cancelled updates and messages after `oc purge`.
 #   OpenClaw's `sessions.reset` reuses the same `session_id` and leaves `session_pending_inputs`
@@ -1203,17 +1217,11 @@ function __oc_purge_memory_flush() {
     _idx_before=$(__oc_purge_memory_index_rows "$_db")
     [[ -f "$_ws/DREAMS.md" ]] && _dreams_before=$(sha256sum "$_ws/DREAMS.md" | cut -d' ' -f1)
 
-    # THE WORKLOAD IS SAID BEFORE THE CAP IS SPENT (v69).  A fixed budget against an unbounded
-    # store is a wall the operator cannot see; these two counts are cheap and make the mismatch
-    # visible in the per-agent block, beside the cap that has to cover them.
-    local _events="?" _windows="?"
-    # swallow-ok: an unreadable store reads "?", which the checks below refuse as a count
-    _events=$(__oc_purge_store_read "$_db" "select count(*) from transcript_events;") || _events="?"
-    # swallow-ok: as above
-    _windows=$(__oc_purge_store_read "$_db" \
-        "select count(distinct session_key) from session_windows;") || _windows="?"  # swallow-ok: as above
-    [[ "$_events" =~ ^[0-9]+$ ]] || _events="?"
-    [[ "$_windows" =~ ^[0-9]+$ ]] || _windows="?"
+    # THE WORKLOAD IS SAID BEFORE THE CAP IS SPENT (v69/v80).  A fixed budget against an
+    # unbounded store is a wall the operator cannot see; the split summary distinguishes main
+    # events from kept cron-job history beside the cap that has to cover them.
+    local _ev_summary=""
+    _ev_summary=$(__oc_purge_agent_event_summary "$_db" "$_agent")
     local _cap="${OC_PURGE_BACKFILL_S:-900}"
     local _days="${OC_PURGE_BACKFILL_DAYS:-7}"
     local _max="${OC_PURGE_BACKFILL_CHUNKS:-16}"
@@ -1222,7 +1230,7 @@ function __oc_purge_memory_flush() {
     [[ "$_max" =~ ^[0-9]+$ ]] || _max=16
     (( _max < 1 )) && _max=1
     __tac_info "Memory" \
-        "[$_agent: $_events event(s), $_windows session(s); $_days day(s)/chunk, ${_cap}s cap, max $_max chunk(s)]" \
+        "[$_agent: $_ev_summary; $_days day(s)/chunk, ${_cap}s cap, max $_max chunk(s)]" \
         "$C_Dim"
 
     # ONE CALL WAS THE WALL (v69).  A history larger than the cap could only ever time out, and
@@ -1611,6 +1619,16 @@ function __oc_purge_store_has_table() {
     return 2   # 2 = table absent in an older or minimal fixture
 }
 
+# __oc_purge_table_has_column <db> <table> <col> — 0 when column exists, 2 absent, 1 read error.
+function __oc_purge_table_has_column() {
+    local _db="$1" _tbl="${2//\'/\'\'}" _col="${3//\'/\'\'}" _n
+    _n=$(__oc_purge_store_read "$_db" \
+        "select count(*) from pragma_table_info('$_tbl') where name='$_col';") || return 1
+    [[ "$_n" =~ ^[0-9]+$ ]] || return 1
+    [[ "$_n" == "1" ]] && return 0
+    return 2   # 2 = column absent in an older or minimal fixture
+}
+
 # __oc_purge_main_sid_sql_list <key> — format all main session ids as SQL literals ('id1','id2').
 function __oc_purge_main_sid_sql_list() {
     local _ids _sid _list=""
@@ -1714,6 +1732,44 @@ function __oc_purge_build_main_clear_sql() {
     done
 }
 
+# __oc_purge_main_is_clean <key> — 0 only when main has at most reset markers and 0 aux/flags.
+function __oc_purge_main_is_clean() {
+    local _key="$1" _key_esc="${1//\'/\'\'}" _db _list _rc=0 _state _nav_rc=0 _role_rc=0 _non_struct _aux_out
+    _db=$(__oc_purge_agent_store "$_key") || return 1
+    [[ -n "$_db" && -f "$_db" ]] || return 1
+    __oc_purge_store_has_table "$_db" "session_nodes" || return 1
+    __oc_purge_store_has_table "$_db" "transcript_events" || return 1
+    __oc_purge_table_has_column "$_db" "session_nodes" "entry_json" || _rc=$?
+    (( _rc == 1 )) && return 1
+    if (( _rc == 0 ))
+    then
+        _state=$(__oc_purge_store_read "$_db" \
+            "select case when json_extract(entry_json,'\$.archivedAt') is null
+                and json_extract(entry_json,'\$.mainRestartRecovery') is null
+                then 'clean' else 'dirty' end
+             from session_nodes where session_key='$_key_esc';") || return 1
+        [[ "$_state" == "clean" ]] || return 1
+    fi
+    _list=$(__oc_purge_main_sid_sql_list "$_key") || return 1
+    [[ -n "$_list" ]] || return 1
+    __oc_purge_table_has_column "$_db" "transcript_events" "navigation_type" || _nav_rc=$?
+    __oc_purge_table_has_column "$_db" "transcript_events" "message_role" || _role_rc=$?
+    (( _nav_rc == 1 || _role_rc == 1 )) && return 1
+    if (( _nav_rc == 0 && _role_rc == 0 ))
+    then
+        _non_struct=$(__oc_purge_store_read "$_db" \
+            "select count(*) from transcript_events where session_id in ($_list)
+             and not (coalesce(navigation_type,'') in ('session','reset')
+             and message_role is null);") || return 1
+    else
+        _non_struct=$(__oc_purge_store_read "$_db" \
+            "select count(*) from transcript_events where session_id in ($_list);") || return 1
+    fi
+    [[ "$_non_struct" == "0" ]] || return 1
+    _aux_out=$(__oc_purge_main_aux_counts "$_db" "$_key" "$_list") || return 1
+    [[ "$_aux_out" == "0 0" ]]
+}
+
 # __oc_purge_clear_main_transcripts — empty each main's transcript and leaf state offline.
 #
 # WHY (v67/v79).  The reset line claimed "transcript empty" and nothing made that true:
@@ -1742,6 +1798,10 @@ function __oc_purge_clear_main_transcripts() {
         _db="$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite"
         [[ -f "$_db" ]] || continue
         _key="agent:$_agent:main"
+        if __oc_purge_main_is_clean "$_key"
+        then
+            continue
+        fi
         _list=$(__oc_purge_main_sid_sql_list "$_key") \
             || { _bad=$(( _bad + 1 )); continue; }
         [[ -n "$_list" ]] || continue
@@ -1854,6 +1914,357 @@ function __oc_purge_main_pending_count() {
     _list=$(__oc_purge_main_sid_sql_list "$_key") || return 1
     _where=$(__oc_purge_main_table_where "key_or_sid" "$_key_esc" "$_list") || return 1
     __oc_purge_store_read "$_db" "select count(*) from session_pending_inputs where $_where;"
+}
+
+# __oc_purge_multi_where <mode> <key_list> <sid_list> — SQL WHERE clause over key/session lists.
+function __oc_purge_multi_where() {
+    local _mode="$1" _klist="$2" _slist="$3"
+    case "$_mode" in
+        key_or_sid)
+            if [[ -n "$_klist" && -n "$_slist" ]]
+            then
+                printf 'session_key in (%s) or session_id in (%s)' "$_klist" "$_slist"
+            elif [[ -n "$_klist" ]]
+            then
+                printf 'session_key in (%s)' "$_klist"
+            elif [[ -n "$_slist" ]]
+            then
+                printf 'session_id in (%s)' "$_slist"
+            fi ;;
+        sid_only)
+            if [[ -n "$_slist" ]]
+            then
+                printf 'session_id in (%s)' "$_slist"
+            fi ;;
+        key_only)
+            if [[ -n "$_klist" ]]
+            then
+                printf 'session_key in (%s)' "$_klist"
+            fi ;;
+        *) return 1 ;;
+    esac
+}
+
+# __oc_purge_cron_job_keys <db> — kept cronjob session keys in one store, sorted unique.
+function __oc_purge_cron_job_keys() {
+    local _db="$1" _raw="" _part="" _k="" _rc=0
+    __oc_purge_store_has_table "$_db" "session_windows" || _rc=$?
+    (( _rc == 1 )) && return 1
+    if (( _rc == 0 ))
+    then
+        _part=$(__oc_purge_store_read "$_db" "select distinct session_key from session_windows;") || return 1
+        _raw+="${_raw:+$'\n'}$_part"
+    fi
+    _rc=0
+    __oc_purge_store_has_table "$_db" "session_nodes" || _rc=$?
+    (( _rc == 1 )) && return 1
+    if (( _rc == 0 ))
+    then
+        _part=$(__oc_purge_store_read "$_db" "select distinct session_key from session_nodes;") || return 1
+        _raw+="${_raw:+$'\n'}$_part"
+    fi
+    [[ -n "$_raw" ]] || return 0
+    while IFS= read -r _k
+    do
+        [[ -n "$_k" ]] || continue
+        if [[ "$(__oc_purge_classify_key "$_k")" == "cronjob" ]]
+        then
+            printf '%s\n' "$_k"
+        fi
+    done < <(printf '%s\n' "$_raw" | sed '/^[[:space:]]*$/d' | sort -u)
+    return 0
+}
+
+# __oc_purge_cron_job_sql_lists <db> — echo SQL literal lists: line 1 keys, line 2 session_ids.
+function __oc_purge_cron_job_sql_lists() {
+    local _db="$1" _keys="" _k _klist="" _sids="" _part="" _sid _slist="" _rc=0
+    _keys=$(__oc_purge_cron_job_keys "$_db") || return 1
+    while IFS= read -r _k
+    do
+        [[ -n "$_k" ]] || continue
+        _k=${_k//\'/\'\'}
+        _klist+="${_klist:+,}'$_k'"
+    done <<< "$_keys"
+    if [[ -z "$_klist" ]]
+    then
+        printf '\n\n'
+        return 0
+    fi
+    __oc_purge_store_has_table "$_db" "session_windows" || _rc=$?
+    (( _rc == 1 )) && return 1
+    if (( _rc == 0 ))
+    then
+        _part=$(__oc_purge_store_read "$_db" \
+            "select distinct session_id from session_windows where session_key in ($_klist);") || return 1
+        _sids+="${_sids:+$'\n'}$_part"
+    fi
+    _rc=0
+    __oc_purge_store_has_table "$_db" "session_nodes" || _rc=$?
+    (( _rc == 1 )) && return 1
+    if (( _rc == 0 ))
+    then
+        _part=$(__oc_purge_store_read "$_db" \
+            "select current_session_id from session_nodes where session_key in ($_klist);") || return 1
+        _sids+="${_sids:+$'\n'}$_part"
+    fi
+    while IFS= read -r _sid
+    do
+        [[ -n "$_sid" ]] || continue
+        _sid=${_sid//\'/\'\'}
+        _slist+="${_slist:+,}'$_sid'"
+    done < <(printf '%s\n' "$_sids" | sed '/^[[:space:]]*$/d' | sort -u)
+    printf '%s\n%s\n' "$_klist" "$_slist"
+}
+
+# __oc_purge_cron_counts <db> <key_list> <sid_list> — echo "<ev> <pend> <aux> <stale>".
+function __oc_purge_cron_counts() {
+    local _db="$1" _klist="$2" _slist="$3"
+    local _ev=0 _pend=0 _aux=0 _stale=0 _spec _tbl _mode _where _n _rc=0 _col_rc=0
+    if [[ -z "$_klist" && -z "$_slist" ]]
+    then
+        printf '0 0 0 0\n'
+        return 0
+    fi
+    local -a _specs=(
+        "transcript_events:sid_only"
+        "session_pending_inputs:key_or_sid"
+        "session_input_completions:key_or_sid"
+        "session_reactions:key_or_sid"
+        "trajectory_runtime_events:sid_only"
+        "acp_parent_stream_events:sid_only"
+        "session_transcript_fts_rows:sid_only"
+        "session_transcript_index_state:sid_only"
+        "session_suggestions:key_only"
+        "session_progress_cards:key_only"
+    )
+    for _spec in "${_specs[@]}"
+    do
+        _tbl="${_spec%%:*}"
+        _mode="${_spec#*:}"
+        _rc=0
+        __oc_purge_store_has_table "$_db" "$_tbl" || _rc=$?
+        (( _rc == 2 )) && continue
+        (( _rc == 0 )) || return 1
+        _where=$(__oc_purge_multi_where "$_mode" "$_klist" "$_slist") || return 1
+        [[ -n "$_where" ]] || continue
+        _n=$(__oc_purge_store_read "$_db" "select count(*) from $_tbl where $_where;") || return 1
+        [[ "$_n" =~ ^[0-9]+$ ]] || return 1
+        case "$_tbl" in
+            transcript_events) _ev=$(( _ev + _n )) ;;
+            session_pending_inputs) _pend=$(( _pend + _n )) ;;
+            *) _aux=$(( _aux + _n )) ;;
+        esac
+    done
+    _rc=0
+    __oc_purge_store_has_table "$_db" "session_windows" || _rc=$?
+    (( _rc == 1 )) && return 1
+    if (( _rc == 0 )) && [[ -n "$_slist" ]]
+    then
+        __oc_purge_table_has_column "$_db" "session_windows" "row_transcript_json" || _col_rc=$?
+        (( _col_rc == 1 )) && return 1
+        if (( _col_rc == 0 ))
+        then
+            local _sq="select count(*) from session_windows where session_id in ($_slist) "
+            _sq+="and (row_transcript_json like '%\"hasMessages\":true%' "
+            _sq+="or (json_valid(row_transcript_json) "
+            _sq+="and json_extract(row_transcript_json,'\$.lastMessagePreview') is not null));"
+            _stale=$(__oc_purge_store_read "$_db" "$_sq") || return 1
+            [[ "$_stale" =~ ^[0-9]+$ ]] || return 1
+        fi
+    fi
+    printf '%s %s %s %s\n' "$_ev" "$_pend" "$_aux" "$_stale"
+}
+
+# __oc_purge_agent_has_dirty_cron <agent> — 0 when agent store has cron history/previews to clear.
+function __oc_purge_agent_has_dirty_cron() {
+    local _db="$OC_AGENTS/$1/agent/openclaw-agent.sqlite"
+    local _lists _klist _slist _cout _ev _pend _aux _stale
+    [[ -f "$_db" ]] || return 1
+    _lists=$(__oc_purge_cron_job_sql_lists "$_db") || return 1
+    _klist=$(printf '%s\n' "$_lists" | sed -n '1p')
+    _slist=$(printf '%s\n' "$_lists" | sed -n '2p')
+    [[ -n "$_klist" ]] || return 1
+    _cout=$(__oc_purge_cron_counts "$_db" "$_klist" "$_slist") || return 1
+    read -r _ev _pend _aux _stale <<< "$_cout" || return 1
+    (( _ev > 0 || _pend > 0 || _aux > 0 || _stale > 0 ))
+}
+
+# __oc_purge_build_cron_clear_sql <db> <key_list> <sid_list> — SQL to empty cron job history.
+function __oc_purge_build_cron_clear_sql() {
+    local _db="$1" _klist="$2" _slist="$3"
+    local _spec _tbl _mode _where _rc=0 _c1=0 _c2=0 _c3=0
+    local -a _specs=(
+        "transcript_events:sid_only"
+        "session_pending_inputs:key_or_sid"
+        "session_input_completions:key_or_sid"
+        "session_reactions:key_or_sid"
+        "trajectory_runtime_events:sid_only"
+        "acp_parent_stream_events:sid_only"
+        "session_transcript_fts_rows:sid_only"
+        "session_transcript_index_state:sid_only"
+        "session_suggestions:key_only"
+        "session_progress_cards:key_only"
+    )
+    for _spec in "${_specs[@]}"
+    do
+        _tbl="${_spec%%:*}"
+        _mode="${_spec#*:}"
+        _rc=0
+        __oc_purge_store_has_table "$_db" "$_tbl" || _rc=$?
+        (( _rc == 2 )) && continue
+        (( _rc == 0 )) || return 1
+        _where=$(__oc_purge_multi_where "$_mode" "$_klist" "$_slist") || return 1
+        [[ -n "$_where" ]] || continue
+        printf 'delete from %s where %s;\n' "$_tbl" "$_where"
+    done
+    _rc=0
+    __oc_purge_store_has_table "$_db" "session_windows" || _rc=$?
+    (( _rc == 1 )) && return 1
+    if (( _rc == 0 )) && [[ -n "$_slist" ]]
+    then
+        __oc_purge_table_has_column "$_db" "session_windows" "row_transcript_json" || _c1=$?
+        __oc_purge_table_has_column "$_db" "session_windows" "transcript_updated_at" || _c2=$?
+        __oc_purge_table_has_column "$_db" "session_windows" "row_transcript_updated_at" || _c3=$?
+        (( _c1 == 1 || _c2 == 1 || _c3 == 1 )) && return 1
+        if (( _c1 == 0 && _c2 == 0 && _c3 == 0 ))
+        then
+            local _empty_rt='{"hasMessages":false,"lastMessagePreview":null,'
+            _empty_rt+='"lastAssistantMessage":null,"terminalModel":null,"indexedSeq":null}'
+            printf "update session_windows set row_transcript_json='%s', " "$_empty_rt"
+            printf 'transcript_updated_at=null, row_transcript_updated_at=null '
+            printf 'where session_id in (%s);\n' "$_slist"
+        fi
+    fi
+}
+
+# __oc_purge_clear_cron_transcripts — clear kept cronjob transcripts/previews offline.
+function __oc_purge_clear_cron_transcripts() {
+    local _agent _db _lists _klist _slist _cout _ev _pend _aux _stale
+    local _del_sql _l_ev _l_pend _l_aux _l_stale _fk _msg
+    local _total=0 _ptotal=0 _bad=0
+    local -a _parts=()
+    OC_PURGE_CRON_TRANSCRIPTS_CLEARED=0
+    OC_PURGE_CRON_PENDING_CLEARED=0
+    for _agent in "$@"
+    do
+        _db="$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite"
+        [[ -f "$_db" ]] || continue
+        _lists=$(__oc_purge_cron_job_sql_lists "$_db") || { _bad=$(( _bad + 1 )); continue; }
+        _klist=$(printf '%s\n' "$_lists" | sed -n '1p')
+        _slist=$(printf '%s\n' "$_lists" | sed -n '2p')
+        [[ -n "$_klist" ]] || continue
+        _cout=$(__oc_purge_cron_counts "$_db" "$_klist" "$_slist") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        read -r _ev _pend _aux _stale <<< "$_cout" || { _bad=$(( _bad + 1 )); continue; }
+        (( _ev == 0 && _pend == 0 && _aux == 0 && _stale == 0 )) && continue
+        _del_sql=$(__oc_purge_build_cron_clear_sql "$_db" "$_klist" "$_slist") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        if ! timeout -k 10 120 sqlite3 "$_db" <<SQL
+PRAGMA foreign_keys = ON;
+BEGIN;
+$_del_sql
+COMMIT;
+SQL
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        _cout=$(__oc_purge_cron_counts "$_db" "$_klist" "$_slist") \
+            || { _bad=$(( _bad + 1 )); continue; }
+        read -r _l_ev _l_pend _l_aux _l_stale <<< "$_cout" || { _bad=$(( _bad + 1 )); continue; }
+        if (( _l_ev > 0 || _l_pend > 0 || _l_aux > 0 || _l_stale > 0 ))
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Memory" \
+                "[$_agent: cron clear left $_l_ev ev / $_l_pend pend / $_l_aux aux / $_l_stale prev]" \
+                "$C_Error"
+            continue
+        fi
+        if ! _fk=$(timeout -k 10 60 sqlite3 "file:$_db?mode=ro" "pragma foreign_key_check;")
+        then
+            _bad=$(( _bad + 1 )); continue
+        fi
+        if [[ -n "$_fk" ]]
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Memory" \
+                "[$_agent: the cron transcript clear left referential damage]" "$C_Error"
+            continue
+        fi
+        _total=$(( _total + _ev ))
+        _ptotal=$(( _ptotal + _pend ))
+        _parts=()
+        (( _ev > 0 )) && _parts+=("$_ev cron event(s)")
+        (( _pend > 0 )) && _parts+=("$_pend pending input(s)")
+        (( _aux > 0 )) && _parts+=("$_aux auxiliary record(s)")
+        (( _stale > 0 )) && _parts+=("$_stale preview(s)")
+        _msg=$(printf ', %s' "${_parts[@]}")
+        __tac_info "Memory" "[$_agent: ${_msg#, } cleared (cron job rows kept)]" "$C_Dim"
+    done
+    OC_PURGE_CRON_TRANSCRIPTS_CLEARED=$_total
+    OC_PURGE_CRON_PENDING_CLEARED=$_ptotal
+    if (( _bad > 0 ))
+    then
+        __tac_info "Memory" "[$_bad agent cron transcript(s) could not be cleared]" "$C_Error"
+        return 1
+    fi
+    return 0
+}
+
+# __oc_purge_agent_event_summary <db> <agent> — split store event counts into main vs cron job.
+function __oc_purge_agent_event_summary() {
+    local _db="$1" _agent="$2" _total_ev="?" _windows="?" _main_ev=0 _cron_ev=0 _other=0
+    local _lists _klist _slist _cout _main_label _rc=0
+    __oc_purge_store_has_table "$_db" "transcript_events" || _rc=$?
+    if (( _rc == 0 ))
+    then
+        _total_ev=$(__oc_purge_store_read "$_db" "select count(*) from transcript_events;") \
+            || _total_ev="?"
+    fi
+    _rc=0
+    __oc_purge_store_has_table "$_db" "session_windows" || _rc=$?
+    if (( _rc == 0 ))
+    then
+        _windows=$(__oc_purge_store_read "$_db" \
+            "select count(distinct session_key) from session_windows;") || _windows="?"
+    fi
+    [[ "$_total_ev" =~ ^[0-9]+$ ]] || _total_ev="?"
+    [[ "$_windows" =~ ^[0-9]+$ ]] || _windows="?"
+    if [[ "$_total_ev" == "?" ]]
+    then
+        printf '%s event(s), %s session(s)\n' "$_total_ev" "$_windows"
+        return 0
+    fi
+    _main_ev=$(__oc_purge_main_event_count "agent:$_agent:main") || _main_ev=0
+    [[ "$_main_ev" =~ ^[0-9]+$ ]] || _main_ev=0
+    if _lists=$(__oc_purge_cron_job_sql_lists "$_db")
+    then
+        _klist=$(printf '%s\n' "$_lists" | sed -n '1p')
+        _slist=$(printf '%s\n' "$_lists" | sed -n '2p')
+        if [[ -n "$_klist" ]] && _cout=$(__oc_purge_cron_counts "$_db" "$_klist" "$_slist")
+        then
+            read -r _cron_ev _ _ _ <<< "$_cout" || _cron_ev=0
+            [[ "$_cron_ev" =~ ^[0-9]+$ ]] || _cron_ev=0
+        fi
+    fi
+    if (( _cron_ev > 0 ))
+    then
+        _main_label="$_main_ev main"
+        if (( _main_ev > 0 )) && __oc_purge_main_is_clean "agent:$_agent:main"
+        then
+            _main_label="$_main_ev main (reset-only)"
+        fi
+        _other=$(( _total_ev - _main_ev - _cron_ev ))
+        if (( _other > 0 ))
+        then
+            printf '%s, %s cron job, %s other event(s), %s session(s)\n' \
+                "$_main_label" "$_cron_ev" "$_other" "$_windows"
+        else
+            printf '%s, %s cron job event(s), %s session(s)\n' \
+                "$_main_label" "$_cron_ev" "$_windows"
+        fi
+        return 0
+    fi
+    printf '%s event(s), %s session(s)\n' "$_total_ev" "$_windows"
 }
 
 # __oc_purge_promote_run <agent> <cap> — one bounded `memory promote --apply`; body on stdout.
@@ -2196,6 +2607,8 @@ function __oc_purge_memory_promote_all() {
         # safe moment to write it.
         __oc_purge_clear_main_transcripts "${_agents[@]}"
         OC_PURGE_TRANSCRIPTS_RC=$?
+        __oc_purge_clear_cron_transcripts "${_agents[@]}"
+        OC_PURGE_CRON_TRANSCRIPTS_RC=$?
         return $_prc
     }
 
@@ -3564,11 +3977,38 @@ function oc-purge() {
                     continue
                 fi
                 [[ -n "$_self" && "$_dry_key" == "agent:$_self:main" ]] && continue
-                __tac_info "Session" "[WOULD RESET] $_dry_key" "$C_Dim"
+                if __oc_purge_main_is_clean "$_dry_key"
+                then
+                    __tac_info "Session" "[WOULD KEEP - already clean] $_dry_key" "$C_Dim"
+                else
+                    __tac_info "Session" "[WOULD RESET] $_dry_key" "$C_Dim"
+                fi
             done < <(__oc_purge_session_keys | grep -E ':main$' | sort -u)
             # An agent with no main has nothing to empty, and the preview says so rather than
             # leaving a reader to count the WOULD RESET lines against fourteen agents (v77).
             [[ "$_reset_scope" == "all" ]] && __oc_purge_report_absent_mains
+            local _dry_cron_ag _dry_db
+            if [[ "$_reset_scope" == "all" ]]
+            then
+                for _dry_db in "$OC_AGENTS"/*/agent/openclaw-agent.sqlite
+                do
+                    [[ -f "$_dry_db" ]] || continue
+                    _dry_cron_ag="$(basename "$(dirname "$(dirname "$_dry_db")")")"
+                    [[ -n "$_self" && "$_dry_cron_ag" == "$_self" ]] && continue
+                    if __oc_purge_agent_has_dirty_cron "$_dry_cron_ag"
+                    then
+                        __tac_info "Session" \
+                            "[WOULD CLEAR - cron job history] $_dry_cron_ag (cron job rows kept)" "$C_Dim"
+                    fi
+                done
+            elif [[ -z "$_self" || "$_reset_scope" != "$_self" ]]
+            then
+                if __oc_purge_agent_has_dirty_cron "$_reset_scope"
+                then
+                    __tac_info "Session" \
+                        "[WOULD CLEAR - cron job history] $_reset_scope (cron job rows kept)" "$C_Dim"
+                fi
+            fi
         else
             __tac_info "Sessions" "[reset DISABLED - OC_PURGE_RESET_MAIN is set and empty]" "$C_Dim"
         fi
@@ -3757,6 +4197,8 @@ function oc-purge() {
     # Phase 1 runs first because a promote before a flush has nothing to carry, and because the
     # resets must not happen until both have been given their chance.
     local -a _flush_ok=() _flush_skip=() _flush_done=() _flush_none=()
+    local -a _clean_mains=() _dirty_cron_agents=() _fkeys=()
+    local -A _flush_set=()
     # THE SCOPE MUST EXIST BEFORE PHASE 1 READS IT (v50).  `_reset_scope` used to be assigned
     # further down, next to the reset loop, so at THIS line it was still empty -- and phase 1's
     # own filter `[[ "$_reset_scope" != "all" && "$_reset_key" != "agent::main" ]]` was true for
@@ -3775,15 +4217,13 @@ function oc-purge() {
     fi
     if [[ -n "$_reset_scope" ]] && (( ! _dry_run ))
     then
-        __tac_info "Memory" "[phase 1/3: distilling session history per agent, online]" "$C_Dim"
         # ONE AGENT AT A TIME WAS THE WALL CLOCK (v63).  Each flush is an independent CLI run:
         # measured 2026-12-01, hal alone spent ~4 minutes over 162 sessions (~14 s each) while
         # thirteen other agents queued behind it.  The agents now run in a bounded pool, one
         # report per agent held in its own file so four lanes never interleave.  A single bad
         # lane still only costs its own reset (the gate below is unchanged), and
         # OC_PURGE_FLUSH_JOBS=1 restores the old strict order.
-        local -a _fkeys=()
-        local _fk
+        local _fk _fk_ag _cron_db
         while IFS= read -r _fk
         do
             [[ "$_fk" == *:main ]] || continue
@@ -3796,23 +4236,68 @@ function oc-purge() {
             # lane whose main is about to be reset by someone else, and its session is still
             # live so the flush's own read-back is meaningless.
             [[ -n "$_self" && "$_fk" == "agent:$_self:main" ]] && continue
-            _fk="${_fk#agent:}"
-            _fkeys+=("${_fk%%:*}")
+            _fk_ag="${_fk#agent:}"
+            _fk_ag="${_fk_ag%%:*}"
+            if __oc_purge_main_is_clean "$_fk"
+            then
+                _clean_mains+=("$_fk_ag")
+            else
+                _flush_set["$_fk_ag"]=1
+            fi
         done < <(__oc_purge_session_keys | grep -E ':main$' | sort -u)
-        __oc_purge_flush_all < <(printf '%s\n' "${_fkeys[@]}")
-        _flush_ok+=("${_OC_FLUSH_OK[@]}")
-        _flush_skip+=("${_OC_FLUSH_SKIP[@]}")
-        _flush_done+=("${_OC_FLUSH_DONE[@]}")
-        _flush_none+=("${_OC_FLUSH_NONE[@]}")
-        if (( ${#_flush_skip[@]} > 0 ))
+        if [[ "$_reset_scope" == "all" ]]
         then
-            __tac_info "Memory" \
-                "[${#_flush_skip[@]} agent(s) cannot show a durable flush: ${_flush_skip[*]}]" "$C_Error"
+            for _cron_db in "$OC_AGENTS"/*/agent/openclaw-agent.sqlite
+            do
+                [[ -f "$_cron_db" ]] || continue
+                _fk_ag="$(basename "$(dirname "$(dirname "$_cron_db")")")"
+                [[ -n "$_self" && "$_fk_ag" == "$_self" ]] && continue
+                if __oc_purge_agent_has_dirty_cron "$_fk_ag"
+                then
+                    _dirty_cron_agents+=("$_fk_ag")
+                    _flush_set["$_fk_ag"]=1
+                fi
+            done
+        elif [[ -z "$_self" || "$_reset_scope" != "$_self" ]]
+        then
+            if __oc_purge_agent_has_dirty_cron "$_reset_scope"
+            then
+                _dirty_cron_agents+=("$_reset_scope")
+                _flush_set["$_reset_scope"]=1
+            fi
+        fi
+        if (( ${#_flush_set[@]} > 0 ))
+        then
+            while IFS= read -r _fk_ag
+            do
+                [[ -n "$_fk_ag" ]] && _fkeys+=("$_fk_ag")
+            done < <(printf '%s\n' "${!_flush_set[@]}" | sort)
+        fi
+        if (( ${#_fkeys[@]} == 0 ))
+        then
+            if (( ${#_clean_mains[@]} > 0 )) || [[ "$_reset_scope" == "all" ]]
+            then
+                __tac_info "Memory" \
+                    "[all mains and cron job transcripts are already clean - nothing to flush]" "$C_Dim"
+            fi
+        else
+            __tac_info "Memory" "[phase 1/3: distilling session history per agent, online]" "$C_Dim"
+            __oc_purge_flush_all < <(printf '%s\n' "${_fkeys[@]}")
+            _flush_ok+=("${_OC_FLUSH_OK[@]}")
+            _flush_skip+=("${_OC_FLUSH_SKIP[@]}")
+            _flush_done+=("${_OC_FLUSH_DONE[@]}")
+            _flush_none+=("${_OC_FLUSH_NONE[@]}")
+            if (( ${#_flush_skip[@]} > 0 ))
+            then
+                __tac_info "Memory" \
+                    "[${#_flush_skip[@]} agent(s) cannot show a durable flush: ${_flush_skip[*]}]" \
+                    "$C_Error"
+            fi
         fi
     fi
 
     # 3b-0ii. PHASE 2: the one offline window.  It runs AFTER phase 1 and BEFORE the resets.
-    local _promote_ok=1
+    local _promote_ok=1 _window_opened=0
     # Published by the window's own commands: how many dead store rows were retired, how many
     # transcript events were cleared, and whether either repair failed.  Zero here means the
     # window never opened.
@@ -3821,8 +4306,12 @@ function oc-purge() {
     OC_PURGE_TRANSCRIPTS_CLEARED=0
     OC_PURGE_PENDING_CLEARED=0
     OC_PURGE_TRANSCRIPTS_RC=0
+    OC_PURGE_CRON_TRANSCRIPTS_CLEARED=0
+    OC_PURGE_CRON_PENDING_CLEARED=0
+    OC_PURGE_CRON_TRANSCRIPTS_RC=0
     if (( ${#_flush_ok[@]} > 0 )) && (( ! _dry_run ))
     then
+        _window_opened=1
         # D7.  THE OFFLINE WINDOW WOULD KILL THIS RUN IF IT RUNS IN THE GATEWAY'S CGROUP.
         # Measured 2026-11-26: this exec's /proc/self/cgroup IS the unit's ControlGroup, and the
         # unit is KillMode=mixed, so `systemctl --user stop` SIGKILLs every process left in it —
@@ -3852,6 +4341,11 @@ function oc-purge() {
             _failed=$(( _failed + 1 ))
             _failed_why+=("a main transcript could not be cleared")
         fi
+        if (( OC_PURGE_CRON_TRANSCRIPTS_RC != 0 ))
+        then
+            _failed=$(( _failed + 1 ))
+            _failed_why+=("cron job transcripts could not be cleared")
+        fi
         # THE GATEWAY MUST BE SERVING BEFORE THE RESETS: they are RPC, and phase 2 owns a stop.
         if ! __oc_purge_ensure_serving
         then
@@ -3859,6 +4353,9 @@ function oc-purge() {
                 "[REFUSED - the gateway did not come back from the offline window; no main was reset]" "$C_Error"
             return 1
         fi
+    elif [[ -n "$_reset_scope" ]] && (( ! _dry_run )) && (( ${#_fkeys[@]} == 0 ))
+    then
+        __tac_info "Offline" "[skipped - nothing to promote or clear; gateway untouched]" "$C_Dim"
     fi
 
     # 3b. Reset EVERY agent's main so each comes back EMPTY (owner's call 2026-10-24).
@@ -3884,6 +4381,12 @@ function oc-purge() {
         then
             __oc_purge_report_absent_mains
         fi
+        if (( ${#_clean_mains[@]} > 0 ))
+        then
+            __tac_info "Sessions" \
+                "[${#_clean_mains[@]} main session(s) already clean - skipped reset: ${_clean_mains[*]}]" \
+                "$C_Dim"
+        fi
         while IFS= read -r _reset_key
         do
             [[ "$_reset_key" == *:main ]] || continue
@@ -3908,6 +4411,15 @@ function oc-purge() {
             # a purge that dies on the first bad lane leaves the fleet half-purged.
             local _reset_agent="${_reset_key#agent:}"
             _reset_agent="${_reset_agent%%:*}"
+            if (( ${#_clean_mains[@]} > 0 ))
+            then
+                local _is_clean=0 _cm
+                for _cm in "${_clean_mains[@]}"
+                do
+                    [[ "$_cm" == "$_reset_agent" ]] && _is_clean=1
+                done
+                (( _is_clean == 1 )) && continue
+            fi
             local _proven=0 _a
             for _a in "${_flush_ok[@]}"
             do
@@ -4144,10 +4656,11 @@ function oc-purge() {
     # to the `[Purge Complete]` CANCEL.  `local` at function scope discards the global's value, so
     # a leaked string could never be printed, only lost.  Declared here, before the first use.
     local _extra=""
+    local _mem_acted=$(( _resets + ${#_dirty_cron_agents[@]} ))
     # MEMORY OUTCOME, said in the banner rather than buried (v46).  The clause itself lives in
     # __oc_purge_memory_clause (v71), where "did not run" and "ran with a named failure" are
     # told apart; the banner must not call a partial pass a pass that never ran.
-    _extra+=$(__oc_purge_memory_clause "${#_flush_ok[@]}" "$_resets" "$_promote_ok" \
+    _extra+=$(__oc_purge_memory_clause "${#_flush_ok[@]}" "$_mem_acted" "$_promote_ok" \
         "${OC_PURGE_PROMOTE_WRITTEN:-0}" "${OC_PURGE_PROMOTE_FAILED:-}" \
         "${#_flush_done[@]}" "${#_flush_none[@]}" "${OC_PURGE_PROMOTE_DEFERRED:-}")
     _extra+=", WhatsApp: $_wacli_clause"
@@ -4160,6 +4673,10 @@ function oc-purge() {
     if (( _resets > 0 ))
     then
         _extra+=", $_resets main(s) reset"
+    fi
+    if (( ${#_clean_mains[@]} > 0 ))
+    then
+        _extra+=", ${#_clean_mains[@]} main(s) already clean"
     fi
     if (( _repairs > 0 ))
     then
@@ -4186,13 +4703,22 @@ function oc-purge() {
     then
         _extra+=", ${OC_PURGE_TRANSCRIPTS_CLEARED} transcript event(s) cleared"
     fi
-    if (( ${OC_PURGE_PENDING_CLEARED:-0} > 0 ))
+    if (( ${OC_PURGE_CRON_TRANSCRIPTS_CLEARED:-0} > 0 ))
     then
-        _extra+=", ${OC_PURGE_PENDING_CLEARED} pending input(s) cleared"
+        _extra+=", ${OC_PURGE_CRON_TRANSCRIPTS_CLEARED} cron transcript event(s) cleared"
+    fi
+    local _pending_total=$(( ${OC_PURGE_PENDING_CLEARED:-0} + ${OC_PURGE_CRON_PENDING_CLEARED:-0} ))
+    if (( _pending_total > 0 ))
+    then
+        _extra+=", ${_pending_total} pending input(s) cleared"
     fi
     if (( ${_invisible_left:-0} > 0 ))
     then
         _extra+=", $_invisible_left orphan store row(s) left (invisible to the CLI)"
+    fi
+    if (( _window_opened == 0 && ${#_fkeys[@]} == 0 && ${#_clean_mains[@]} > 0 ))
+    then
+        _extra+=", gateway untouched"
     fi
     if (( _failed > 0 ))
     then

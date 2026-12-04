@@ -1737,6 +1737,281 @@ SQL
     grep -q '2 pending input(s) STILL stored - chat UI will still show them' "$_out"
 }
 
+@test "main transcripts: already-clean main (only session+reset markers, 0 pending/aux) is detected and skipped" {
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    local _db="$TAC_TEST_TMPDIR/agents/vigil/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (
+  session_key text primary key,
+  entry_valid integer,
+  current_session_id text,
+  entry_json text
+);
+create table session_windows (session_id text primary key, session_key text);
+create table transcript_events (
+  rowid integer primary key,
+  session_id text,
+  seq integer,
+  navigation_type text,
+  message_role text
+);
+create table session_pending_inputs (
+  input_id text primary key,
+  session_key text,
+  session_id text,
+  state text
+);
+insert into session_nodes values ('agent:vigil:main', 1, 'sid-main', '{"sessionId":"sid-main"}');
+insert into session_windows values ('sid-main', 'agent:vigil:main');
+insert into transcript_events values (1, 'sid-main', 0, 'session', null);
+insert into transcript_events values (2, 'sid-main', 1, 'reset', null);
+SQL
+    OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+
+    run __oc_purge_main_is_clean agent:vigil:main
+    [ "$status" -eq 0 ]
+
+    __oc_purge_clear_main_transcripts vigil > "$TAC_TEST_TMPDIR/clear.out"
+    [ "$?" -eq 0 ]
+    [ "$OC_PURGE_TRANSCRIPTS_CLEARED" -eq 0 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from transcript_events where session_id='sid-main';")" -eq 2 ]
+
+    # Adding a user message makes the main dirty.
+    sqlite3 "$_db" "insert into transcript_events values (3, 'sid-main', 2, 'message', 'user');"
+    run __oc_purge_main_is_clean agent:vigil:main
+    [ "$status" -ne 0 ]
+
+    # Removing the user message but adding a pending input also makes it dirty.
+    sqlite3 "$_db" "delete from transcript_events where seq = 2; insert into session_pending_inputs values ('p1', 'agent:vigil:main', 'sid-main', 'cancelled');"
+    run __oc_purge_main_is_clean agent:vigil:main
+    [ "$status" -ne 0 ]
+
+    # Removing pending input but marking archivedAt also makes it dirty.
+    sqlite3 "$_db" "delete from session_pending_inputs; update session_nodes set entry_json='{\"archivedAt\":1234}' where session_key='agent:vigil:main';"
+    run __oc_purge_main_is_clean agent:vigil:main
+    [ "$status" -ne 0 ]
+}
+
+@test "cron transcripts: offline clear empties cron job history and resets index/preview while keeping cron session rows" {
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    local _db="$TAC_TEST_TMPDIR/agents/vigil/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (
+  session_key text primary key,
+  entry_valid integer,
+  current_session_id text
+);
+create table session_windows (
+  session_id text primary key,
+  session_key text references session_nodes(session_key) on delete cascade,
+  row_transcript_json text,
+  transcript_updated_at integer,
+  row_transcript_updated_at integer
+);
+create table transcript_events (
+  rowid integer primary key,
+  session_id text references session_windows(session_id) on delete cascade,
+  seq integer
+);
+create table session_pending_inputs (
+  input_id text primary key,
+  session_key text references session_nodes(session_key) on delete cascade,
+  session_id text references session_windows(session_id) on delete cascade,
+  state text
+);
+create table trajectory_runtime_events (
+  session_id text references session_windows(session_id) on delete cascade,
+  seq integer,
+  primary key (session_id, seq)
+);
+create table session_transcript_index_state (
+  session_id text primary key references session_windows(session_id) on delete cascade,
+  indexed_seq integer
+);
+create virtual table session_transcript_fts using fts5(text, session_id UNINDEXED, message_id UNINDEXED);
+create table session_transcript_fts_rows (id integer primary key, session_id text);
+create trigger session_transcript_fts_rows_after_delete after delete on session_transcript_fts_rows
+begin
+  delete from session_transcript_fts where rowid = OLD.id;
+end;
+
+insert into session_nodes values ('agent:vigil:main', 1, 'sid-main');
+insert into session_nodes values ('agent:vigil:cron:j1', 1, 'sid-cron-2');
+insert into session_windows values ('sid-main', 'agent:vigil:main', '{"hasMessages":true}', 100, 100);
+insert into session_windows values ('sid-cron-1', 'agent:vigil:cron:j1', '{"hasMessages":true,"lastMessagePreview":"old-1"}', 200, 200);
+insert into session_windows values ('sid-cron-2', 'agent:vigil:cron:j1', '{"hasMessages":true,"lastMessagePreview":"old-2"}', 300, 300);
+insert into transcript_events values (1, 'sid-main', 1);
+insert into transcript_events values (2, 'sid-cron-1', 1);
+insert into transcript_events values (3, 'sid-cron-2', 1);
+insert into transcript_events values (4, 'sid-cron-2', 2);
+insert into session_pending_inputs values ('p-main', 'agent:vigil:main', 'sid-main', 'cancelled');
+insert into session_pending_inputs values ('p-cron', 'agent:vigil:cron:j1', 'sid-cron-2', 'cancelled');
+insert into trajectory_runtime_events values ('sid-cron-2', 1);
+insert into session_transcript_index_state values ('sid-cron-2', 2);
+insert into session_transcript_fts(rowid, text, session_id, message_id) values (20, 'cron body', 'sid-cron-2', 'mc');
+insert into session_transcript_fts_rows values (20, 'sid-cron-2');
+SQL
+    OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+
+    __oc_purge_clear_cron_transcripts vigil > "$TAC_TEST_TMPDIR/cron.out"
+    [ "$?" -eq 0 ]
+    [ "$OC_PURGE_CRON_TRANSCRIPTS_CLEARED" -eq 3 ]
+    [ "$OC_PURGE_CRON_PENDING_CLEARED" -eq 1 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from transcript_events where session_id in ('sid-cron-1','sid-cron-2');")" -eq 0 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_pending_inputs where session_key='agent:vigil:cron:j1';")" -eq 0 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from trajectory_runtime_events where session_id='sid-cron-2';")" -eq 0 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_transcript_index_state where session_id='sid-cron-2';")" -eq 0 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_transcript_fts_rows where session_id='sid-cron-2';")" -eq 0 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_transcript_fts where session_id='sid-cron-2';")" -eq 0 ]
+    # Cron session_nodes and session_windows rows are KEPT, with empty preview shape.
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_nodes where session_key='agent:vigil:cron:j1';")" -eq 1 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_windows where session_key='agent:vigil:cron:j1';")" -eq 2 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_windows where session_key='agent:vigil:cron:j1' and json_extract(row_transcript_json,'$.hasMessages') = 0 and json_extract(row_transcript_json,'$.lastMessagePreview') is null and transcript_updated_at is null and row_transcript_updated_at is null;")" -eq 2 ]
+    # Main transcript and pending inputs are UNTOUCHED by cron clear.
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from transcript_events where session_id='sid-main';")" -eq 1 ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from session_pending_inputs where session_key='agent:vigil:main';")" -eq 1 ]
+    [ -z "$(sqlite3 "file:$_db?mode=ro" 'pragma foreign_key_check;')" ]
+}
+
+@test "oc-purge idempotency: already-clean mains and clean cron jobs skip flush, offline window, and reset" {
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    export __TAC_OPENCLAW_OK=1
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET
+    export OC_PURGE_SELF_AGENT=
+    local _db="$OC_AGENTS/vigil/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (
+  session_key text primary key,
+  entry_valid integer,
+  current_session_id text,
+  entry_json text
+);
+create table session_windows (
+  session_id text primary key,
+  session_key text,
+  row_transcript_json text
+);
+create table transcript_events (
+  rowid integer primary key,
+  session_id text,
+  seq integer,
+  navigation_type text,
+  message_role text
+);
+insert into session_nodes values ('agent:vigil:main', 1, 'sid-main', '{"sessionId":"sid-main"}');
+insert into session_nodes values ('agent:vigil:cron:j1', 1, 'sid-cron', '{}');
+insert into session_windows values ('sid-main', 'agent:vigil:main', '{"hasMessages":false}');
+insert into session_windows values ('sid-cron', 'agent:vigil:cron:j1', '{"hasMessages":false,"lastMessagePreview":null}');
+insert into transcript_events values (1, 'sid-main', 0, 'session', null);
+insert into transcript_events values (2, 'sid-main', 1, 'reset', null);
+SQL
+    local _out="$TAC_TEST_TMPDIR/idem.out" _called="$TAC_TEST_TMPDIR/called.log"
+    : > "$_out"
+    : > "$_called"
+    __tac_info() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$_out"; }
+    __oc_purge_store_census() { return 0; }
+    __oc_purge_agent_ids() { printf '%s\n' vigil; }
+    __oc_purge_session_keys() { printf '%s\n' agent:vigil:main agent:vigil:cron:j1; }
+    __oc_purge_broken_tombstones() { :; }
+    __oc_purge_memory_flush() { echo "flush:$1" >> "$_called"; return 0; }
+    __oc_purge_memory_promote_all() { echo "promote:$*" >> "$_called"; return 0; }
+    __oc_purge_ensure_serving() { return 0; }
+    __oc_purge_delete_sessions() { printf '%s' "0 1 1 0 0 0"; }
+    __oc_purge_prune_orphans() { printf '%s' "0"; }
+    __oc_purge_store_left_count() { printf '%s' "0"; return 0; }
+    __oc_purge_reset_main() { echo "reset:$1" >> "$_called"; return 0; }
+    openclaw() { printf '%s\n' '{"sessions":[],"stores":[]}'; return 0; }
+    stub_timeout
+    run oc-purge
+    [ "$status" -eq 0 ]
+    [ ! -s "$_called" ]
+    grep -q 'already clean - skipped reset: vigil' "$_out"
+    grep -q 'gateway untouched' "$_out"
+    grep -q 'Purge Complete \[store reset' "$_out"
+}
+
+@test "oc-purge cron-only: agent with NO main (like kai) but dirty cron job is flushed before cron clear" {
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    export __TAC_OPENCLAW_OK=1
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET
+    export OC_PURGE_SELF_AGENT=
+    local _db="$OC_AGENTS/kai/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (
+  session_key text primary key,
+  entry_valid integer,
+  current_session_id text
+);
+create table session_windows (session_id text primary key, session_key text);
+create table transcript_events (rowid integer primary key, session_id text, seq integer);
+insert into session_nodes values ('agent:kai:cron:j1', 1, 'sid-kai-cron');
+insert into session_windows values ('sid-kai-cron', 'agent:kai:cron:j1');
+insert into transcript_events values (1, 'sid-kai-cron', 1);
+insert into transcript_events values (2, 'sid-kai-cron', 2);
+SQL
+    local _out="$TAC_TEST_TMPDIR/cron-only.out" _flushed="$TAC_TEST_TMPDIR/flushed.log" _prom="$TAC_TEST_TMPDIR/prom.log"
+    : > "$_out"
+    : > "$_flushed"
+    : > "$_prom"
+    __tac_info() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$_out"; }
+    __oc_purge_store_census() { return 0; }
+    __oc_purge_agent_ids() { printf '%s\n' kai; }
+    __oc_purge_session_keys() { printf '%s\n' agent:kai:cron:j1; }
+    __oc_purge_broken_tombstones() { :; }
+    __oc_purge_memory_flush() { printf '%s\n' "$1" >> "$_flushed"; return 2; }
+    __oc_purge_memory_promote_all() { printf '%s\n' "$*" >> "$_prom"; return 0; }
+    __oc_purge_ensure_serving() { return 0; }
+    __oc_purge_delete_sessions() { printf '%s' "0 0 1 0 0 0"; }
+    __oc_purge_prune_orphans() { printf '%s' "0"; }
+    __oc_purge_store_left_count() { printf '%s' "0"; return 0; }
+    openclaw() { printf '%s\n' '{"sessions":[],"stores":[]}'; return 0; }
+    stub_timeout
+    run oc-purge
+    [ "$status" -eq 0 ]
+    grep -qx 'kai' "$_flushed"
+    grep -qx 'kai' "$_prom"
+}
+
+@test "phase 1 summary: splits main vs cron job event counts" {
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    local _db="$OC_AGENTS/sarah/agent/openclaw-agent.sqlite"
+    mkdir -p "$(dirname "$_db")"
+    sqlite3 "$_db" <<'SQL'
+create table session_nodes (
+  session_key text primary key,
+  entry_valid integer,
+  current_session_id text,
+  entry_json text
+);
+create table session_windows (session_id text primary key, session_key text);
+create table transcript_events (
+  rowid integer primary key,
+  session_id text,
+  seq integer,
+  navigation_type text,
+  message_role text
+);
+insert into session_nodes values ('agent:sarah:main', 1, 'sid-main', '{}');
+insert into session_nodes values ('agent:sarah:cron:j1', 1, 'sid-cron', '{}');
+insert into session_windows values ('sid-main', 'agent:sarah:main');
+insert into session_windows values ('sid-cron', 'agent:sarah:cron:j1');
+insert into transcript_events values (1, 'sid-main', 0, 'session', null);
+insert into transcript_events values (2, 'sid-main', 1, 'reset', null);
+insert into transcript_events values (3, 'sid-cron', 1, 'message', 'user');
+insert into transcript_events values (4, 'sid-cron', 2, 'message', 'assistant');
+insert into transcript_events values (5, 'sid-cron', 3, 'message', 'user');
+insert into transcript_events values (6, 'sid-cron', 4, 'message', 'assistant');
+insert into transcript_events values (7, 'sid-cron', 5, 'message', 'user');
+SQL
+    run __oc_purge_agent_event_summary "$_db" sarah
+    [ "$status" -eq 0 ]
+    [[ "$output" == "2 main (reset-only), 5 cron job event(s), 2 session(s)" ]]
+}
+
 @test "the reset phase NAMES agents that have no main session" {
     # Measured 2026-12-04: ten of fourteen agents held no session row, the reset loop printed
     # nothing for them, and the banner's "4 main(s) reset" read as fourteen-of-fourteen under a

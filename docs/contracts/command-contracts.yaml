@@ -717,17 +717,30 @@ commands:
       - witness: __oc_purge_clear_main_transcripts
         file: scripts/09c-oc-core.sh
         asserts: >-
-          every window and key of each flushed main is cleared at rest inside the offline window
-          with `PRAGMA foreign_keys = ON` across `transcript_events` (cascading to
+          every window and key of each dirty flushed main is cleared at rest inside the offline
+          window with `PRAGMA foreign_keys = ON` across `transcript_events` (cascading to
           `transcript_event_identities`, `session_transcript_active_events`, and
           `session_transcript_active_event_facts`), `session_pending_inputs`, and sibling
           main-scoped leaf tables (`session_input_completions`, `session_reactions`,
           `trajectory_runtime_events`, `acp_parent_stream_events`, `session_transcript_fts_rows`,
           `session_suggestions`, `session_progress_cards`); missing optional tables are skipped,
-          pending/auxiliary rows still trigger clearing when `transcript_events` is already empty,
-          zero remaining rows and empty `pragma foreign_key_check` are verified, other sessions'
-          rows stay untouched, and Phase 3 reads back `session_pending_inputs` to warn if any
-          remain.  A main whose flush was not proven is not passed to this arm at all.
+          already-clean mains (`__oc_purge_main_is_clean`: at most `session`/`reset` markers,
+          zero pending/auxiliary rows, not archived/tombstoned) are skipped so consecutive runs are
+          idempotent and do not stop the gateway when nothing is dirty, pending/auxiliary rows
+          still trigger clearing when `transcript_events` is already empty, zero remaining rows
+          and empty `pragma foreign_key_check` are verified, other sessions' rows stay untouched,
+          and Phase 3 reads back `session_pending_inputs` to warn if any remain.  A main whose
+          flush was not proven is not passed to this arm at all.
+      - witness: __oc_purge_clear_cron_transcripts
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          kept `cronjob` sessions (across all flushed agents, including cron-only agents with no
+          main) have their historical `transcript_events`, `session_pending_inputs`, sibling leaf
+          tables, `session_transcript_index_state`, and stale `session_windows.row_transcript_json`
+          previews cleared at rest inside the offline window with `PRAGMA foreign_keys = ON` while
+          preserving all `cronjob` `session_nodes` and `session_windows` rows, verified by zero
+          read-back and empty `pragma foreign_key_check`; Phase 1 splits per-agent counts into
+          main vs cron-job events via `__oc_purge_agent_event_summary`.
       - witness: _oc_promote_pass
         file: scripts/09c-oc-core.sh
         asserts: >-
