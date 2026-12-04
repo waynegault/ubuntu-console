@@ -714,15 +714,19 @@ EOS
     # probe-refused arm.  A banner that printed DID NOT RUN for both would pass one case and
     # hide the other, which is the defect the 2026-12-04 run measured.
     source "$REPO_ROOT/scripts/09c-oc-core.sh"
-    local _partial="" _empty=""
-    _partial=$(__oc_purge_memory_clause 4 4 0 0 "jarvis: BUDGET EXHAUSTED at 300s (not a refusal)")
-    [[ "$_partial" == *"memory: 4 flushed"* ]]
+    local _partial="" _empty="" _noop=""
+    _partial=$(__oc_purge_memory_clause 4 4 0 0 "jarvis: BUDGET EXHAUSTED at 300s (not a refusal)" 2 2)
+    [[ "$_partial" == *"memory: 2 distilled, 2 nothing to do"* ]]
     [[ "$_partial" == *"promote PARTIAL"* ]]
     [[ "$_partial" == *"jarvis: BUDGET EXHAUSTED"* ]]
     [[ "$_partial" == *"the staged memory survives"* ]]
     [[ "$_partial" != *"DID NOT RUN"* ]]
-    _empty=$(__oc_purge_memory_clause 4 4 0 0 "")
+    _empty=$(__oc_purge_memory_clause 4 4 0 0 "" 2 2)
     [[ "$_empty" == *"PROMOTE DID NOT RUN"* ]]
+    # A GATE COUNT IS NOT A FLUSH COUNT (v73): four no-ops must not read as four flushed.
+    _noop=$(__oc_purge_memory_clause 4 4 1 0 "" 0 4)
+    [[ "$_noop" == *"memory: 0 distilled, 4 nothing to do"* ]]
+    [[ "$_noop" != *"flushed"* ]]
 }
 
 @test "flush: [secrets] chatter ahead of the JSON must not make a healthy body unreadable" {

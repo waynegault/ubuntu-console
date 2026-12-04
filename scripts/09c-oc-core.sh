@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 72
+# Module Version: 73
+#   v73 (2026-12-04): the 2026-12-04 run printed "memory: 4 flushed" while every phase-1 line
+#   read "0 candidates (history already processed)" -- 0 distilled, 4 nothing to do.  The flush
+#   dispatch kept ONE reset-scope list (`_OC_FLUSH_OK`) for rc 0 and rc 2, and the banner printed
+#   its length as "flushed", so the delegate's own already-processed verdict was reported as a
+#   distillation.  `_OC_FLUSH_DONE` (rc 0) and `_OC_FLUSH_NONE` (rc 2) are now counted apart and
+#   `__oc_purge_memory_clause` says "N distilled, M nothing to do"; the reset gate still reads
+#   the one `_OC_FLUSH_OK` list, so a lane with no history is still reset.  The reset report also
+#   tells a post-reset count from a leftover: when phase 2's clear proved the session was 0, the
+#   events the reset then writes are "written by the reset", and only a clear that did not prove
+#   0 prints "still stored" as a warning.
 #   v72 (2026-12-04): the flush accepted a DREAMS.md hash as provenance.  Measured the same run:
 #   jarvis reported 172 candidate(s) with 0 staged and the gate passed on the diary alone.
 #   "0 staged" is the IDEMPOTENT answer only when the store holds backfill provenance;
@@ -1259,6 +1269,13 @@ function __oc_purge_flush_worker() {
 function __oc_purge_flush_all() {
     _OC_FLUSH_OK=()
     _OC_FLUSH_SKIP=()
+    # A GATE COUNT IS NOT A FLUSH COUNT (v73).  _OC_FLUSH_OK is the RESET scope -- rc 0 (a
+    # durable staging) and rc 2 ("nothing to do", the delegate's own already-processed verdict)
+    # both license a reset.  The banner printed ${#_OC_FLUSH_OK[@]} as "flushed", so a run whose
+    # every agent answered "0 candidates (history already processed)" reported four flushed and
+    # none distilled.  DONE and NONE are counted apart from the gate so the tally can say which.
+    _OC_FLUSH_DONE=()
+    _OC_FLUSH_NONE=()
     local _fjobs="${OC_PURGE_FLUSH_JOBS:-4}"
     [[ "$_fjobs" =~ ^[0-9]+$ ]] || _fjobs=4
     (( _fjobs < 1 )) && _fjobs=1
@@ -1292,7 +1309,8 @@ function __oc_purge_flush_all() {
             # recorded it as OK each time -- a report that claimed a pool it never ran.
             __oc_purge_memory_flush "$_k" || _frc=$?
             case "$_frc" in
-                0|2) _OC_FLUSH_OK+=("$_k") ;;
+                0)   _OC_FLUSH_OK+=("$_k"); _OC_FLUSH_DONE+=("$_k") ;;
+                2)   _OC_FLUSH_OK+=("$_k"); _OC_FLUSH_NONE+=("$_k") ;;
                 *)   _OC_FLUSH_SKIP+=("$_k") ;;
             esac
         done
@@ -1345,8 +1363,11 @@ function __oc_purge_flush_all() {
                 cat "${_flog[$_s]}"
             fi
             case "$_frc" in
-                0|2) _OC_FLUSH_OK+=("${_fagent[$_s]}") ;;
-                *)   _OC_FLUSH_SKIP+=("${_fagent[$_s]}") ;;
+                0) _OC_FLUSH_OK+=("${_fagent[$_s]}")
+                   _OC_FLUSH_DONE+=("${_fagent[$_s]}") ;;
+                2) _OC_FLUSH_OK+=("${_fagent[$_s]}")
+                   _OC_FLUSH_NONE+=("${_fagent[$_s]}") ;;
+                *) _OC_FLUSH_SKIP+=("${_fagent[$_s]}") ;;
             esac
             _fpid[_s]=""; _fagent[_s]=""; _flog[_s]=""
             _frun=$(( _frun - 1 ))
@@ -1817,11 +1838,14 @@ function __oc_purge_main_event_count() {
 # been evaluated and one had been terminated, so the summary claimed nothing had run.  The
 # clause is derived here so a direct call can tell the three apart: a written count, a named
 # partial failure, and an empty failure list (the probe refused).
-# Takes (flushed, resets, promote_ok, written, failed) and prints the leading ", memory: …" or
-# nothing when there is no memory outcome to report.
+# A GATE COUNT IS NOT A FLUSH COUNT (v73).  The first count is the RESET scope (rc 0 and rc 2);
+# `_done`/`_none` are split out of it so the line says how many agents distilled and how many
+# answered "history already processed".  A run with four no-ops printed "4 flushed" before this.
+# Takes (flushed, resets, promote_ok, written, failed, done, none) and prints the leading
+# ", memory: …" or nothing when there is no memory outcome to report.
 function __oc_purge_memory_clause() {
     local _flushed="${1:-0}" _resets="${2:-0}" _promote_ok="${3:-0}"
-    local _written="${4:-0}" _failed="${5:-}"
+    local _written="${4:-0}" _failed="${5:-}" _done="${6:-0}" _none="${7:-0}"
     if (( _flushed <= 0 )) || (( _resets <= 0 ))
     then
         return 0
@@ -1830,19 +1854,22 @@ function __oc_purge_memory_clause() {
     then
         if (( _written > 0 ))
         then
-            printf ', memory: %s flushed, %s promoted' "$_flushed" "$_written"
+            printf ', memory: %s distilled, %s nothing to do, %s promoted' \
+                "$_done" "$_none" "$_written"
         else
-            printf ', memory: %s flushed, 0 promoted (below threshold)' "$_flushed"
+            printf ', memory: %s distilled, %s nothing to do, 0 promoted (below threshold)' \
+                "$_done" "$_none"
         fi
         return 0
     fi
     if [[ -n "$_failed" ]]
     then
-        printf ', memory: %s flushed, promote PARTIAL - %s' "$_flushed" "$_failed"
+        printf ', memory: %s distilled, %s nothing to do, promote PARTIAL - %s' \
+            "$_done" "$_none" "$_failed"
         printf '; the staged memory survives; re-run offline promote'
         return 0
     fi
-    printf ', memory: %s flushed, PROMOTE DID NOT RUN' "$_flushed"
+    printf ', memory: %s distilled, %s nothing to do, PROMOTE DID NOT RUN' "$_done" "$_none"
 }
 
 # __oc_purge_promote_possible — 0 when `memory promote` can be admitted at all on this box.
@@ -3104,7 +3131,7 @@ function oc-purge() {
     #   PHASE 3  the resets, which need the Gateway back because they are RPC.
     # Phase 1 runs first because a promote before a flush has nothing to carry, and because the
     # resets must not happen until both have been given their chance.
-    local -a _flush_ok=() _flush_skip=()
+    local -a _flush_ok=() _flush_skip=() _flush_done=() _flush_none=()
     # THE SCOPE MUST EXIST BEFORE PHASE 1 READS IT (v50).  `_reset_scope` used to be assigned
     # further down, next to the reset loop, so at THIS line it was still empty -- and phase 1's
     # own filter `[[ "$_reset_scope" != "all" && "$_reset_key" != "agent::main" ]]` was true for
@@ -3150,6 +3177,8 @@ function oc-purge() {
         __oc_purge_flush_all < <(printf '%s\n' "${_fkeys[@]}")
         _flush_ok+=("${_OC_FLUSH_OK[@]}")
         _flush_skip+=("${_OC_FLUSH_SKIP[@]}")
+        _flush_done+=("${_OC_FLUSH_DONE[@]}")
+        _flush_none+=("${_OC_FLUSH_NONE[@]}")
         if (( ${#_flush_skip[@]} > 0 ))
         then
             __tac_info "Memory" \
@@ -3263,11 +3292,20 @@ function oc-purge() {
                    if [[ "$_reset_events" == "0" ]]
                    then
                        __tac_info "Sessions" "[$_reset_key reset - transcript empty]" "$C_Dim"
-                   else
-                       # SAY WHAT IS TRUE: the reset restarts the lane's context; if events are
-                       # still stored, the operator needs to know that, not a promise.
+                   elif (( ${OC_PURGE_TRANSCRIPTS_RC:-1} == 0 ))
+                   then
+                       # THE CLEAR PROVED 0 BEFORE THE RESET (v73): these events are the reset's
+                       # own writes, not leftovers.  "still stored" read as a failed clear on a
+                       # run whose phase-2 line already said the session was emptied.
                        __tac_info "Sessions" \
-                           "[$_reset_key reset - context restarted, $_reset_events event(s) still stored]" \
+                           "[$_reset_key reset - context restarted, $_reset_events event(s) written by the reset]" \
+                           "$C_Dim"
+                   else
+                       # SAY WHAT IS TRUE: the reset restarts the lane's context, but the clear
+                       # did not prove the session was 0, so these are leftovers the operator
+                       # must inspect -- not a promise.
+                       __tac_info "Sessions" \
+                           "[$_reset_key reset - context restarted, $_reset_events event(s) still stored - the clear did not prove 0]" \
                            "$C_Warning"
                    fi ;;
                 3) : ;;
@@ -3446,7 +3484,8 @@ function oc-purge() {
     # __oc_purge_memory_clause (v71), where "did not run" and "ran with a named failure" are
     # told apart; the banner must not call a partial pass a pass that never ran.
     _extra+=$(__oc_purge_memory_clause "${#_flush_ok[@]}" "$_resets" "$_promote_ok" \
-        "${OC_PURGE_PROMOTE_WRITTEN:-0}" "${OC_PURGE_PROMOTE_FAILED:-}")
+        "${OC_PURGE_PROMOTE_WRITTEN:-0}" "${OC_PURGE_PROMOTE_FAILED:-}" \
+        "${#_flush_done[@]}" "${#_flush_none[@]}")
     if (( ${#_flush_skip[@]} > 0 ))
     then
         _extra+=", ${#_flush_skip[@]} reset(s) skipped (no durable flush)"

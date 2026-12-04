@@ -458,8 +458,8 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, and a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
-    version: 10
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone, and a flush tally that says "N distilled, M nothing to do" rather than counting the delegate's already-processed verdict as flushed; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    version: 11
     updated: 2026-12-04
     status: active
     scope: both
@@ -569,6 +569,16 @@ commands:
     #   staged" into the provenance count the store holds, and a candidate set with NO provenance
     #   REFUSES the reset and is named.  A positive count passes without a promote run, so the
     #   deferral still holds.
+    # v11 (2026-12-04) — the run printed "memory: 4 flushed" while every phase-1 line read "0
+    #   candidates (history already processed)": 0 distilled, 4 nothing to do.  The dispatch kept
+    #   ONE reset-scope list (`_OC_FLUSH_OK`) for rc 0 and rc 2, and the banner printed its length
+    #   as "flushed", so the delegate's own already-processed verdict read as a distillation.
+    #   `_OC_FLUSH_DONE` (rc 0) and `_OC_FLUSH_NONE` (rc 2) are now counted apart and
+    #   `__oc_purge_memory_clause` says "N distilled, M nothing to do"; the reset gate still reads
+    #   the one `_OC_FLUSH_OK` list, so a lane with no history is still reset.  The reset report
+    #   also tells a post-reset count from a leftover: when phase 2's clear proved the session was
+    #   0, the events the reset then writes are "written by the reset", and only a clear that did
+    #   not prove 0 prints "still stored" as a warning.
     verified_by:
       - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
       - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
@@ -679,11 +689,13 @@ commands:
         file: scripts/09c-oc-core.sh
         asserts: >-
           the banner's memory clause is derived from (flushed, resets, promote_ok, written,
-          failed): a written count prints "N promoted", a zero write prints "0 promoted (below
-          threshold)", a non-empty failed list prints "promote PARTIAL - <agent: reason>" plus
-          "the staged memory survives; re-run offline promote", and ONLY an empty failed list
-          with promote_ok 0 prints "PROMOTE DID NOT RUN".  A partial pass can never read as a
-          pass that never ran.
+          failed, done, none): the tally prints "<done> distilled, <none> nothing to do" and a
+          written count adds "N promoted", a zero write adds "0 promoted (below threshold)", a
+          non-empty failed list adds "promote PARTIAL - <agent: reason>" plus "the staged memory
+          survives; re-run offline promote", and ONLY an empty failed list with promote_ok 0
+          adds "PROMOTE DID NOT RUN".  The first count is the RESET scope (rc 0 and rc 2), never
+          a flush tally: four no-ops print "0 distilled, 4 nothing to do", never "4 flushed".  A
+          partial pass can never read as a pass that never ran.
       - witness: __oc_purge_memory_backfill_origin_rows
         file: scripts/09c-oc-core.sh
         asserts: >-
