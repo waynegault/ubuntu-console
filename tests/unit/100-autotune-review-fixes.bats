@@ -110,15 +110,16 @@ EOF
     # Profile resets LLM_REGISTRY to $HOME/models/active/models.conf on this box.
     mkdir -p "$SANDBOX/home/models/active"
     local reg="$SANDBOX/home/models/active/models.conf"
-    # Col 18 = slow, Col 44 = certified vs indicative (exact 48 columns).
+    # Col 19 = slow, Col 45 = certified vs indicative (exact 50 columns).  The blank
+    # between gpu_layers (7) and ctx (9) is gguf_ctx (8): the model file's own window.
     {
-        printf '1|Slow Certified|slow-cert.gguf|27G|Q6_K/q8_0/q8_0|qwen2|999|8192|10|1024|256|1|1024|native|auto|on|8.4|slow|no|no'
-        printf '||||||||||||||||||||||||certified||||\n'
-        printf '2|Slow Indicative|slow-ind.gguf|20G|Q4_K_M/q8_0/q8_0|qwen2|999|8192|10|1024|256|1|1024|native|auto|on|3.8|slow|no|no'
-        printf '||||||||||||||||||||||||indicative||||\n'
+        printf '1|Slow Certified|slow-cert.gguf|27G|Q6_K/q8_0/q8_0|qwen2|999||8192|10|1024|256|1|1024|native|auto|on|8.4|slow|no|no'
+        printf '||||||||||||||||||||||||certified|||||\n'
+        printf '2|Slow Indicative|slow-ind.gguf|20G|Q4_K_M/q8_0/q8_0|qwen2|999||8192|10|1024|256|1|1024|native|auto|on|3.8|slow|no|no'
+        printf '||||||||||||||||||||||||indicative|||||\n'
     } > "$reg"
-    [ "$(awk -F'|' 'NR==1{print $18"|"$44}' "$reg")" = "slow|certified" ]
-    [ "$(awk -F'|' 'NR==2{print $18"|"$44}' "$reg")" = "slow|indicative" ]
+    [ "$(awk -F'|' 'NR==1{print $19"|"$45}' "$reg")" = "slow|certified" ]
+    [ "$(awk -F'|' 'NR==2{print $19"|"$45}' "$reg")" = "slow|indicative" ]
 
     local ledger="$SANDBOX/ledger"
     printf '60\n' > "$ledger"
@@ -277,9 +278,9 @@ EOF
         "" "" "" "" "" "" "" "Q4_K_M/q8_0/q8_0" "999" \
         "" "" "" "" "" "" "chat" "" "" "" "" "" "" "" "" "8192" "10" "off" "off"
     local row; row=$(grep '^1|' "$LLM_REGISTRY")
-    [ "$(echo "$row" | cut -d'|' -f15)" = "off" ]
     [ "$(echo "$row" | cut -d'|' -f16)" = "off" ]
-    [ "$(echo "$row" | cut -d'|' -f48)" = "8192" ]
+    [ "$(echo "$row" | cut -d'|' -f17)" = "off" ]
+    [ "$(echo "$row" | cut -d'|' -f49)" = "8192" ]
 }
 
 @test "card7: autotune-rows pre-flight uses 12-char boot_id matching batch ledger name" {

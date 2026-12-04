@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 175
+# Module Version: 177
+#   v177 (2026-12-04): the saved-row report and the avg-prompt read follow gguf_ctx (8);
+#     tps is 18, tps->autotuned is 19, workload 34, ttft 35, avg prompt 38, meas_state 45.
+#   v176 (2026-12-04): the row-5 halt of 2026-12-03 is read as what it was, not as a wedge
+#     by default.  Four separate defects each turned a slow 73.3 GiB load into a lost row:
+#       * the readiness window is sized from the FILE alone, so a model that loaded in ~730 s
+#         at ctx 12288 and ~850 s at ctx 18432 still got 960 s; __autotune_launch_window now
+#         sizes the NEXT launch from the ready time this row MEASURED (2x, hard-capped);
+#       * a timeout is counted as adapter degradation even at a ctx/KV the row never loaded;
+#         __autotune_launch_signature makes the stall chain COMPARABLE-only, so "needs
+#         longer" is recorded as the rung's window_timeout instead of halting the batch;
+#       * a server healthy on the window's LAST second returned 0 with hw == AT_WINDOW_S and
+#         was then read as a timeout: the launch now sets _BENCH_LAUNCH_READY and the caller
+#         tests that flag, not the loop counter;
+#       * the phase-4 climb paid two more 16-minute loads on a row already at the
+#         all-weights ceiling (3.49/3.57 tps vs 3.64 bandwidth/size) — it now stops there.
+#     Row 1's false INDICATIVE is the same clock story: a warm-up that expired at 21% was
+#     ignored, so p1 became a cold drift anchor and a p2 sample set was saved beside a p1
+#     tps.  __autotune_warm_card_twice retries the warm-up once with a doubled bound, an
+#     anchor known cold no longer fires the drift term, and the cert's spread/samples are
+#     snapshotted so the saved figure and its spread describe the same measurement.
+#     The clean-room drain now returns 1 when VRAM is still moving, and AUTOTUNE_DRAIN_
+#     UNSETTLED stamps the rows INDICATIVE: single-tenancy was not proved.
 #   v175 (2026-12-03): a certification the row has ALREADY taken survives a budget that
 #     its own spawn exhausted.  Measured in `model autotune 1 5 13 15 16 17` (log
 #     autotune-20261203-181342-rows-1_to_17.log): the campaign started at 53/60 with seven
@@ -356,7 +378,7 @@ ENTRY=$(awk -F'|' -v f="$MODEL_FILE" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/
     echo "Error: '$MODEL_REF' is not a model file in the registry — pass a row number or the .gguf file name" >&2
     exit 1; }
 
-IFS='|' read -r _num name file size _qc _arch gpu_layers _ctx _thr _ba _ub _pa _fi _be _mm _fa _tps _autotuned _isdef _vram _prefill _p2ctx _p2b _p2u _p2tps _p2pf _stype _sdmodel _snmax _sngl _sdevice _sacceptlen <<< "$ENTRY"
+IFS='|' read -r _num name file size _qc _arch gpu_layers _gguf_ctx _ctx _thr _ba _ub _pa _fi _be _mm _fa _tps _autotuned _isdef _vram _prefill _p2ctx _p2b _p2u _p2tps _p2pf _stype _sdmodel _snmax _sngl _sdevice _sacceptlen <<< "$ENTRY"
 MODEL="$_num"
 [[ -n "$MODEL" ]] || { echo "Error: registry row for '$MODEL_FILE' has no number" >&2; exit 1; }
 
@@ -481,6 +503,7 @@ KV_QUANTS=${LLM_AUTOTUNE_KV_QUANTS:-"q8_0/q8_0 q4_0/q4_0"}
 _AUTOTUNE_BOOT_ID="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-12)"
 _CUDA_CYCLE_FILE="${CUDA_CYCLE_FILE:-/dev/shm/autotune-cuda-cycles-${_AUTOTUNE_BOOT_ID:-unknown}}"
 _CUDA_STALL_FILE="${CUDA_STALL_FILE:-/dev/shm/autotune-degrade-stalls-${_AUTOTUNE_BOOT_ID:-unknown}}"
+_CUDA_STALL_SIG_FILE="${CUDA_STALL_SIG_FILE:-/dev/shm/autotune-degrade-stall-sig-${_AUTOTUNE_BOOT_ID:-unknown}}"
 _VRAM_BOOT_BASELINE_FILE="${TAC_VRAM_BASELINE_FILE:-/dev/shm/autotune-vram-baseline-${_AUTOTUNE_BOOT_ID:-unknown}}"
 export CUDA_CYCLE_FILE
 # Halting budget, same default and same counter file as run-autotune-batch.sh:
@@ -507,6 +530,28 @@ CUDA_DEGRADE_CONSECUTIVE_STALLS="${CUDA_DEGRADE_CONSECUTIVE_STALLS:-2}"
 # _fail — the one refusal path for a pre-measurement check.  It routes through the repo's
 _AT_WINDOW_USER_SET="${AT_WINDOW_S:-}"
 AT_WINDOW_S="${AT_WINDOW_S:-300}"
+# The ready time and the set of configs this row has loaded, PERSISTED because bench_ctx
+# runs in a $(...) subshell: a shell variable set there dies with the subshell, and the
+# next launch would size its window from 0 and call every timeout non-comparable.  $$ is
+# the parent PID inside a subshell, so every launch of this row shares one file pair.
+_AT_LAST_READY_FILE="${LLM_AUTOTUNE_LAST_READY_FILE:-/tmp/at-last-ready-$$}"
+_AT_LOADED_SIGS_FILE="${LLM_AUTOTUNE_LOADED_SIGS_FILE:-/tmp/at-loaded-sigs-$$}"
+# swallow-ok: an uncreatable state file is the pre-launch state — every reader defaults to 0
+: > "$_AT_LAST_READY_FILE" 2>/dev/null || true
+# swallow-ok: the signature list is empty until a launch lands, which is that same state
+: > "$_AT_LOADED_SIGS_FILE" 2>/dev/null || true
+# The certification's own sample set, snapshotted by __autotune_capture_cert_spread so the
+# saved figure and its spread describe one measurement, never the p2 recheck's.
+_CERT_SAMPLES_N=5
+_CERT_SPREAD_PCT=""
+_CERT_SPREAD_VALS=""
+# Row-scoped flags: a warm-up that expired below the clock floor makes that position an
+# invalid drift anchor (v176).
+_P1_WARM_COLD=0
+_P2_WARM_COLD=0
+# Hard ceiling on one launch's readiness poll, however slow the load measured.  A wedged
+# adapter must still reach its verdict inside a bounded wall clock.
+LLM_AUTOTUNE_WINDOW_MAX_S="${LLM_AUTOTUNE_WINDOW_MAX_S:-1800}"
 
 # _fail — refuse before any launch: print the reason, then exit 1 with the class recorded.
 _fail() {
@@ -659,7 +704,8 @@ __autotune_exit_trap() {
     __autotune_write_result "$_rc" 2>/dev/null || true
     # swallow-ok: temp per-run state cleanup is best-effort
     rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-remedy-$$" \
-        "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" 2>/dev/null || true
+        "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" \
+        "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_CUDA_STALL_SIG_FILE" 2>/dev/null || true
     # swallow-ok: temp spread sample list cleanup is best-effort
     rm -f "/tmp/at-spread-vals-$$" 2>/dev/null || true
     exit "$_rc"
@@ -679,7 +725,15 @@ _cuda_stalls() {
     printf '%s\n' "$n"
 }
 
-_cuda_stall_bump() { printf '%s\n' "$(( $(_cuda_stalls) + 1 ))" > "$_CUDA_STALL_FILE" 2>/dev/null; }
+# _cuda_stall_bump [signature] — count a stall and record WHICH config stalled.
+# The guard prints the signature so a restart is asked for by evidence, not by a count.
+_cuda_stall_bump() {
+    # swallow-ok: the count is advisory state; a failed write reads as 0 and only under-warns
+    printf '%s\n' "$(( $(_cuda_stalls) + 1 ))" > "$_CUDA_STALL_FILE" 2>/dev/null
+    # swallow-ok: the signature is diagnostic detail; its absence only drops the detail line
+    [[ -n "${1:-}" ]] && printf '%s\n' "$1" > "$_CUDA_STALL_SIG_FILE" 2>/dev/null
+    return 0
+}
 _cuda_stall_reset() { : > "$_CUDA_STALL_FILE" 2>/dev/null; }
 
 # The stall chain is PER ROW, not per boot.  The counter file is boot-scoped, so a row
@@ -729,8 +783,14 @@ _cuda_guard_or_exit() {
     if (( CUDA_DEGRADE_CONSECUTIVE_STALLS > 0 )); then
         s=$(_cuda_stalls)
         if (( s >= CUDA_DEGRADE_CONSECUTIVE_STALLS )); then
-            echo "ERROR: ${s} consecutive launches stalled (health never ready while the process stayed alive) — the dxgkrnl degradation signature, at ${c}/${CUDA_CYCLE_BUDGET} cycles." >&2
-            echo "       Restart WSL from Windows ('wsl --shutdown'); nothing was certified this run." >&2
+            local _stall_msg _stall_detail=""
+            if [[ -r "$_CUDA_STALL_SIG_FILE" ]]; then
+                _stall_detail=" (last stalled: $(< "$_CUDA_STALL_SIG_FILE"), last ready $(__autotune_last_ready_s)s)"
+            fi
+            _stall_msg="ERROR: ${s} consecutive launches stalled (health never ready while the process stayed alive)"
+            _stall_msg+=" — the dxgkrnl degradation signature, at ${c}/${CUDA_CYCLE_BUDGET} cycles.${_stall_detail}"
+            _stall_msg+=$'\n'"       Restart WSL from Windows ('wsl --shutdown'); nothing was certified this run."
+            echo "$_stall_msg" >&2
             _EXIT3_REASON="readiness_stall"
             _preflight_refuse adapter_degraded 3 \
                 "${s} consecutive launches stalled (dxgkrnl degradation); restart WSL"
@@ -1203,10 +1263,19 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
         _kv_heads=$(cut -d'|' -f6 <<< "$_meta")
         _kv_dim=$(cut -d'|' -f7 <<< "$_meta")
         _kv_mb=$(__kv_mb_per_1k "${_n_layers:-0}" "${_kv_heads:-0}" "${_kv_dim:-0}")
-        echo "  kv geometry: layers=${_n_layers:-0} kv_heads=${_kv_heads:-0} head_dim=${_kv_dim:-0} -> ${_kv_mb} MiB/1k"
-        # BOTH DIRECTIONS OF THE FALLBACK, SAID.  A header without the two keys still gets the
+        # Say whether the number IS geometry or the fallback constant.  The old line printed
+        # "head_dim=0 -> 64.00 MiB/1k" as if derived, then warned it was not (v176).
+        _kv_note=""
         if declare -f __kv_geometry_known &>/dev/null \
            && ! __kv_geometry_known "${_kv_heads:-0}" "${_kv_dim:-0}"; then
+            _kv_note=" (constant fallback)"
+        fi
+        _kv_dim_show="${_kv_dim:-0}"
+        [[ "$_kv_dim_show" =~ ^[0-9]+$ ]] && (( _kv_dim_show > 0 )) || _kv_dim_show="unknown"
+        echo "  kv geometry: layers=${_n_layers:-0} kv_heads=${_kv_heads:-0}" \
+             "head_dim=${_kv_dim_show} -> ${_kv_mb} MiB/1k${_kv_note}"
+        # BOTH DIRECTIONS OF THE FALLBACK, SAID.  A header without the two keys still gets the
+        if [[ -n "$_kv_note" ]]; then
             warn "  kv geometry: absent from the GGUF header — falling back to the shape-agnostic" \
                  "${_kv_mb} MiB/1k constant (KV heads and head dim are unknown for this file)"
         fi
@@ -1448,6 +1517,95 @@ __autotune_position_drift() {
     return 0
 }
 
+# __autotune_launch_window <base_s> <last_ready_s> [cap_s] — how long THIS launch may
+# hold the readiness poll.  stdout: seconds.
+#
+# Measured 2026-12-03 (autotune-20261203-234423-rows-1_to_17.log): a 73.3 GiB model became
+# ready in ~730 s at ctx 12288 and ~850 s at ctx 18432, but the window is sized from the
+# FILE alone (300 + (MiB-40960)/1024*20, capped 1500) and read 960 s.  The next rung
+# (ctx 24576) and the KV sweep at the already-loaded ctx 18432 both died on that flat 960,
+# and the stall chain halted the batch at 20/60 with 44 cycles unspent.  A launch that took
+# N seconds earns at least 2N on the next: a bigger ctx and a wider KV both grow the load,
+# and a size-derived window turns that growth into a false stall.  A base already wide
+# enough is left alone; the cap keeps one wedged launch from paying an unbounded wall
+# clock.
+__autotune_launch_window() {
+    local base="${1:-300}" last="${2:-0}" cap="${3:-1800}" win
+    [[ "$base" =~ ^[0-9]+$ ]] || base=300
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    [[ "$cap" =~ ^[0-9]+$ ]] || cap=1800
+    (( base > 0 )) || base=300
+    (( cap < base )) && cap=$base
+    win=$base
+    if (( last > 0 && last * 2 > win )); then win=$(( last * 2 )); fi
+    (( win > cap )) && win=$cap
+    printf '%s\n' "$win"
+}
+
+# __autotune_launch_signature <model> <ctx> <batch> <ubatch> <kv_pair> — the identity a
+# stall chain compares.  Two launches are COMPARABLE only when every field that changes
+# what the loader must allocate matches: a timeout at a ctx (or a KV dtype) this row has
+# never loaded is "needs longer", not evidence the adapter wedged.  MODEL scopes the
+# signature so a previous row cannot make a fresh row's first launch look comparable.
+__autotune_launch_signature() {
+    printf '%s|%s|%s|%s|%s\n' "${1:-?}" "${2:-0}" "${3:-0}" "${4:-0}" "${5:-?}"
+}
+
+# __autotune_last_ready_s — the ready time the last successful launch of this row measured.
+# stdout: seconds, or 0 before the first success.  Reads the PERSISTED file, because the
+# launch that wrote it ran in a $(...) subshell.
+__autotune_last_ready_s() {
+    local n=0
+    # swallow-ok: an absent file is the first launch of the row — 0 is its true reading
+    [[ -r "${_AT_LAST_READY_FILE:-}" ]] && n=$(< "$_AT_LAST_READY_FILE")
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    printf '%s\n' "$n"
+}
+
+# __autotune_launch_prelude <c> <b> <u> <kv_pair> — set the three variables one launch
+# needs: the effective window, the ready flag, and the config signature.  Extracted so
+# BOTH spawn helpers stay one line shorter than the function-length ratchet's bound.
+__autotune_launch_prelude() {
+    local c="${1:-0}" b="${2:-0}" u="${3:-0}" kv="${4:-?}" last=0
+    if [[ -r "${_AT_LAST_READY_FILE:-}" ]]; then last=$(< "$_AT_LAST_READY_FILE"); fi
+    _LAUNCH_WINDOW_S=$(__autotune_launch_window "$AT_WINDOW_S" \
+        "${last:-0}" "${LLM_AUTOTUNE_WINDOW_MAX_S:-1800}")
+    _BENCH_LAUNCH_READY=0
+    _bench_sig=$(__autotune_launch_signature "$MODEL" "$c" "$b" "$u" "$kv")
+}
+
+# __autotune_launch_record_ready — a launch became healthy: mark it ready, and PERSIST the
+# ready time and config signature.  Persist, not assign: the launch runs in a $(...) subshell
+# (see the files' comment).  Extracted so the spawn helpers stay under the function-length
+# ratchet's bound.
+__autotune_launch_record_ready() {
+    _BENCH_LAUNCH_READY=1
+    # swallow-ok: an unwritable ready file leaves the next window at its base — the safe side
+    printf '%s\n' "$hw" > "$_AT_LAST_READY_FILE" 2>/dev/null
+    # swallow-ok: an unwritable signature list makes the next timeout non-comparable — the safe side
+    [[ -n "${_bench_sig:-}" ]] && printf '%s\n' "$_bench_sig" >> "$_AT_LOADED_SIGS_FILE" 2>/dev/null
+}
+
+# __autotune_capture_cert_spread — snapshot the sample count/spread/list of the measurement
+# that just set BEST_TPS.
+#
+# Measured 2026-12-03 (row 1): the save read /tmp/at-spread-$$ AFTER the position recheck
+# had overwritten it, so it recorded p2's set (27.43 31.37 40.25 73.24 50.68, median 40.25)
+# beside the p1 tps 30.10 and labelled the result "sample spread".  Two different
+# measurements were then judged by one number.  Call this immediately after every
+# BEST_TPS assignment that follows a multi-sample bench_ctx; the save reads the snapshot.
+__autotune_capture_cert_spread() {
+    _CERT_SAMPLES_N=5
+    # `if`, not `[[ ]] && cmd`: the suite invokes this under `set -e`, where a false test
+    # in a short-circuit list is a failing command and aborts the case (measured 2026-12-04).
+    if [[ -r "/tmp/at-samples-$$" ]]; then _CERT_SAMPLES_N=$(< "/tmp/at-samples-$$"); fi
+    [[ "$_CERT_SAMPLES_N" =~ ^[0-9]+$ ]] || _CERT_SAMPLES_N=5
+    _CERT_SPREAD_PCT=""
+    if [[ -r "/tmp/at-spread-$$" ]]; then _CERT_SPREAD_PCT=$(< "/tmp/at-spread-$$"); fi
+    _CERT_SPREAD_VALS=""
+    if [[ -r "/tmp/at-spread-vals-$$" ]]; then _CERT_SPREAD_VALS=$(< "/tmp/at-spread-vals-$$"); fi
+}
+
 # __autotune_warm_card <label> — hold the card at boost before a drift position.
 #
 # Measured 2026-11-30/12-01: Calme's p1 read 25.47 and 26.30 while p2 read 39.59 and 44.48, so
@@ -1504,6 +1662,26 @@ __autotune_warm_card() {
         sleep 2
         waited=$(( waited + 2 ))
     done
+}
+
+# __autotune_warm_card_twice <label> — warm once, and once more with a doubled bound when
+# the first attempt expires below the floor.  Returns 1 only when BOTH expire.
+#
+# Measured 2026-12-03 (row 1): the single 60 s attempt stopped at 656/3003 MHz (21%), the
+# certification then read 30.10 tps against a warm p2 of 40.25, and the position term
+# stamped a healthy row INDICATIVE at 25.22% for a clock the warm-up never reached.  A card
+# clamped by Modern Standby can need longer than one window to lift; one retry is bounded
+# (2x) and converts a false INDICATIVE into a measured row when it works.  The caller
+# decides what a double failure means: a cold p1 invalidates the drift anchor; a cold p2
+# makes the drift comparison one-sided.
+__autotune_warm_card_twice() {
+    local label="${1:-warm}" bound
+    __autotune_warm_card "$label" && return 0
+    bound="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
+    [[ "$bound" =~ ^[0-9]+$ ]] || bound=60
+    LLM_AUTOTUNE_WARM_MAX_SECONDS="$(( bound * 2 ))" \
+        __autotune_warm_card "${label}-retry" && return 0
+    return 1
 }
 
 # ── 1b: the clock-plateau term ───────────────────────────────────────────────
@@ -2020,6 +2198,9 @@ _bench_spawn() {
             fi
             [[ -n "${BENCH_SPEC_N_MAX:-}" ]] && spec_args+=(--spec-draft-n-max "$BENCH_SPEC_N_MAX")
         fi
+        # Size THIS launch's poll from the ready time the row has MEASURED (v176).  A
+        # size-derived window is what turned a ~850 s load into a false stall at 960 s.
+        __autotune_launch_prelude "$c" "$b" "$u" "$kv_k/$kv_v"
         "$LLAMA_BIN" --model "$MODEL_PATH" --port "$autotune_port" --host 127.0.0.1 \
             --ctx-size "$c" --batch-size "$b" --ubatch-size "$u" \
             --threads "$TUNE_THREADS" --n-gpu-layers "$effective_ngl" \
@@ -2031,7 +2212,7 @@ _bench_spawn() {
         _BENCH_PID=$!
         _bump_cuda_cycle
         hw=0
-        while [[ $hw -lt "$AT_WINDOW_S" ]]; do
+        while [[ $hw -lt "$_LAUNCH_WINDOW_S" ]]; do
             sleep 1; hw=$((hw + 1))
             # swallow-ok: exited pid is the startup-death signal handled below
             if ! kill -0 "$_BENCH_PID" 2>/dev/null; then
@@ -2043,10 +2224,11 @@ _bench_spawn() {
             # swallow-ok: transient curl errors while server warms up are retried in the poll loop
             if curl -sS --max-time 2 "$health_url/health" 2>/dev/null | grep -q '"status":"ok"'; then
                 declare -f _tac_dxg_record_model_load >/dev/null && _tac_dxg_record_model_load
+                __autotune_launch_record_ready
                 return 0
             fi
-            (( AT_WINDOW_S > 300 && hw % 60 == 0 )) \
-                && warn "    ... still loading (${hw}s / ${AT_WINDOW_S}s)"
+            (( _LAUNCH_WINDOW_S > 300 && hw % 60 == 0 )) \
+                && warn "    ... still loading (${hw}s / ${_LAUNCH_WINDOW_S}s)"
         done
         return 1
     }
@@ -2106,6 +2288,37 @@ _bench_spawn() {
         else
             printf 'loader_crash_unknown'
         fi
+    }
+    # _record_window_timeout — classify a readiness expiry and count it ONLY when this exact
+    # ctx/KV loaded earlier in this row (v176).  A config the row has never loaded is "needs
+    # longer", not evidence the adapter wedged.  Nested beside the launch helpers so the
+    # evidence logic does not push _launch_or_record_failure over the length bound.
+    _record_window_timeout() {
+        local _sft; _sft=$(_startup_fail_type)
+        case "$_sft" in
+            oom|loader_crash_unknown) _sft=window_timeout ;;
+            *) ;;
+        esac
+        if kill -0 "$_BENCH_PID" 2>/dev/null && [[ "$_sft" != "load_fail" ]]; then
+            # swallow-ok: an absent sig file is the first launch — "never loaded here" is the answer
+            if [[ -n "${_bench_sig:-}" ]] && grep -qxF -- "$_bench_sig" "$_AT_LOADED_SIGS_FILE" 2>/dev/null; then
+                _cuda_stall_bump "$_bench_sig"
+                local _stall_msg
+                _stall_msg="  the readiness window (${_LAUNCH_WINDOW_S}s) expired at ctx $(fmt "$c"),"
+                _stall_msg+=" a config this row loaded earlier (last ready $(__autotune_last_ready_s)s)"
+                _stall_msg+=" — dxgkrnl degradation, NOT an OOM and NOT an unsupported model"
+                echo "$_stall_msg" >&2
+            else
+                echo "  the readiness window (${_LAUNCH_WINDOW_S}s) expired at ctx $(fmt "$c") —" \
+                     "this ctx/KV has never loaded in this row, so it is 'needs longer'," \
+                     "NOT adapter degradation; recording window_timeout for this rung" >&2
+            fi
+        else
+            _cuda_stall_reset
+        fi
+        _bench_stop "$_BENCH_PID"
+        _bench_record_failure "$c" "$b" "$u" "$effective_ngl" "$kv_k/$kv_v" "$_sft"
+        echo "0|0|$_sft" > "/tmp/at-metrics-$$"; _BENCH_FAIL_TYPE="$_sft"; return 1
     }
     # Every path that used to `return` out of _bench_spawn lives here instead, so the 100-line
     _launch_or_record_failure() {
@@ -2195,27 +2408,9 @@ _bench_spawn() {
     }
     # The helper returns 1 on exactly the paths that used to `return` straight out of
     _launch_or_record_failure || return 1
-    if [[ $hw -ge "$AT_WINDOW_S" ]]; then
-        # Tell a *stall* apart from a real load failure: the process is still
-        local _sft; _sft=$(_startup_fail_type)
-        # NO ERROR SIGNATURE IS NOT AN OOM (Wayne, 2026-11-04, option 1A). Reaching this line MEANS
-        case "$_sft" in
-            oom|loader_crash_unknown) _sft=window_timeout ;;
-            *) ;;
-        esac
-        if kill -0 "$_BENCH_PID" 2>/dev/null && [[ "$_sft" != "load_fail" ]]; then
-            _cuda_stall_bump
-            # Say it out loud.  The metrics field below keeps writing load_fail
-            local _stall_msg="  the readiness window (${AT_WINDOW_S}s) expired with no error signature"
-            _stall_msg+=" in the server log and the process stayed alive — dxgkrnl degradation"
-            _stall_msg+=" or a model that simply needs longer, NOT an OOM and NOT an unsupported model"
-            echo "$_stall_msg" >&2
-        else
-            _cuda_stall_reset
-        fi
-        _bench_stop "$_BENCH_PID"
-        _bench_record_failure "$c" "$b" "$u" "$effective_ngl" "$kv_k/$kv_v" "$_sft"
-        echo "0|0|$_sft" > "/tmp/at-metrics-$$"; _BENCH_FAIL_TYPE="$_sft"; return 1
+    if [[ $hw -ge "${_LAUNCH_WINDOW_S:-$AT_WINDOW_S}" && "${_BENCH_LAUNCH_READY:-0}" != "1" ]]; then
+        _record_window_timeout
+        return 1
     fi
 
     # _bench_preflight_ready — verify slot serves /v1/chat/completions before benchmarking.
@@ -2860,7 +3055,9 @@ record_best() {
 
     # Rule 1: floor-meeting config always wins over a below-floor one.
     if [[ $above == 1 && $best_above == 0 ]]; then
-        BEST_TPS=$tps; BEST_COMBO="$b:$u"; BEST_CTX=$c; return
+        BEST_TPS=$tps; BEST_COMBO="$b:$u"; BEST_CTX=$c
+        __autotune_capture_cert_spread
+        return
     fi
     if [[ $above == 0 && $best_above == 1 ]]; then
         return  # keep current — it meets the floor, the candidate does not
@@ -2872,6 +3069,7 @@ record_best() {
            { [[ $(echo "$c == $BEST_CTX" | bc 2>/dev/null || echo "0") == 1 ]] &&
              [[ $(echo "$tps > $BEST_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; }; then
             BEST_TPS=$tps; BEST_COMBO="$b:$u"; BEST_CTX=$c
+            __autotune_capture_cert_spread
         fi
     else
         # Rule 3: both below floor (best-effort) → max TPS, tiebreak max ctx.
@@ -2879,6 +3077,7 @@ record_best() {
            { [[ $(echo "$tps == $BEST_TPS" | bc 2>/dev/null || echo "0") == 1 ]] &&
              [[ $(echo "$c > $BEST_CTX" | bc 2>/dev/null || echo "0") == 1 ]]; }; then
             BEST_TPS=$tps; BEST_COMBO="$b:$u"; BEST_CTX=$c
+            __autotune_capture_cert_spread
         fi
     fi
 }
@@ -3066,6 +3265,27 @@ for combo in "${COMBOS[@]}"; do
         echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps"
         found=true; ANY_OK=true; _ALL_LOAD_FAIL=false
         record_best "$c" "$tps" "$b" "$u"
+
+        # A below-floor decode is the memory bus, not the window (v176).  The 73.3 GiB row
+        # measured 3.49 tps at ctx 12288 then 3.57 at 18432 — 96-98% of bandwidth/size
+        # (3.64) and flat — yet the climb paid two more ~16-minute loads and a binary probe.
+        # One rung WITHIN 30% of the all-weights ceiling is the verdict: record slow, do not
+        # climb.  The lower bound matters: a 4 GiB model reading 5 tps (ceiling ~66) is not
+        # at the bus wall, and stopping it would call a cold card a hardware limit.
+        if [[ "$MODEL_MB" =~ ^[0-9]+$ ]] && (( MODEL_MB > 0 )) \
+            && [[ $(echo "$tps < $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]
+        then
+            _ceil_tps=$(awk -v mb="$MODEL_MB" -v bw="$MEM_BW_GB_S" 'BEGIN{printf "%.2f", bw*1000/mb}')
+            if awk -v t="$tps" -v c="$_ceil_tps" \
+                'BEGIN{lo=(c+0)*0.70; hi=(c+0)*1.15; exit !(t+0 >= lo && t+0 <= hi)}'; then
+                echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is at the all-weights ceiling" \
+                     "(~${_ceil_tps} tps) — the bus, not the window, is the wall; stopping the climb"
+                if [[ "${HAS_MOE:-0}" == "1" ]]; then
+                    echo "  (expert sparsity is not buying anything: this MoE streams every weight per token)"
+                fi
+                break
+            fi
+        fi
 
         # Always climb past the first success (fixed 2026-09-14): START_CTX
         lo=$c; hi=0; c=$((c * 3 / 2)); [[ $c -gt $MAX_CTX ]] && c=$MAX_CTX
@@ -3592,7 +3812,10 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # the last sample of a row it would then have to discard.
     _cuda_guard_or_exit
     _FAST_REJECT=0
-    __autotune_warm_card "p1"
+    # The p1 sample becomes the drift anchor, so a card still below the floor is an
+    # INVALID anchor: retry the warm-up once with a doubled bound before taking it (v176).
+    _P1_WARM_COLD=0
+    __autotune_warm_card_twice "p1" || _P1_WARM_COLD=1
     : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
     _cert=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _cert=""
     # The ctx the server ACTUALLY served, captured by bench_ctx from its live server.
@@ -3605,6 +3828,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     if [[ -n $_cert ]] && [[ $(echo "$_cert > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
         BEST_TPS=$_cert
         BEST_PREFILL="${_fp2:-0}"
+        __autotune_capture_cert_spread
     fi
 
     # POST-CERTIFICATION FLOOR DESCENT (2026-09-17).  Phase 4's floor gate judges every rung
@@ -3633,6 +3857,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             echo "  ctx $(fmt "$_cert_dc") - filled ${_cert_t} tps (prefill $(fmtf "${_cert_p:-0}") tok/s)"
             if [[ $(echo "$_cert_t >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 BEST_CTX=$_cert_dc; BEST_TPS=$_cert_t; BEST_PREFILL="${_cert_p:-0}"
+                __autotune_capture_cert_spread
                 _cert_served=$(cat "/tmp/at-served-ctx-$$" 2>/dev/null || true)
                 if [[ "${_cert_served:-}" =~ ^[0-9]+$ ]] && (( _cert_served > 0 )); then
                     AUTOTUNE_SERVED_CTX=$_cert_served
@@ -3678,7 +3903,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         [[ "$_gpu_thermal" =~ ^0, ]] && _gpu_thermal="?,${_gpu_thermal#0,}"
     fi
     IFS=, read -r _gt_temp _gt_sm <<< "${_gpu_thermal:-?,?}"
-    echo "  thermal at certification: temp ${_gt_temp:-?} °C, SM ${_gt_sm:-?} MHz"
+    if [[ "${_gt_temp:-?}" == "?" ]]; then
+        echo "  thermal at certification: temp unreadable, SM ${_gt_sm:-?} MHz —" \
+             "the thermal term is SKIPPED for this row"
+    else
+        echo "  thermal at certification: temp ${_gt_temp} °C, SM ${_gt_sm:-?} MHz"
+    fi
 
     # tps-collapse guard (WSL2 dxgkrnl degradation).  Two baselines: the row's own best
     # quick probe (v144, works on a fresh row) and the registry's recorded figure (a
@@ -3741,7 +3971,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $P2_CTX -gt 0 ]]; then
             P2_TPS=$BEST_TPS; P2_PREFILL=$BEST_PREFILL
         else
             echo "  certifying profile 2 (interactive) at ctx=$(fmt "$P2_CTX")  $(fmt "$P2_B")/$(fmt "$P2_U")"
-            __autotune_warm_card "p2"
+            __autotune_warm_card_twice "p2" || :
             # 3 samples (2026-09-14, was 1).  The old "one sample keeps churn to a
             _p2t=$(bench_ctx "$P2_CTX" "$P2_B" "$P2_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _p2t=""
             if [[ -n $_p2t ]] && [[ $(echo "$_p2t > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
@@ -3986,6 +4216,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 if awk -v a="$_rc_arm" -v n="$_rc_need" "BEGIN{exit !(a+0 > n+0)}"; then
                     _rc_ok=1
                     BEST_TPS="$_rc_arm"
+                    __autotune_capture_cert_spread
                     if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
                         P2_TPS="$BEST_TPS"
                     fi
@@ -4142,6 +4373,9 @@ ttft_probe() {
                 spec_args+=(--spec-draft-ngl "${WIN_SPEC_NGL:-999}")
             fi
         fi
+        # Same measured-window sizing as _bench_spawn (v176): a size-derived poll turns
+        # a slow load at a larger ctx into a false timeout.
+        __autotune_launch_prelude "$c" "$b" "$u" "$kv_k/$kv_v"
         "$LLAMA_BIN" --model "$MODEL_PATH" --port "$autotune_port" --host 127.0.0.1 \
             --ctx-size "$c" --batch-size "$b" --ubatch-size "$u" \
             --threads "$TUNE_THREADS" --n-gpu-layers "$effective_ngl" \
@@ -4153,7 +4387,7 @@ ttft_probe() {
         pid=$!
         _bump_cuda_cycle
         hw=0
-        while [[ $hw -lt "$AT_WINDOW_S" ]]; do
+        while [[ $hw -lt "$_LAUNCH_WINDOW_S" ]]; do
             sleep 1; hw=$((hw + 1))
             # swallow-ok: exited pid is the startup-death signal handled below
             if ! kill -0 "$pid" 2>/dev/null; then
@@ -4166,10 +4400,11 @@ ttft_probe() {
             # swallow-ok: transient curl errors while server warms up are retried in the poll loop
             if curl -sS --max-time 2 "$health_url/health" 2>/dev/null | grep -q '"status":"ok"'; then
                 declare -f _tac_dxg_record_model_load >/dev/null && _tac_dxg_record_model_load
+                __autotune_launch_record_ready
                 return 0
             fi
-            (( AT_WINDOW_S > 300 && hw % 60 == 0 )) \
-                && warn "    ... still loading (${hw}s / ${AT_WINDOW_S}s)"
+            (( _LAUNCH_WINDOW_S > 300 && hw % 60 == 0 )) \
+                && warn "    ... still loading (${hw}s / ${_LAUNCH_WINDOW_S}s)"
         done
         return 1
     }
@@ -4185,7 +4420,7 @@ ttft_probe() {
             _launch_ttft_server || true
         fi
     }
-    if [[ $hw -ge "$AT_WINDOW_S" ]]; then
+    if [[ $hw -ge "${_LAUNCH_WINDOW_S:-$AT_WINDOW_S}" && "${_BENCH_LAUNCH_READY:-0}" != "1" ]]; then
         _bench_stop "$pid"
         # v141: publish the class the bench spawn already publishes, so a probe
         # timeout is reported as one instead of the generic OOM label.  Written
@@ -4548,6 +4783,11 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                  "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) — stamping this row INDICATIVE"
             _pos2_skipped=1
         else
+            # Warm the SECOND position too (v176): the old file never did, so p2 could be
+            # a cold sample compared against a warm p1 and the drift bound fired on the
+            # difference in clock rather than in the model.
+            _P2_WARM_COLD=0
+            __autotune_warm_card_twice "drift-p2" || _P2_WARM_COLD=1
             rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$"
             _apply_win_spec
             _meas_pos2=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" \
@@ -4565,10 +4805,23 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             _meas_state="indicative"
             _append_verdict_reason "second-position re-measurement failed"
         elif awk -v d="$_meas_drift_pct" -v w="$AUTOTUNE_DRIFT_WARN_PCT" 'BEGIN{exit !(d > w)}'; then
-            echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
-                 "the ${AUTOTUNE_DRIFT_WARN_PCT}% hazard bound — stamping this row INDICATIVE"
-            _meas_state="indicative"
-            _append_verdict_reason "position drift ${_meas_drift_pct}% > ${AUTOTUNE_DRIFT_WARN_PCT}%"
+            if [[ "${_P1_WARM_COLD:-0}" == "1" || "${_P2_WARM_COLD:-0}" == "1" ]]; then
+                # A warm-up that expired below the floor makes that position a clock
+                # measurement, not a model one (v176).  Demoting here repeats the
+                # 2026-12-03 false INDICATIVE: p1 at 21% of max against a warm p2.
+                echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
+                     "the ${AUTOTUNE_DRIFT_WARN_PCT}% bound, but a warm-up expired below the" \
+                     "${LLM_AUTOTUNE_WARM_FLOOR_PCT:-80}% clock floor for that position —"
+                echo "  the drift measures the CLAMP, not the model, so it does not demote; the" \
+                     "certification's own spread and the in-window clock term still decide."
+                _drift_note="position drift ${_meas_drift_pct}% not comparable (warm-up below clock floor)"
+                _append_verdict_reason "$_drift_note"
+            else
+                echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
+                     "the ${AUTOTUNE_DRIFT_WARN_PCT}% hazard bound — stamping this row INDICATIVE"
+                _meas_state="indicative"
+                _append_verdict_reason "position drift ${_meas_drift_pct}% > ${AUTOTUNE_DRIFT_WARN_PCT}%"
+            fi
         else
             echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) —" \
                  "within the ${AUTOTUNE_DRIFT_WARN_PCT}% hazard bound"
@@ -4645,11 +4898,11 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             exit 1
         fi
         # CTXBUDGET-003: report how the certified window relates to the observed input
-        _row_avg_prompt=$(awk -F'|' -v f="$MODEL_FILE" '$3 == f {print $37; exit}' "$LLM_REGISTRY")
+        _row_avg_prompt=$(awk -F'|' -v f="$MODEL_FILE" '$3 == f {print $38; exit}' "$LLM_REGISTRY")
         _ctx_policy=$(__autotune_window_policy "$BEST_CTX" "$_row_avg_prompt")
         case "$_ctx_policy" in
             profile-missing)
-                echo "  profile: not measured yet (cols 35-37 empty) — max-ctx certification unchanged" ;;
+                echo "  profile: not measured yet (cols 36-38 empty) — max-ctx certification unchanged" ;;
             profile-fits:*)
                 echo "  ${_ctx_policy}" ;;
             profile-over:*)
@@ -4659,20 +4912,30 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             *)
                 echo "  WARNING: window policy returned an unexpected verdict '${_ctx_policy}'" ;;
         esac
-        # v85: the REAL sample count and spread written by the last bench_once_multi
-        _meas_n=5
-        [[ -r "/tmp/at-samples-$$" ]] && _meas_n=$(< "/tmp/at-samples-$$")
+        # v85: the REAL sample count and spread of the measurement that set BEST_TPS,
+        # snapshotted before the position recheck rewrote the shared files (v176).
+        _meas_n="${_CERT_SAMPLES_N:-5}"
         [[ "$_meas_n" =~ ^[0-9]+$ ]] || _meas_n=5
-        _meas_spread=""
-        [[ -r "/tmp/at-spread-$$" ]] && _meas_spread=$(< "/tmp/at-spread-$$")
+        _meas_spread="${_CERT_SPREAD_PCT:-}"
         if [[ "$_meas_spread" =~ ^[0-9]+([.][0-9]+)?$ ]] \
             && awk -v s="$_meas_spread" -v w="$AUTOTUNE_SPREAD_WARN_PCT" 'BEGIN{exit !(s > w)}'; then
             echo "  sample spread ${_meas_spread}% exceeds ${AUTOTUNE_SPREAD_WARN_PCT}% — stamping INDICATIVE"
-            if [[ -r "/tmp/at-spread-vals-$$" ]]; then
-                echo "    samples: $(< "/tmp/at-spread-vals-$$")"
+            if [[ -n "${_CERT_SPREAD_VALS:-}" ]]; then
+                echo "    samples: ${_CERT_SPREAD_VALS}"
             fi
             _meas_state="indicative"
             _append_verdict_reason "sample spread ${_meas_spread}% > ${AUTOTUNE_SPREAD_WARN_PCT}%"
+        fi
+        # The clean-room drain is the term that proves single-tenancy.  If it closed with
+        # VRAM still moving, the baseline below was read on a card another process owned
+        # (measured 2026-12-03: "still moving (4311 MiB) after 30s" then verdict=pass, and a
+        # stale GPU process was killed later in row 5).  Not a failed probe — an unproved
+        # baseline, which is INDICATIVE (v176).
+        if [[ "${AUTOTUNE_DRAIN_UNSETTLED:-0}" == "1" ]]; then
+            echo "  the clean-room drain did not settle before this run — stamping INDICATIVE" \
+                 "(single-tenancy was not proved)"
+            _meas_state="indicative"
+            _append_verdict_reason "clean-room drain unsettled (contention at start)"
         fi
         # A below-floor verdict is saved as autotuned=slow, not "yes" and not "no":
         # swallow-ok: an unusable bc is the below-floor branch, which records "slow" — the safe side
@@ -4700,7 +4963,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         echo "         The console's llm-manager helpers failed to load; look for 'missing sub-module' above." >&2
         exit 1
     fi
-    awk -F'|' -v f="$MODEL_FILE" '$3 == f {rp=($38==""?"none":$38); rln=($39==""?"none":$39); printf "  saved:   ctx=%s batch=%s/%s parallel=%s tps=%s prefill=%s autotuned=%s spec_type=%s spec_n_max=%s spec_accept_len=%s workload=%s ttft_ms=%s sampler=%s/%s meas_state=%s\n", $8, $10, $11, $12, $17, $21, $18, $27, $29, $32, $33, $34, rp, rln, ($44==""?"?":$44)}' "$LLM_REGISTRY"
+    awk -F'|' -v f="$MODEL_FILE" '$3 == f {rp=($39==""?"none":$39); rln=($40==""?"none":$40); printf "  saved:   ctx=%s batch=%s/%s parallel=%s tps=%s prefill=%s autotuned=%s spec_type=%s spec_n_max=%s spec_accept_len=%s workload=%s ttft_ms=%s sampler=%s/%s meas_state=%s\n", $9, $11, $12, $13, $18, $22, $19, $28, $30, $33, $34, $35, rp, rln, ($45==""?"?":$45)}' "$LLM_REGISTRY"
 
     # Measurement context (2026-09-16).  A certified tps is only comparable to another
     if [[ "$_row_load" =~ ^[0-9.]+$ && "$_row_cores" =~ ^[0-9]+$ ]] \

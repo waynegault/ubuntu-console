@@ -93,15 +93,15 @@ __prepend_model() {
 
 @test "registry-identity: a numeric save writes the row whose NUMBER was given" {
     __llm_autotune_profile_save "2" "native" "16384" "1024" "256" "1" "256" "30.0"
-    run awk -F'|' '$3 == "beta.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "beta.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "16384 30" ]]
-    run awk -F'|' '$3 == "alpha.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "alpha.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "4096 11.0" ]]
 }
 
 @test "registry-identity: a filename save writes THAT file row" {
     __llm_autotune_profile_save "gamma.gguf" "native" "32768" "2048" "512" "1" "256" "40.0"
-    run awk -F'|' '$3 == "gamma.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "gamma.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "32768 40" ]]
 }
 
@@ -114,12 +114,12 @@ __prepend_model() {
     # Fails if: the caller's verdict is ignored (always "yes"), or the state lands on a
     # different row.
     AUTOTUNE_SAVE_STATE=slow __llm_autotune_profile_save "gamma.gguf" "native" "4608" "1024" "256" "1" "256" "5.7"
-    run awk -F'|' '$3 == "gamma.gguf" {print $17, $18}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "gamma.gguf" {print $18, $19}' "$LLM_REGISTRY"
     [[ "$output" == "5.7 slow" ]]
 
     # Control: the default path still certifies, so "slow" cannot become the only outcome.
     __llm_autotune_profile_save "gamma.gguf" "native" "4608" "1024" "256" "1" "256" "30.1"
-    run awk -F'|' '$3 == "gamma.gguf" {print $18}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "gamma.gguf" {print $19}' "$LLM_REGISTRY"
     [[ "$output" == "yes" ]]
 }
 
@@ -133,12 +133,12 @@ __prepend_model() {
     [[ "$(__llm_registry_row_for_file "$target")" != "3" ]]
 
     __llm_autotune_profile_save "$target" "native" "49152" "2048" "512" "1" "256" "33.0"
-    run awk -F'|' -v f="$target" '$3 == f {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' -v f="$target" '$3 == f {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "49152 33" ]]
     # ...and nobody else was touched.
-    run awk -F'|' '$3 == "alpha.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "alpha.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "4096 11.0" ]]
-    run awk -F'|' '$3 == "beta.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "beta.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "8192 12.0" ]]
 }
 
@@ -428,12 +428,12 @@ __row39() {  # <num> <file> <ctx> <tps> <workload> <ttft> <repeat_last_n>
     # derived check below cannot pass vacuously on a future narrow schema.
     [ "$ncols" -gt 39 ]
     [ "$(awk -F'|' '{print NF}' <<< "$row")" -eq "$ncols" ]
-    [[ "$(cut -d'|' -f8 <<< "$row")" == "4096" ]]
-    [[ "$(cut -d'|' -f17 <<< "$row")" == "11.5" ]]
+    [[ "$(cut -d'|' -f9 <<< "$row")" == "4096" ]]
+    [[ "$(cut -d'|' -f18 <<< "$row")" == "11.5" ]]
     # The columns the old 32-column remap dropped:
-    [[ "$(cut -d'|' -f33 <<< "$row")" == "chat" ]]
-    [[ "$(cut -d'|' -f34 <<< "$row")" == "1234" ]]
-    [[ "$(cut -d'|' -f39 <<< "$row")" == "64" ]]
+    [[ "$(cut -d'|' -f34 <<< "$row")" == "chat" ]]
+    [[ "$(cut -d'|' -f35 <<< "$row")" == "1234" ]]
+    [[ "$(cut -d'|' -f40 <<< "$row")" == "64" ]]
     # Header == the ONE definition, not a stale copy.
     [[ "$(head -1 "$new")" == "$LLM_REGISTRY_HEADER" ]]
 }
@@ -644,19 +644,19 @@ __row39() {  # <num> <file> <ctx> <tps> <workload> <ttft> <repeat_last_n>
     __llm_autotune_profile_save "${_args[@]}" "0.9.0-dev (build 166, commit 3ed7284f2)"
     local row
     row=$(awk -F'|' '$3 == "beta.gguf" {print; exit}' "$LLM_REGISTRY")
-    [ "$(cut -d'|' -f46 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
-    [ -z "$(cut -d'|' -f47 <<< "$row")" ]
+    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
+    [ -z "$(cut -d'|' -f48 <<< "$row")" ]
 
     # A re-bench under a DIFFERENT build: col 46 moves, col 47 remembers what it replaced.
     __llm_autotune_profile_save "${_args[@]}" "0.9.1-dev (build 170, commit aaaaaaa)"
     row=$(awk -F'|' '$3 == "beta.gguf" {print; exit}' "$LLM_REGISTRY")
-    [ "$(cut -d'|' -f46 <<< "$row")" = "0.9.1-dev (build 170, commit aaaaaaa)" ]
-    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
+    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.1-dev (build 170, commit aaaaaaa)" ]
+    [ "$(cut -d'|' -f48 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
 
     # The same build again: col 47 must NOT be rewritten to the current value.
     __llm_autotune_profile_save "${_args[@]}" "0.9.1-dev (build 170, commit aaaaaaa)"
     row=$(awk -F'|' '$3 == "beta.gguf" {print; exit}' "$LLM_REGISTRY")
-    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
+    [ "$(cut -d'|' -f48 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
 }
 
 @test "sharded lifecycle: __model_row_files resolves all shards of a split row, and single files unchanged" {

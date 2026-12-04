@@ -52,11 +52,11 @@ COL_NUM = 0
 COL_NAME = 1
 COL_FILE = 2
 COL_SIZE = 3
-COL_TPS = 16
-COL_WORKLOAD = 32
-COL_TTFT = 33
-COL_MEAS_STATE = 43
-REGISTRY_COLUMNS = 44
+COL_TPS = 17
+COL_WORKLOAD = 33
+COL_TTFT = 34
+COL_MEAS_STATE = 44
+REGISTRY_COLUMNS = 45
 
 # Outcomes, in the order a reader should care about them.
 OUTCOME_COLUMNS = ("correct", "incorrect", "abstain", "invalid")

@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 160
+# Module Version: 161
+#   v161 (2026-12-04): every positional binding follows gguf_ctx (8), inserted left of
+#     ctx.  The scan writes it from the file's own header (<arch>.context_length) on
+#     every pass, and `model list`/`model info`/`--plain`/`--json` show it beside CTX so
+#     a low window that is the model's own ceiling reads differently from one autotune
+#     stopped short of.  ctx and every field after it move one place right.
 #   v160 (2026-12-03): the bench launch's stderr-suppression marker moved ABOVE the `{ setsid
 #     bash -lc … }` statement.  As a line inside the backslash continuation it joined the
 #     `bash -lc` call, so that call received no `$1`/`$2` (a repro printed `A1= A2=`) and the
@@ -865,7 +870,7 @@ function __model_scan() {
     local _autotuned_count=0
     if [[ -f "$LLM_REGISTRY" ]]
     then
-        _autotuned_count=$(awk -F'|' '$18 == "yes" {count++} END {print count+0}' "$LLM_REGISTRY")
+        _autotuned_count=$(awk -F'|' '$19 == "yes" {count++} END {print count+0}' "$LLM_REGISTRY")
         if (( _autotuned_count > 0 ))
         then
             __tac_info "Note" "[$_autotuned_count models with autotuned data — remapped from previous scan]" "$C_Dim"
@@ -1036,7 +1041,7 @@ function __model_scan() {
             prev_row=$(awk -F'|' -v f="$rel" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null || true)
             if [[ -n "$prev_row" ]]
             then
-                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n <<< "$prev_row"
+                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n <<< "$prev_row"
                 [[ -z "${prev_flash_attn:-}" ]] && prev_flash_attn="on"
             fi
         fi
@@ -1070,7 +1075,10 @@ function __model_scan() {
         # undo a name the operator set.  A genuinely new file still takes the GGUF's name
         # on its first scan, which is what makes the name editable at all.
         local _row_name="${_pname:-${_mname:-$fname}}"
-        local _reg_line="${num}|${_row_name}|${rel}|${size_gb}G|${quant_cache}|${march}|${gpu_layers}"
+        # gguf_ctx (8) is the window THIS file declares, read fresh from its header on
+        # every scan — never a carried value: the file is the authority, and a re-quant
+        # that changed the ceiling must change this column rather than keep the old one.
+        local _reg_line="${num}|${_row_name}|${rel}|${size_gb}G|${quant_cache}|${march}|${gpu_layers}|${mctx}"
         _reg_line+="|${_final_ctx}|${threads}"
         _reg_line+="|${prev_batch}|${prev_ubatch}|${prev_parallel}|${prev_fit}|${prev_backend}|${prev_mmap}|${prev_flash_attn}|${prev_tps}|${prev_autotuned}|${prev_default}|${prev_active}"
         _reg_line+="|${prev_prefill}|${prev_p2_ctx}|${prev_p2_batch}|${prev_p2_ubatch}|${prev_p2_tps}|${prev_p2_prefill}"
@@ -1145,8 +1153,8 @@ function __model_scan() {
         active_file=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)
         local archived=0
         local to_archive=()
-        local _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
-        while IFS='|' read -r _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
+        local _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qgguf _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
+        while IFS='|' read -r _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qgguf _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
         do
             [[ "$_qnum" == "#"* || -z "$_qname" ]] && continue
             [[ "$_qfile" == "$active_file" ]] && continue
@@ -1473,7 +1481,7 @@ function __model_list() {
     then
         printf '{\n  "models": [\n'
         local first=1
-        while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
         do
             [[ "$num" == "#" || -z "$num" ]] && continue
             local quant_rating="unknown"
@@ -1484,9 +1492,9 @@ function __model_list() {
             [[ "${is_default:-no}" == "yes" ]] && is_default_json="true"
             (( first )) || printf ',\n'
             printf '    {"num":%s,"name":"%s","file":"%s","size":"%s","quant_cache":"%s","arch":"%s",\
-"gpu_layers":%s,"ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s"}' \
+"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s"}' \
                 "$num" "$(__llm_json_escape "$name")" "$(__llm_json_escape "$file")" "$size" "$(__llm_json_escape "$quant_cache")" \
-                "$(__llm_json_escape "$arch")" "$gpu_layers" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
+                "$(__llm_json_escape "$arch")" "$gpu_layers" "$(__llm_json_escape "${gguf_ctx:--}")" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
                 "$(__llm_json_escape "$backend")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")"
             first=0
         done < "$LLM_REGISTRY"
@@ -1506,30 +1514,30 @@ function __model_list() {
 
     if [[ "$output_mode" == "plain" ]]
     then
-        while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
         do
             [[ "$num" == "#" || -z "$num" ]] && continue
             local status="idle"
             [[ "${in_vram:-no}" == "yes" ]] && status="active"
             [[ "${is_default:-no}" == "yes" ]] && status="default"
-            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}"
+            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}"
         done < "$LLM_REGISTRY"
         return 0
     fi
 
     # Human-readable output — compute column widths dynamically
-    local _col_spec="%4s %28s %5s %9s %7s %4s %7s %4s %4s %4s %4s %4s %7s %4s %5s %5s %5s %4s %4s %11s %-12s %6s"
+    local _col_spec="%4s %28s %5s %9s %7s %4s %7s %7s %4s %4s %4s %4s %4s %7s %4s %5s %5s %5s %4s %4s %11s %-12s %6s"
     printf '\n%s  '"${_col_spec}"'%s\n' "$C_Dim" \
-        "#" "MODEL" "SIZE" "Q/CACHE" "ARCH" "GPU" "CTX" "THR" "B" "UB" "PAR" "FIT" "BACK" "FA" "MMAP" "TPS" "ATUNE" "DEF" "VRAM" "RATING" "STATE" "DRIFT" "$C_Reset"
+        "#" "MODEL" "SIZE" "Q/CACHE" "ARCH" "GPU" "GGUF" "CTX" "THR" "B" "UB" "PAR" "FIT" "BACK" "FA" "MMAP" "TPS" "ATUNE" "DEF" "VRAM" "RATING" "STATE" "DRIFT" "$C_Reset"
     local _list_rule
     printf -v _list_rule '%*s' 169 ''
     _list_rule="${_list_rule// /${BOX_SL}}"
     printf "${C_Dim}  %s${C_Reset}\n" "$_list_rule"
 
-    local num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+    local num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
     # Trailing fields bound for position only, marked unread (SC2034).
-    while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+    while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         local quant_rating="unknown"
@@ -1550,7 +1558,7 @@ function __model_list() {
         [[ -n "$meas_drift" ]] && _drift_disp="${meas_drift}%"
         printf '%s%s'"${_col_spec}"'%s\n' "$color" "$marker" \
             "$num" "${name:0:28}" "$size" "${quant_cache:0:9}" "${arch:0:7}" \
-            "$gpu_layers" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" \
+            "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" \
             "$fit_target_mb" "${backend:0:7}" "${flash_attn:-on}" "${mmap_mode:-auto}" \
             "${tps:--}" "${autotuned:-no}" "${is_default:-no}" "${in_vram:-no}" \
             "${quant_rating:0:11}" "${_state_disp:0:12}" "${_drift_disp:0:6}" "$C_Reset"
@@ -1692,12 +1700,35 @@ function __model_use_resolve_model() {
         return 1
     fi
 
+    # A row written before gguf_ctx (col 8) existed is one field SHORT of the schema, so
+    # its ctx still sits AT 8: read positionally, that is threads, and `model use` would
+    # launch an un-certified window (or refuse a certified one).  Normalise the entry to
+    # the CURRENT header width first — the same insert-at-8 the writers apply — so a
+    # legacy row resolves to its own ctx instead of its neighbour.
+    # The schema width comes from the CODE's header, not the registry's own: a legacy
+    # registry carries a legacy header, and trusting that would compare a 20-field row
+    # against 20 columns and call it current.
+    local _entry_ncols _entry_nf
+    _entry_ncols=$(awk -F'|' '{print NF; exit}' <<< "$LLM_REGISTRY_HEADER")
+    _entry_nf=$(awk -F'|' '{print NF}' <<< "$entry")
+    if [[ "$_entry_nf" =~ ^[0-9]+$ && "$_entry_ncols" =~ ^[0-9]+$ ]] && (( _entry_nf < _entry_ncols ))
+    then
+        entry=$(awk -F'|' -v n="$_entry_ncols" '
+            BEGIN { OFS = "|" }
+            {
+                for (i = n; i > 8; i--) $i = $(i - 1)
+                $8 = ""
+                for (i = NF + 1; i <= n; i++) $i = ""
+                print
+            }' <<< "$entry")
+    fi
+
     # These variables are shared with caller via dynamic scope —
     # declared as `local` in __model_use, assigned here.
     # Every field is bound, unused ones included: the registry row is positional,
     # so dropping a name would shift every field after it.  The `_` prefix marks
     # the field as deliberately unread for SC2034 — do not delete these.
-    IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch_size ubatch_size parallel_slots fit_target_mb row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram _row_prefill _row_p2_ctx _row_p2_batch _row_p2_ubatch _row_p2_tps _row_p2_prefill row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device _row_spec_accept_len <<< "$entry"
+    IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch_size ubatch_size parallel_slots fit_target_mb row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram _row_prefill _row_p2_ctx _row_p2_batch _row_p2_ubatch _row_p2_tps _row_p2_prefill row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device _row_spec_accept_len <<< "$entry"
 
     # AUTOTUNE-004 retired (2026-09-14): the registry parallel column is no
     # longer read for launch, and --parallel is pinned to 1 below.  The column
@@ -3811,12 +3842,12 @@ function __model_info() {
         _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy \
         _llama_build _llama_build_prev _gpu_carve _moe_placement
     # The trailing fields are bound for position only, and marked unread (SC2034)
-    # so the positional binding needs no suppression.  The list runs to column 48
-    # because meas_state (44) is the registry's own not-certified flag and DEF-024
+    # so the positional binding needs no suppression.  The list runs to column 50
+    # because meas_state (45) is the registry's own not-certified flag and DEF-024
     # requires `model info` to SURFACE it: before this, the row of an unloadable model
-    # printed its FIT and TPS values and said nothing about usability.  46-47 are bound
-    # only so 48 lands on gpu_carve — the carve that qualifies the tps figure above it.
-    IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads \
+    # printed its FIT and TPS values and said nothing about usability.  47-48 are bound
+    # only so 49 lands on gpu_carve — the carve that qualifies the tps figure above it.
+    IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads \
         batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps \
         autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch \
         _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max \
@@ -3836,6 +3867,7 @@ function __model_info() {
     __tac_info "quant_rating" "$quant_rating" "$C_Text"
     __tac_info "arch" "$arch" "$C_Text"
     __tac_info "gpu_layers" "$gpu_layers" "$C_Highlight"
+    __tac_info "gguf_ctx" "${gguf_ctx:--}" "$C_Dim"
     __tac_info "ctx" "$ctx" "$C_Text"
     __tac_info "threads" "$threads" "$C_Text"
     __tac_info "batch" "$batch" "$C_Text"
@@ -4722,8 +4754,8 @@ function __bench_unclamp() {
         fi
         return 0
     }
-    local num name file size _quant_cache _arch gpu_layers _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram
-    while IFS='|' read -r num name file size _quant_cache _arch gpu_layers _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram _prefill _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
+    local num name file size _quant_cache _arch gpu_layers _gguf_ctx _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram
+    while IFS='|' read -r num name file size _quant_cache _arch gpu_layers _gguf_ctx _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram _prefill _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         [[ ! -f "$LLAMA_MODEL_DIR/$file" ]] && continue
@@ -5621,7 +5653,7 @@ function __model_recommend() {
     local num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
     # Unused fields keep their position and take a `_` prefix — the registry line
     # is positional, so dropping a name would shift every field after it.
-    while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
+    while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         [[ -f "$LLAMA_MODEL_DIR/$file" ]] || continue

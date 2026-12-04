@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-04): the row read binds gguf_ctx (8) so ctx and the spec columns it
+#     reads shift one place right.
 #   v11 (2026-11-18): respect the host profile's thread ceiling via __llm_thread_cap
 #   instead of hardcoding the i9-12900HK 6-thread cap on homogeneous arm64 hosts.
 #   v10 (2026-11-18): the default port is THIS box's (LLM_SERVICE_PORT from the profile),
@@ -83,7 +85,7 @@ __tac_source_submodules "$PWD/scripts" "spec_dec_crossover" 11d-llm-gpu prompt-s
 ENTRY=$(grep "^${MODEL}|" "$LLM_REGISTRY" 2>/dev/null) || {
     echo "Error: Model #${MODEL} not found in registry" >&2; exit 1; }
 
-IFS='|' read -r _num name file size _qc _arch gpu_layers _ctx _thr _ba _ub _pa _fi _be _mm _fa _tps _autotuned _isdef _vram _prefill _p2ctx _p2b _p2u _p2tps _p2pf _stype _sdmodel _snmax _sngl _sdevice _sacceptlen _workload _ttft _bctx _bmaxch _bavgpt <<< "$ENTRY"
+IFS='|' read -r _num name file size _qc _arch gpu_layers _gguf_ctx _ctx _thr _ba _ub _pa _fi _be _mm _fa _tps _autotuned _isdef _vram _prefill _p2ctx _p2b _p2u _p2tps _p2pf _stype _sdmodel _snmax _sngl _sdevice _sacceptlen _workload _ttft _bctx _bmaxch _bavgpt <<< "$ENTRY"
 
 MODEL_PATH="$LLAMA_MODEL_DIR/$file"
 [[ -f "$MODEL_PATH" ]] || { echo "Error: File not found: $MODEL_PATH" >&2; exit 1; }

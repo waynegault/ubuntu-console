@@ -97,9 +97,9 @@ EOF
     # pinned below, so nothing about the ordering is lost.
     [[ "$(echo "$row" | awk -F'|' '{print NF}')" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
     # spec_type(27), spec_draft_n_max(29), spec_accept_len(32).
-    [[ "$(echo "$row" | cut -d'|' -f27)" == "ngram" ]]
-    [[ "$(echo "$row" | cut -d'|' -f29)" == "16" ]]
-    [[ "$(echo "$row" | cut -d'|' -f32)" == "6.67" ]]
+    [[ "$(echo "$row" | cut -d'|' -f28)" == "ngram" ]]
+    [[ "$(echo "$row" | cut -d'|' -f30)" == "16" ]]
+    [[ "$(echo "$row" | cut -d'|' -f33)" == "6.67" ]]
     # The header is the schema, so pin its TAIL BY NAME rather than by field count - names
     # are the spec, the count is arithmetic that a schema change moves.
     local header
@@ -118,9 +118,9 @@ EOF
     __llm_autotune_profiles_remap_by_registry "$TMPDIR_BATS/old.conf" "$TMPDIR_BATS/new.conf"
     local row
     row=$(grep "^1|" "$TMPDIR_BATS/new.conf")
-    [[ "$(echo "$row" | cut -d'|' -f27)" == "ngram" ]]
-    [[ "$(echo "$row" | cut -d'|' -f29)" == "16" ]]
-    [[ "$(echo "$row" | cut -d'|' -f32)" == "6.67" ]]
+    [[ "$(echo "$row" | cut -d'|' -f28)" == "ngram" ]]
+    [[ "$(echo "$row" | cut -d'|' -f30)" == "16" ]]
+    [[ "$(echo "$row" | cut -d'|' -f33)" == "6.67" ]]
 }
 
 @test "spec-dec-004: __spec_launch_flags reads the registry winner" {

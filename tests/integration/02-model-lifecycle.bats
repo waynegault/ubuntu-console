@@ -503,14 +503,14 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
     [[ "$status" -eq 0 ]]
     # A model with NO previous row takes the fleet default (1.1/256).  Catches the
     # defect this case exists for: a new row written with both columns blank.
-    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $38"|"$39}' "$LLM_REGISTRY")" = "1.1|256" ]
+    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $39"|"$40}' "$LLM_REGISTRY")" = "1.1|256" ]
 
     # Control: the operator (or the autotune) sets a different sampler, then a rescan must
     # keep it.  Catches a seeding that overwrites an existing row's own policy.
     sed -i 's/|1\.1|256|/|1.3|64|/' "$LLM_REGISTRY"
     run __model_scan
     [[ "$status" -eq 0 ]]
-    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $38"|"$39}' "$LLM_REGISTRY")" = "1.3|64" ]
+    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $39"|"$40}' "$LLM_REGISTRY")" = "1.3|64" ]
     # ... and the rescan did not duplicate the row.
     [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f' "$LLM_REGISTRY" | wc -l)" -eq 1 ]
 }
@@ -577,16 +577,20 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
 _mk_row() {
     local -a f=()
     f[0]="$1"; f[1]="$2"; f[2]="$3"; f[3]="$4"
-    f[4]='Q4_K_M'; f[5]='phi3'; f[6]='999'; f[7]='8192'; f[8]='6'; f[9]='512'
-    f[10]='128'; f[11]='1'; f[12]='256'; f[13]='native'; f[14]='auto'; f[15]='on'
-    f[16]="$5"; f[17]='yes'; f[18]='no'; f[19]='no'
-    f[20]='100.0'; f[21]='8192'; f[22]='512'; f[23]='128'; f[24]="$5"; f[25]='100.0'
-    f[26]='ngram'; f[27]=''; f[28]='4'; f[29]=''; f[30]=''; f[31]='0'
-    f[32]="$6"; f[33]='1000'; f[34]='8192'; f[35]='4'; f[36]='700'
-    f[37]='1.1'; f[38]='256'; f[39]='1.0'; f[40]='3'; f[41]='0.1'; f[42]='0.0'
-    f[43]="$7"; f[44]=''
-    # 46-47: build identity.  Empty here — this fixture is about ranking, not provenance.
-    f[45]=''; f[46]=''
+    f[4]='Q4_K_M'; f[5]='phi3'; f[6]='999'; f[7]=''
+    # 8 = gguf_ctx (blank here); 9 = ctx onward, one place right of the pre-v9 layout.
+    f[8]='8192'; f[9]='6'; f[10]='512'
+    f[11]='128'; f[12]='1'; f[13]='256'; f[14]='native'; f[15]='auto'; f[16]='on'
+    f[17]="$5"; f[18]='yes'; f[19]='no'; f[20]='no'
+    f[21]='100.0'; f[22]='8192'; f[23]='512'; f[24]='128'; f[25]="$5"; f[26]='100.0'
+    f[27]='ngram'; f[28]=''; f[29]='4'; f[30]=''; f[31]=''; f[32]='0'
+    f[33]="$6"; f[34]='1000'; f[35]='8192'; f[36]='4'; f[37]='700'
+    f[38]='1.1'; f[39]='256'; f[40]='1.0'; f[41]='3'; f[42]='0.1'; f[43]='0.0'
+    f[44]="$7"; f[45]=''
+    # 47-48: build identity.  Empty here — this fixture is about ranking, not provenance.
+    f[46]=''; f[47]=''
+    # 49-50: gpu_carve, moe_placement — unread by the ranking path.
+    f[48]=''; f[49]=''
     local IFS='|'
     printf '%s\n' "${f[*]}"
 }
@@ -595,15 +599,9 @@ _mk_row() {
     local reg="$LLM_REGISTRY"
     {
         # The header row is the schema itself: every column the CODE's header names, read
-        # positionally by model-recommend.  Split so the line stays under the 120-character
-        # house rule.  The build columns (8d144104) are here too — a fixture that stopped at
-        # ctx_policy disagreed with --columns, and the two must describe ONE schema.
-        echo "#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|\
-fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|\
-p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|\
-spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|\
-bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|\
-meas_spread|meas_drift|meas_state|ctx_policy|llama_build|llama_build_prev"
+        # positionally by model-recommend.  Taken from the ONE declaration, so this fixture
+        # cannot describe a schema the code does not (card e0579318).
+        printf '%s\n' "$LLM_REGISTRY_HEADER"
         _mk_row 1 "Qwen Coder Small" "coder.gguf" "2.0G" "50.0" "chat" "certified"
         _mk_row 2 "Plain Model" "plain.gguf" "2.0G" "12.0" "agentic" "certified"
         _mk_row 3 "Indicative Model" "ind.gguf" "2.0G" "25.0" "agentic" "indicative"

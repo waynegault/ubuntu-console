@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 23
+# Module Version: 24
+#   v24 (2026-12-04): sync_state follows gguf_ctx (8), inserted left of ctx.  is_default/
+#     in_vram move 19/20 -> 20/21 and mmap/flash_attn 15/16 -> 16/17; a pre-gguf_ctx row
+#     (ncols-1) gets the blank inserted AT 8 rather than padded at the end, so ctx keeps
+#     its position instead of shifting under the reader.  __llm_registry_set_field does
+#     the same insert for the MATCHED row before applying the caller's field index, and
+#     __save_model_ctx now writes ctx at 9.
 #   v23 (2026-11-10): every registry rewrite uses a per-writer mktemp file, not
 #     a shared "${LLM_REGISTRY}.tmp".  Two writers could interleave or replace
 #     each other's half-written file.
@@ -77,8 +83,23 @@ function __llm_registry_set_field() {
     # half-written file.
     local _reg_tmp
     _reg_tmp=$(mktemp "${LLM_REGISTRY}.tmp.XXXXXX") || return 1
-    awk -F'|' -v f="$row_file" -v i="$field_index" -v v="$value" \
-        'BEGIN{OFS="|"} $3 == f {$i = v} {print}' \
+    # A row written before gguf_ctx (col 8) existed is one field SHORT: its ctx still
+    # sits AT 8, so a field-indexed write would land on the wrong column.  Normalise it
+    # to the CURRENT header width first (insert the blank at 8, then pad the tail), so
+    # the caller's field index means the same column in every row.
+    local _set_ncols
+    _set_ncols=$(awk -F'|' '{print NF; exit}' <<< "$LLM_REGISTRY_HEADER")
+    awk -F'|' -v f="$row_file" -v i="$field_index" -v v="$value" -v n="$_set_ncols" \
+        'BEGIN{OFS="|"}
+         $3 == f {
+             if (NF < n) {
+                 for (j = n; j > 8; j--) $j = $(j - 1)
+                 $8 = ""
+                 for (j = NF + 1; j <= n; j++) $j = ""
+             }
+             $i = v
+         }
+         {print}' \
         "$LLM_REGISTRY" > "$_reg_tmp"
     if [[ -s "$_reg_tmp" ]] && [[ "$(wc -l < "$_reg_tmp")" -ge 2 ]]
     then
@@ -106,7 +127,7 @@ function __save_model_ctx() {
         __tac_info "Registry" "[FAILED to sync the registry before saving ctx]" "$C_Error"
         return 1
     fi
-    if ! __llm_registry_set_field "$model_ref" 8 "$ctx_val"
+    if ! __llm_registry_set_field "$model_ref" 9 "$ctx_val"
     then
         __tac_info "Registry" "[FAILED to record ctx $ctx_val for $model_ref]" "$C_Error"
         return 1
@@ -368,13 +389,18 @@ function __llm_registry_sync_state() {
         # Preserve rows of unexpected width verbatim rather than dropping
         # them: a stray pipe character in a value (or a partially-written
         # row) must not make a model silently vanish from the registry.
-        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != ncols) { print; next }
+        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != ncols-1 && NF != ncols) { print; next }
         {
+            # A row written before gguf_ctx (col 8) existed has ctx AT 8.  Insert the
+            # blank window there — shifting every old field from 8 up by one — instead
+            # of appending at the end, which would leave ctx at 8 and blank the last
+            # column.  This holds for every pre-gguf_ctx width (20/26/32/37/49).
+            if (NF < ncols) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
             d = ($3 == def ? "yes" : "no")
             a = (run == 1 && af != "" && $3 == af ? "yes" : "no")
-            $19=d; $20=a
-            if ($15 == "") $15="auto"
-            if ($16 == "") $16="on"
+            $20=d; $21=a
+            if ($16 == "") $16="auto"
+            if ($17 == "") $17="on"
             # Pad legacy 20/26/32/37-column rows to the CURRENT schema so the registry
             # converges on the extended header (AUTOTUNE-001/003/005, then the
             # BENCH-SAMPLER-001 sampler columns).  The width list above must name every

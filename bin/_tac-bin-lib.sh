@@ -16,7 +16,14 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 43
+# Module Version: 44
+#   v44 (2026-12-04): _tac_cleanroom_drain_card returns 1 when VRAM is still moving when
+#     its bounded window closes, and _tac_cleanroom_enter exports AUTOTUNE_DRAIN_UNSETTLED=1
+#     so the rows stamp INDICATIVE.  Measured 2026-12-03 (row-5 run): the drain printed
+#     "still moving (4311 MiB) after 30s", the census baseline then read verdict=pass, and a
+#     stale GPU process was killed later in row 5 — the term that is supposed to prove
+#     single-tenancy passed without proving it.  A stable drain, an unreadable card, and a
+#     host with no nvidia-smi still return 0: only a card seen MOVING is a refusal to certify.
 #   v43 (2026-12-03): _tac_suspend_held logs a HELD pid ONCE per process, not once per
 #     call.  The quiet gate, the pre-flight and the acquire all ask the same question, so a
 #     1-row autotune printed "suspend: HELD by live pid 2711803" three times before its first
@@ -1529,10 +1536,26 @@ _tac_cleanroom_drain_card() {
     if (( _cr_stable >= 2 )); then
         _tac_cleanroom_msg \
             "clean-room: card drained - ${_cr_used} MiB driver floor after ${_cr_waited}s"
+        return 0
     elif [[ -n "$_cr_used" ]]; then
         _tac_cleanroom_msg \
             "clean-room: WARNING still moving (${_cr_used} MiB) after ${_cr_waited}s"
+        # 1 = the baseline below would judge a card another process still owns.  The caller
+        # exports the flag so every row this hold measures is stamped INDICATIVE.
+        return 1
     fi
+    return 0
+}
+
+# _tac_cleanroom_note_unsettled_drain — record that the drain closed with VRAM moving, so
+# every row this hold measures is stamped INDICATIVE.  Extracted from the enter function to
+# keep it under the function-length ratchet's bound.
+_tac_cleanroom_note_unsettled_drain() {
+    AUTOTUNE_DRAIN_UNSETTLED=1
+    export AUTOTUNE_DRAIN_UNSETTLED
+    _tac_cleanroom_warn \
+        "clean-room: the card was still MOVING when the drain window closed —" \
+        "rows measured under this hold are stamped INDICATIVE (single-tenancy was not proved)"
 }
 
 # _tac_cleanroom_switch_fleet [lane] -- point the fleet model away from the lane under test.
@@ -1785,7 +1808,10 @@ _tac_cleanroom_enter() {
     fi
 
     if [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]]; then
-        _tac_cleanroom_drain_card
+        # swallow-ok: an unsettled card is reported here AND stamped on the rows below, not hidden
+        if ! _tac_cleanroom_drain_card; then
+            _tac_cleanroom_note_unsettled_drain
+        fi
     fi
 }
 

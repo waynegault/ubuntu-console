@@ -32,18 +32,18 @@ from tools.llm_selection_report import (
 
 _REGISTRY = "\n".join(
     [
-        "#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|"
+        "#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|"
         "fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|"
         "p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|"
         "spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|"
         "bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|"
         "meas_n|meas_spread|meas_drift|meas_state",
-        # a full 44-column certified row
-        "1|Alpha Coder|alpha.gguf|2.3G|Q4|phi3|999|24064|6|512|128|1|256|native|auto|on|"
+        # a full 45-column certified row
+        "1|Alpha Coder|alpha.gguf|2.3G|Q4|phi3|999|32768|24064|6|512|128|1|256|native|auto|on|"
         "41.5|yes|no|no|137.3|21504|1024|256|12.6|851.0|ngram||4|||0|"
         "chat|1200|8192|4|700|1.1|256|1.0|3|0.1|0.0|certified",
         # the same shape, indicative
-        "2|Beta|beta.gguf|3.1G|Q4|llama|999|12288|6|1024|128|1|256|native|auto|on|"
+        "2|Beta|beta.gguf|3.1G|Q4|llama|999|262144|12288|6|1024|128|1|256|native|auto|on|"
         "12.0|yes|no|no|99.0|12288|1024|128|11.0|700.0|||||||"
         "chat|2000|8192|4|700|1.1|256|1.0|3|0.1|0.0|indicative",
         # a LEGACY 20-column row: no workload, no meas_state

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2026-12-04): the owed-row selector reads autotuned at 19 and meas_state at 45
+#     (gguf_ctx 8 was inserted left of ctx).
 #   v40 (2026-12-03): the batch reports what a row COST, and the tally distinguishes a
 #     certified row from an indicative one.  "ledger before/after" only printed across the
 #     whole run, so a 1-row run showed 34 -> 53 with no per-row figure; each row now prints
@@ -173,7 +175,7 @@ if [ $# -eq 0 ]; then
     # tombstone retires a row by name — the same two rules autotune-rows.sh applies.
     # Without them this default re-selected the archived 70B and the 88 GiB artefact.
     mapfile -t MODEL_ARRAY < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
-        $1 ~ /^[0-9]+$/ && $18 != "yes" && !($18 == "slow" && $44 != "indicative") \
+        $1 ~ /^[0-9]+$/ && $19 != "yes" && !($19 == "slow" && $45 != "indicative") \
             && tolower($6) !~ /embedding/ \
             && index(" " draft_archs " ", " " tolower($6) " ") == 0 {print $3}
     ' "$LLM_REGISTRY" | sort)
@@ -599,7 +601,7 @@ __rab_footer() {
         # swallow-ok: an unreadable row becomes UNVERIFIED, which is counted and printed, never a pass
         _tr=$(__llm_registry_row_for_file "$_tf" 2>/dev/null) || _tr=""
         _ts=""
-        [[ -n "$_tr" ]] && _ts=$(awk -F'|' '{print $44}' <<< "$_tr")
+        [[ -n "$_tr" ]] && _ts=$(awk -F'|' '{print $45}' <<< "$_tr")
         case "$_ts" in
             certified)  _n_cert=$(( _n_cert + 1 )) ;;
             indicative) _n_ind=$(( _n_ind + 1 )) ;;

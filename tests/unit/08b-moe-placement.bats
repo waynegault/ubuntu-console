@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 # ==============================================================================
-# MoE expert placement in the registry (col 49, schema v65).
+# MoE expert placement in the registry (col 50, schema v66: gguf_ctx 8 was inserted left
+# of ctx, moving every column after it one place right).
 #
 # Before this column, a row whose experts sat in host RAM and a row that fit entirely in VRAM
 # were stored identically: `gpu_layers` describes every layer, never the experts, and
@@ -54,11 +55,11 @@ save_with_placement() {
     __llm_autotune_profile_save "${args[@]}"
 }
 
-@test "moe-placement: the header names it, at the position the v65 note claims" {
+@test "moe-placement: the header names it, at the position the v66 note claims" {
     local col
     col=$(moe_placement_col)
     [ -n "$col" ] || { echo "moe_placement is not in LLM_REGISTRY_HEADER"; return 1; }
-    [ "$col" = "49" ] || { echo "header position is $col, not 49 — update the v65 note"; return 1; }
+    [ "$col" = "50" ] || { echo "header position is $col, not 50 — update the v66 note"; return 1; }
 }
 
 @test "moe-placement: a recorded value round-trips while the row is expanded to the schema" {

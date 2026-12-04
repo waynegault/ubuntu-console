@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 34
+# Module Version: 35
+#   v35 (2026-12-04): the --all-but-done selector reads autotuned at 19 and meas_state
+#     at 45 (gguf_ctx 8 was inserted left of ctx).
 #   v34 (2026-12-03): the pre-flight line says "card at start", not "card free before start".
 #     It prints a USED figure, so the old label inverted its own direction — the same defect
 #     as "VRAM cleared: 12796 MiB free" beneath an earlier, higher reading.  Behaviour
@@ -267,7 +269,7 @@ case "${1:-}" in
     --all-but-done)
         shift
         mapfile -t ROWS < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
-            $1 ~ /^[0-9]+$/ && $18 != "yes" && !($18 == "slow" && $44 != "indicative") \
+            $1 ~ /^[0-9]+$/ && $19 != "yes" && !($19 == "slow" && $45 != "indicative") \
                 && tolower($6) !~ /embedding/ \
                 && index(" " draft_archs " ", " " tolower($6) " ") == 0 {print $3}
         ' "$REGISTRY" | sort)

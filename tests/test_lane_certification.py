@@ -66,11 +66,11 @@ REGISTRY_HEADER_FIELDS = {
     "file": 3,
     "quant_cache": 5,
     "gpu_layers": 7,
-    "ctx": 8,
-    "threads": 9,
-    "batch": 10,
-    "ubatch": 11,
-    "parallel": 12,
+    "ctx": 9,
+    "threads": 10,
+    "batch": 11,
+    "ubatch": 12,
+    "parallel": 13,
 }
 
 

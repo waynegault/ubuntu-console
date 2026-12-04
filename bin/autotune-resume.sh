@@ -60,7 +60,12 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 35
+# Module Version: 36
+#   v36 (2026-12-04): the row reads follow gguf_ctx (8) — ctx 9, tps 18, autotuned 19,
+#     p2_tps 26, meas_state 45 — so a pre-gguf_ctx registry is not read one field off.
+#     Carries a peer lane's plan-row resolution: a NUMERIC plan row resolves to its file
+#     NAME once before the existence test, and an unresolvable number is a NAMED refusal
+#     rather than a quiet drop.  That hunk is theirs; it is disclosed here, not folded.
 #   v35 (2026-11-19): derive_rows() treats autotuned=slow (when meas_state != indicative) and
 #   meas_state=unacceptable as terminal states, matching bin/autotune-rows.sh,
 #   scripts/run-autotune-batch.sh, and scope_rows().  Fixes multi-boot re-tuning loops on
@@ -425,8 +430,8 @@ derive_rows() {
         $1 ~ /^[0-9]+$/ && NF > 1 {
             if (tolower($6) ~ /embedding/) next
             if (parked != "" && $3 ~ ("^(" parked ")$")) next
-            if ($44 == "unacceptable") next
-            t = $17 + 0; p = $25 + 0
+            if ($45 == "unacceptable") next
+            t = $18 + 0; p = $26 + 0
             # A ruled NEW QUANT stays in BY NAME - but only while it is not certified (v6).  Pinning it
             # unconditionally re-measured law-chat-Q2_K and Spark-X2.5-4B on EVERY boot after both had
             # certified, about 40 of the 60-cycle boot budget (measured 2026-10-16).
@@ -441,9 +446,9 @@ derive_rows() {
             # such row that IS owed is MemSFT, and it is owed BY NAME through NEW_QUANTS.
             # Both "yes" and "slow" are terminal (matching bin/autotune-rows.sh and
             # scripts/run-autotune-batch.sh) unless meas_state is "indicative" or p2_tps > tps.
-            if (($18 != "yes" && $18 != "slow") || (p > t && t > 0) || $44 == "indicative") { print $3; next }
+            if (($19 != "yes" && $19 != "slow") || (p > t && t > 0) || $45 == "indicative") { print $3; next }
             # A ruled NEW QUANT is owed while its measurement is not certified, whatever its state.
-            if ($3 ~ ("^(" nq ")$") && $44 != "certified") print $3
+            if ($3 ~ ("^(" nq ")$") && $45 != "certified") print $3
         }' "$REGISTRY" | sort -u
 }
 
@@ -457,7 +462,7 @@ scope_rows() {
         NR == FNR {
             # `unacceptable` is TERMINAL too: a row capped by apply_indicative_cap is recorded,
             # not owed, so the scope cannot put it back into the plan.
-            if ($1 ~ /^[0-9]+$/ && NF > 1 && ($44 == "certified" || $44 == "unacceptable")) done[$3] = 1
+            if ($1 ~ /^[0-9]+$/ && NF > 1 && ($45 == "certified" || $45 == "unacceptable")) done[$3] = 1
             next
         }
         $0 == "" { next }
@@ -476,7 +481,7 @@ scope_rows() {
 # the armed 13:48 restart rebooted the box to re-run rows it could not load anyway.
 certified_count() {
     [[ -r "$REGISTRY" ]] || { printf '0'; return 0; }
-    awk -F'|' '$44 == "certified" { n++ } END { print n + 0 }' "$REGISTRY"
+    awk -F'|' '$45 == "certified" { n++ } END { print n + 0 }' "$REGISTRY"
 }
 
 # retired_reason <model file> — the tombstone's own reason for a row, or exit 1 when it is not
@@ -1000,11 +1005,11 @@ apply_indicative_cap() {
         }
         /^#/ { print; next }
         NF > 1 && $1 ~ /^[0-9]+$/ {
-            if (owed[$3] && $44 == "indicative") {
+            if (owed[$3] && $45 == "indicative") {
                 n = old[$3] + 1
                 printf "%s %d\n", $3, n > newstreak
                 if (n >= cap) {
-                    $44 = "unacceptable"
+                    $45 = "unacceptable"
                     # stderr, NOT stdout: stdout is the rewritten registry temp.
                     printf "cap: %s failed the drift gate %d times - meas_state=unacceptable\n", $3, n > "/dev/stderr"
                 }
@@ -1135,10 +1140,33 @@ run_plan() {
     fi
     while IFS= read -r _row; do
         [[ -n "$_row" ]] || continue
-        if [[ -f "$MODEL_DIR/$_row" ]]; then
-            _kept+=("$_row")
+        # A row is a FILE NAME or a ROW NUMBER.  The caller contract (autotune-model.sh)
+        # accepts either, and the batch this loop resumes was launched with NUMBERS
+        # (measured 2026-12-04: plan = `1 5 13 15 16 17`, all six present as .gguf, and
+        # every one read "no such model file" because the test was `-f $MODEL_DIR/$_row`
+        # on a number -- six drops, "nothing runnable", rc=1, while a live chunk ran row 1
+        # at 3.49 tps).  Resolve a numeric row to its file NAME for the existence test;
+        # a name is used as given.  Resolve ONCE so a rescan cannot move it mid-loop.
+        local _rfile="$_row"
+        if [[ "$_row" =~ ^[0-9]+$ ]]; then
+            # swallow-ok: an unreadable registry leaves _rfile empty; the guard below refuses with a NAMED error
+            _rfile="$(awk -F'|' -v n="$_row" '$1 == n {print $3; exit}' "$REGISTRY" 2>/dev/null)"
+            if [[ -z "$_rfile" ]]; then
+                # A number the registry cannot resolve is a refusal, never a quiet drop:
+                # "could not ask" is not "the row is gone".
+                printf 'ERROR: plan row %s is a NUMBER the registry %s cannot resolve\n' \
+                    "$_row" "$REGISTRY"
+                return "$EXIT_FAILED"
+            fi
+        fi
+        if [[ -f "$MODEL_DIR/$_rfile" ]]; then
+            # Hand the entry point the FILE NAME, not the number: the name is the row's
+            # definitive identity and survives a `model scan` renumber, which is the rule
+            # autotune-model.sh already states ("Numbers are still accepted ... resolves them
+            # once and then works from the file name throughout").
+            _kept+=("$_rfile")
         else
-            printf 'dropping %s: no such model file under %s\n' "$_row" "$MODEL_DIR"
+            printf 'dropping %s: no such model file under %s\n' "$_rfile" "$MODEL_DIR"
             _missing=$(( _missing + 1 ))
         fi
     done < "$PLAN"

@@ -114,7 +114,7 @@ EOF
     # number that goes stale the next time the schema grows.  The col-33 check below
     # pins the content.
     [[ "$(echo "$row" | awk -F'|' '{print NF}')" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
-    [[ "$(echo "$row" | cut -d'|' -f33)" == "legal" ]]
+    [[ "$(echo "$row" | cut -d'|' -f34)" == "legal" ]]
     local header
     header=$(head -1 "$LLM_REGISTRY")
     # The header is the schema: pin its provenance block BY NAME, in order, and the current
@@ -141,23 +141,23 @@ EOF
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" "24576"
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "24576" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "24576" ]]
     # A re-tune at a DIFFERENT carve REPLACES it: col 17 is replaced by the same save, so a
     # carve kept from the previous run would name a pool this tps was not measured in.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "11.9" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" "32768"
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "32768" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "32768" ]]
     # A caller that cannot read the card passes nothing and must NOT erase what was recorded.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "11.9" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" ""
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "32768" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "32768" ]]
     # A non-numeric carve is dropped, not written as a label.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "11.9" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" "auto"
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "32768" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "32768" ]]
     # The row still agrees with the header the same writer emitted.
     local _ncols
     _ncols=$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")
@@ -187,19 +187,19 @@ EOF
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
         "" "" "" "" "" "" "" "Q4_K_M/q8_0/q8_0" "24" \
         "" "" "" "" "" "" "legal" "" "" "" "" "" "" "profile-over:5120"
-    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f45)" == "profile-over:5120" ]]
+    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f46)" == "profile-over:5120" ]]
     # A verdict outside the helper's grammar is dropped, never written unchecked:
     # the column keeps its previous value rather than taking the bad label.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
         "" "" "" "" "" "" "" "Q4_K_M/q8_0/q8_0" "24" \
         "" "" "" "" "" "" "legal" "" "" "" "" "" "" "not-a-verdict"
-    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f45)" == "profile-over:5120" ]]
+    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f46)" == "profile-over:5120" ]]
     # The read-back must FAIL when col 45 is not what was requested.  Tamper with
     # the row between the writer's mv and its verification: a save that reports
     # success here has no ctx_policy verification at all.
     mv() {
         command mv "$@"
-        awk -F'|' -v OFS='|' '$1 == "1" { $45 = "tampered" } { print }' \
+        awk -F'|' -v OFS='|' '$1 == "1" { $46 = "tampered" } { print }' \
             "$LLM_REGISTRY" > "${LLM_REGISTRY}.tamper"
         command mv "${LLM_REGISTRY}.tamper" "$LLM_REGISTRY"
     }
@@ -307,7 +307,7 @@ EOF
         "" "" "" "" "" "" "legal" "145.5"
     local row
     row=$(grep "^1|" "$LLM_REGISTRY")
-    [[ "$(echo "$row" | cut -d'|' -f34)" == "145.5" ]]
+    [[ "$(echo "$row" | cut -d'|' -f35)" == "145.5" ]]
     # DERIVED, as above: agreement with the header, not a frozen width.
     [[ "$(echo "$row" | awk -F'|' '{print NF}')" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
 }
@@ -333,7 +333,7 @@ EOF
     local row
     row=$(grep "^1|" "$LLM_REGISTRY")
     # parallel column (field 12 incl. model number) = the measured envelope.
-    [[ "$(echo "$row" | cut -d'|' -f12)" == "2" ]]
+    [[ "$(echo "$row" | cut -d'|' -f13)" == "2" ]]
 }
 
 @test "autotune-004: --parallel is pinned to 1 and the window invariant is asserted" {
@@ -489,6 +489,25 @@ _selftest_run() {
     export -f sleep
     mkdir -p "$sandbox/home/.llm" "$sandbox/drive/active" "$sandbox/home/models"
     _selftest_isolate
+    # The autotune paces its VRAM read through `timeout ... nvidia-smi`, which EXECS a PATH
+    # binary and never sees the exported bash FUNCTION above — so the function stub left the
+    # read on the REAL card.  Measured 2026-12-04 on a dxgkrnl wedge: `nvidia-smi --query-gpu=
+    # memory.total` segfaulted (rc 139) and these cases read total='' free='', refusing to
+    # autotune for a reason that was the box's, not the code's.  An executable stub FIRST on
+    # PATH makes the fixture hermetic on a wedged card, which is what a selftest must be.
+    mkdir -p "$sandbox/bin"
+    cat > "$sandbox/bin/nvidia-smi" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    *memory.free*|*memory.total*) printf '81920\n' ;;
+    *memory.used*) printf '0\n' ;;
+    *pstate*) printf 'P0\n' ;;
+    *clocks_throttle_reasons.active*) printf '0x0\n' ;;
+    *temperature.gpu*) printf '45, 1500\n' ;;
+    *) printf '0\n' ;;
+esac
+STUB
+    chmod +x "$sandbox/bin/nvidia-smi"
     # _SELFTEST_FIXTURE=<case> plants a REAL metadata fixture (make-gguf-fixture.py) instead
     # of the unparseable stub.  The capacity ctx comes from the GGUF's <arch>.context_length,
     # so a test that needs a ceiling ABOVE MIN_CTX must use one: 'plain-ctx' declares
@@ -540,6 +559,7 @@ _selftest_run() {
     # its run log under $LLM_STATE_DIR/autotune-logs, so a direct run of this suite
     # put fixture logs beside the live ones (286 rows-999 logs measured 2026-11-19).
     env -u VIRTUAL_ENV HOME="$sandbox/home" LLAMA_DRIVE_ROOT="$sandbox/drive" \
+        PATH="$sandbox/bin:$PATH" \
         LLM_REGISTRY="$_reg" LLM_STATE_DIR="$sandbox/.llm" \
         TAC_STATE_DIR="$sandbox/tac-state" \
         HEAVY_JOB_LOCK="$sandbox/heavy-job.lock" \
@@ -1116,7 +1136,7 @@ STUB
     run __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3"
     [[ "$status" -ne 0 ]] || { echo "a save that wrote NOTHING was reported as success"; return 1; }
     # Control: prove the write really did no-op (the case is not green by accident).
-    [[ "$(grep '^1|' "$LLM_REGISTRY" | cut -d'|' -f17)" != "12.3" ]] \
+    [[ "$(grep '^1|' "$LLM_REGISTRY" | cut -d'|' -f18)" != "12.3" ]] \
         || { echo "premise failed: the write DID land, so this case tested nothing"; return 1; }
 }
 
@@ -1188,7 +1208,11 @@ STUB
     # adapter as a slow model (7.84 -> 2.19 tps mid-row, saved autotuned=slow).
     eval "$(sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^record_best()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    # record_best snapshots the cert spread (v176), so the helper it calls must be present
+    # in the fixture too — extracting only the caller made the case red with 127.
+    eval "$(sed -n '/^__autotune_capture_cert_spread()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     declare -f __autotune_collapse_verdict >/dev/null
+    declare -f __autotune_capture_cert_spread >/dev/null
     declare -f record_best >/dev/null
 
     MIN_TPS=10
@@ -1595,7 +1619,7 @@ EOS
     #    and the message says so rather than implying a verdict on the model.
     [[ "$output" == *"row left unchanged"* ]]
     local reg; reg=$(_selftest_registry_path "$sb")
-    [[ -z "$(awk -F'|' '$1=="1"{print $44}' "$reg")" ]]
+    [[ -z "$(awk -F'|' '$1=="1"{print $45}' "$reg")" ]]
 }
 
 @test "def-024: an unsupported architecture is classified as such and the row is marked not-certified" {
@@ -1610,7 +1634,7 @@ EOS
     # of this row — so the DECISION is printed and the registry is proven untouched.)
     [[ "$output" == *"would mark meas_state=unacceptable"* ]]
     local reg; reg=$(_selftest_registry_path "$sb")
-    [[ -z "$(awk -F'|' '$1=="1"{print $44}' "$reg")" ]]
+    [[ -z "$(awk -F'|' '$1=="1"{print $45}' "$reg")" ]]
     # ...and the REAL (non-selftest) path calls that writer — the wiring, not just the pieces.
     grep -qF '__llm_autotune_mark_state "$MODEL_FILE" "unacceptable"' "$REPO_ROOT/scripts/autotune-model.sh"
 }
@@ -1691,7 +1715,7 @@ EOS
     [[ "$output" != *"unsupported architecture"* ]]
     [[ "$output" != *"would mark"* ]]
     grep -qx 'classification=unclassified' "$sb/autotune.result"
-    [[ "$(awk -F'|' '$1=="1"{print $44}' "$(_selftest_registry_path "$sb")")" == "" ]]
+    [[ "$(awk -F'|' '$1=="1"{print $45}' "$(_selftest_registry_path "$sb")")" == "" ]]
 }
 
 @test "def-024 CONTROL: a configuration that succeeds certifies and prints NO failure block" {
@@ -1707,7 +1731,7 @@ EOS
     [[ "$output" != *"would mark"* ]]
     grep -qx 'outcome=certified' "$sb/autotune.result"
     grep -qx 'stage=certified' "$sb/autotune.result"
-    [[ "$(awk -F'|' '$1=="1"{print $44}' "$(_selftest_registry_path "$sb")")" == "" ]]
+    [[ "$(awk -F'|' '$1=="1"{print $45}' "$(_selftest_registry_path "$sb")")" == "" ]]
 }
 
 @test "def-024: __llm_autotune_mark_state writes meas_state=unacceptable and verifies the read-back" {
@@ -1718,13 +1742,13 @@ EOS
         printf '%s\n' '2|Beta|beta.gguf|1.5G|Q4_K_M/q8_0|gpt-oss|0|8192|6|1024|256|1|1024|llama_server|auto|on|0|no|no|no'
     } > "$LLM_REGISTRY"
     __llm_autotune_mark_state "beta.gguf" "unacceptable"
-    [[ "$(awk -F'|' '$3=="beta.gguf"{print $44}' "$LLM_REGISTRY")" == "unacceptable" ]]
+    [[ "$(awk -F'|' '$3=="beta.gguf"{print $45}' "$LLM_REGISTRY")" == "unacceptable" ]]
     # ...and it lands on THAT row only, matched by FILE (a rescan may renumber).
-    [[ "$(awk -F'|' '$3=="alpha.gguf"{print $44}' "$LLM_REGISTRY")" == "" ]]
+    [[ "$(awk -F'|' '$3=="alpha.gguf"{print $45}' "$LLM_REGISTRY")" == "" ]]
     [[ "$(awk -F'|' 'NR>1{print NF}' "$LLM_REGISTRY" | sort -u)" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
     # The file name is accepted even when the row NUMBER is what the caller holds.
     __llm_autotune_mark_state "2" "unacceptable"
-    [[ "$(awk -F'|' '$3=="beta.gguf"{print $44}' "$LLM_REGISTRY")" == "unacceptable" ]]
+    [[ "$(awk -F'|' '$3=="beta.gguf"{print $45}' "$LLM_REGISTRY")" == "unacceptable" ]]
     # Refusals: a state outside the terminal vocabulary, an unknown model, a missing registry.
     ! __llm_autotune_mark_state "beta.gguf" "certified"
     ! __llm_autotune_mark_state "nosuch.gguf" "unacceptable"

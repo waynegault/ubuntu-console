@@ -1,4 +1,8 @@
 #!/usr/bin/env bats
+# Module Version: 2
+#   v2 (2026-12-04): the autotune fixture reads follow gguf_ctx (8) — ctx 9, tps 18,
+#     prefill 22, p2_ctx 23, p2_tps 26, p2_prefill 27 — so a save lands on the field the
+#     reader names.
 # ==============================================================================
 # tactical-console.bats — Unit tests for tactical-console.bashrc
 # ==============================================================================
@@ -3500,7 +3504,7 @@ STUB
     echo "test.gguf" > "$ACTIVE_LLM_FILE"
     __save_model_ctx 1 16384
     local saved_ctx
-    saved_ctx=$(awk -F'|' '$1==1 {print $8}' "$LLM_REGISTRY")
+    saved_ctx=$(awk -F'|' '$1==1 {print $9}' "$LLM_REGISTRY")
     # Should be exactly 16384 — no floor clamping to 24000
     [[ "$saved_ctx" == "16384" ]]
 }
@@ -3515,7 +3519,7 @@ STUB
     echo "tiny.gguf" > "$ACTIVE_LLM_FILE"
     __save_model_ctx 2 2048
     local saved_ctx
-    saved_ctx=$(awk -F'|' '$1==2 {print $8}' "$LLM_REGISTRY")
+    saved_ctx=$(awk -F'|' '$1==2 {print $9}' "$LLM_REGISTRY")
     [[ "$saved_ctx" == "2048" ]]
 }
 
@@ -3531,7 +3535,7 @@ STUB
     local row
     row=$(awk -F'|' '$1==3' "$LLM_REGISTRY")
     local ctx batch ubatch parallel fit tps autotuned
-    IFS='|' read -r _ _ _ _ _ _ _ ctx _ batch ubatch parallel fit _ _ _ tps autotuned _ _ <<< "$row"
+    IFS='|' read -r _ _ _ _ _ _ _ _ ctx _ batch ubatch parallel fit _ _ _ tps autotuned _ _ <<< "$row"
     [[ "$ctx" == "16384" ]]
     [[ "$batch" == "2048" ]]
     [[ "$ubatch" == "512" ]]
@@ -3564,14 +3568,14 @@ STUB
     : > "$old_registry"
     printf '%s\n' \
         '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' \
-        '1|Scan Model|scan.gguf|1.0G|Q4_K_M/q8_0|llama|24|8192|6|1024|256|1|256|llama_server|auto|on|12.5|no|no|no' \
+        '1|Scan Model|scan.gguf|1.0G|Q4_K_M/q8_0|llama|24||8192|6|1024|256|1|256|llama_server|auto|on|12.5|no|no|no' \
         > "$new_registry"
 
     __llm_autotune_profiles_remap_by_registry "$old_registry" "$new_registry"
 
     local line_count row
     line_count=$(wc -l < "$new_registry")
-    row=$(awk -F'|' '$1==1 {print $3"|"$8"|"$17}' "$new_registry")
+    row=$(awk -F'|' '$1==1 {print $3"|"$9"|"$18}' "$new_registry")
     [[ "$line_count" -eq 2 ]]
     [[ "$row" == 'scan.gguf|8192|12.5' ]]
 }
@@ -3580,7 +3584,7 @@ STUB
     local llm_root="$TAC_TEST_TMPDIR/autotune-done-check"
     mkdir -p "$llm_root/.llm"
     printf '%s\n' '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' \
-        '5|Done Model|done.gguf|1.0G|Q4_K_M/q8_0|llama|24|16384|6|1024|256|1|256|native|auto|on|55.1|yes|no|no' > "$llm_root/.llm/models.conf"
+        '5|Done Model|done.gguf|1.0G|Q4_K_M/q8_0|llama|24||16384|6|1024|256|1|256|native|auto|on|55.1|yes|no|no' > "$llm_root/.llm/models.conf"
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     __llm_autotune_done_for_model 5
 }
@@ -3589,7 +3593,7 @@ STUB
     local llm_root="$TAC_TEST_TMPDIR/autotune-not-done"
     mkdir -p "$llm_root/.llm"
     printf '%s\n' '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' \
-        '6|Pending Model|pend.gguf|1.0G|Q4_K_M/q8_0|llama|24|4096|6|1024|256|1|256|native|auto|on|0|no|no|no' > "$llm_root/.llm/models.conf"
+        '6|Pending Model|pend.gguf|1.0G|Q4_K_M/q8_0|llama|24||4096|6|1024|256|1|256|native|auto|on|0|no|no|no' > "$llm_root/.llm/models.conf"
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     run __llm_autotune_done_for_model 6
     [ "$status" -ne 0 ]
@@ -3633,7 +3637,7 @@ STUB
     # ORDERED SUBSTRING, not a tail: 8d144104 appended the build columns after ctx_policy.
     [[ "$header" == *"|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy"* ]]
     local kv gpu ctx tps autotuned prefill p2ctx p2tps p2pf
-    IFS='|' read -r _ _ _ _ kv _ gpu ctx _ batch ubatch _ _ _ _ _ tps autotuned _ _ prefill p2ctx _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$row"
+    IFS='|' read -r _ _ _ _ kv _ gpu _ ctx _ batch ubatch _ _ _ _ _ tps autotuned _ _ prefill p2ctx _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$row"
     [[ "$kv" == "Q4_K_M/q4_0/q4_0" ]]
     [[ "$gpu" == "999" ]]
     [[ "$ctx" == "16384" ]]
@@ -3659,7 +3663,7 @@ STUB
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     __llm_autotune_profile_save 8 "native" 8192 1024 256 1 256 30.0
     local kv gpu prefill
-    IFS='|' read -r _ _ _ _ kv _ gpu _ _ _ _ _ _ _ _ _ _ _ _ _ prefill _ _ _ _ _ <<< "$(awk -F'|' '$1==8' "$LLM_REGISTRY")"
+    IFS='|' read -r _ _ _ _ kv _ gpu _ _ _ _ _ _ _ _ _ _ _ _ _ _ prefill _ _ _ _ _ <<< "$(awk -F'|' '$1==8' "$LLM_REGISTRY")"
     [[ "$kv" == "Q4_K_M/q8_0" ]]      # kv quant untouched
     [[ "$gpu" == "16" ]]              # gpu_layers untouched
     [[ -z "$prefill" ]]               # prefill empty (not provided)
@@ -3673,7 +3677,7 @@ STUB
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     __llm_autotune_profile_save 9 "native" 16384 1024 256 1 256 22.556 "" 143.09630118625265 32768 1024 256 44.10 0
     local tps prefill p2tps p2pf
-    IFS='|' read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ tps _ _ _ prefill _ _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$(awk -F'|' '$1==9' "$LLM_REGISTRY")"
+    IFS='|' read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ tps _ _ _ prefill _ _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$(awk -F'|' '$1==9' "$LLM_REGISTRY")"
     [[ "$tps" == "22.56" ]]
     [[ "$prefill" == "143.1" ]]
     [[ "$p2tps" == "44.1" ]]

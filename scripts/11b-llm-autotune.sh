@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 53
+# Module Version: 54
+#   v54 (2026-12-04): every positional read/write follows gguf_ctx (8), inserted left of
+#     ctx.  profile_save records what was SERVED (ctx 9, tps 18, autotuned 19), and the
+#     remap normalises a pre-gguf_ctx row by INSERTING the blank window at 8 before it
+#     pads the tail — appending instead would leave ctx at 8 and misread every field.
 #   v53 (2026-11-25): profile_save takes moe_placement at slot 37 and writes col 49, in the
 #     forms 01-constants documents; an unrecognised value is DROPPED with a warning rather
 #     than stored as a label, and an empty one leaves the column alone.
@@ -585,7 +589,7 @@ function __llm_autotune_done_for_model() {
         $3==f {
             found=1
             row_backend=norm_backend($14)
-            if ($18 == "yes" && (want_backend == "" || row_backend == want_backend)) exit 0
+            if ($19 == "yes" && (want_backend == "" || row_backend == want_backend)) exit 0
             exit 1
         }
         END   {if (!found) exit 1}
@@ -862,14 +866,19 @@ function __llm_autotune_profile_save() {
             # Pad legacy rows to the CURRENT schema (ncols, from the header) BEFORE
             # any field writes — awk extends NF only as far as the highest assigned
             # column, so a later write would otherwise cap the padded row at that
-            # column.
-            if (NF >= 20 && NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
+            # column.  A pre-gguf_ctx row has ctx AT 8, so the blank window is
+            # INSERTED there (shifting 8..oldNF up by one) before the pad; appending
+            # instead would leave ctx at 8 and misread every field after it.
+            if (NF < ncols) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
             if ($3 == f) {
-                $8 = ctx; $10 = batch; $11 = ubatch; $12 = parallel
-                $13 = fit; $14 = backend
-                if (mmap_val != "") $15 = mmap_val
-                if (fa_val != "") { $16 = fa_val } else if ($16 == "") { $16 = "on" }
-                $17 = tps_val
+                # gguf_ctx (8) belongs to the model FILE and is written by scan, never
+                # here: a save records what was SERVED (ctx, 9), not the ceiling it was
+                # measured under.
+                $9 = ctx; $11 = batch; $12 = ubatch; $13 = parallel
+                $14 = fit; $15 = backend
+                if (mmap_val != "") $16 = mmap_val
+                if (fa_val != "") { $17 = fa_val } else if ($17 == "") { $17 = "on" }
+                $18 = tps_val
                 # Field 18 is the SCOPE key, not merely a flag: the --all-but-done
                 # selector in bin/autotune-rows.sh takes rows whose field 18 is neither
                 # "yes" nor "slow".  A row below LLM_MIN_TPS at EVERY ctx is DONE — it was
@@ -878,60 +887,60 @@ function __llm_autotune_profile_save() {
                 # 39.8 GB 70B plateaued at 5.5-6.2 tps across 4096..131072, 13 probes).
                 # The caller sets AUTOTUNE_SAVE_STATE=slow for that verdict; anything else
                 # keeps "yes", so a certified save is unchanged.
-                $18 = (ENVIRON["AUTOTUNE_SAVE_STATE"] == "slow" ? "slow" : "yes")
+                $19 = (ENVIRON["AUTOTUNE_SAVE_STATE"] == "slow" ? "slow" : "yes")
                 if (kv_quant_val != "") $5 = kv_quant_val
                 if (ngl_val != "") $7 = ngl_val
-                if (prefill_val != "") $21 = prefill_val
+                if (prefill_val != "") $22 = prefill_val
                 if (p2_ctx_val != "") {
-                    $22 = p2_ctx_val; $23 = p2_batch_val; $24 = p2_ubatch_val
-                    $25 = p2_tps_val; $26 = p2_prefill_val
+                    $23 = p2_ctx_val; $24 = p2_batch_val; $25 = p2_ubatch_val
+                    $26 = p2_tps_val; $27 = p2_prefill_val
                 }
-                if (spec_type_val != "") $27 = spec_type_val
-                if (spec_draft_model_val != "") $28 = spec_draft_model_val
-                if (spec_n_max_val != "") $29 = spec_n_max_val
-                if (spec_ngl_val != "") $30 = spec_ngl_val
-                if (spec_device_val != "") $31 = spec_device_val
-                if (spec_accept_len_val != "") $32 = spec_accept_len_val
-                if (workload_val != "") $33 = workload_val
-                if (ttft_ms_val != "") $34 = ttft_ms_val
+                if (spec_type_val != "") $28 = spec_type_val
+                if (spec_draft_model_val != "") $29 = spec_draft_model_val
+                if (spec_n_max_val != "") $30 = spec_n_max_val
+                if (spec_ngl_val != "") $31 = spec_ngl_val
+                if (spec_device_val != "") $32 = spec_device_val
+                if (spec_accept_len_val != "") $33 = spec_accept_len_val
+                if (workload_val != "") $34 = workload_val
+                if (ttft_ms_val != "") $35 = ttft_ms_val
                 # 2b: columns 40-44 carry the measurement provenance, one block so
                 # they are set together and a partial write cannot half-fill them.
                 if (meas_state_val != "") {
-                    $40 = meas_load_val; $41 = meas_n_val; $42 = meas_spread_val
-                    $43 = meas_drift_val; $44 = meas_state_val
+                    $41 = meas_load_val; $42 = meas_n_val; $43 = meas_spread_val
+                    $44 = meas_drift_val; $45 = meas_state_val
                 }
-                # ctx_policy (45) is written only when a verdict was requested, so a
+                # ctx_policy (46) is written only when a verdict was requested, so a
                 # caller that does not evaluate the observed profile leaves it alone.
-                if (ctx_policy_val != "") $45 = ctx_policy_val
-                # BUILD IDENTITY (46-47, card 8d144104).  Col 46 is the build the binary that
-                # MEASURED this row reported; col 47 keeps the build it replaced when a re-bench
+                if (ctx_policy_val != "") $46 = ctx_policy_val
+                # BUILD IDENTITY (47-48, card 8d144104).  Col 47 is the build the binary that
+                # MEASURED this row reported; col 48 keeps the build it replaced when a re-bench
                 # ran under a DIFFERENT one, so the older measurement stays distinguishable
-                # rather than being silently overwritten.  The same build re-saved leaves 47
+                # rather than being silently overwritten.  The same build re-saved leaves 48
                 # alone, so a repeat run does not erase the history.
                 if (llama_build_val != "") {
-                    if ($46 != "" && $46 != llama_build_val) $47 = $46
-                    $46 = llama_build_val
+                    if ($47 != "" && $47 != llama_build_val) $48 = $47
+                    $47 = llama_build_val
                 }
                 # GPU CARVE (48): the pool this measurement was taken in.  REPLACED rather than
                 # kept beside an older value — col 17 is replaced by this same save, so a carve
                 # left over from the previous run would name a pool the new figure was not
                 # measured in.
-                if (gpu_carve_val != "") $48 = gpu_carve_val
+                if (gpu_carve_val != "") $49 = gpu_carve_val
                 # MOE EXPERT PLACEMENT (49): where this row of experts lives.  Written only
                 # when the caller states it, so a caller with nothing to report cannot erase a
                 # placement a measured run recorded.  An empty value is therefore NOT a way to
                 # clear the column; that needs an editor on the row.  No apostrophes or double
                 # quotes below: the awk program is single-quoted and either would end it early.  No double quotes below:
                 # the awk program is single-quoted, and one would end it early.
-                if (moe_placement_val != "") $49 = moe_placement_val
-                # THREADS (9): the tuner measured this count, so it is written where every
+                if (moe_placement_val != "") $50 = moe_placement_val
+                # THREADS (10): the tuner measured this count, so it is written where every
                 # launch reads it.  The CLAMP below still applies afterwards, so a probe
                 # can never store more than the host allows.
-                if (threads_override > 0) $9 = threads_override
+                if (threads_override > 0) $10 = threads_override
             }
             # SPEC-DEC-002: clamp the stored thread count to the host
             # LLAMA_THREAD_CAP (0 = uncapped, 6 on i9-12900HK P-cores).
-            if (thread_cap > 0 && $9 != "" && $9 + 0 > thread_cap) $9 = thread_cap
+            if (thread_cap > 0 && $10 != "" && $10 + 0 > thread_cap) $10 = thread_cap
             print
         }' "$profile_file" > "${profile_file}.tmp"
 
@@ -947,12 +956,12 @@ function __llm_autotune_profile_save() {
     # Write verification (2026-10-12).  A registry write has silently VANISHED before
     # (2026-09-22: the row-21 retune's saved tps never persisted), and an awk whose $3
     # matched no row changed nothing and still returned 0.  Read the row BACK after the
-    # mv and fail closed unless field 17 is the requested tps and field 18 is 'yes' —
-    # and, when a ctx_policy was requested, unless field 45 is exactly that verdict too.
+    # mv and fail closed unless field 18 is the requested tps and field 19 is 'yes' —
+    # and, when a ctx_policy was requested, unless field 46 is exactly that verdict too.
     # No message here: the CALLER must treat a non-zero return as fatal, not a warning.
     local _verified="" _v_tps="" _v_autotuned="" _v_policy="" _v_rest=""
     if ! _verified="$(awk -F'|' -v f="$model_file" \
-            '$3 == f {print $17 "|" $18 "|" $45; exit}' "$profile_file")"; then
+            '$3 == f {print $18 "|" $19 "|" $46; exit}' "$profile_file")"; then
         _verified=""
     fi
     _v_tps="${_verified%%|*}"
@@ -1031,7 +1040,7 @@ function __llm_autotune_mark_state() {
         $1 == "#" { next }
         {
             if (NF >= 20 && NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
-            if ($3 == f) { $44 = st }
+            if ($3 == f) { $45 = st }
             print
         }' "$LLM_REGISTRY" > "$_reg_tmp" || { rm -f "$_reg_tmp"; return 1; }
 
@@ -1046,7 +1055,7 @@ function __llm_autotune_mark_state() {
     # Read the row BACK: an awk whose $3 matched nothing changed nothing and still exits 0
     # (the same trap the profile save closed on 2026-10-12).
     local _v_state
-    _v_state=$(awk -F'|' -v f="$model_file" '$3 == f {print $44; exit}' "$LLM_REGISTRY")
+    _v_state=$(awk -F'|' -v f="$model_file" '$3 == f {print $45; exit}' "$LLM_REGISTRY")
     [[ "$_v_state" == "$state" ]] || return 1
     return 0
 }
@@ -1565,8 +1574,14 @@ function __llm_autotune_profiles_remap_by_registry() {
             # Old snapshot: remember every carryable column, keyed by model FILE
             # name.  Whatever width the snapshot has is carried; columns beyond it
             # simply do not exist in the new row and are left blank.
+            #
+            # Normalise a PRE-gguf_ctx row to the new width FIRST by inserting the
+            # blank window at 8 — the same rule the writers apply.  Judging by the
+            # snapshot header instead would be wrong for the exact case this guards:
+            # a current header sitting over rows written before the column existed.
             if ($1 != "#" && NF >= 8) {
                 key = $3
+                if (NF < ncols) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
                 for (i = 8; i <= NF && i <= ncols; i++) old[key, i] = $i
                 oldnf[key] = NF
             }
@@ -1578,21 +1593,24 @@ function __llm_autotune_profiles_remap_by_registry() {
             # A row wider than the schema is preserved verbatim: a stray pipe must
             # not make model data vanish (same rule as sync_state).
             if (NF > ncols) { print; next }
-            # Pad a legacy short row up to the schema width first, so the carried
-            # values land in the right columns.
-            for (i = NF + 1; i <= ncols; i++) $i = ""
+            # Pad the NEW row up to the schema width first, so the carried values land
+            # in the right columns.  Pad at the END, never at 8: a fresh scan row
+            # already carries gguf_ctx at 8 and is short only in its TRAILING
+            # measurement columns, so an insert here would push ctx into gguf_ctx.
+            if (NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
             if (key in oldnf) {
-                # Carry every tuning/measurement column, EXCEPT is_default (19) and
-                # in_vram (20), which __llm_registry_sync_state recomputes.
+                # Carry every tuning/measurement column, EXCEPT gguf_ctx (8, the fresh
+                # header read), is_default (20) and in_vram (21), which
+                # __llm_registry_sync_state recomputes.
                 for (i = 8; i <= ncols; i++) {
-                    if (i == 19 || i == 20) continue
+                    if (i == 8 || i == 20 || i == 21) continue
                     if (i <= oldnf[key]) $i = old[key, i]
                 }
             }
-            if ($16 == "") $16 = "on"
+            if ($17 == "") $17 = "on"
             # SPEC-DEC-002: clamp the carried thread count to the host
             # LLAMA_THREAD_CAP (0 = uncapped, 6 on i9-12900HK P-cores).
-            if (thread_cap > 0 && $9 != "" && $9 + 0 > thread_cap) $9 = thread_cap
+            if (thread_cap > 0 && $10 != "" && $10 + 0 > thread_cap) $10 = thread_cap
             _row = $1
             for (i = 2; i <= ncols; i++) _row = _row OFS $i
             print _row

@@ -2,7 +2,12 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 65
+# Module Version: 66
+#   v66 (2026-12-04): the registry header gains gguf_ctx (8) — the window the model file
+#     itself declares (<arch>.context_length), placed immediately left of ctx.  Before it,
+#     a row sitting at 32768 because its GGUF declares 32768 was indistinguishable from one
+#     the autotune stopped short of, so "low ctx" could not be read as the model's own limit.
+#     Every field from ctx onward shifts by one (ctx 8 -> 9 … moe_placement 49 -> 50).
 #   v65 (2026-11-25): the registry header gains moe_placement (49) — where a MoE row of
 #     experts lives (empty = GPU-only, cpu-moe, cpu-moe:N, tensor, moe-cache:MiB[,share]).
 #     Before it a host-offloaded row and a GPU-only row were stored identically, so a box
@@ -421,7 +426,7 @@ fi
 
 # ---- LLM Registry (models.conf) Schema ----
 # Format: pipe-delimited fields, one model per line
-#   #|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|
+#   #|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|
 #   parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
 #
 # Field descriptions:
@@ -432,6 +437,10 @@ fi
 #   quant_cache  - Quantization + cache type-k (e.g., "Q4_K_M/q8_0")
 #   arch         - Model architecture (e.g., qwen2, llama, phi3)
 #   gpu_layers   - Layers to offload to GPU (999=max, 0=CPU-only)
+#   gguf_ctx     - The window the model FILE declares (<arch>.context_length in its GGUF
+#                  header) — the autotune probe's MAX ceiling.  A row whose ctx equals this
+#                  is at the model's own limit; a lower ctx is an autotune result with
+#                  headroom left.  Empty means the header did not yield one.
 #   ctx          - Context window size
 #   threads      - CPU threads for inference
 #   batch        - Batch size
@@ -461,26 +470,26 @@ fi
 # writer drifts the first time a column is added — which is exactly what happened
 # when the remap kept emitting its 32-column copy after the schema reached 39
 # (card e0579318).  The field descriptions below cover the first 20 columns.
-# ctx_policy (45) records the MAX-CTX certification against the observed input profile
-# (bench_avg_prompt_tokens, col 37); profile-missing means col 37 was never measured — it is
+# ctx_policy (46) records the MAX-CTX certification against the observed input profile
+# (bench_avg_prompt_tokens, col 38); profile-missing means col 38 was never measured — it is
 # a missing measurement, not a pass.
 #
-# llama_build (46) and llama_build_prev (47) are the BUILD IDENTITY (card 8d144104, Wayne
-# 2026-11-04 "Bench rows should carry build identity").  Col 46 is the string the MEASURING
+# llama_build (47) and llama_build_prev (48) are the BUILD IDENTITY (card 8d144104, Wayne
+# 2026-11-04 "Bench rows should carry build identity").  Col 47 is the string the MEASURING
 # binary reports (`version: 0.9.0-dev (build 166, commit 3ed7284f2)` -> `0.9.0-dev (build 166,
 # commit 3ed7284f2)`), never a hand-typed number: the recipe pin counts in one scheme and the
-# local build in another, so only the reported string is comparable.  Col 47 holds the build
-# the row was MEASURED under before a re-bench under a DIFFERENT build replaced col 46, so the
+# local build in another, so only the reported string is comparable.  Col 48 holds the build
+# the row was MEASURED under before a re-bench under a DIFFERENT build replaced col 47, so the
 # two measurements stay distinguishable instead of the older one vanishing.
 #
-# gpu_carve (48) is the carve the row was MEASURED under, in MiB, as
+# gpu_carve (49) is the carve the row was MEASURED under, in MiB, as
 # `nvidia-smi --query-gpu=memory.total` reports it — the card's total on THIS boot.  It is
 # written only by the autotune's profile_save and REPLACED with each save rather than kept
 # beside the old value: a re-measurement replaces col 17, so a carve describing the previous
 # measurement would assert a pool the new number was not taken in.  Empty means the row was
 # never measured by an autotune run, not that the carve was zero.
 #
-# moe_placement (49) is where a MoE row's EXPERT weights live, which governs nothing about
+# moe_placement (50) is where a MoE row's EXPERT weights live, which governs nothing about
 # the dense tensors.  Before it, a row that needed host experts and a row that fits entirely
 # in VRAM were stored identically (`gpu_layers` describes every layer, not the experts), so an
 # offloaded row could not be told from a GPU-only one — and on a box whose policy forbids
@@ -500,7 +509,7 @@ fi
 #                 means experts are in RAM.
 # A value outside those forms is REJECTED by the writer rather than stored as a label, so a
 # consumer can trust any non-empty value it reads.
-export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement'
+export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement'
 # A DRAFT HEAD is a GGUF architecture in its own right, passed beside its target as
 # --spec-draft-model (docs/speculative.md: `--spec-type draft-dflash` / `draft-eagle3`).
 # It is not a standalone chat model, so a registry row or an autotune sweep for one can

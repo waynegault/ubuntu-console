@@ -32,18 +32,18 @@ setup() {
 }
 
 # _write_registry <avg_prompt_tokens> <ctx>
-# One row with the real 45-column schema; only cols 8 and 37 carry test data.
+# One row with the real 50-column schema; only cols 9 and 38 carry test data.
 _write_registry() {
     local avg="$1" ctx="$2"
     local -a f=()
     local i
     f[0]='1'; f[1]='Model One'; f[2]='model-one.gguf'; f[3]='1.0G'
-    f[4]='Q4_K_M/q8_0'; f[5]='qwen2'; f[6]='24'; f[7]="$ctx"
-    f[8]='6'; f[9]='1024'; f[10]='256'; f[11]='1'; f[12]='1024'
-    f[13]='llama_server'; f[14]='auto'; f[15]='on'; f[16]='0'
-    f[17]='no'; f[18]='no'; f[19]='no'
-    for (( i = 20; i <= 44; i++ )); do f[i]=''; done
-    f[36]="$avg"
+    f[4]='Q4_K_M/q8_0'; f[5]='qwen2'; f[6]='24'; f[7]=''
+    f[8]="$ctx"; f[9]='6'; f[10]='1024'; f[11]='256'; f[12]='1'; f[13]='1024'
+    f[14]='llama_server'; f[15]='auto'; f[16]='on'; f[17]='0'
+    f[18]='no'; f[19]='no'; f[20]='no'
+    for (( i = 21; i <= 49; i++ )); do f[i]=''; done
+    f[37]="$avg"
     {
         printf '%s\n' "$LLM_REGISTRY_HEADER"
         local IFS='|'
