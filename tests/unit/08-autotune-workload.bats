@@ -1912,3 +1912,110 @@ EOF
     # The zero above is what the row-2 log proved wrong; make sure it stays gone.
     [[ "$(echo "$row" | cut -d'|' -f35)" != "0" ]]
 }
+
+# _am_nested_fn <name> — extract an INDENTED function from autotune-model.sh.  ttft_probe's
+# helpers live at four spaces; a top-level extractor anchored on `name() {` at column 0
+# finds nothing, and an empty extraction then reads as the subject doing nothing.
+_am_nested_fn() {
+    awk -v n="$1" '
+        $0 == "    " n "() {" { on = 1 }
+        on { print }
+        on && /^    }$/ { exit }
+    ' "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
+@test "autotune-003: a failed TTFT probe names its class and its log, never a bare 'failed'" {
+    # CATCHES the row-2 run of 2026-12-04: the crash's only evidence (`CUDA error:
+    # unknown error`, prompt progress 0.71) was inside /tmp/at-ttft-<model>-c<ctx>.log,
+    # and `sample 1: failed` pointed at nothing.  Behavioural: the helper is CALLED.
+    local fn="$BATS_TEST_TMPDIR/witness.sh"
+    _am_nested_fn _ttft_witness > "$fn"
+    [ -s "$fn" ]
+
+    run bash -c '
+        c=4096 MODEL=test-model
+        warn() { printf "%s\n" "$*"; }
+        fmt() { printf "%s" "$1"; }
+        source "$1"
+        : > "/tmp/at-ttft-metrics-$$"
+        _ttft_witness "failed"
+        printf "0|0|window_timeout\n" > "/tmp/at-ttft-metrics-$$"
+        _ttft_witness "timed out"
+        rm -f "/tmp/at-ttft-metrics-$$"
+    ' _ "$fn"
+    [ "$status" -eq 0 ]
+    # The ordinary arm names the log and does NOT guess a class.
+    [[ "${lines[0]}" == *"ttft probe failed at ctx=4096"* ]]
+    [[ "${lines[0]}" == *"/tmp/at-ttft-test-model-c4096.log"* ]]
+    [[ "${lines[0]}" != *"class"* ]]
+    # The readiness-expiry arm names the class it wrote, proving the file is READ.
+    [[ "${lines[1]}" == *"class window_timeout"* ]]
+    [[ "${lines[1]}" == *"/tmp/at-ttft-test-model-c4096.log"* ]]
+}
+
+@test "autotune-003: the timeout class is written BEFORE the line that reads it" {
+    # CATCHES the dead-artifact shape: the class file was written by the timeout arm and
+    # read by nothing.  A reader placed above its writer would report the PREVIOUS rung's
+    # class, so the ordering is the property, not the presence of either line.
+    local am="$REPO_ROOT/scripts/autotune-model.sh" w_line r_line f_line
+    w_line=$(grep -nF 'echo "0|0|window_timeout" > "/tmp/at-ttft-metrics-$$"' "$am" | cut -d: -f1)
+    r_line=$(grep -nF '_ttft_witness "timed out"' "$am" | cut -d: -f1)
+    f_line=$(grep -nF '_ttft_witness "failed"' "$am" | cut -d: -f1)
+    [ -n "$w_line" ] && [ -n "$r_line" ] && [ -n "$f_line" ]
+    (( r_line > w_line ))
+
+    # The per-PID class file must also be cleared per probe: the name outlives a rung.
+    run grep -cF ': > "/tmp/at-ttft-metrics-$$"' "$am"
+    [ "$output" -ge 1 ]
+}
+
+# ==============================================================================
+# v180, 2026-12-04: a CERTIFIED row is not replaced by a slower re-tune.
+# Measured on row 5 (73.3 GiB): certified 13.57 tps at ctx 40960, batch 4096/4096; this
+# run measured 10.21 at ctx 146432, batch 1024/256 — above the floor, so the
+# all-weights-ceiling stop never fired — and was heading for a save that would have
+# replaced the certified config with a slower INDICATIVE one at another window AND batch.
+# ==============================================================================
+
+@test "autotune-v180: a certified recorded figure outranks a slower measurement" {
+    # CATCHES exactly the row-5 trajectory, and each arm that must NOT hold the row.
+    local fn="$BATS_TEST_TMPDIR/outranks.sh"
+    awk 'index($0, "__autotune_certified_outranks() {") == 1 { on = 1 } on { print } on && /^}/ { exit }' \
+        "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    [ -s "$fn" ]
+    run bash -c '
+        source "$1"
+        if __autotune_certified_outranks certified 13.57 10.21; then echo "slower=keep"; else echo "slower=save"; fi
+        if __autotune_certified_outranks certified 13.57 13.80; then echo "faster=keep"; else echo "faster=save"; fi
+        if __autotune_certified_outranks certified 13.57 13.57; then echo "equal=keep"; else echo "equal=save"; fi
+        if __autotune_certified_outranks indicative 13.57 10.21; then echo "indicative=keep"; else echo "indicative=save"; fi
+        if __autotune_certified_outranks certified "" 10.21; then echo "norecorded=keep"; else echo "norecorded=save"; fi
+        if __autotune_certified_outranks certified 13.57 ""; then echo "nomeasured=keep"; else echo "nomeasured=save"; fi
+        if __autotune_certified_outranks certified 13.57 0; then echo "zero=keep"; else echo "zero=save"; fi
+    ' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"slower=keep"* ]]
+    [[ "$output" == *"faster=save"* ]]
+    # Equal is not slower: a re-measure at the same figure may still update the row.
+    [[ "$output" == *"equal=save"* ]]
+    # An indicative recorded figure is not evidence to hold a row against.
+    [[ "$output" == *"indicative=save"* ]]
+    [[ "$output" == *"norecorded=save"* ]]
+    [[ "$output" == *"nomeasured=save"* ]]
+    [[ "$output" == *"zero=save"* ]]
+}
+
+@test "autotune-v180: the climb stops on the certified bar, and the save is guarded by it" {
+    # CATCHES a guard placed after the climb (a wasted 16-minute load) and one placed
+    # after the save (the row already overwritten).
+    local am="$REPO_ROOT/scripts/autotune-model.sh" stop_line climb_line guard_line save_line
+    stop_line=$(grep -nF '__autotune_certified_outranks "$_row_meas_state" "$_tps" "$tps"' "$am" | cut -d: -f1 | head -1)
+    climb_line=$(grep -nF '# Always climb past the first success' "$am" | cut -d: -f1 | head -1)
+    guard_line=$(grep -nF '__autotune_certified_outranks "$_row_meas_state" "$_tps" "$BEST_TPS"' "$am" | cut -d: -f1 | head -1)
+    save_line=$(grep -nF '__llm_autotune_profile_save "$MODEL_FILE"' "$am" | cut -d: -f1 | head -1)
+    [ -n "$stop_line" ] && [ -n "$climb_line" ] && [ -n "$guard_line" ] && [ -n "$save_line" ]
+    (( stop_line < climb_line ))
+    (( guard_line < save_line ))
+    # The row's OWN state must be read (col 45) or the guard can never see "certified".
+    grep -qF '$3 == f {print $45; exit}' "$am"
+}

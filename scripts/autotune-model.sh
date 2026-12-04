@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 178
+# Module Version: 180
+#   v180 (2026-12-04): a CERTIFIED row is no longer replaced by a slower re-tune, and the
+#     walk stops at the rung that proves it.  Measured on row 5 (73.3 GiB, certified 13.57
+#     tps at ctx 40960, batch 4096/4096): this run measured 10.21 at ctx 146432, batch
+#     1024/256 — ABOVE the floor, so the all-weights-ceiling stop (gated on
+#     tps < MIN_TPS) never fired — then paid a 16-minute load for 219648 that expired, and
+#     was heading for a save that would have replaced a certified config with a slower,
+#     INDICATIVE one measured at another window AND batch.  The collapse guard sees only a
+#     >=2x drop.  __autotune_certified_outranks now supplies the missing term: one rung
+#     below the certified figure ends the climb, and a save that would be slower keeps the
+#     certified row and names both figures.  EQUAL still saves, and an indicative recorded
+#     figure is not a bar at all.
+#   v179 (2026-12-04): a failed TTFT probe names its class and its log, and the class it
+#     publishes is finally READ.  v178 stopped a no-token stream being saved as 0 ms, but
+#     the failure still printed bare `sample 1: failed`: the row-2 crash's only evidence
+#     (`CUDA error: unknown error`, prompt progress 0.71) sat inside
+#     /tmp/at-ttft-<model>-c<ctx>.log and nothing in the run pointed at it.  _ttft_witness
+#     now names the context, the class when this probe wrote one, and that log, at every
+#     failure exit (readiness expiry, pre-flight death, pre-flight completion, stream).
+#     The class file was written by the expiry arm and read by nothing — the "written and
+#     never read" artifact — so the witness is its reader, and ttft_probe truncates it at
+#     entry: the name is per-PID, not per-probe, and an earlier rung's class must not be
+#     reported as this one's.
 #   v178 (2026-12-04): a TTFT stream that ends without a token is a failed probe, not a
 #     measurement.  Measured in the row-2 log of 2026-12-04: llama-server aborted with
 #     `CUDA error: unknown error` mid-prefill, the framed stream closed cleanly with a
@@ -386,6 +408,8 @@ fi
 
 # swallow-ok: an absent registry or unmatched file leaves ENTRY empty, which the next line refuses with exit 1
 ENTRY=$(awk -F'|' -v f="$MODEL_FILE" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null) || true
+# swallow-ok: an absent registry leaves this empty, and an empty state is not "certified"
+_row_meas_state=$(awk -F'|' -v f="$MODEL_FILE" '$3 == f {print $45; exit}' "$LLM_REGISTRY" 2>/dev/null) || true
 [[ -n "$ENTRY" ]] || {
     echo "Error: '$MODEL_REF' is not a model file in the registry — pass a row number or the .gguf file name" >&2
     exit 1; }
@@ -1530,6 +1554,22 @@ __autotune_collapse_verdict() {
     local recorded="${1:-}" measured="${2:-}"
     [[ "$recorded" =~ ^[0-9]+([.][0-9]+)?$ && "$measured" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
     awk -v r="$recorded" -v m="$measured" 'BEGIN{exit !(r > 0 && r < 1000 && r >= 2*m)}'
+}
+
+# __autotune_certified_outranks <meas_state> <recorded_tps> <measured_tps> — 0 when a
+# CERTIFIED row's recorded figure is faster than this measurement, i.e. the re-tune found
+# no candidate worth replacing it with.  Measured 2026-12-04 on row 5 (73.3 GiB): certified
+# 13.57 tps at ctx 40960, batch 4096/4096, this run measured 10.21 at ctx 146432, batch
+# 1024/256 — ABOVE the floor, so the all-weights-ceiling stop (gated on tps < MIN_TPS)
+# never fired and the walk paid a 16-minute load for 219648 to prove a loss.  The collapse
+# guard only sees a >=2x drop, so the ordinary band had no term at all.
+# EQUAL is not slower: a re-measure at the same figure may still update the row, and an
+# indicative (unverified) figure is not evidence to hold a row against.
+__autotune_certified_outranks() {
+    local state="${1:-}" recorded="${2:-}" measured="${3:-}"
+    [[ "$state" == "certified" ]] || return 1
+    [[ "$recorded" =~ ^[0-9]+([.][0-9]+)?$ && "$measured" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    awk -v r="$recorded" -v m="$measured" 'BEGIN{exit !(r > 0 && m > 0 && m < r)}'
 }
 
 # ── 1a: the position term ────────────────────────────────────────────────────
@@ -3316,6 +3356,17 @@ for combo in "${COMBOS[@]}"; do
             fi
         fi
 
+        # A certified row's own figure is the bar a re-tune must beat (v180, 2026-12-04).
+        # The ceiling stop above is gated on tps < MIN_TPS, so a row that clears the floor
+        # by 2% — row 5 measured 10.21 against a floor of 10 and a certified 13.57 — still
+        # paid the climb.  One rung below the certified figure is the verdict: a larger
+        # window that already costs throughput is not a candidate.
+        if __autotune_certified_outranks "$_row_meas_state" "$_tps" "$tps"; then
+            echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is BELOW the certified ${_tps} tps" \
+                 "at ctx $(fmt "$_ctx") — the larger window already costs throughput; stopping the climb"
+            break
+        fi
+
         # Always climb past the first success (fixed 2026-09-14): START_CTX
         lo=$c; hi=0; c=$((c * 3 / 2)); [[ $c -gt $MAX_CTX ]] && c=$MAX_CTX
         while true; do
@@ -4366,6 +4417,26 @@ ttft_probe() {
     local health_url="http://127.0.0.1:$autotune_port"
     local flash_attn="on" pid="" hw=0
 
+    # This probe's OWN failure class.  The name is per-PID, not per-probe, so a class
+    # written by an earlier rung must not survive into this one's message.
+    if ! : > "/tmp/at-ttft-metrics-$$"; then
+        warn "  could not clear /tmp/at-ttft-metrics-$$ — a stale class may be named"
+    fi
+
+    # _ttft_witness <what> — a probe that did not measure names the class and the log.
+    # Measured 2026-12-04 (row 2): the only evidence of the crash — `CUDA error: unknown
+    # error`, prompt progress 0.71 — was inside this log, and nothing in the run pointed
+    # at it, so the failure read as `sample 1: failed` and cost a hand dig through /tmp.
+    # The class file is written only on the readiness-expiry arm, so an empty class is
+    # the ordinary failure and is left out rather than guessed.
+    _ttft_witness() {
+        local _cls=""
+        if [[ -r "/tmp/at-ttft-metrics-$$" ]]; then
+            _cls=$(awk -F'|' 'NR == 1 && NF >= 3 { print $3 }' "/tmp/at-ttft-metrics-$$")
+        fi
+        warn "  ttft probe ${1} at ctx=$(fmt "$c")${_cls:+ — class ${_cls}} — see /tmp/at-ttft-${MODEL}-c${c}.log"
+    }
+
     cleanup_gpu >&2 || { echo ""; return 1; }
 
     # build 10955 removed --no-mmap; an array (not a string) so the two words
@@ -4456,6 +4527,7 @@ ttft_probe() {
         # BESIDE the file the probes own: overwriting theirs would replace a
         # real class (load_fail, loader_crash_unknown) with a later guess.
         echo "0|0|window_timeout" > "/tmp/at-ttft-metrics-$$"
+        _ttft_witness "timed out"
         echo ""; return 1
     fi
 
@@ -4468,11 +4540,13 @@ ttft_probe() {
             2>/dev/null | "$TAC_PYTHON" -c "import sys,json; d=json.load(sys.stdin); print(d.get('usage',{}).get('completion_tokens',0))" 2>/dev/null | grep -q '[1-9]'; then
             pf_ok=1; break
         fi
-        kill -0 "$pid" 2>/dev/null || { echo ""; return 1; }
+        kill -0 "$pid" 2>/dev/null \
+            || { _ttft_witness "died during the pre-flight"; echo ""; return 1; }
         sleep 1; pf_w=$((pf_w + 1))
     done
     if [[ $pf_ok -ne 1 ]]; then
         _bench_stop "$pid"
+        _ttft_witness "failed the pre-flight completion"
         echo ""; return 1
     fi
 
@@ -4575,6 +4649,7 @@ PYEOF
     _bench_stop "$pid"
     if [[ $_tt_rc -ne 0 ]] || [[ -z "$parsed" ]]; then
         # A request/stream failure (HTTP 400, connection reset, etc.) is NOT
+        _ttft_witness "failed"
         return 1
     fi
 
@@ -4992,14 +5067,25 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _save_carve="$VRAM_TOTAL"
         _win_flash_attn="on"
         [[ -r "/tmp/at-fa-$$" ]] && _win_flash_attn=$(< "/tmp/at-fa-$$")
-        __llm_autotune_profile_save "$MODEL_FILE" "native" "$BEST_CTX" "$BEST_B" "$BEST_U" "$WIN_PARALLEL" "256" "$BEST_TPS" \
-            "" "$BEST_PREFILL" "${_P2ARGS[@]}" "$KV_QUANT_SAVE" "$WIN_NGL" \
-            "$WIN_SPEC_TYPE" "$WIN_SPEC_DRAFT_MODEL" "$WIN_SPEC_N_MAX" "$WIN_SPEC_NGL" "" "$WIN_SPEC_ACCEPT_LEN" \
-            "$WORKLOAD" "$TTFT_MS" \
-            "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
-            "$LLAMA_BUILD_ID" "$_save_carve" \
-            "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
-            || { echo "  ERROR: registry write not verified - the winner was NOT saved"; exit 1; }
+        # A certified row is NOT replaced by a slower measurement (v180, 2026-12-04).
+        # Row 5 was about to lose 13.57 tps at ctx 40960 / batch 4096-4096 to 10.21 at
+        # 146432 / 1024-256, stamped INDICATIVE — a different window AND batch, so the
+        # comparison is cross-coordinate as well as slower.  The collapse guard catches
+        # only a >=2x drop; this is the ordinary band where a re-tune silently loses
+        # throughput.  Keep the certified figure and name what this run measured.
+        if __autotune_certified_outranks "$_row_meas_state" "$_tps" "$BEST_TPS"; then
+            echo "  keeping the certified row: best this run ${BEST_TPS} tps at ctx $(fmt "$BEST_CTX")" \
+                 "is slower than the certified ${_tps} tps at ctx $(fmt "$_ctx") — not saved"
+        else
+            __llm_autotune_profile_save "$MODEL_FILE" "native" "$BEST_CTX" "$BEST_B" "$BEST_U" "$WIN_PARALLEL" "256" "$BEST_TPS" \
+                "" "$BEST_PREFILL" "${_P2ARGS[@]}" "$KV_QUANT_SAVE" "$WIN_NGL" \
+                "$WIN_SPEC_TYPE" "$WIN_SPEC_DRAFT_MODEL" "$WIN_SPEC_N_MAX" "$WIN_SPEC_NGL" "" "$WIN_SPEC_ACCEPT_LEN" \
+                "$WORKLOAD" "$TTFT_MS" \
+                "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
+                "$LLAMA_BUILD_ID" "$_save_carve" \
+                "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
+                || { echo "  ERROR: registry write not verified - the winner was NOT saved"; exit 1; }
+        fi
     else
         # A missing helper used to take NEITHER branch and then still print the
         echo "  ERROR: __llm_autotune_profile_save is not loaded — the winner was NOT saved." >&2
