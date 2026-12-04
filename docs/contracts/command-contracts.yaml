@@ -458,7 +458,7 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, and a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, and a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
     version: 10
     updated: 2026-12-04
     status: active
@@ -562,6 +562,13 @@ commands:
     #   staged memory survives; re-run offline promote") and the probe-refused "PROMOTE DID NOT
     #   RUN" apart.  THE DEFERRAL IS UNCHANGED (owner's call, 2026-12-04): a failed promote is
     #   named and counted, and it does not license a refusal to reset an agent whose flush landed.
+    #   The same run accepted a DREAMS.md hash as provenance: jarvis reported 172 candidate(s)
+    #   with 0 staged while the diary was the only surface the gate read.  memory_entry_origins
+    #   is the table `memory promote` consumes, so `__oc_purge_memory_backfill_origin_rows` reads
+    #   it (missing or unreadable = -1, never 0), `__oc_purge_memory_staging_note` turns "0
+    #   staged" into the provenance count the store holds, and a candidate set with NO provenance
+    #   REFUSES the reset and is named.  A positive count passes without a promote run, so the
+    #   deferral still holds.
     verified_by:
       - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
       - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
@@ -583,6 +590,9 @@ commands:
       - "tests/unit/09c-purge-scope.bats::promote: a TIMEOUT names the agent and is a budget, not a refusal"
       - "tests/unit/09c-purge-scope.bats::promote: a CLI REFUSAL names the agent, apart from a budget"
       - "tests/unit/09c-purge-scope.bats::banner: a partial promote names the agent, and an empty failure list is 'DID NOT RUN'"
+      - "tests/unit/09c-purge-scope.bats::flush: 0 staged is PASS when the store holds backfill provenance, and the line names it"
+      - "tests/unit/09c-purge-scope.bats::flush: candidates with 0 staged and NO provenance REFUSE the reset"
+      - "tests/unit/09c-purge-scope.bats::backfill provenance: a missing store reads -1 and an empty table reads 0"
     read_back:
       - witness: __oc_purge_ensure_serving
         file: scripts/09c-oc-core.sh
@@ -674,6 +684,22 @@ commands:
           "the staged memory survives; re-run offline promote", and ONLY an empty failed list
           with promote_ok 0 prints "PROMOTE DID NOT RUN".  A partial pass can never read as a
           pass that never ran.
+      - witness: __oc_purge_memory_backfill_origin_rows
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the flush reads the table `memory promote` actually consumes (memory_entry_origins),
+          counting only `memory:session-backfill:%` rows; a missing store, missing table or
+          unreadable count answers -1, never 0, and an empty table answers 0.  This count is the
+          witness behind "0 staged", not the DREAMS.md hash, so a candidate that lives only in
+          prose cannot pass the gate.
+      - witness: __oc_purge_memory_staging_note
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          when the backfill staged entries the note says "<n> staged"; when it reported
+          candidates and staged none, the note names the provenance count the store holds; and
+          with no provenance it returns 1, so the caller refuses the reset with
+          "[<agent>: N candidate(s) reported, 0 staged and no backfill provenance - refusing its
+          RESET]" instead of passing on the diary alone.
     contract:
       args:
         - --dry-run

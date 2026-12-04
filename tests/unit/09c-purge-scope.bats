@@ -1770,6 +1770,82 @@ SQL
     unset OC_PURGE_BACKFILL_CHUNKS
 }
 
+@test "flush: 0 staged is PASS when the store holds backfill provenance, and the line names it" {
+    # Measured 2026-12-04: jarvis reported 172 candidate(s) with 0 staged and the gate passed
+    # on a DREAMS.md hash change alone.  The worry is that the candidates are prose-only in the
+    # diary, where a later `memory promote` cannot carry them.  memory_entry_origins is the table
+    # the promote reads, so a positive count is the witness; the line NAMES it rather than
+    # leaving a bare "0 staged".
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    printf 'first\n' > "$HOME/.openclaw/workspace-hal/DREAMS.md"
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    local _db="$OC_AGENTS/hal/agent/openclaw-agent.sqlite"
+    sqlite3 "$_db" <<'SQL'
+create table memory_entry_origins (
+  entry_key text not null,
+  agent_id text not null,
+  session_id text not null,
+  session_key text,
+  origin_class text not null,
+  observed_at integer not null,
+  primary key (entry_key, agent_id, session_id)
+) without rowid;
+insert into memory_entry_origins values
+  ('memory:session-backfill:abc', 'hal', 's1', null, 'agent', 1);
+SQL
+    local _log="$TAC_TEST_TMPDIR/flush.provenance"
+    : > "$_log"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    stub_timeout
+    openclaw() {
+        printf 'diary\n' >> "$HOME/.openclaw/workspace-hal/DREAMS.md"
+        printf '%s\n' '{"agentId":"hal","workspaceDir":"/tmp/ws","applied":true,"rem":false,'\
+'"days":[],"candidateCount":5,"stagedEntries":0,"writtenDiaryEntries":1,'\
+'"replacedDiaryEntries":0,"batchCount":1,"batches":[],"audit":{},"candidates":[]}'
+        return 0
+    }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 0 ]
+    grep -q '0 newly staged (the store holds 1 backfill provenance row(s))' "$_log"
+}
+
+@test "flush: candidates with 0 staged and NO provenance REFUSE the reset" {
+    # The falsifier for the case above: a DREAMS.md hash alone is not proof the promote can
+    # carry anything, so a candidate set with no provenance row must not license the reset.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    printf 'first\n' > "$HOME/.openclaw/workspace-hal/DREAMS.md"
+    : > "$OC_AGENTS/hal/agent/openclaw-agent.sqlite"
+    local _log="$TAC_TEST_TMPDIR/flush.no-provenance"
+    : > "$_log"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    stub_timeout
+    openclaw() {
+        printf 'diary\n' >> "$HOME/.openclaw/workspace-hal/DREAMS.md"
+        printf '%s\n' '{"agentId":"hal","workspaceDir":"/tmp/ws","applied":true,"rem":false,'\
+'"days":[],"candidateCount":5,"stagedEntries":0,"writtenDiaryEntries":1,'\
+'"replacedDiaryEntries":0,"batchCount":1,"batches":[],"audit":{},"candidates":[]}'
+        return 0
+    }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 1 ]
+    grep -q 'no backfill provenance - refusing its RESET' "$_log"
+}
+
+@test "backfill provenance: a missing store reads -1 and an empty table reads 0" {
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    [ "$(__oc_purge_memory_backfill_origin_rows "$TAC_TEST_TMPDIR/nope.sqlite")" = "-1" ]
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    local _db="$TAC_TEST_TMPDIR/empty.sqlite"
+    sqlite3 "$_db" 'create table t (x integer);'
+    [ "$(__oc_purge_memory_backfill_origin_rows "$_db")" = "0" ]
+}
+
 @test "phase 1 pool: with no scratch directory the SERIAL fallback flushes each agent once" {
     # v69: the fallback looped `_k` and read `_fk`, the LAST key the reader above had consumed,
     # so it flushed that one agent once per queued agent and recorded it as OK each time -- a

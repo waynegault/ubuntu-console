@@ -1,7 +1,18 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 71
+# Module Version: 72
+#   v72 (2026-12-04): the flush accepted a DREAMS.md hash as provenance.  Measured the same run:
+#   jarvis reported 172 candidate(s) with 0 staged and the gate passed on the diary alone.
+#   "0 staged" is the IDEMPOTENT answer only when the store holds backfill provenance;
+#   `memory promote` reads memory_entry_origins and cannot carry a candidate that lives only in
+#   prose.  `__oc_purge_memory_backfill_origin_rows` reads that table (a missing store, table or
+#   count answers -1, never 0; an empty table answers 0), `__oc_purge_memory_staging_note` turns
+#   0 staged into the provenance count the store holds, and a candidate set with no provenance
+#   REFUSES the reset and is named.  A positive count passes without a promote run, so the
+#   deferral is unchanged.  Investigation of the measured store: 376 session-backfill provenance
+#   rows, and all 20 promotion markers in the 2026-12-04 DREAMS section resolve there, so the top
+#   candidates are durable and a later promote can carry them.
 #   v71 (2026-12-04): the 2026-12-04 run measured the promote half of the v69 defect.  Phase 2
 #   printed "0 written, 3 nothing qualified, 1 FAILED of 4 - body+sha" with no agent and no
 #   reason, and the banner said "PROMOTE DID NOT RUN" although the probe had passed and the pass
@@ -1048,6 +1059,49 @@ function __oc_purge_backfill_chunk() {
     return 0
 }
 
+# __oc_purge_memory_backfill_origin_rows — how many backfill provenance rows the store holds.
+#
+# WHY (v71).  Measured 2026-12-04: jarvis reported 172 candidate(s) with 0 staged and the gate
+# passed on a DREAMS.md hash change alone.  The worry is that the candidates live only in the
+# diary, where a later `memory promote` cannot carry them.  The table the promote reads is
+# memory_entry_origins, so this reads THAT surface: a positive count is the store's own witness
+# that backfill provenance is durable, and -1 means the table could not be read (never a zero).
+function __oc_purge_memory_backfill_origin_rows() {
+    local _db="${1:?__oc_purge_memory_backfill_origin_rows needs a store path}"
+    local _has=""
+    [[ -f "$_db" ]] || { printf -- '-1\n'; return 0; }
+    # swallow-ok: an unreadable schema answers -1 on the next line, never zero
+    _has=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
+        "select count(*) from sqlite_master where type='table' and name='memory_entry_origins';") \
+        || { printf -- '-1\n'; return 0; }
+    [[ "$_has" == "1" ]] || { printf '0\n'; return 0; }
+    # swallow-ok: an unreadable count answers -1 on the next line, never zero
+    timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
+        "select count(*) from memory_entry_origins where entry_key like 'memory:session-backfill:%';" \
+        || printf -- '-1\n'
+}
+
+# __oc_purge_memory_staging_note — say what "0 staged" means, or 1 when it means nothing durable.
+#
+# Prints "<n> staged" when the backfill staged entries; when it reported candidates and staged
+# none, prints the backfill provenance count the store holds, or returns 1 when that count is
+# zero or unreadable -- the caller names the refusal, because a message printed inside a command
+# substitution is captured, not shown.
+function __oc_purge_memory_staging_note() {
+    local _cands="${1:-0}" _staged="${2:-0}" _origins="${3:-0}"
+    if (( _cands <= 0 )) || (( _staged > 0 ))
+    then
+        printf '%s staged' "$_staged"
+        return 0
+    fi
+    if [[ "$_origins" =~ ^[0-9]+$ ]] && (( _origins > 0 ))
+    then
+        printf '0 newly staged (the store holds %s backfill provenance row(s))' "$_origins"
+        return 0
+    fi
+    return 1
+}
+
 # __oc_purge_memory_flush — verify ONE agent's online flush, or refuse its reset.
 function __oc_purge_memory_flush() {
     local _agent="${1:?__oc_purge_memory_flush needs an agent id}"
@@ -1060,6 +1114,7 @@ function __oc_purge_memory_flush() {
     fi
 
     local _idx_before=0 _idx_after=0 _dreams_before="" _dreams_after=""
+    local _origins_after=0
     _idx_before=$(__oc_purge_memory_index_rows "$_db")
     [[ -f "$_ws/DREAMS.md" ]] && _dreams_before=$(sha256sum "$_ws/DREAMS.md" | cut -d' ' -f1)
 
@@ -1126,6 +1181,20 @@ function __oc_purge_memory_flush() {
 
     _idx_after=$(__oc_purge_memory_index_rows "$_db")
     [[ -f "$_ws/DREAMS.md" ]] && _dreams_after=$(sha256sum "$_ws/DREAMS.md" | cut -d' ' -f1)
+    _origins_after=$(__oc_purge_memory_backfill_origin_rows "$_db")
+
+    # A DREAMS.md HASH IS NOT PROVENANCE (v71).  Measured 2026-12-04: jarvis reported 172
+    # candidate(s) with 0 staged and the gate passed on the diary alone.  "0 staged" is the
+    # IDEMPOTENT answer (already recorded) only when the store holds backfill provenance; it is
+    # NOT proof when memory_entry_origins is empty or unreadable, because a later `memory promote`
+    # reads that table and cannot carry a candidate that lives only in prose.
+    local _origin_note=""
+    _origin_note=$(__oc_purge_memory_staging_note "$_cands" "$_staged" "$_origins_after") || {
+        __tac_info "Memory" \
+            "[$_agent: ${_cands} candidate(s) reported, 0 staged and no backfill provenance - refusing its RESET]" \
+            "$C_Error"
+        return 1
+    }
 
     # Promotion into MEMORY.md is OFFLINE-ONLY, so it is NOT attempted here: this function runs
     # while the Gateway serves and is called per agent.  __oc_purge_memory_promote_all does the
@@ -1139,13 +1208,13 @@ function __oc_purge_memory_flush() {
     if (( _idx_after > _idx_before ))
     then
         local _msg="[$_agent: $_idx_before -> $_idx_after indexed source(s), ${_cands} candidate(s),"
-        _msg+=" ${_staged} staged; MEMORY.md promote $_promote_state]"
+        _msg+=" ${_origin_note}; MEMORY.md promote $_promote_state]"
         __tac_info "Memory" "$_msg" "$C_Dim"
         return 0
     fi
     if [[ -n "$_dreams_after" && "$_dreams_after" != "$_dreams_before" ]]
     then
-        local _msg="[$_agent: DREAMS.md updated, ${_cands} candidate(s), ${_staged} staged;"
+        local _msg="[$_agent: DREAMS.md updated, ${_cands} candidate(s), ${_origin_note};"
         _msg+=" MEMORY.md promote $_promote_state]"
         __tac_info "Memory" "$_msg" "$C_Dim"
         return 0
