@@ -3,7 +3,15 @@
 # Module: 14-wsl-extras
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-04): the guard also owns [automount] `enabled = true` and `mountFsTab = false`,
+#   and the repair template carries both so a truncation repair cannot drop them again.
+#   Measured 2026-12-04 on XPS15-9520: WSL's init runs a SECOND `mount -a` over /etc/fstab
+#   before network-online and before tailscaled starts, so the two CIFS entries aimed at the
+#   NAS's Tailscale address failed `cifs_mount -101` (ENETUNREACH) and printed "Processing
+#   /etc/fstab with mount -a failed" at every boot; neither nofail nor _netdev suppresses it,
+#   while systemd's generator-owned units mount the same lines correctly.  `enabled = true` is
+#   what mounts /mnt/c and the rest, so the pair is required together.
 # 14. WSL EXTRAS & STARTUP HELPERS
 # -----------------------------------------------------------------------------
 # Purpose: Move WSL/X11 and OpenClaw startup helpers out of the thin loader.
@@ -78,7 +86,7 @@ EOF
     fi
 }
 
-# __tac_ensure_wsl_conf — own /etc/wsl.conf's three required keys, and SAY SO when it repairs one.
+# __tac_ensure_wsl_conf — own /etc/wsl.conf's required keys, and SAY SO when it repairs one.
 #
 # WHY THIS EXISTS (2026-10-08).  /etc/wsl.conf was found truncated to a bare `[network]` block (the
 # file's mtime was 09:12 that day) having lost `[boot] systemd=true` and `[interop] appendWindowsPath
@@ -91,6 +99,12 @@ EOF
 # The file is wayne-owned, so a repair needs no sudo; but a repair only takes effect at boot, which
 # is why this REPORTS loudly instead of writing quietly.  TAC_WSL_CONF overrides the path so a test
 # can drive the whole thing hermetically.
+#
+# The [automount] pair joined the contract on 2026-12-04.  `enabled = true` is what mounts /mnt/c
+# and the rest; `mountFsTab = false` stops WSL's own init running a SECOND `mount -a` over
+# /etc/fstab before the network exists (see the block below the fleet-key loop).  Neither is
+# cosmetic: without the first there is no interop, and with mountFsTab left at its default every
+# boot prints a mount failure the operator cannot act on.
 function __tac_ensure_wsl_conf() {
     local _conf="${TAC_WSL_CONF:-/etc/wsl.conf}" _key _line _resolv="true" _bakdir _bak
     local -a _missing=()
@@ -119,6 +133,23 @@ function __tac_ensure_wsl_conf() {
     for _key in "systemd=true" "appendWindowsPath = false"; do
         grep -qF "$_key" "$_conf" || _missing+=("$_key")
     done
+    # [automount] is the other pair WSL reads from this file, and it is checked per SECTION
+    # rather than by a bare grep: a match anywhere would accept the keys under [boot], where
+    # WSL ignores them.  `enabled = true` is what mounts /mnt/c and /mnt/d.  `mountFsTab =
+    # false` stops WSL's init running a SECOND `mount -a` over /etc/fstab — measured
+    # 2026-12-04 (XPS15-9520): that pass runs before network-online and before tailscaled
+    # starts, so two CIFS entries aimed at the NAS's Tailscale address failed
+    # `cifs_mount -101` (ENETUNREACH) and printed "Processing /etc/fstab with mount -a
+    # failed" at every boot, while systemd's generator-owned units mounted the same lines
+    # correctly and neither nofail nor _netdev suppressed it.
+    if [[ ! -r "$_conf" ]] || ! awk '
+        /^[[:space:]]*\[/ { _sec = tolower($0); gsub(/[[:space:]]/, "", _sec) }
+        _sec == "[automount]" && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true[[:space:]]*$/ { _en = 1 }
+        _sec == "[automount]" && /^[[:space:]]*mountFsTab[[:space:]]*=[[:space:]]*false[[:space:]]*$/ { _mf = 1 }
+        END { exit !(_en && _mf) }
+    ' "$_conf"; then
+        _missing+=("[automount] enabled = true, mountFsTab = false")
+    fi
     if (( ${#_missing[@]} == 0 )); then
         return 0
     fi
@@ -140,7 +171,10 @@ function __tac_ensure_wsl_conf() {
         '[boot]' \
         'systemd=true' \
         '[interop]' \
-        'appendWindowsPath = false' > "$_conf"
+        'appendWindowsPath = false' \
+        '[automount]' \
+        'enabled = true' \
+        'mountFsTab = false' > "$_conf"
     then
         __wsl_warn "[wsl-extras] WARNING: cannot write $_conf"
         return 1
@@ -149,6 +183,8 @@ function __tac_ensure_wsl_conf() {
         "[wsl-extras] RESTORED $_conf — it was missing: ${_missing[*]}" \
         "  Before-copy: ${_bak:-none (the file did not exist)}" \
         "  With no [boot] systemd=true nothing supervises the fleet (Gateway, user units, CI runners)." \
+        "  Without mountFsTab = false, WSL re-runs mount -a over /etc/fstab before the network exists," \
+        "  so every boot prints a CIFS failure for any share reached over the tailnet." \
         "  TAKES EFFECT AT BOOT: restart WSL (Windows side: wsl --shutdown, then reopen)."
     return 0
 }

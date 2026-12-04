@@ -21,12 +21,23 @@
 # before-copy must be readable by this user, and a correct file must be LEFT ALONE —
 # not from the function's output.
 #
+# 2026-12-04: the contract grew the [automount] pair, `enabled = true` (what mounts /mnt/c)
+# and `mountFsTab = false` (what stops WSL re-running mount -a over /etc/fstab before the
+# network exists, which printed a CIFS failure at every boot on XPS15-9520).  Cases 6-9
+# hold that pair: a file with the fleet keys but no [automount] must be repaired, `true`,
+# `enabled = false` and keys under the wrong section must all be rejected, and a valid
+# section spelled without the spaces around `=` must be left alone.
+#
 # FALSIFICATION.  Case 1 fails against the pre-fix guard (it warned on the live value
 # and tried to repair it).  Case 2 fails against a guard pinned to either single value.
 # Case 3 fails against a guard that silently does nothing, backs up into /etc, or drops
 # the fleet-supervision keys.  Case 4 fails against one that writes an unparseable value
 # straight back.  Case 5 fails against one that reports success for a file it never
-# wrote.
+# wrote.  Case 6 fails against the pre-2026-12-04 guard, which returns 0 silently and
+# leaves the boot-time failure in place.  Case 7 fails against a check that only looks
+# for the KEY.  Case 8 fails against a grep that matches anywhere in the file.  Case 9
+# fails against a check that demands the canonical spacing and rewrites a file WSL
+# already honours — the 2026-10-22 defect shape, a correct file read as broken.
 #
 # No /etc/wsl.conf is ever touched: TAC_WSL_CONF redirects the whole function.
 # ==============================================================================
@@ -68,6 +79,9 @@ generateResolvConf = true
 systemd=true
 [interop]
 appendWindowsPath = false
+[automount]
+enabled = true
+mountFsTab = false
 EOF
     local before
     before=$(sha256sum "$TAC_WSL_CONF")
@@ -90,6 +104,9 @@ generateResolvConf = false
 systemd=true
 [interop]
 appendWindowsPath = false
+[automount]
+enabled = true
+mountFsTab = false
 EOF
     local before
     before=$(sha256sum "$TAC_WSL_CONF")
@@ -111,6 +128,10 @@ EOF
     grep -qx 'systemd=true' "$TAC_WSL_CONF"
     grep -qx 'appendWindowsPath = false' "$TAC_WSL_CONF"
     grep -qE '^generateResolvConf = (true|false)$' "$TAC_WSL_CONF"
+    # The repair is a whole-file write, so it must carry the [automount] pair too —
+    # otherwise repairing one truncation re-introduces the boot-time CIFS failure.
+    grep -qx 'enabled = true' "$TAC_WSL_CONF"
+    grep -qx 'mountFsTab = false' "$TAC_WSL_CONF"
 
     # The before-copy must exist somewhere this user owns.  Writing it beside the
     # target (root-owned /etc) is the defect that made the guard abort forever.
@@ -141,6 +162,8 @@ EOF
     grep -qx 'generateResolvConf = true' "$TAC_WSL_CONF"
     grep -qx 'systemd=true' "$TAC_WSL_CONF"
     grep -qx 'appendWindowsPath = false' "$TAC_WSL_CONF"
+    grep -qx 'enabled = true' "$TAC_WSL_CONF"
+    grep -qx 'mountFsTab = false' "$TAC_WSL_CONF"
     [[ "$output" == *"unparseable generateResolvConf value"* ]]
 }
 
@@ -154,6 +177,106 @@ EOF
     [[ "$output" == *"cannot write $TAC_WSL_CONF"* ]]
     [[ "$output" != *"RESTORED"* ]]
     [ "$(cat "$TAC_WSL_CONF")" = "[network]" ]
+}
+
+@test "wsl.conf guard: the fleet keys without [automount] are repaired, and carry mountFsTab = false" {
+    # The live shape on 2026-12-04 before the pair was added: the three fleet keys present,
+    # no [automount] at all, so WSL's own mount -a re-ran over /etc/fstab before the tailnet
+    # existed and failed on the NAS's CIFS entries at every boot.
+    cat > "$TAC_WSL_CONF" <<'EOF'
+[network]
+generateResolvConf = true
+[boot]
+systemd=true
+[interop]
+appendWindowsPath = false
+EOF
+
+    run __tac_ensure_wsl_conf
+
+    [ "$status" -eq 0 ]
+    grep -qx 'enabled = true' "$TAC_WSL_CONF"
+    grep -qx 'mountFsTab = false' "$TAC_WSL_CONF"
+    [[ "$output" == *"RESTORED"* ]]
+    [[ "$output" == *"mountFsTab = false"* ]]
+}
+
+@test "wsl.conf guard: [automount] with enabled = false and mountFsTab = true is repaired on both" {
+    # Both values are required, not choices: `enabled = false` unmounts /mnt/c and the rest
+    # (the pwsh shims and every interop path need it), and `mountFsTab = true` re-arms the
+    # pre-network fstab pass.  A check that only looks for the KEY accepts both.
+    cat > "$TAC_WSL_CONF" <<'EOF'
+[network]
+generateResolvConf = true
+[boot]
+systemd=true
+[interop]
+appendWindowsPath = false
+[automount]
+enabled = false
+mountFsTab = true
+EOF
+
+    run __tac_ensure_wsl_conf
+
+    [ "$status" -eq 0 ]
+    grep -qx 'enabled = true' "$TAC_WSL_CONF"
+    grep -qx 'mountFsTab = false' "$TAC_WSL_CONF"
+    [[ "$output" == *"RESTORED"* ]]
+}
+
+@test "wsl.conf guard: the automount keys under the wrong section are not accepted" {
+    # A bare grep -qF matches anywhere in the file, so keys sitting under [boot]/[interop] —
+    # where WSL never reads them — would pass and leave the boot failure in place.
+    cat > "$TAC_WSL_CONF" <<'EOF'
+[network]
+generateResolvConf = true
+[boot]
+systemd=true
+enabled = true
+[interop]
+appendWindowsPath = false
+mountFsTab = false
+EOF
+
+    run __tac_ensure_wsl_conf
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"RESTORED"* ]]
+    # Re-derive the requirement from the written file: both keys must sit under the
+    # [automount] header, not merely appear somewhere.
+    awk '
+        /^\[/ { sec = $0 }
+        sec == "[automount]" && $0 == "enabled = true" { e = 1 }
+        sec == "[automount]" && $0 == "mountFsTab = false" { m = 1 }
+        END { exit !(e && m) }
+    ' "$TAC_WSL_CONF"
+}
+
+@test "wsl.conf guard: an [automount] section spelled without spaces is accepted and left alone" {
+    # The same parser reads `systemd=true` (no spaces) and `appendWindowsPath = false` (one
+    # space) in the sections above, so either spelling is honoured.  A guard demanding the
+    # canonical spacing would rewrite a correct file at every shell start — the 2026-10-22
+    # defect shape, a correct file read as broken.
+    cat > "$TAC_WSL_CONF" <<'EOF'
+[network]
+generateResolvConf = true
+[boot]
+systemd=true
+[interop]
+appendWindowsPath = false
+[automount]
+enabled=true
+mountFsTab=false
+EOF
+    local before
+    before=$(sha256sum "$TAC_WSL_CONF")
+
+    run __tac_ensure_wsl_conf
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "" ]
+    [ "$(sha256sum "$TAC_WSL_CONF")" = "$before" ]
 }
 
 # end of file
