@@ -829,7 +829,9 @@ MOCK
     [[ "$output" == *"[2 orphan session file(s) pruned]"* ]]
     [[ "$output" == *"[1 session key(s) deleted]"* ]]
     [[ "$output" == *"[1 main session(s) KEPT"* ]]
-    [[ "$output" == *"[store reset, 2 orphan(s) pruned]"* ]]
+    # The banner continues with its clauses (WhatsApp, memory, resets), so the count is
+    # pinned as the opening clause rather than requiring the closing bracket.
+    [[ "$output" == *"[store reset, 2 orphan(s) pruned"* ]]
     # The CLI refuses to delete a main, and one refused key fails the whole batch, so a
     # main must never be SENT: scratch goes, main stays, and the argv proves both.
     grep -qF 'agent:alpha:scratch' "$TAC_TEST_TMPDIR/delete-argv"
@@ -1269,7 +1271,8 @@ MOCK
     [ "$status" -eq 0 ]
     [ ! -e "$TAC_TEST_TMPDIR/stopped" ] || { echo "a serving gateway must never be stopped"; return 1; }
     [ ! -e "$TAC_TEST_TMPDIR/started" ] || { echo "a serving gateway must never be restarted"; return 1; }
-    [[ "$output" == *"[store reset, 0 orphan(s) pruned]"* ]]
+    # See above: the banner carries further clauses after the pruned count.
+    [[ "$output" == *"[store reset, 0 orphan(s) pruned"* ]]
 }
 
 @test "oc purge: a gateway that is not serving is STARTED, never stopped" {

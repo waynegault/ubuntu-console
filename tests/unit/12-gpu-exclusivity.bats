@@ -750,7 +750,6 @@ EOS
         llama-cuda-qwen35-4b-pipeline.service
         llama-cuda-qwen3coder-30b-chat.service
         llama-cuda-qwen3embedding-embed.service
-        llama-cpu-qwen25-3b-chat.service
         llama-cpu-qwen3coder-30b-chat.service
         llama-cpu-heartbeat-qwen25-3b-chat.service
     )
