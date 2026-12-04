@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 77
+# Module Version: 78
+#   v78 (2026-12-04): the promote pass could not tell an OUTSIDE signal from its own budget or
+#   from a refusal.  Measured on the 17:58 run: jarvis's `openclaw memory promote` printed
+#   "Command interrupted by SIGTERM" and the pass reported "CLI refused (rc 143)".  Nothing
+#   refused -- GNU `timeout` answers 124 for its own expiry (verified: a child that traps TERM
+#   and exits 143, and one that exits 0, both read 124), so 143 can only be an external SIGTERM.
+#   The window was contended in fact: a push CI run (47385475250) was executing this repo's BATS
+#   suite on the box, which issued ten `daemon-reload`s inside the window and whose `oc restart`
+#   case stops the live gateway.  The pass now retries ONCE inside the same window on 143/137 and
+#   names the interruption, apart from a budget, if the retry is killed too; 137 after the cap
+#   plus `-k` grace is still the budget arm, told apart by SECONDS.
 #   v77 (2026-12-04): two gaps the 2026-12-04 17:27 run left visible.  (1) A MAIN WAS NOT EMPTIED.
 #   The clear and the read-back both keyed on `session_nodes.current_session_id`, so a main that
 #   had rolled over kept its older `session_windows` events forever: measured `agent:jarvis:main`
@@ -1688,6 +1698,99 @@ function __oc_purge_main_event_count() {
         "select count(*) from transcript_events where session_id in ($_list);"
 }
 
+# __oc_purge_promote_run <agent> <cap> — one bounded `memory promote --apply`; body on stdout.
+# The status IS the caller's verdict: GNU `timeout` answers 124 for its own expiry and otherwise
+# propagates the command's status, which is what lets the call site tell OUR cap from a signal.
+function __oc_purge_promote_run() {
+    local _ag="$1" _cap="$2"
+    [[ "$_cap" =~ ^[0-9]+$ ]] || _cap=300
+    (( _cap < 1 )) && _cap=1
+    # swallow-ok: the rc is the verdict at the call site, which names the body on failure
+    timeout -k 10 "$_cap" openclaw memory promote --agent "$_ag" --apply --json 2>&1
+}
+
+# __oc_purge_promote_signalled <rc> <started> <cap> — 0 when the rc is a signal from OUTSIDE.
+# 143 is always external (GNU `timeout` answers 124 for its own expiry — measured with a child
+# that traps TERM and exits 143, and with one that exits 0).  137 is our `-k 10` arm only once
+# the cap plus the grace has elapsed; before that it is an outside SIGKILL.
+function __oc_purge_promote_signalled() {
+    local _prc="$1" _started="$2" _cap="$3"
+    (( _prc == 143 )) && return 0
+    (( _prc == 137 )) && (( SECONDS - _started < _cap ))
+}
+
+# __oc_purge_promote_budget <rc> <started> <cap> — 0 when OUR cap ended the call.
+function __oc_purge_promote_budget() {
+    local _prc="$1" _started="$2" _cap="$3"
+    (( _prc == 124 )) && return 0
+    (( _prc == 137 )) && (( SECONDS - _started >= _cap ))
+}
+
+# __oc_purge_promote_attempt <agent> <cap> — run one agent's promote, retrying ONCE when a
+# signal from outside the CLI killed the first attempt.  Publishes OC_PROMOTE_RC (the final
+# status), OC_PROMOTE_OUT (the body) and OC_PROMOTE_KIND ("ok" is not used: "signal", "budget",
+# or "other"), so the caller's loop stays a loop.
+#
+# WHY THE RETRY LIVES HERE (v78).  Measured 2026-12-04 17:58: a push CI run's suite contended
+# with the offline window and `memory promote` died with "Command interrupted by SIGTERM"; the
+# pass reported it as "CLI refused (rc 143)" even though nothing refused.  The promote is
+# idempotent, so a transient killer costs one cheap retry inside the window that is already
+# open; a recurring one is still named, with its own fix, by the caller.
+function __oc_purge_promote_attempt() {
+    local _ag="$1" _cap="$2" _started="" _rc=0 _out=""
+    OC_PROMOTE_RC=0
+    OC_PROMOTE_OUT=""
+    OC_PROMOTE_KIND="other"
+    _started=$SECONDS
+    # swallow-ok: the rc is the verdict, classified below
+    _out=$(__oc_purge_promote_run "$_ag" "$_cap") || _rc=$?
+    if __oc_purge_promote_signalled "$_rc" "$_started" "$_cap"
+    then
+        __tac_info "Memory" \
+            "[$_ag: memory promote INTERRUPTED from outside the CLI (rc $_rc) - retrying once]" \
+            "$C_Warning"
+        __oc_purge_stderr "$_out"
+        _rc=0
+        _started=$SECONDS
+        # swallow-ok: as above; the retry's rc is classified below
+        _out=$(__oc_purge_promote_run "$_ag" "$_cap") || _rc=$?
+    fi
+    OC_PROMOTE_RC=$_rc
+    OC_PROMOTE_OUT=$_out
+    if __oc_purge_promote_signalled "$_rc" "$_started" "$_cap"
+    then
+        OC_PROMOTE_KIND="signal"
+    elif __oc_purge_promote_budget "$_rc" "$_started" "$_cap"
+    then
+        OC_PROMOTE_KIND="budget"
+    fi
+    return 0
+}
+
+# __oc_purge_promote_body_reason <body> — print why a finished promote is NOT a success.
+# Returns 0 with the reason on stdout when the body is unusable, 1 (and nothing) when it is a
+# success.  A SUCCESS CODE IS NOT A SUCCESS (v46), AND NEITHER IS A FIELD I ASSUMED (v48):
+# measured 2026-11-26, `memory promote --json` DOES NOT EMIT AN `ok` FIELD AT ALL -- its keys
+# are workspaceDir, storePath, lockPath, audit, candidates[, apply] -- so v46's `.ok == true`
+# was false on every successful run.  `[secrets]` chatter goes to stderr and is merged by
+# 2>&1, so the JSON starts at the first line beginning with '{'.
+function __oc_purge_promote_body_reason() {
+    local _out="$1" _json=""
+    _json=$(printf '%s\n' "$_out" | sed -n '/^{/,$p')
+    if ! printf '%s' "$_json" \
+        | jq -e 'has("workspaceDir") and has("audit") and has("candidates")' >/dev/null 2>&1
+    then
+        printf 'body is not a success\n'
+        return 0
+    fi
+    if printf '%s' "$_json" | jq -e '.error != null' >/dev/null 2>&1
+    then
+        printf 'body names an error\n'
+        return 0
+    fi
+    return 1
+}
+
 # __oc_purge_memory_promote_all — promote every agent's staged candidates, for the agents
 # that will be reset, inside ONE offline window (one stop, one guaranteed restart).
 #
@@ -1761,8 +1864,8 @@ function __oc_purge_memory_promote_all() {
     # The command the offline window runs: one `memory promote --apply` per agent, counting
     # a body that says ok:false as a failure even when the CLI exited 0.
     _oc_promote_pass() {
-        local _ag _out _json _ok=0 _none=0 _bad=0
-        local _mem _sha_before _sha_after _prc=0
+        local _ag _out _ok=0 _none=0 _bad=0
+        local _mem _sha_before _sha_after _prc=0 _body_reason=""
         # THE CAP IS A KNOB, AND IT IS NAMED (v71).  Measured 2026-12-04: one agent's promote
         # spent the fixed 300 s, `timeout` SIGTERMed the CLI mid-pass, and the run reported
         # "1 FAILED of 4 - body+sha" with no agent and no reason.  A budget and a refusal are
@@ -1779,10 +1882,22 @@ function __oc_purge_memory_promote_all() {
             _sha_before=""
             [[ -f "$_mem" ]] && _sha_before=$(sha256sum "$_mem" | cut -d' ' -f1)
             _prc=0
-            # swallow-ok: the rc IS the verdict below, and the body is named on failure
-            _out=$(timeout -k 10 "$_cap" openclaw memory promote --agent "$_ag" --apply --json 2>&1) \
-                || _prc=$?
-            if (( _prc == 124 ))
+            __oc_purge_promote_attempt "$_ag" "$_cap"
+            _prc=$OC_PROMOTE_RC
+            _out=$OC_PROMOTE_OUT
+            # A signal from outside the CLI is named apart from a budget and a refusal (v78);
+            # the attempt helper above carries the measurement and the one retry.
+            if [[ "$OC_PROMOTE_KIND" == "signal" ]]
+            then
+                _bad=$(( _bad + 1 ))
+                _failed_agents+=("$_ag: INTERRUPTED by an external signal (rc $_prc) - not a refusal")
+                __tac_info "Memory" \
+                    "[$_ag: memory promote INTERRUPTED by an external signal (rc $_prc) - NOT a refusal]" \
+                    "$C_Error"
+                __oc_purge_stderr "$_out"
+                continue
+            fi
+            if [[ "$OC_PROMOTE_KIND" == "budget" ]]
             then
                 _bad=$(( _bad + 1 ))
                 _failed_agents+=("$_ag: BUDGET EXHAUSTED at ${_cap}s (not a refusal)")
@@ -1822,22 +1937,12 @@ function __oc_purge_memory_promote_all() {
             # spelling here is the presence of the body's own structure plus a measured write.
             # `[secrets]` chatter goes to stderr and is merged by 2>&1, so the JSON starts at
             # the first line beginning with '{'.
-            _json=$(printf '%s\n' "$_out" | sed -n '/^{/,$p')
-            if ! printf '%s' "$_json" \
-                | jq -e 'has("workspaceDir") and has("audit") and has("candidates")' >/dev/null 2>&1
+            # A success code is not a success, and neither is a field I assumed (v46/v48).
+            if _body_reason=$(__oc_purge_promote_body_reason "$_out")
             then
                 _bad=$(( _bad + 1 ))
-                _failed_agents+=("$_ag: body is not a success")
-                __oc_purge_stderr "[$_ag: memory promote body is not a success]"
-                __oc_purge_stderr "$_out"
-                continue
-            fi
-            # A BODY THAT NAMES AN ERROR IS A FAILURE EVEN WITH THE STRUCTURE PRESENT.
-            if printf '%s' "$_json" | jq -e '.error != null' >/dev/null 2>&1
-            then
-                _bad=$(( _bad + 1 ))
-                _failed_agents+=("$_ag: body names an error")
-                __oc_purge_stderr "[$_ag: memory promote body names an error]"
+                _failed_agents+=("$_ag: $_body_reason")
+                __oc_purge_stderr "[$_ag: memory promote $_body_reason]"
                 __oc_purge_stderr "$_out"
                 continue
             fi

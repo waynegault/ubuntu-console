@@ -716,6 +716,72 @@ EOS
     grep -q 'hal: memory promote FAILED - CLI refused (rc 7)' "$_log"
 }
 
+@test "promote: an EXTERNAL SIGTERM is named as contention and retried once, never a refusal" {
+    # Measured 2026-12-04 17:58 in a real run: the CLI printed "Command interrupted by SIGTERM"
+    # and the pass reported "CLI refused (rc 143)".  Nothing refused.  GNU `timeout` answers 124
+    # for its OWN expiry (verified with a child that traps TERM and exits 143, and with one that
+    # exits 0: both read 124), so 143 can only be a signal from outside the command.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/workspace-hal"
+    printf 'unchanged\n' > "$HOME/.openclaw/workspace-hal/MEMORY.md"
+    local _log="$TAC_TEST_TMPDIR/promote.signal" _calls="$TAC_TEST_TMPDIR/promote.calls"
+    : > "$_log"
+    : > "$_calls"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    __oc_purge_stderr() { printf '%s\n' "$1" >> "$_log"; }
+    __oc_purge_promote_possible() { return 0; }
+    __oc_purge_offline_window() { local fn="$1"; "$fn"; }
+    timeout() {
+        printf 'called\n' >> "$_calls"
+        printf '%s\n' 'Command interrupted by SIGTERM. Waiting for cleanup before exiting.'
+        return 143
+    }
+    local _rc=0
+    __oc_purge_memory_promote_all hal >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 1 ]
+    # The retry is the point: one killed attempt is contention, not a verdict on the lane.
+    [ "$(wc -l < "$_calls")" -eq 2 ]
+    [ "$OC_PURGE_PROMOTE_FAILED" = \
+        "hal: INTERRUPTED by an external signal (rc 143) - not a refusal" ]
+    grep -q 'hal: memory promote INTERRUPTED from outside the CLI (rc 143) - retrying once' "$_log"
+    grep -q 'hal: memory promote INTERRUPTED by an external signal (rc 143) - NOT a refusal' "$_log"
+    [[ "$(cat "$_log")" != *'CLI refused'* ]]
+}
+
+@test "promote: a retry that survives an external SIGTERM is not a failure" {
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/workspace-hal"
+    printf 'unchanged\n' > "$HOME/.openclaw/workspace-hal/MEMORY.md"
+    local _log="$TAC_TEST_TMPDIR/promote.signal.ok" _calls="$TAC_TEST_TMPDIR/promote.ok.calls"
+    : > "$_log"
+    : > "$_calls"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    __oc_purge_stderr() { printf '%s\n' "$1" >> "$_log"; }
+    __oc_purge_promote_possible() { return 0; }
+    __oc_purge_offline_window() { local fn="$1"; "$fn"; }
+    timeout() {
+        local _seen=""
+        _seen=$(wc -l < "$_calls")
+        printf 'called\n' >> "$_calls"
+        if (( _seen == 0 ))
+        then
+            printf '%s\n' 'Command interrupted by SIGTERM. Waiting for cleanup before exiting.'
+            return 143
+        fi
+        printf '%s\n' '{"workspaceDir":"/w","audit":{},"candidates":[],"apply":{}}'
+        return 0
+    }
+    local _rc=0
+    __oc_purge_memory_promote_all hal >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 0 ]
+    [ "$(wc -l < "$_calls")" -eq 2 ]
+    [ -z "$OC_PURGE_PROMOTE_FAILED" ]
+    grep -q 'retrying once' "$_log"
+    [[ "$(cat "$_log")" != *'INTERRUPTED by an external signal'* ]]
+}
+
 @test "banner: a partial promote names the agent, and an empty failure list is 'DID NOT RUN'" {
     # The falsifier for the v71 wording: a named failure is PARTIAL, an empty one is the
     # probe-refused arm.  A banner that printed DID NOT RUN for both would pass one case and

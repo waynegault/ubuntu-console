@@ -606,6 +606,16 @@ commands:
     #   arm that says "promote DEFERRED - <reason>", never "below threshold" or "DID NOT RUN".  A gh
     #   that is absent or unreadable answers empty (no known holder), never a fabricated one; the
     #   pass's admission check inside the window still refuses and is named.
+    # v14 (2026-12-04) — AN OUTSIDE SIGNAL IS NOT A REFUSAL.  The 17:58 run reported jarvis's
+    #   promote as "CLI refused (rc 143)" while the CLI itself had printed "Command interrupted
+    #   by SIGTERM": GNU `timeout` answers 124 for its own expiry (verified with a child that
+    #   traps TERM and exits 143, and one that exits 0), so 143 is always a signal from OUTSIDE
+    #   the command, and 137 before the cap is an outside SIGKILL.  A push CI run (47385475250)
+    #   was executing this repo's BATS suite on the box at the time, issuing ten daemon-reloads
+    #   inside the window.  `__oc_purge_promote_attempt` retries ONCE inside the same window (the
+    #   promote is idempotent) and `__oc_purge_promote_signalled` / `__oc_purge_promote_budget`
+    #   classify the two, so one kill is contention and a recurring one is named apart from both
+    #   a refusal and a budget.
     verified_by:
       - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
       - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
@@ -625,6 +635,8 @@ commands:
       - "tests/unit/09c-purge-scope.bats::flush: a body that covered a day asks for the next chunk, and stops when none is left"
       - "tests/unit/09c-purge-scope.bats::flush: a chunk bound that stops with days left REFUSES the reset and says so"
       - "tests/unit/09c-purge-scope.bats::promote: a TIMEOUT names the agent and is a budget, not a refusal"
+      - "tests/unit/09c-purge-scope.bats::promote: an EXTERNAL SIGTERM is named as contention and retried once, never a refusal"
+      - "tests/unit/09c-purge-scope.bats::promote: a retry that survives an external SIGTERM is not a failure"
       - "tests/unit/09c-purge-scope.bats::promote: a CLI REFUSAL names the agent, apart from a budget"
       - "tests/unit/09c-purge-scope.bats::banner: a partial promote names the agent, and an empty failure list is 'DID NOT RUN'"
       - "tests/unit/09c-purge-scope.bats::flush: 0 staged is PASS when the store holds backfill provenance, and the line names it"
