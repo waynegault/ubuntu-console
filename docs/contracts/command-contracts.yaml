@@ -458,8 +458,8 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone, and a flush tally that says "N distilled, M nothing to do" rather than counting the delegate's already-processed verdict as flushed, and a WhatsApp message-store clear beside the agent stores (the message store only, the linked account and its credentials are never touched, and the count is proven by a store read-back); the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
-    version: 12
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone, and a flush tally that says "N distilled, M nothing to do" rather than counting the delegate's already-processed verdict as flushed, and a WhatsApp message-store clear beside the agent stores (the message store only, the linked account and its credentials are never touched, and the count is proven by a store read-back), and a promote DEFERRED while an in-flight push CI run holds the state root (the run is named, and the clause is never "below threshold" or "DID NOT RUN"); the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    version: 13
     updated: 2026-12-04
     status: active
     scope: both
@@ -591,6 +591,19 @@ commands:
     #   store beside the agent stores, so "Stores [N/N readable]" covers it.  THE LINK IS KEPT:
     #   ~/.openclaw/credentials/whatsapp is never read or deleted and no `channels logout` runs;
     #   unlinking is a different, destructive decision the owner did not make.
+    # v13 (2026-12-04) — THE WINDOW OPENED INTO A RUN'S STATE ROOT.  The run stopped the gateway
+    #   while CI run 47330722245 (the previous tip 400fb016) was in flight, claimed "offline window
+    #   open", and finn's promote then refused with "Cannot admit memory.cli ... requires exclusive
+    #   offline state ownership" -- the run's integration tests held the state root, and
+    #   wsl-console-arm64 was the only busy runner.  A CI run is a state-root contender, so
+    #   `__oc_purge_ci_in_flight` reads `gh run list --status in_progress` for a push run and
+    #   `__oc_purge_memory_promote_all` DEFERS the promote, naming `<id> <sha>`, instead of
+    #   stopping the gateway into a window the run owns; the resets proceed and the staged memory
+    #   survives.  The pass's own ownership refusal is named "WINDOW NOT EXCLUSIVE - the state root
+    #   is still held", apart from a CLI refusal, and `__oc_purge_memory_clause` gains a `deferred`
+    #   arm that says "promote DEFERRED - <reason>", never "below threshold" or "DID NOT RUN".  A gh
+    #   that is absent or unreadable answers empty (no known holder), never a fabricated one; the
+    #   pass's admission check inside the window still refuses and is named.
     verified_by:
       - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
       - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
@@ -620,6 +633,10 @@ commands:
       - "tests/unit/09c-purge-scope.bats::wacli clear: an EMPTY store says nothing to clean up and never runs the CLI"
       - "tests/unit/09c-purge-scope.bats::wacli clear: a success drops the count, names N cleared, and keeps the link"
       - "tests/unit/09c-purge-scope.bats::wacli clear: a missing CLI is a NAMED failure, not a silent pass"
+      - "tests/unit/09c-purge-scope.bats::ci-in-flight: a push run in flight DEFERS the promote and never stops the gateway"
+      - "tests/unit/09c-purge-scope.bats::promote: the ownership refusal is named WINDOW NOT EXCLUSIVE, not CLI refused"
+      - "tests/unit/09c-purge-scope.bats::banner: a deferral names the run, not 'below threshold' or 'DID NOT RUN'"
+      - "tests/unit/09c-purge-scope.bats::ci-in-flight: a clean worker answers empty, and an unreadable gh is no holder"
     read_back:
       - witness: __oc_purge_ensure_serving
         file: scripts/09c-oc-core.sh
@@ -697,7 +714,10 @@ commands:
           each agent's `memory promote --apply --json` is bounded by OC_PURGE_PROMOTE_S
           (default 300, per agent); a `timeout` exit of 124 is named "<agent>: BUDGET EXHAUSTED
           at Ns (not a refusal)" in both the phase line and the published
-          OC_PURGE_PROMOTE_FAILED, a non-zero exit is named "<agent>: CLI refused (rc N)", and a
+          OC_PURGE_PROMOTE_FAILED, a non-zero exit whose body carries "requires exclusive offline
+          state ownership" is named "<agent>: WINDOW NOT EXCLUSIVE - the state root is still
+          held" (a window fact, not a CLI refusal), any other non-zero exit is named "<agent>:
+          CLI refused (rc N)", and a
           body that is not a success or names an error is named too.  The aggregate names every
           failed agent, and the written count remains the MEMORY.md sha change, never a body
           field.  THE DEFERRAL IS UNCHANGED: a failed promote is named and counted, and it does
@@ -706,13 +726,25 @@ commands:
         file: scripts/09c-oc-core.sh
         asserts: >-
           the banner's memory clause is derived from (flushed, resets, promote_ok, written,
-          failed, done, none): the tally prints "<done> distilled, <none> nothing to do" and a
-          written count adds "N promoted", a zero write adds "0 promoted (below threshold)", a
-          non-empty failed list adds "promote PARTIAL - <agent: reason>" plus "the staged memory
-          survives; re-run offline promote", and ONLY an empty failed list with promote_ok 0
-          adds "PROMOTE DID NOT RUN".  The first count is the RESET scope (rc 0 and rc 2), never
-          a flush tally: four no-ops print "0 distilled, 4 nothing to do", never "4 flushed".  A
-          partial pass can never read as a pass that never ran.
+          failed, done, none, deferred): the tally prints "<done> distilled, <none> nothing to
+          do" and a written count adds "N promoted", a zero write adds "0 promoted (below
+          threshold)", a non-empty failed list adds "promote PARTIAL - <agent: reason>" plus "the
+          staged memory survives; re-run offline promote", a non-empty deferred string adds
+          "promote DEFERRED - <reason>" plus "the staged memory survives; re-run offline promote
+          after the runner drains", and ONLY an empty failed list and an empty deferred string
+          with promote_ok 0 add "PROMOTE DID NOT RUN".  The first count is the RESET scope (rc 0
+          and rc 2), never a flush tally: four no-ops print "0 distilled, 4 nothing to do", never
+          "4 flushed".  A partial pass can never read as a pass that never ran, and a deferral
+          can never read as a threshold.
+      - witness: __oc_purge_ci_in_flight
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          a push-triggered CI run in flight is a state-root contender and is named as
+          "<run id> <sha[0:12]>" from `gh run list --status in_progress` (only `.event == "push"`
+          matches, because nightly is schedule/dispatch-driven and produces no push run by
+          design).  No push run, or a gh that is absent or unreadable, answers empty ("no known
+          holder") -- never a fabricated holder and never a claim that the state root is free;
+          the pass's own admission check inside the window still refuses and is named.
       - witness: __oc_purge_memory_backfill_origin_rows
         file: scripts/09c-oc-core.sh
         asserts: >-

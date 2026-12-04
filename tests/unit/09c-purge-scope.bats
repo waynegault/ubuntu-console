@@ -1948,6 +1948,80 @@ SQL
     [[ "$_out" == "NOT CLEARED - wacli NOT FOUND"* ]]
 }
 
+@test "ci-in-flight: a push run in flight DEFERS the promote and never stops the gateway" {
+    # Measured 2026-12-04: the window stopped the gateway while CI run 47330722245 was in flight;
+    # finn's promote then refused with "requires exclusive offline state ownership" because the
+    # run's integration tests held the state root.  What this case would catch: the window
+    # opening into a run's state root, and the deferral reading as "below threshold" or
+    # "DID NOT RUN".
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _log="$TAC_TEST_TMPDIR/promote.defer"
+    : > "$_log"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    __oc_purge_ci_in_flight() { printf '47330722245 400fb016cc0c\n'; }
+    local _window="$TAC_TEST_TMPDIR/window.called"
+    : > "$_window"
+    __oc_purge_offline_window() { printf 'called\n' >> "$_window"; }
+    local _rc=0
+    __oc_purge_memory_promote_all hal >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 0 ]
+    [ ! -s "$_window" ]
+    [ "$OC_PURGE_PROMOTE_DEFERRED" = \
+        "an in-flight CI run (47330722245, 400fb016cc0c) holds the state root" ]
+    grep -q 'promote DEFERRED - an in-flight CI run (47330722245, 400fb016cc0c) holds the state root' \
+        "$_log"
+}
+
+@test "promote: the ownership refusal is named WINDOW NOT EXCLUSIVE, not CLI refused" {
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    : > "$HOME/.openclaw/agents/hal/agent/openclaw-agent.sqlite"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _log="$TAC_TEST_TMPDIR/promote.owner"
+    : > "$_log"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    __oc_purge_stderr() { :; }        # the body is the ownership text; the line under test is the prefix
+    __oc_purge_ci_in_flight() { :; }  # no CI holder: the window runs, and the pass refuses
+    __oc_purge_promote_possible() { return 0; }
+    __oc_purge_offline_window() { local fn="$1"; "$fn"; }
+    timeout() {
+        printf '%s\n' '{"ok":false,"error":{"type":"cli_error","message":"Cannot admit memory.cli for memory stores in state root /home/wayne/.openclaw: This operation requires exclusive offline state ownership. No local mutation was attempted."}}'
+        return 1
+    }
+    local _rc=0
+    __oc_purge_memory_promote_all hal >/dev/null 2>&1 || _rc=$?
+    [ "$_rc" -eq 1 ]
+    [ "$OC_PURGE_PROMOTE_FAILED" = "hal: WINDOW NOT EXCLUSIVE - the state root is still held" ]
+    grep -q 'hal: memory promote WINDOW NOT EXCLUSIVE - the state root is still held' "$_log"
+}
+
+@test "banner: a deferral names the run, not 'below threshold' or 'DID NOT RUN'" {
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _out=""
+    _out=$(__oc_purge_memory_clause 4 4 1 0 "" 4 0 \
+        "an in-flight CI run (47330722245, 400fb016cc0c) holds the state root")
+    [[ "$_out" == *"promote DEFERRED - an in-flight CI run (47330722245, 400fb016cc0c) holds the state root"* ]]
+    [[ "$_out" == *"the staged memory survives; re-run offline promote after the runner drains"* ]]
+    [[ "$_out" != *"below threshold"* ]]
+    [[ "$_out" != *"DID NOT RUN"* ]]
+}
+
+@test "ci-in-flight: a clean worker answers empty, and an unreadable gh is no holder" {
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    stub_timeout
+    gh() { printf '%s\n' '[]'; }
+    [ -z "$(__oc_purge_ci_in_flight)" ]
+    gh() { printf '%s\n' '[{"databaseId":1,"headSha":"abc","event":"schedule"}]'; }
+    [ -z "$(__oc_purge_ci_in_flight)" ]
+    gh() { return 1; }
+    [ -z "$(__oc_purge_ci_in_flight)" ]
+}
+
 @test "phase 1 pool: with no scratch directory the SERIAL fallback flushes each agent once" {
     # v69: the fallback looped `_k` and read `_fk`, the LAST key the reader above had consumed,
     # so it flushed that one agent once per queued agent and recorded it as OK each time -- a

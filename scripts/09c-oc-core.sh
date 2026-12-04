@@ -1,7 +1,19 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 74
+# Module Version: 75
+#   v75 (2026-12-04): the 2026-12-04 run opened the offline window while CI run 47330722245 (the
+#   previous tip 400fb016) was in flight.  The gateway stopped, the window claimed "offline
+#   window open", and finn's promote then refused with "Cannot admit memory.cli ... requires
+#   exclusive offline state ownership" -- the run's integration tests held the state root, and
+#   the only runner was busy.  `__oc_purge_ci_in_flight` reads `gh run list --status
+#   in_progress` for a push run, and `__oc_purge_memory_promote_all` DEFERS the promote, naming
+#   the run, instead of stopping the gateway into a window the run owns; the resets proceed and
+#   the staged memory survives.  The pass's own ownership refusal is now named "WINDOW NOT
+#   EXCLUSIVE - the state root is still held", apart from a CLI refusal, and the banner's memory
+#   clause says "promote DEFERRED - ...", never "below threshold" or "DID NOT RUN".  A gh that
+#   is absent or unreadable answers empty (no known holder), never a fabricated one; the pass's
+#   admission check inside the window still refuses and is named.
 #   v74 (2026-12-04): two changes in one pass.  (1) THE §18.3 COUNT RATCHET REFUSED THE v73
 #   COMMIT AT PUSH — the leftover reset report was one 136-column literal, now built in a local
 #   variable beside its siblings; comments and line breaks only.  (2) WHATSAPP CHANNELS ARE IN
@@ -1608,6 +1620,7 @@ function __oc_purge_memory_promote_all() {
     # PARTIAL over a window that never opened.
     OC_PURGE_PROMOTE_FAILED=""
     OC_PURGE_PROMOTE_WRITTEN=0
+    OC_PURGE_PROMOTE_DEFERRED=""
     if [[ ${#_agents[@]} -eq 0 ]]
     then
         while IFS= read -r _key
@@ -1691,8 +1704,22 @@ function __oc_purge_memory_promote_all() {
             if (( _prc != 0 ))
             then
                 _bad=$(( _bad + 1 ))
-                _failed_agents+=("$_ag: CLI refused (rc $_prc)")
-                __oc_purge_stderr "[$_ag: memory promote FAILED - CLI refused (rc $_prc)]"
+                # AN OWNERSHIP REFUSAL IS A WINDOW FACT, NOT A CLI REFUSAL (v75).  Measured
+                # 2026-12-04: finn's promote said "requires exclusive offline state ownership"
+                # while a CI run held the state root, and the old arm folded it into "CLI
+                # refused".  The two have different fixes: one is "re-run after the runner
+                # drains", the other is "read the body and repair the command".
+                if printf '%s' "$_out" | grep -q 'requires exclusive offline state ownership'
+                then
+                    _failed_agents+=("$_ag: WINDOW NOT EXCLUSIVE - the state root is still held")
+                    local _win_msg="[$_ag: memory promote WINDOW NOT EXCLUSIVE -"
+                    _win_msg+=" the state root is still held]"
+                    __tac_info "Memory" "$_win_msg" "$C_Error"
+                else
+                    _failed_agents+=("$_ag: CLI refused (rc $_prc)")
+                    __tac_info "Memory" \
+                        "[$_ag: memory promote FAILED - CLI refused (rc $_prc)]" "$C_Error"
+                fi
                 __oc_purge_stderr "$_out"
                 continue
             fi
@@ -1838,6 +1865,21 @@ function __oc_purge_main_event_count() {
         "select count(*) from transcript_events where session_id='$_sid';"
 }
 
+    # A CI RUN IS A STATE-ROOT CONTENDER (v75).  Measured 2026-12-04: this window stopped the
+    # gateway while CI run 47330722245 was in flight, and finn's promote then refused with
+    # "requires exclusive offline state ownership" because the run's integration tests held the
+    # state root.  The promote is DEFERRED, naming the run, instead of opening a window the run
+    # owns; the resets proceed and the staged memory survives.
+    local _ci=""
+    _ci=$(__oc_purge_ci_in_flight)
+    if [[ -n "$_ci" ]]
+    then
+        OC_PURGE_PROMOTE_DEFERRED="an in-flight CI run (${_ci%% *}, ${_ci##* }) holds the state root"
+        local _defer_msg="[promote DEFERRED - ${OC_PURGE_PROMOTE_DEFERRED};"
+        _defer_msg+=" the staged memory survives; re-run offline promote after the runner drains]"
+        __tac_info "Memory" "$_defer_msg" "$C_Warning"
+        return 0
+    fi
     __oc_purge_offline_window _oc_promote_pass_with_probe
     local _rc=$?
     if (( _rc != 0 ))
@@ -1863,8 +1905,19 @@ function __oc_purge_main_event_count() {
 function __oc_purge_memory_clause() {
     local _flushed="${1:-0}" _resets="${2:-0}" _promote_ok="${3:-0}"
     local _written="${4:-0}" _failed="${5:-}" _done="${6:-0}" _none="${7:-0}"
+    local _deferred="${8:-}"
     if (( _flushed <= 0 )) || (( _resets <= 0 ))
     then
+        return 0
+    fi
+    # A DEFERRAL IS NOT "below threshold" AND NOT "DID NOT RUN" (v75): the pass was refused
+    # before it ran because a CI run held the state root, so the line names the run and says
+    # what is owed.
+    if [[ -n "$_deferred" ]]
+    then
+        printf ', memory: %s distilled, %s nothing to do, promote DEFERRED - %s' \
+            "$_done" "$_none" "$_deferred"
+        printf '; the staged memory survives; re-run offline promote after the runner drains'
         return 0
     fi
     if (( _promote_ok == 1 ))
@@ -2809,6 +2862,29 @@ function __oc_purge_owns_cgroup() {
     [[ "$_mine" == "$_unit" || "$_mine" == "$_unit"/* ]]
 }
 
+# __oc_purge_ci_in_flight — echo "<run id> <sha>" for a push-triggered CI run in flight.
+#
+# WHY (v75).  Measured 2026-12-04: oc purge stopped the gateway for the promote while CI run
+# 47330722245 (the previous tip 400fb016) was in flight; the pass then failed finn with
+# "Cannot admit memory.cli ... requires exclusive offline state ownership", so the window was
+# not exclusive and the promote deferred.  A CI run is a state-root contender: its integration
+# tests start the real gateway, and the only runner was busy.  The purge now DEFERS the
+# promote, naming the run, instead of stopping the gateway into a window the run owns.  The
+# resets proceed; the staged memory survives.  Empty when no push run is in flight, or when gh
+# is absent or unreadable -- "no known holder", never a claim that the state root is free; the
+# pass's own admission check inside the window still refuses and is named.
+function __oc_purge_ci_in_flight() {
+    command -v gh >/dev/null 2>&1 || return 0
+    local _raw=""
+    # swallow-ok: an unreadable run list answers empty below, never a fabricated holder
+    _raw=$(timeout -k 10 30 gh run list --status in_progress --limit 5 \
+        --json databaseId,headSha,event 2>/dev/null) || return 0  # swallow-ok: an unreadable list is no known holder
+    # swallow-ok: an unparseable body answers empty below, never a fabricated holder
+    printf '%s' "$_raw" \
+        | jq -r '.[]? | select(.event=="push") | "\(.databaseId) \(.headSha[0:12])"' \
+            2>/dev/null | head -n 1  # swallow-ok: as above
+}
+
 # __oc_purge_wacli_store — resolve the wacli store directory the CLI actually uses.
 #
 # WHY IT IS NOT ~/.openclaw/store/wacli (v75).  The `wacli` wrapper in ~/.openclaw/.local/bin
@@ -3661,7 +3737,7 @@ function oc-purge() {
     # told apart; the banner must not call a partial pass a pass that never ran.
     _extra+=$(__oc_purge_memory_clause "${#_flush_ok[@]}" "$_resets" "$_promote_ok" \
         "${OC_PURGE_PROMOTE_WRITTEN:-0}" "${OC_PURGE_PROMOTE_FAILED:-}" \
-        "${#_flush_done[@]}" "${#_flush_none[@]}")
+        "${#_flush_done[@]}" "${#_flush_none[@]}" "${OC_PURGE_PROMOTE_DEFERRED:-}")
     _extra+=", WhatsApp: $_wacli_clause"
     if (( ${#_flush_skip[@]} > 0 ))
     then
