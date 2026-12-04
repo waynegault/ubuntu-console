@@ -407,16 +407,16 @@ EOS
 }
 
 # ── --metrics and the prompt-cache reader (SWITCH-CONSOLE-METRICS-001) ───────
-# The five resident lanes are a literal here on purpose: the card names them,
+# The four resident lanes are a literal here on purpose: the card names them,
 # and the constants table is asserted to AGREE with this list, so neither side
 # can drift silently.  The counters are the serving stack's own evidence that a
 # prefix-cache regression happened; a reader that printed 0 for an unreadable
-# endpoint would hide exactly that.
+# endpoint would hide exactly that.  The CPU tier (:18084) left this list on
+# 2026-12-04 when it was retired.
 _LANE_SPECS='llama-xe-minicpm5-1b-chat.service|18081
 llama-xe-embeddinggemma-embed.service|18080
 llama-xe-llama32-3b-chat.service|18085
-llama-cuda-llama32-3b-chat.service|18083
-llama-cpu-qwen25-3b-chat.service|18084'
+llama-cuda-llama32-3b-chat.service|18083'
 
 @test "metrics: every resident lane unit passes --metrics on its loopback listener" {
     local spec unit port u exec_line count status=0

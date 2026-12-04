@@ -1342,8 +1342,7 @@ where it was last present.)
     ├── llama-xe-llama32-3b-chat.service         # Xe, Llama-3.2-3B, chat (18085)
     ├── llama-xe-embeddinggemma-embed.service    # Xe, embeddinggemma-300m, embed (18080)
     ├── llama-cuda-llama32-3b-chat.service       # CUDA, Llama-3.2-3B, chat (18083)
-    ├── llama-cuda-qwen35-4b-pipeline.service    # CUDA, Qwen3.5-4B, investigator pipeline (8081)
-    └── llama-cpu-qwen25-3b-chat.service         # CPU tier, Qwen2.5-3B, chat (18084)
+    └── llama-cuda-qwen35-4b-pipeline.service    # CUDA, Qwen3.5-4B, investigator pipeline (8081)
 └── nas/
     └── butler/                        #   Versioned mirror of the NAS (butler) tooling (see below)
 ```

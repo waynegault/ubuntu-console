@@ -640,7 +640,12 @@ either historical, the card-less CPU tier, or wrong.
 | **Xe** | `llama-xe-llama32-3b-chat.service` | `llama-xe-server` | 18085 | `--metrics` → `:18085/metrics` | second Xe lane (**Llama-3.2-3B** chat; renamed from `llama-xe-qwen25-3b-chat` on 2026-10-26 — see below). Its served ctx is **16384**, carried by the unit itself since 2026-10-22 (the 16k drop-in was folded in and deleted), and measured on the iGPU — see the note under the table |
 | **CUDA** | `llama-cuda-llama32-3b-chat.service` | `llama-cuda-server` | 18083 | `--metrics` → `:18083/metrics` | the enabled CUDA lane |
 | **CUDA** | `llama-cuda-qwen35-4b-pipeline.service` | `llama-cuda-server` | 8081 | not enabled (parked) | parked lane (disabled) |
-| **none (CPU)** | `llama-cpu-qwen25-3b-chat.service` | `llama-cpu-server` | 18084 | `--metrics` → `:18084/metrics` | CPU-only chain tier (no card) |
+
+The CPU-only chain tier (`llama-cpu-qwen25-3b-chat.service`, `:18084`) was retired on
+2026-12-04: its Qwen2.5-3B weights were removed from `/mnt/m/active` in that day's
+model-store reshuffle, so the unit could not start, and a CPU-only serving tier is not
+wanted on this box (Wayne, 2026-11-23).  The chain now ends at the Xe lanes.  Do not
+re-add the lane without both weights that exist and a decision to spend CPU on serving.
 
 ### Lane affinity — one conversation per lane
 
@@ -773,7 +778,9 @@ comparable; a lane's figure moves as it serves.
 | `llama-xe-embeddinggemma-embed` | 18080 | `not-measured` (HTTP 401) | the endpoint sits behind the lane's `--api-key-file`, so a keyless probe cannot read it — an embed lane also has no prefix reuse to measure |
 | `llama-xe-llama32-3b-chat` | 18085 | `22691/30347 prompt tokens (75%)` | since 16:51 BST; the gateway's second Xe lane, so it accumulates traffic |
 | `llama-cuda-llama32-3b-chat` | 18083 | `0/0 prompt tokens (no requests yet)` | since 17:17 BST; restarted after a peer's GPU job released the card |
-| `llama-cpu-qwen25-3b-chat` | 18084 | `460/773 prompt tokens (60%)` | since 16:38 BST; the cold+warm probe pair plus ordinary use |
+
+The `llama-cpu-qwen25-3b-chat` / :18084 row was dropped on 2026-12-04 when the lane was
+retired.
 
 `0/0` is a measured value (the lane has served nothing since start);
 `not-measured` is the absence of a reading.  Record a fresh sample here before

@@ -2533,7 +2533,8 @@ And something IS passed: every lane unit pins `--reasoning off` in its ExecStart
 (`systemd/llama-cuda-llama32-3b-chat.service`, `llama-cuda-qwen35-4b-pipeline.service`,
 `llama-xe-minicpm5-1b-chat.service`, and — added since this item was written —
 `llama-xe-llama32-3b-chat.service` and `llama-cpu-qwen25-3b-chat.service`; five at
-2026-10-25), confirmed against the live processes. That is the
+2026-10-25; four since the CPU tier was retired on 2026-12-04), confirmed against the
+live processes. That is the
 deliberate choice — thinking traces off for the served lanes.
 
 A 2026-09-16 audit pass reported "no `--reasoning*` flag is passed" and was WRONG: its

@@ -166,7 +166,7 @@ selected_with() {
             "$TAC_HOST_PROFILE" "$(printf "%s\n" "$LLAMA_LANE_SPECS" | grep -c .)" \
             "$VRAM_TOTAL_BYTES_FALLBACK" "${QUANT_GUIDE##*/}"' _ "$LIB"
     [ "$status" -eq 0 ]
-    [ "$output" = "intel-xe-cuda|5|4294967296|quant-guide.conf" ]
+    [ "$output" = "intel-xe-cuda|4|4294967296|quant-guide.conf" ]
 }
 
 @test "applying the arm64 profile claims its own CUDA lanes and its OWN quant guide" {
@@ -644,7 +644,7 @@ PROFILE
     [[ "$output" != *"4GB"* ]]
 }
 
-@test "the installer links all five lanes on this box's own profile" {
+@test "the installer links all four lanes on this box's own profile" {
     # Control for the case above: the filter must not drop this box's lanes, or the
     # next fresh install here comes up with no resident model at all.
     install_stub_env
@@ -656,7 +656,9 @@ PROFILE
     [ -e "$unit_dir/llama-xe-embeddinggemma-embed.service" ]
     [ -e "$unit_dir/llama-xe-llama32-3b-chat.service" ]
     [ -e "$unit_dir/llama-cuda-llama32-3b-chat.service" ]
-    [ -e "$unit_dir/llama-cpu-qwen25-3b-chat.service" ]
+    # The CPU tier was retired on 2026-12-04 (weights gone, and no CPU serving on this
+    # box).  Catches: a reinstated template being linked back without the decision.
+    [ ! -e "$unit_dir/llama-cpu-qwen25-3b-chat.service" ]
 }
 
 @test "the autotune census names exactly LLAMA_LANE_SPECS minus LLAMA_LANE_KEEP_UNITS" {

@@ -155,7 +155,7 @@ stub_uname() {
     ! grep -q '^ConditionArchitecture=' "$REPO_ROOT/systemd/llama-cpu-qwen25-3b-chat.service"
 }
 
-@test "the lane table for intel-xe-cuda keeps all five lanes" {
+@test "the lane table for intel-xe-cuda keeps all four lanes" {
     # Control for the profile below: on intel-xe-cuda the table must be unchanged,
     # because `model lanes` and the cache sampler read it.
     #
@@ -170,8 +170,10 @@ stub_uname() {
     run env -u LLAMA_LANE_SPECS bash -c 'LLM_HOST_PROFILE=intel-xe-cuda source "$1"; printf "%s\n" "$LLAMA_LANE_SPECS"' \
         _ "$REPO_ROOT/scripts/01-constants.sh"
     [ "$status" -eq 0 ]
-    [ "$(printf '%s\n' "$output" | grep -c .)" -eq 5 ]
-    [[ "$output" == *"18084"* ]]
+    [ "$(printf '%s\n' "$output" | grep -c .)" -eq 4 ]
+    # The CPU tier was retired on 2026-12-04.  Catches: the dead lane reappearing in the
+    # table, which would put it back under the watchdog's 5-minute restart loop.
+    [[ "$output" != *"18084"* ]]
 }
 
 @test "the arm64 box's profile declares its own lanes, not this box's" {
