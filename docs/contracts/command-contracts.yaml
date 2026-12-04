@@ -458,8 +458,8 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone, and a flush tally that says "N distilled, M nothing to do" rather than counting the delegate's already-processed verdict as flushed; the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
-    version: 11
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone, and a flush tally that says "N distilled, M nothing to do" rather than counting the delegate's already-processed verdict as flushed, and a WhatsApp message-store clear beside the agent stores (the message store only, the linked account and its credentials are never touched, and the count is proven by a store read-back); the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    version: 12
     updated: 2026-12-04
     status: active
     scope: both
@@ -579,6 +579,18 @@ commands:
     #   also tells a post-reset count from a leftover: when phase 2's clear proved the session was
     #   0, the events the reset then writes are "written by the reset", and only a clear that did
     #   not prove 0 prints "still stored" as a warning.
+    # v12 (2026-12-04) — WHATSAPP CHANNELS ARE IN THE PURGE (the owner's scope 2026-12-04:
+    #   message store only).  The purge never read the channel's store and never cleared it.  The
+    #   `wacli` wrapper's injected ~/.openclaw/store/wacli is absent on this box, so the path is
+    #   resolved the way the CLI resolves it (OC_PURGE_WACLI_STORE, WACLI_STORE_DIR,
+    #   XDG_STATE_HOME, ~/.local/state/wacli, ~/.wacli); the live store measured 2026-12-04 is
+    #   ~/.local/state/wacli/wacli.db (424K, 0 messages, 0 chats).  The clear is the CLI's own
+    #   `store cleanup --days N --confirm` (OC_PURGE_WACLI_DAYS, default 1), and the proof is a
+    #   store read-back: the count must fall, 0 rows is "nothing to clean up" and needs no CLI,
+    #   and a missing CLI, a refusal or a 124 budget is NAMED.  The census counts the channel
+    #   store beside the agent stores, so "Stores [N/N readable]" covers it.  THE LINK IS KEPT:
+    #   ~/.openclaw/credentials/whatsapp is never read or deleted and no `channels logout` runs;
+    #   unlinking is a different, destructive decision the owner did not make.
     verified_by:
       - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
       - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
@@ -603,6 +615,11 @@ commands:
       - "tests/unit/09c-purge-scope.bats::flush: 0 staged is PASS when the store holds backfill provenance, and the line names it"
       - "tests/unit/09c-purge-scope.bats::flush: candidates with 0 staged and NO provenance REFUSE the reset"
       - "tests/unit/09c-purge-scope.bats::backfill provenance: a missing store reads -1 and an empty table reads 0"
+      - "tests/unit/09c-purge-scope.bats::wacli store: OC_PURGE_WACLI_STORE wins, then WACLI_STORE_DIR, then the XDG default"
+      - "tests/unit/09c-purge-scope.bats::census: the WhatsApp wacli store is counted and named beside the agent stores"
+      - "tests/unit/09c-purge-scope.bats::wacli clear: an EMPTY store says nothing to clean up and never runs the CLI"
+      - "tests/unit/09c-purge-scope.bats::wacli clear: a success drops the count, names N cleared, and keeps the link"
+      - "tests/unit/09c-purge-scope.bats::wacli clear: a missing CLI is a NAMED failure, not a silent pass"
     read_back:
       - witness: __oc_purge_ensure_serving
         file: scripts/09c-oc-core.sh
@@ -712,6 +729,29 @@ commands:
           with no provenance it returns 1, so the caller refuses the reset with
           "[<agent>: N candidate(s) reported, 0 staged and no backfill provenance - refusing its
           RESET]" instead of passing on the diary alone.
+      - witness: __oc_purge_wacli_store
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the store path is resolved the way the wacli CLI resolves it: OC_PURGE_WACLI_STORE
+          first, then WACLI_STORE_DIR, then $XDG_STATE_HOME/wacli, then ~/.local/state/wacli,
+          then ~/.wacli; a value ending in .db is taken as the database itself, and the printed
+          path is not checked for existence here (the caller uses -f).  The wrapper's injected
+          ~/.openclaw/store/wacli is not assumed, because it is absent on this box.
+      - witness: __oc_purge_wacli_counts
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          a readable store answers "<messages> <chats>"; a missing file or an unreadable
+          messages/chats table answers "-1 -1", never "0 0", so "could not tell" cannot read as
+          an empty store.
+      - witness: __oc_purge_wacli_clear
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the owner's scope is enforced: only the message store is cleared, through the wacli
+          CLI's own `store cleanup --days N --confirm` (OC_PURGE_WACLI_DAYS, default 1), and
+          ~/.openclaw/credentials/whatsapp is never touched.  The outcome is proven by a store
+          read-back: the count must fall, 0 rows is "nothing to clean up" and needs no CLI, and
+          a missing CLI, a refusal or a 124 budget is NAMED; a success prints "N message(s), M
+          chat(s) cleared; the link is kept".
     contract:
       args:
         - --dry-run

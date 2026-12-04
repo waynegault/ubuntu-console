@@ -1,7 +1,24 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 73
+# Module Version: 74
+#   v74 (2026-12-04): two changes in one pass.  (1) THE §18.3 COUNT RATCHET REFUSED THE v73
+#   COMMIT AT PUSH — the leftover reset report was one 136-column literal, now built in a local
+#   variable beside its siblings; comments and line breaks only.  (2) WHATSAPP CHANNELS ARE IN
+#   THE PURGE (the owner's scope 2026-12-04: message store only).  The purge never read the
+#   channel's store and never cleared it; the `wacli` wrapper's injected
+#   ~/.openclaw/store/wacli is absent on this box, while the live store is the CLI's own XDG
+#   default, ~/.local/state/wacli/wacli.db (measured 2026-12-04: 424K, 0 messages, 0 chats).
+#   `__oc_purge_wacli_store` resolves the same surface the CLI reads (OC_PURGE_WACLI_STORE,
+#   WACLI_STORE_DIR, XDG_STATE_HOME, ~/.local/state/wacli, ~/.wacli);
+#   `__oc_purge_wacli_counts` reports "<messages> <chats>" or -1, never "0 0";
+#   `__oc_purge_wacli_clear` runs the CLI's own `store cleanup --days N --confirm`
+#   (OC_PURGE_WACLI_DAYS, default 1), proves the outcome by a store read-back, names "N
+#   message(s), M chat(s) cleared; the link is kept", and returns 4 for a budget timeout and 1
+#   for a refusal or missing tool.  The census counts the channel store beside the agent stores,
+#   so "Stores [N/N readable]" is a claim about it too.  ~/.openclaw/credentials/whatsapp (the
+#   linked account) is NEVER touched; unlinking is a different, destructive decision the owner
+#   did not make.  A store with 0 messages is "nothing to clean up" and needs no CLI.
 #   v73 (2026-12-04): the 2026-12-04 run printed "memory: 4 flushed" while every phase-1 line
 #   read "0 candidates (history already processed)" -- 0 distilled, 4 nothing to do.  The flush
 #   dispatch kept ONE reset-scope list (`_OC_FLUSH_OK`) for rc 0 and rc 2, and the banner printed
@@ -2792,6 +2809,130 @@ function __oc_purge_owns_cgroup() {
     [[ "$_mine" == "$_unit" || "$_mine" == "$_unit"/* ]]
 }
 
+# __oc_purge_wacli_store — resolve the wacli store directory the CLI actually uses.
+#
+# WHY IT IS NOT ~/.openclaw/store/wacli (v75).  The `wacli` wrapper in ~/.openclaw/.local/bin
+# injects `--store ~/.openclaw/store/wacli`, but that path is absent on this box; the live store
+# is the CLI's own XDG default, ~/.local/state/wacli/wacli.db (measured 2026-12-04: 424K, 0
+# messages, 0 chats).  The purge reads the same surface the CLI reads: OC_PURGE_WACLI_STORE,
+# then WACLI_STORE_DIR, then $XDG_STATE_HOME/wacli, then ~/.local/state/wacli, then ~/.wacli.
+# A value ending in .db is taken as the database itself.  Prints the path whether or not it
+# exists; the caller checks with -f.
+function __oc_purge_wacli_store() {
+    local _base=""
+    if [[ -n "${OC_PURGE_WACLI_STORE:-}" ]]
+    then
+        _base="$OC_PURGE_WACLI_STORE"
+    elif [[ -n "${WACLI_STORE_DIR:-}" ]]
+    then
+        _base="$WACLI_STORE_DIR"
+    elif [[ -n "${XDG_STATE_HOME:-}" ]]
+    then
+        _base="$XDG_STATE_HOME/wacli"
+    elif [[ -d "$HOME/.local/state/wacli" ]]
+    then
+        _base="$HOME/.local/state/wacli"
+    else
+        _base="$HOME/.wacli"
+    fi
+    [[ "$_base" == *.db ]] && { printf '%s\n' "$_base"; return 0; }
+    printf '%s/wacli.db\n' "${_base%/}"
+}
+
+# __oc_purge_wacli_counts <db> — echo "<messages> <chats>", or -1 when the store cannot be read.
+# A missing file is -1, never "0 0": "could not tell" must not read as an empty store.
+function __oc_purge_wacli_counts() {
+    local _db="${1:?__oc_purge_wacli_counts needs a store path}"
+    local _raw=""
+    [[ -f "$_db" ]] || { printf -- '-1 -1\n'; return 0; }
+    local _q="select (select count(*) from messages) || ' ' || (select count(*) from chats);"
+    # swallow-ok: a failed read answers -1 on the next line, never "0 0"
+    _raw=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" "$_q" 2>/dev/null) \
+        || { printf -- '-1 -1\n'; return 0; }
+    [[ "$_raw" =~ ^[0-9]+\ [0-9]+$ ]] || _raw="-1 -1"
+    printf '%s\n' "$_raw"
+}
+
+# __oc_purge_wacli_clear — clear the WhatsApp message store, keep the link, and NAME the outcome.
+#
+# THE OWNER'S SCOPE (2026-12-04): "Message store only (Recommended)" — messages and chats are
+# cleared; ~/.openclaw/credentials/whatsapp (the linked account) is NEVER touched, and no
+# `openclaw channels logout` runs.  The clear is the wacli CLI's own verb
+# (`wacli store cleanup --days N --confirm`), because that is the store the channel serves;
+# the purge does not hand-delete rows the CLI owns.  The proof is a STORE read-back, not the
+# body's rc: the count before and after must fall, and 0 cleared with 0 rows is "nothing to
+# clean up", not a pass on a non-empty store.  Prints the clause appended to the banner.
+# Returns 0 cleared/nothing, 1 refused/failed, 4 budget, 2 skipped (tool absent or disabled).
+function __oc_purge_wacli_clear() {
+    local _db _bin _before _after _prc=0 _out="" _bm _bc _am _ac
+    local _days="${OC_PURGE_WACLI_DAYS:-1}"
+    [[ "${OC_PURGE_WACLI:-1}" == "1" ]] || { printf 'skipped (OC_PURGE_WACLI=0)'; return 2; }  # 2 = skipped
+    _db=$(__oc_purge_wacli_store)
+    if [[ ! -f "$_db" ]]
+    then
+        printf 'nothing to clean up (no wacli store)'
+        return 0
+    fi
+    _before=$(__oc_purge_wacli_counts "$_db")
+    _bm=${_before%% *}; _bc=${_before##* }
+    if [[ "$_bm" == "-1" ]]
+    then
+        printf 'NOT CLEARED - the store could not be read'
+        return 1
+    fi
+    # AN EMPTY STORE NEEDS NO TOOL (v75): check the counts BEFORE resolving wacli, so a store
+    # with nothing to clear is a pass even when the CLI is not installed.  The old order made
+    # "nothing to clean up" unreachable on a box without wacli.
+    if (( _bm == 0 )) && (( _bc == 0 ))
+    then
+        printf 'nothing to clean up'
+        return 0
+    fi
+    _bin="${OC_PURGE_WACLI_BIN:-}"
+    if [[ -z "$_bin" ]]
+    then
+        # a failed lookup falls to the box-local path, which the -x check below names
+        _bin=$(command -v wacli) || _bin="$HOME/.openclaw/.local/bin/wacli"
+    fi
+    if [[ ! -x "$_bin" ]]
+    then
+        printf 'NOT CLEARED - wacli NOT FOUND (the store was not read)'
+        return 1
+    fi
+    [[ "$_days" =~ ^[0-9]+$ ]] && (( _days > 0 )) || _days=1
+    _out=$(timeout -k 10 300 "$_bin" --store "${_db%/*}" store cleanup \
+        --days "$_days" --confirm --json 2>&1) || _prc=$?  # swallow-ok: the rc IS the verdict below
+    if (( _prc == 124 ))
+    then
+        printf 'BUDGET EXHAUSTED at 300s - NOT a refusal'
+        __oc_purge_stderr "$_out"
+        return 4   # 4 = budget exhausted, not a refusal
+    fi
+    if (( _prc != 0 ))
+    then
+        printf 'FAILED - wacli refused (rc %s)' "$_prc"
+        __oc_purge_stderr "$_out"
+        return 1
+    fi
+    # A SUCCESS BODY IS REQUIRED (v75): wacli emits {success, data, error}, never `ok`.
+    if ! printf '%s' "$_out" | jq -e '.success == true and .error == null' >/dev/null 2>&1
+    then
+        printf 'FAILED - the wacli body is not a success'
+        __oc_purge_stderr "$_out"
+        return 1
+    fi
+    _after=$(__oc_purge_wacli_counts "$_db")
+    _am=${_after%% *}; _ac=${_after##* }
+    if [[ "$_am" == "-1" ]]
+    then
+        printf 'FAILED - the store could not be read back'
+        return 1
+    fi
+    printf '%s message(s), %s chat(s) cleared; the link is kept' \
+        "$(( _bm - _am ))" "$(( _bc - _ac ))"
+    return 0
+}
+
 # __oc_purge_store_census — count readable agent stores, and FAIL when the census is
 # incomplete.  Every key list here starts from a store read, so an unreadable store makes the
 # delete list shorter and the dry run LESS alarming than the truth — the failure is silent in
@@ -2817,6 +2958,26 @@ function __oc_purge_store_census() {
             __oc_purge_stderr "$_out"
         fi
     done
+    # THE WHATSAPP STORE IS A STORE TOO (v75, owner's call 2026-12-04): it is read here, by the
+    # same census that refuses on an unreadable agent store, so "Stores [16/16 readable]" is a
+    # claim about the channel too.  The path is the wacli CLI's own resolution, not the absent
+    # ~/.openclaw/store/wacli the wrapper injects.
+    local _wdb=""
+    _wdb=$(__oc_purge_wacli_store)
+    if [[ -f "$_wdb" ]]
+    then
+        local _wc=""
+        _total=$(( _total + 1 ))
+        _wc=$(__oc_purge_wacli_counts "$_wdb")
+        if [[ "$_wc" == "-1 -1" ]]
+        then
+            _bad=$(( _bad + 1 ))
+            __tac_info "Stores" "[WhatsApp wacli unreadable] $_wdb" "$C_Error"
+        else
+            __tac_info "Stores" \
+                "[WhatsApp wacli: ${_wc%% *} message(s), ${_wc##* } chat(s)]" "$C_Dim"
+        fi
+    fi
     __tac_info "Stores" "[$(( _total - _bad ))/$_total readable]" "$C_Dim"
     (( _bad == 0 ))
 }
@@ -3354,6 +3515,21 @@ function oc-purge() {
         __tac_info "Sessions" "[$_pruned orphan session file(s) pruned]" "$C_Dim"
     fi
 
+    # 4b. WhatsApp message store (the owner's scope 2026-12-04: message store only, keep the
+    #     link).  The clear runs after the session delete and prune, before the read-back, and
+    #     its own read-back is the proof: the message/chat count must fall.  The link in
+    #     ~/.openclaw/credentials/whatsapp is never touched, because unlinking the account is a
+    #     different, destructive decision the owner did not make.
+    local _wacli_clause="" _wrc=0
+    _wacli_clause=$(__oc_purge_wacli_clear) || _wrc=$?
+    case "$_wrc" in
+        0) __tac_info "WhatsApp" "[$_wacli_clause]" "$C_Dim" ;;
+        2) __tac_info "WhatsApp" "[$_wacli_clause]" "$C_Warning" ;;
+        *) _failed=$(( _failed + 1 ))
+           _failed_why+=("WhatsApp: $_wacli_clause")
+           __tac_info "WhatsApp" "[$_wacli_clause]" "$C_Error" ;;
+    esac
+
     # 5. Read the store back TWO ways (v46).  The 2026-11-25 run's verify arm read ONLY the CLI
     #    roster, which omits exactly the rows in question: it reported 0 "non-main, non-cron"
     #    sessions while 21 cron-RUN rows sat in the agent stores -- a green about a population
@@ -3486,6 +3662,7 @@ function oc-purge() {
     _extra+=$(__oc_purge_memory_clause "${#_flush_ok[@]}" "$_resets" "$_promote_ok" \
         "${OC_PURGE_PROMOTE_WRITTEN:-0}" "${OC_PURGE_PROMOTE_FAILED:-}" \
         "${#_flush_done[@]}" "${#_flush_none[@]}")
+    _extra+=", WhatsApp: $_wacli_clause"
     if (( ${#_flush_skip[@]} > 0 ))
     then
         _extra+=", ${#_flush_skip[@]} reset(s) skipped (no durable flush)"

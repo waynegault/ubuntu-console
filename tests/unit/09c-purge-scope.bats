@@ -1850,6 +1850,104 @@ SQL
     [ "$(__oc_purge_memory_backfill_origin_rows "$_db")" = "0" ]
 }
 
+@test "wacli store: OC_PURGE_WACLI_STORE wins, then WACLI_STORE_DIR, then the XDG default" {
+    # The wrapper in ~/.openclaw/.local/bin injects ~/.openclaw/store/wacli, but that path is
+    # absent on this box; the live store is ~/.local/state/wacli/wacli.db.  The purge reads the
+    # same resolution the CLI reads, so a store the owner moved is found and one that does not
+    # exist is not invented.
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    # EACH ASSERT RUNS IN ITS OWN SUBSHELL (v75): bash keeps an assignment that prefixes a shell
+    # FUNCTION call, so the first `OC_PURGE_WACLI_STORE=/x` leaked into the XDG assertion and the
+    # test reds on its own earlier arm instead of on the resolver.
+    [ "$( (unset WACLI_STORE_DIR XDG_STATE_HOME OC_PURGE_WACLI_STORE
+        OC_PURGE_WACLI_STORE=/x/wacli.db; __oc_purge_wacli_store) )" = "/x/wacli.db" ]
+    [ "$( (unset WACLI_STORE_DIR XDG_STATE_HOME OC_PURGE_WACLI_STORE
+        WACLI_STORE_DIR=/y; __oc_purge_wacli_store) )" = "/y/wacli.db" ]
+    [ "$( (unset WACLI_STORE_DIR XDG_STATE_HOME OC_PURGE_WACLI_STORE
+        XDG_STATE_HOME=/z; __oc_purge_wacli_store) )" = "/z/wacli/wacli.db" ]
+}
+
+@test "census: the WhatsApp wacli store is counted and named beside the agent stores" {
+    export HOME="$TAC_TEST_TMPDIR"
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    mkdir -p "$HOME/.local/state/wacli" "$TAC_TEST_TMPDIR/agents"
+    local _db="$HOME/.local/state/wacli/wacli.db"
+    sqlite3 "$_db" <<'SQL'
+create table messages (id integer primary key);
+create table chats (id integer primary key);
+insert into messages default values;
+insert into messages default values;
+insert into chats default values;
+SQL
+    OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { printf '%s %s\n' "$1" "$2"; }
+    run __oc_purge_store_census
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WhatsApp wacli: 2 message(s), 1 chat(s)"* ]]
+    [[ "$output" == *"[1/1 readable]"* ]]
+}
+
+@test "wacli clear: an EMPTY store says nothing to clean up and never runs the CLI" {
+    export HOME="$TAC_TEST_TMPDIR"
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    mkdir -p "$HOME/.local/state/wacli"
+    local _db="$HOME/.local/state/wacli/wacli.db"
+    sqlite3 "$_db" <<'SQL'
+create table messages (id integer primary key);
+create table chats (id integer primary key);
+SQL
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _out=""
+    _out=$(__oc_purge_wacli_clear)
+    [ "$?" -eq 0 ]
+    [ "$_out" = "nothing to clean up" ]
+}
+
+@test "wacli clear: a success drops the count, names N cleared, and keeps the link" {
+    export HOME="$TAC_TEST_TMPDIR"
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    mkdir -p "$HOME/.local/state/wacli"
+    local _db="$HOME/.local/state/wacli/wacli.db"
+    sqlite3 "$_db" <<'SQL'
+create table messages (id integer primary key);
+create table chats (id integer primary key);
+insert into messages default values;
+insert into messages default values;
+insert into chats default values;
+SQL
+    local _stub="$TAC_TEST_TMPDIR/wacli-stub"
+    cat > "$_stub" <<'SH'
+#!/usr/bin/env bash
+sqlite3 "$WACLI_TEST_DB" "delete from messages; delete from chats;"
+printf '%s\n' '{"success":true,"data":{"deleted":3,"message":"ok"},"error":null}'
+SH
+    chmod +x "$_stub"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _out=""
+    _out=$(WACLI_TEST_DB="$_db" OC_PURGE_WACLI_BIN="$_stub" __oc_purge_wacli_clear)
+    [ "$?" -eq 0 ]
+    [ "$_out" = "2 message(s), 1 chat(s) cleared; the link is kept" ]
+    [ "$(sqlite3 "file:$_db?mode=ro" "select count(*) from messages;")" -eq 0 ]
+}
+
+@test "wacli clear: a missing CLI is a NAMED failure, not a silent pass" {
+    export HOME="$TAC_TEST_TMPDIR"
+    command -v sqlite3 >/dev/null 2>&1 || skip "sqlite3 not installed"
+    mkdir -p "$HOME/.local/state/wacli"
+    local _db="$HOME/.local/state/wacli/wacli.db"
+    sqlite3 "$_db" <<'SQL'
+create table messages (id integer primary key);
+create table chats (id integer primary key);
+insert into messages default values;
+SQL
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _out="" _rc=0
+    _out=$(OC_PURGE_WACLI_BIN="$TAC_TEST_TMPDIR/nope" __oc_purge_wacli_clear) || _rc=$?
+    [ "$_rc" -eq 1 ]
+    [[ "$_out" == "NOT CLEARED - wacli NOT FOUND"* ]]
+}
+
 @test "phase 1 pool: with no scratch directory the SERIAL fallback flushes each agent once" {
     # v69: the fallback looped `_k` and read `_fk`, the LAST key the reader above had consumed,
     # so it flushed that one agent once per queued agent and recorded it as OK each time -- a
