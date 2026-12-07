@@ -2429,7 +2429,12 @@ EOF
     chmod +x "$fakebin/git"
 
     pushd "$TAC_TEST_TMPDIR" >/dev/null
-    PATH="$fakebin:$PATH"
+    # PATH WITHOUT uv's directory (~/.local/bin): mkproj prefers uv when it is present, and
+    # this box has it (measured 2026-12-07), so the uv path ran instead of the fake
+    # python3/pip this case is written around and never failed — the case was proving a
+    # branch it had excluded by accident.  The pip path is what the fake python3 and the
+    # exit-1 pip describe, so uv must be off the PATH here.
+    PATH="$fakebin:/usr/local/bin:/usr/bin:/bin"
     run mkproj "broken_proj"
     popd >/dev/null
 

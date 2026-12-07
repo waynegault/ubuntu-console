@@ -315,9 +315,17 @@ __require_population() {
     [ "$status" -eq 0 ]
     [[ -n "$output" ]]
 
-    run grep -A14 'saved:   ctx=' "$REPO_ROOT/scripts/autotune-model.sh"
-    [ "$status" -eq 0 ]
+    # Anchor the window on the READ, not on a print: an anchored `saved:   ctx=` window has
+    # now gone stale twice (2026-10-13, and again here — that print sits at line 1659 while
+    # the read is at 5167, so `-A14` looked at a different function entirely).  The claim is
+    # that the load this row stamps is the load fed to the verdict that can print CONTENDED,
+    # so assert exactly that span.
+    local load_line
+    load_line=$(grep -n '_row_load=\$(cut' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    [ -n "$load_line" ] || { echo "no _row_load read found in autotune-model.sh"; return 1; }
+    run sed -n "${load_line},$((load_line + 25))p" "$REPO_ROOT/scripts/autotune-model.sh"
     [[ "$output" == *"_row_load"* ]]
+    [[ "$output" == *"__autotune_measurement_verdict"* ]]
     [[ "$output" == *"CONTENDED"* ]]
 }
 

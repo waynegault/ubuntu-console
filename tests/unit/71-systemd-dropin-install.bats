@@ -116,9 +116,15 @@ run_installer() {
     # Units are still linked — the skip must not have swallowed the unit loop.
     [ -L "$FAKE_HOME/.config/systemd/user/openclaw-refresh-keys.service" ]
 
-    # Root-owned destinations are NOT written when sudo cannot be had, and the exact
-    # command is printed instead — a silent skip would leave the runners unpinned.
+    # Root-owned destinations are NOT written when sudo cannot be had.  The main output no
+    # longer dumps the commands — they moved behind `--print-sudo` on 2026-12-07, because a
+    # wall of `sudo install` lines is paste-hostile in an interactive run — so the omission
+    # is named here and the exact command is asserted on THAT output.
     [ ! -e "$FAKE_HOME/.config/systemd/user/actions.runner.waynegault-ubuntu-console.wsl-console-1.service.d" ]
+    [[ "$output" == *"system drop-ins NOT installed"* ]]
+    run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="intel-xe-cuda" \
+        bash "$REPO_ROOT/install.sh" --print-sudo
+    [ "$status" -eq 0 ]
     [[ "$output" == *"/etc/systemd/system/actions.runner.waynegault-ubuntu-console.wsl-console-1.service.d/90-cpu-isolation.conf"* ]]
 }
 

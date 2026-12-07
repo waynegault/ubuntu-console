@@ -241,9 +241,16 @@ EOS
     # drift-p2 and __llm_autotune_profile_save must appear BEFORE winner: and time:
     local p6_line sum_line win_line time_line
     p6_line=$(grep -n '── Phase 6: certification verification' "$am" | head -1 | cut -d: -f1)
-    sum_line=$(grep -n '── Summary & save ──' "$am" | head -1 | cut -d: -f1)
-    win_line=$(grep -n 'echo "  winner:' "$am" | head -1 | cut -d: -f1)
-    time_line=$(grep -n "printf '  time:" "$am" | head -1 | cut -d: -f1)
+    # The file prints a Summary block from an EARLIER function too, so `head -1` picked the
+    # block above Phase 6 and the ordering assertion compared two different blocks (measured
+    # 2026-12-07: Phase 6 at 5190, the first Summary at 3893).  The block being ordered here
+    # is the one that FOLLOWS Phase 6 — `tail -1`.  Same for `time:`, which also prints twice.
+    sum_line=$(grep -n '── Summary & save ──' "$am" | tail -1 | cut -d: -f1)
+    win_line=$(grep -n 'echo "  winner:' "$am" | tail -1 | cut -d: -f1)
+    time_line=$(grep -n "printf '  time:" "$am" | tail -1 | cut -d: -f1)
+    # An unmatched grep is an empty string, and arithmetic reads that as 0 — which would
+    # make every ordering below pass vacuously.  Name the absence instead.
+    [ -n "$p6_line" ] && [ -n "$sum_line" ] && [ -n "$win_line" ] && [ -n "$time_line" ]
     (( p6_line < sum_line ))
     (( sum_line < win_line ))
     (( sum_line < time_line ))

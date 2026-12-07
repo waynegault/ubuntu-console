@@ -16,6 +16,16 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 46
+#   v46 (2026-12-07): _tac_suspend_journal creates its log directory and can no longer
+#     fail its caller.  It appended to `${TAC_SUSPEND_JOURNAL:-/home/wayne/logs/…}` without
+#     creating the directory, and this box had no /home/wayne/logs at all, so the append's
+#     redirection failed — and under the `set -e` a BATS test body runs under, that took the
+#     HOLD down with it ("suspend: NOT HELD — no marker" followed by the failed append, two
+#     reds in 08-autotune-workload).  The suite's own contract case missed it because it
+#     invokes the acquire through `bash -c` without errexit.  Journalling is best-effort by
+#     definition: the directory is now created, and a write that still cannot land loses
+#     the audit line, never the hold.
 # Module Version: 45
 #   v45 (2026-12-04): _tac_dxg_health_check reads the kernel stamp from the BRACKETED
 #     field, not from $1.  printk pads the seconds to five characters, so a line from the
@@ -595,7 +605,7 @@ _tac_suspend_owner_is_ancestor() {
 # ambiguous — it is either litter or a run that is still going — and that ambiguity is
 # exactly what made the last five days unreadable.
 _tac_suspend_journal() {
-    local _ev="$1" _f="$2" _log _cmd
+    local _ev="$1" _f="$2" _log _cmd _dir
     _log="${TAC_SUSPEND_JOURNAL:-/home/wayne/logs/llama-suspend-holds.log}"
     # swallow-ok: an unreadable cmdline yields empty, which the line records as unknown
     # Collapse NUL AND newline: an argv element can contain a newline (a shell -c script
@@ -606,9 +616,18 @@ _tac_suspend_journal() {
     _cmd=$(tr '\0\n' '  ' < "/proc/$$/cmdline" 2>/dev/null)   # swallow-ok: an unreadable cmdline is recorded as unknown; the audit line must not fail the hold
     # swallow-ok: journalling is best-effort by definition; the caller's rc is the result
     _cmd="${_cmd:0:200}"   # a full -c script is not an audit line; the head identifies the caller
+    # The log's directory may not exist yet (measured 2026-12-07: no /home/wayne/logs at
+    # all), and a failed append redirection is a failed command — under errexit that took
+    # the hold down with it.  Create the directory, and keep the write unable to fail its
+    # caller: journalling is best-effort by definition, the hold is the result.
+    _dir="${_log%/*}"
+    if [[ -n "$_dir" && ! -d "$_dir" ]]; then
+        # swallow-ok: a directory that cannot be created loses the audit line, never the hold
+        mkdir -p "$_dir" 2>/dev/null || true
+    fi
     printf '%s %s pid=%s ppid=%s marker=%s cmd=%s\n' \
         "$(date -u +%FT%TZ)" "$_ev" "$$" "$PPID" "$_f" "${_cmd:-unknown}" \
-        >> "$_log" 2>/dev/null   # swallow-ok: journalling is best-effort by definition; the caller's rc is the result
+        >> "$_log" 2>/dev/null || true   # swallow-ok: journalling is best-effort by definition; the caller's rc is the result
     return 0
 }
 
