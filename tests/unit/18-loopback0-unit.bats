@@ -69,7 +69,11 @@ setup() {
     guard=${guard#ExecStartPost=/bin/sh -c }
     guard=${guard#\'}
     guard=${guard%\'}
-    [[ "$guard" == *"grep -qF 127.0.0.2/"* ]]
+    [[ "$guard" == *"grep -Eq"* ]]
+    # The unit writes `127\\.0\\.0\\.` inside a single-quoted `/bin/sh -c` argument, so
+    # sh hands grep `127\.0\.0\.` (escaped dots).  Assert the alternation on the third
+    # octet is present without pinning the exact backslash count.
+    [[ "$guard" == *"0|1|2)/8"* ]]
     [[ "$guard" == *"/usr/sbin/ip"* ]]
     guard=${guard//\/usr\/sbin\/ip/$STUB_DIR/ip}
 
@@ -84,9 +88,20 @@ STUB
     run env STUB_IP_OUTPUT='Device "lo" does not exist.' bash -c "$guard"
     [ "$status" -ne 0 ]
 
-    # A neighbouring address must not satisfy it: the trailing "/" in the pattern
-    # is what keeps 127.0.0.20 out.
+    # A neighbouring address must not satisfy it: the third octet is anchored, so
+    # 127.0.0.20 does not read as 127.0.0.2.
     run env STUB_IP_OUTPUT='    inet 127.0.0.20/8 scope host lo' bash -c "$guard"
+    [ "$status" -ne 0 ]
+
+    # A /8 supernet rooted at .0 or .1 makes 127.0.0.2 local too — the default lo
+    # state that the old literal-only pattern read as "missing" (2026-12-07).
+    run env STUB_IP_OUTPUT='    inet 127.0.0.1/8 scope host lo' bash -c "$guard"
+    [ "$status" -eq 0 ]
+    run env STUB_IP_OUTPUT='    inet 127.0.0.0/8 scope host lo' bash -c "$guard"
+    [ "$status" -eq 0 ]
+
+    # A /16 does not cover 127.0.0.2 unless it IS that address.
+    run env STUB_IP_OUTPUT='    inet 127.0.0.1/16 scope host lo' bash -c "$guard"
     [ "$status" -ne 0 ]
 
     # Present — the state the ExecStart steps are supposed to reach.
@@ -132,7 +147,7 @@ if [[ "${STUB_LINK_PRESENT:-0}" != "1" ]]; then
     exit 1
 fi
 if [[ "${1:-}" == "addr" ]]; then
-    printf '    inet 127.0.0.2/8 scope host lo\n'
+    printf '    inet %s scope host lo\n' "${STUB_LO_ADDR:-127.0.0.2/8}"
 fi
 exit 0
 STUB
@@ -219,6 +234,16 @@ _run_init() {
         STUB_PID1_COMM=systemd
     [ "$status" -eq 0 ]
     [[ "$output" == *"127.0.0.2"* ]]
+}
+
+@test "13-init loopback0: the default 127.0.0.1/8 on lo is NOT 'missing' (supernet covers 127.0.0.2)" {
+    # The 2026-12-07 false positive: lo carries 127.0.0.1/8 by default, which makes the
+    # whole block local, so 127.0.0.2 IS reachable while the literal "127.0.0.2/" never
+    # appears.  Every shell warned "missing" on a healthy box and pointed at a repair
+    # this box cannot run (no passwordless sudo).
+    run _run_init STUB_LINK_PRESENT=1 STUB_LO_ADDR=127.0.0.1/8 STUB_SYSTEM_STATE=running
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"127.0.0.2"* ]]
 }
 
 @test "13-init loopback0: an interface that exists says nothing at all" {

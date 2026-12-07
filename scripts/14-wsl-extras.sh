@@ -3,7 +3,14 @@
 # Module: 14-wsl-extras
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-07): __tac_ensure_wsl_conf stops warning forever about a file it cannot
+#   write.  When $_conf exists but is not writable by this user (the live shape: /etc is
+#   root-owned, no passwordless sudo, file already has [boot] systemd=true), the old path
+#   tried a backup and a rewrite that could only fail, then warned on EVERY shell start.
+#   Now it reports one actionable "needs root to add: <keys>" line and returns 0, leaving
+#   the file untouched.  A root shell still falls through to the real repair.
+#   The owner lookup (stat) is a classified `# swallow-ok:` site, read into `_owner`.
 #   v12 (2026-12-04): the guard also owns [automount] `enabled = true` and `mountFsTab = false`,
 #   and the repair template carries both so a truncation repair cannot drop them again.
 #   Measured 2026-12-04 on XPS15-9520: WSL's init runs a SECOND `mount -a` over /etc/fstab
@@ -151,6 +158,28 @@ function __tac_ensure_wsl_conf() {
         _missing+=("[automount] enabled = true, mountFsTab = false")
     fi
     if (( ${#_missing[@]} == 0 )); then
+        return 0
+    fi
+    # A file this user cannot write is not repairable from here, and neither half of the
+    # old repair could ever succeed against it: /etc is root-owned, so the before-copy
+    # into /etc and the in-place write both fail, and the guard then warned on EVERY
+    # shell start about a file it had no power to change (measured 2026-12-07: this
+    # distro's /etc is root-owned, no passwordless sudo, and the file already had the
+    # supervision-critical `[boot] systemd=true`).  A warning that repeats forever is
+    # noise, not a guard.  So when the file is unwritable, report ONE actionable line —
+    # naming the keys that need root — and return 0: the operator's fix is the sudo
+    # path, not another shell.
+    # `-w` tests the EFFECTIVE uid's write bit; root can always write, so a root shell
+    # falls through to the real repair below.
+    if [[ -e "$_conf" && ! -w "$_conf" ]]
+    then
+        local _owner
+        # swallow-ok: an unreadable stat only costs the owner's name; the fallback below names it
+        _owner="$(stat -c '%U:%G' "$_conf" 2>/dev/null || true)"
+        __wsl_warn \
+            "[wsl-extras] NOTE: $_conf needs root to add: ${_missing[*]}" \
+            "  It is owned by ${_owner:-another user} and this shell cannot write it." \
+            "  Repair as root (or with sudo) when convenient; until then the fleet keys present in the file still stand."
         return 0
     fi
     # /etc is root-owned, so the old in-place backup ("$_conf.bak-<ts>") could never be

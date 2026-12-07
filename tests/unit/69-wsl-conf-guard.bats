@@ -167,16 +167,22 @@ EOF
     [[ "$output" == *"unparseable generateResolvConf value"* ]]
 }
 
-@test "wsl.conf guard: an unwritable file is reported and left alone, never reported as repaired" {
+@test "wsl.conf guard: an unwritable file is noted as needing root, left alone, and not reported as repaired" {
+    # A file this user cannot write can never be repaired from a normal shell: the
+    # before-copy and the rewrite both fail.  The contract is "say once what needs root,
+    # leave it exactly as it was, return 0 so it does not repeat every shell" — NOT the
+    # 2026-10-22 shape where the guard aborted with rc 1 and warned forever.
     printf '[network]\n' > "$TAC_WSL_CONF"
     chmod 0444 "$TAC_WSL_CONF"
+    local before
+    before=$(sha256sum "$TAC_WSL_CONF")
 
     run __tac_ensure_wsl_conf
 
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"cannot write $TAC_WSL_CONF"* ]]
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"needs root"* ]]
     [[ "$output" != *"RESTORED"* ]]
-    [ "$(cat "$TAC_WSL_CONF")" = "[network]" ]
+    [ "$(sha256sum "$TAC_WSL_CONF")" = "$before" ]
 }
 
 @test "wsl.conf guard: the fleet keys without [automount] are repaired, and carry mountFsTab = false" {
@@ -276,6 +282,33 @@ EOF
 
     [ "$status" -eq 0 ]
     [ "$output" = "" ]
+    [ "$(sha256sum "$TAC_WSL_CONF")" = "$before" ]
+}
+
+@test "wsl.conf guard: a file this user cannot write is noted ONCE, actionably, and not repaired" {
+    # The live 2026-12-07 shape: /etc/wsl.conf is root:root and /etc is root-owned with no
+    # passwordless sudo, so neither the backup nor the rewrite could ever succeed.  The
+    # guard warned on EVERY shell start about a file it had no power to change — noise,
+    # not a guard.  Correct behaviour: say once what needs root, leave the file alone,
+    # return 0 so the repetition stops.
+    cat > "$TAC_WSL_CONF" <<'EOF'
+[boot]
+systemd=true
+
+[user]
+default=wayne
+EOF
+    chmod 0444 "$TAC_WSL_CONF"
+    local before
+    before=$(sha256sum "$TAC_WSL_CONF")
+
+    run __tac_ensure_wsl_conf
+
+    [ "$status" -eq 0 ]
+    # The action is named (root), and it is NOT reported as repaired.
+    [[ "$output" == *"needs root"* ]]
+    [[ "$output" != *"RESTORED"* ]]
+    # Left exactly as it was.
     [ "$(sha256sum "$TAC_WSL_CONF")" = "$before" ]
 }
 

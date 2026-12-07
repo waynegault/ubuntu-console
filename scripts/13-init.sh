@@ -2,7 +2,15 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 26
+# Module Version: 27
+#   v27 (2026-12-07): the 127.0.0.2 check accepts the 127.0.0.0/8 supernet.  `lo`
+#   carries 127.0.0.1/8 by DEFAULT, and a /8 makes every address in the block local,
+#   so 127.0.0.2 is reachable at ECONNREFUSED (not EADDRNOTAVAIL) while the literal
+#   string "127.0.0.2/" never appears.  Every shell warned "missing" on a healthy box
+#   and pointed at a repair this box cannot run (no passwordless sudo).  Same pattern
+#   as __tac_lo_has_127_0_0_2 in scripts/08-maintenance.sh (this module is excluded from
+#   the library loader, so it carries its own copy rather than calling that one).
+#   The pre-existing `# swallow-ok:` marker moved onto the line directly above the read.
 #   v26 (2026-12-03): the 127.0.0.2 check reads `lo`, not a `loopback0` dummy.  A dummy named
 #   loopback0 collides with the loopback0 WSL mirrored networking creates for itself, which
 #   left the host<->WSL 127.0.0.1 forwarding without its routing rules (measured 2026-12-03:
@@ -187,8 +195,12 @@ fi
 # a path that every shell executes).  The repair is __tac_fix_loopback below; here
 # we only read state and say what is missing.
 # Uses 'command ip' to call /usr/bin/ip directly, avoiding any function shadow.
+# Accept 127.0.0.2 itself at any mask, OR a 127.0.0.0/8 assignment anywhere
+# (127.0.0.1/8 is the default on lo and makes the whole block local — see
+# __tac_lo_has_127_0_0_2 in scripts/08-maintenance.sh for the measurement).
 # swallow-ok: an unreadable `ip` is the "address absent" branch, which reports below
-if ! command ip addr show lo 2>/dev/null | grep -q '127\.0\.0\.2/'
+if ! command ip addr show lo 2>/dev/null \
+    | grep -Eq 'inet 127\.0\.0\.(0|1|2)/8( |$)|inet 127\.0\.0\.2/[0-9]+( |$)'
 then
     # A shell can start BEFORE systemd finishes booting, and this box's
     # tac-loopback0.service only runs once sysinit has been reached — measured

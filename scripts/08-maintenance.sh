@@ -2,7 +2,15 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 84
+# Module Version: 85
+#   v85 (2026-12-07): __tac_fix_loopback asks __tac_lo_has_127_0_0_2 (new) whether
+#     127.0.0.2 is reachable on `lo` — literally, or via a 127.0.0.0/8 supernet, which
+#     is what a default `lo` holds as 127.0.0.1/8.  The old grep for the literal
+#     "127.0.0.2/" could never match that default, so the idempotent path was skipped and
+#     the repair demanded sudo for an address that was already fine (measured 2026-12-07:
+#     no passwordless sudo, ECONNREFUSED to 127.0.0.2:1 proving it was addressable).
+#     The helper's `ip` read carries a one-line `# swallow-ok:` marker directly above it,
+#     which the contracts-swallows gate requires.
 #   v84 (2026-12-03): __tac_fix_loopback refuses a DUMMY `loopback0` BEFORE its idempotent
 #     return — on a mirrored box `lo` can already carry 127.0.0.2/8 while a leftover dummy
 #     still owns the name, so the repair reported success over broken host<->WSL forwarding.
@@ -1658,6 +1666,34 @@ function __up_npm_cache() {
 }
 
 # ---------------------------------------------------------------------------
+# __tac_lo_has_127_0_0_2 — does `lo` address 127.0.0.2 (literally, or via its /8)?
+#
+# 127.0.0.2 is a valid LOCAL address the moment `lo` carries ANY 127.0.0.0/8
+# assignment: a whole /8 on one host address makes every other address in the
+# block local, and connecting to 127.0.0.2:1 returns ECONNREFUSED rather than
+# EADDRNOTAVAIL (measured 2026-12-07).  So the question is "is 127.0.0.2
+# reachable on lo", not "is the literal string 127.0.0.2/ there" — the latter
+# can never match on a box whose lo holds 127.0.0.1/8, which is the DEFAULT
+# everywhere, and the warning it produced was a false positive that sent the
+# operator to a repair that would have failed for want of sudo.
+#
+# Accepts `inet 127.0.0.2/<mask>` for any mask, and `inet 127.0.0.X/8` where X is
+# 0..2 (a /8 rooted at 127.0.0.0, .1 or .2 all cover 127.0.0.2).  A /16 or /24
+# does NOT cover it unless it is that address, and 127.0.0.20/8 must not match:
+# the pattern anchors the third octet, so the 0 in `0.20` cannot be read as `2`.
+# Prints nothing; exit 0 = present, 1 = absent.
+# ---------------------------------------------------------------------------
+function __tac_lo_has_127_0_0_2() {
+    local _lo
+    # swallow-ok: an unreadable `ip` means "absent" — the caller reports that state
+    _lo="$(command ip addr show lo 2>/dev/null || true)"
+    [[ -n "$_lo" ]] || return 1
+    # 127.0.0.1/8, 127.0.0.0/8, 127.0.0.2/8 — a /8 anywhere in 127.0.0.0/8 covers
+    # 127.0.0.2.  Any mask on the 127.0.0.2 address itself is also accepted.
+    printf '%s\n' "$_lo" | grep -Eq 'inet 127\.0\.0\.(0|1|2)/8( |$)|inet 127\.0\.0\.2/[0-9]+( |$)'
+}
+
+# ---------------------------------------------------------------------------
 # __tac_fix_loopback — add 127.0.0.2/8 to `lo` for OpenClaw node-to-node traffic (privileged).
 #
 # Moved here on 2026-09-18 out of scripts/13-init.sh, which runs at source time in
@@ -1697,11 +1733,13 @@ function __tac_fix_loopback() {
         return 1
     fi
 
-    # Idempotent next: when 127.0.0.2/8 is already configured (the systemd unit
-    # adds it at boot), there is nothing to repair — and no sudo is needed to
-    # say so.  Only reach for sudo when the address is actually absent.
-    # swallow-ok: an unreadable `ip` is the "needs repair" state, not an error — the grep decides it
-    if command ip addr show lo 2>/dev/null | grep -q '127\.0\.0\.2/'
+    # Idempotent next: when 127.0.0.2 is already reachable on `lo` — literally, or
+    # via the 127.0.0.0/8 supernet that a default lo already carries — there is
+    # nothing to repair, and no sudo is needed to say so.  Only reach for sudo
+    # when the address is actually absent.  Reaching for sudo on the /8 case is
+    # the 2026-12-07 defect: this box has no passwordless sudo, so the repair
+    # aborted here having asked for permission to fix something that was fine.
+    if __tac_lo_has_127_0_0_2
     then
         return 0
     fi
@@ -1717,7 +1755,7 @@ function __tac_fix_loopback() {
     # swallow-ok: the verification below judges this write and reports its failure on stderr, to the log, and as rc 1
     sudo ip addr add 127.0.0.2/8 dev lo 2>/dev/null
     # swallow-ok: the verification the write above is judged by
-    if ! command ip addr show lo 2>/dev/null | grep -q '127\.0\.0\.2/'
+    if ! __tac_lo_has_127_0_0_2
     then
         printf '%s\n' "[loopback] 127.0.0.2 unavailable — OpenClaw node-to-node traffic may fail" >&2
         # swallow-ok: a durable COPY of an alarm that already reached stderr, and the destination defaults to /dev/null — failing to also write it cannot hide it

@@ -45,7 +45,15 @@ ExecStart=-/usr/sbin/ip addr add 127.0.0.2/8 dev lo
 # the trailing "/" match the profile's own check (`grep -q '127\.0\.0\.2/'` in
 # __tac_fix_loopback) and keep any mask valid, while "127.0.0.20/8" still does
 # not match.
-ExecStartPost=/bin/sh -c '/usr/sbin/ip addr show lo | grep -qF 127.0.0.2/'
+# Fail the unit unless the address is actually reachable.  The invariant is
+# "127.0.0.2 resolves on lo", not "the literal string 127.0.0.2/ appears": a
+# default `lo` already carries 127.0.0.1/8, which makes the whole block local, so
+# ExecStart's `ip addr add` prints "File exists" and adds nothing — yet 127.0.0.2
+# is reachable (ECONNREFUSED, not EADDRNOTAVAIL; measured 2026-12-07).  The
+# pattern therefore accepts 127.0.0.2 at any mask OR a 127.0.0.0/8 supernet
+# rooted at .0/.1/.2; anchoring the third octet keeps 127.0.0.20 out.  Kept in
+# step with __tac_lo_has_127_0_0_2 in scripts/08-maintenance.sh.
+ExecStartPost=/bin/sh -c '/usr/sbin/ip addr show lo | grep -Eq "inet 127\\.0\\.0\\.(0|1|2)/8( |$)|inet 127\\.0\\.0\\.2/[0-9]+( |$)"'
 
 [Install]
 WantedBy=multi-user.target
