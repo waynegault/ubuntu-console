@@ -1,14 +1,21 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 64
+# Module Version: 65
+#   v65 (2026-12-07): __llm_engram_detect's shard probe counts matches (grep -c)
+#     instead of grep -q: -q exits on first match, SIGPIPEs head, and pipefail
+#     (autotune-model.sh's set -uo pipefail) reported rc=141 — a false "no
+#     engram" that silently dropped -ot/--lazy-mode from every probe argv.
 #   v64 (2026-12-07): __llm_engram_detect / __llm_engram_flags — Qwen4-family GGUFs
 #     carry a ~20B-param per-layer token-embedding (engram) table, usually in the
 #     LAST shard of a split file.  Unsloth's recipe keeps it out of GPU buffers
 #     (-ot per_layer_token_embd=CPU) and lets --lazy-mode page it from the file
 #     instead of holding it resident.  Detection probes tensor-name strings in a
 #     bounded header read of EVERY shard (the table is not always in shard 1);
-#     flags emit only when LLM_ENGRAM_OFFLOAD is not disabled.
+#     flags emit only when LLM_ENGRAM_OFFLOAD is not disabled.  The shard probe
+#     counts matches (grep -c) rather than grep -q: -q SIGPIPEs head on a match
+#     and pipefail turns that into a false negative (measured: autotune's
+#     set -uo pipefail reported rc=141 where a plain shell reported 0).
 #   v63 (2026-11-28): v61's history entry no longer carries a second
 #     `# Module Version:` line; one canonical marker per module (inspection 13.4.3).
 #   v62 (2026-11-27): ORDER in __llm_stand_down_cuda_lanes is now selftest, then the
@@ -2147,11 +2154,15 @@ function __llm_engram_detect() {
     (( ${#_shards[@]} > 0 )) || return 1
     for _shard in "${_shards[@]}"
     do
-        # An unreadable shard simply does not match; "no shard matched" is
-        # reported as "no engram", which launches the ordinary argv — the
-        # safe direction.
-        # swallow-ok: unreadable shard = no match = ordinary argv
-        if head -c 67108864 "$_shard" 2>/dev/null | grep -q -F "per_layer_token_embd"
+        local _hits=0
+        # grep -c, not grep -q: -q exits on the first match and SIGPIPEs head,
+        # which pipefail (autotune-model.sh sets -uo pipefail) reports as 141 —
+        # a false "no match" that silently disabled the whole feature there.
+        # An unreadable shard reads as 0 hits; "no shard matched" launches the
+        # ordinary argv — the safe direction.
+        # swallow-ok: unreadable shard = 0 hits = no match = ordinary argv
+        _hits=$(head -c 67108864 "$_shard" 2>/dev/null | grep -c -F "per_layer_token_embd")
+        if (( _hits > 0 ))
         then
             return 0
         fi
