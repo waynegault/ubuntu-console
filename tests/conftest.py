@@ -190,12 +190,27 @@ def _is_interactive_runner() -> bool:
 def heavy_job_wait_s() -> int:
     """How long this session queues for the heavy-job lock.
 
-    An hour for every runner: that is the 2026-11-04 ruling — a panel run WAITS behind a
-    heavy job instead of competing with it, and giving up is `bin/heavy-job`'s own
-    ``--timeout`` contract, not the default here.  `TAC_HEAVY_JOB_WAIT_S` overrides it for
-    a caller that would rather fail fast than queue.
+    An HOUR for a terminal or CI run: Wayne's 2026-11-04 ruling — such a run waits behind
+    a heavy job instead of competing with it, and giving up is `bin/heavy-job`'s own
+    ``--timeout`` contract, not the default here.
+
+    A VS Code PANEL run gets a short leash instead (Wayne, 2026-12-07, reversing the panel
+    half of that ruling).  The panel streams nothing while a collection-time wait runs, so
+    an hour-long queue is indistinguishable from a hung run — measured 2026-12-07 on this
+    box, where a live `model bench` held the lock and every BATS selection in the Testing
+    panel sat silent.  It still never competes with the job; it now SAYS so within two
+    minutes, naming the holder, which is what makes the reason actionable instead of
+    invisible.
+
+    `TAC_HEAVY_JOB_WAIT_S` overrides both bounds; `TAC_HEAVY_JOB_WAIT_S_PANEL` tunes the
+    panel bound alone.
     """
-    return int(os.environ.get("TAC_HEAVY_JOB_WAIT_S", "3600"))
+    override = os.environ.get("TAC_HEAVY_JOB_WAIT_S")
+    if override:
+        return int(override)
+    if _is_interactive_runner():
+        return int(os.environ.get("TAC_HEAVY_JOB_WAIT_S_PANEL", "120"))
+    return 3600
 
 
 def acquire_heavy_job_lock(
@@ -287,7 +302,9 @@ def ensure_heavy_job_session(
         _HEAVY_JOB_FD = acquire_heavy_job_lock(lock_path, wait_s, owner, announce=_announce)
     except HeavyJobBusy as exc:
         pytest.exit(
-            f"heavy-job: {exc}\nheavy-job: refusing to start a saturating run beside it — see `bin/heavy-job --status`",
+            f"heavy-job: {exc}\n"
+            "heavy-job: refusing to start a saturating run beside it — see `bin/heavy-job --status`.\n"
+            f"heavy-job: this run gave up after {wait_s}s; TAC_HEAVY_JOB_WAIT_S=<seconds> raises the bound.",
             returncode=3,
         )
     os.environ["HEAVY_JOB_HELD"] = "1"

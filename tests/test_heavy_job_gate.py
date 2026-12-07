@@ -218,18 +218,33 @@ def test_a_queued_run_says_so_instead_of_costing_silence(
     assert "still held after 1s" in str(excinfo.value)
 
 
-def test_the_queue_bound_is_an_hour_for_every_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wayne's 2026-11-04 ruling: the panel WAITS, it does not get a shorter leash.
+def test_the_queue_bound_is_an_hour_for_a_terminal_run_and_short_for_the_panel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The panel FAILS FAST, the terminal still waits (Wayne, 2026-12-07).
 
-    Catches: a later "make it fail fast" edit that quietly gives the interactive runner a
-    smaller default, so a panel run refuses while a suite is still working.
+    This case used to pin the opposite — "the panel WAITS, it does not get a shorter
+    leash" (2026-11-04) — and existed to catch a fail-fast edit.  That edit is the ruling
+    now: measured 2026-12-07, a live `model bench` held the heavy-job lock and every BATS
+    selection in the Testing panel sat silent until the hour ran out, which reads as a
+    hung panel rather than a queued run.  What must NOT change is the other half: the
+    panel still never competes with the heavy job, it only stops waiting for it.
     """
     monkeypatch.delenv("TAC_HEAVY_JOB_WAIT_S", raising=False)
+    monkeypatch.delenv("TAC_HEAVY_JOB_WAIT_S_PANEL", raising=False)
     monkeypatch.delenv("TEST_RUN_PIPE", raising=False)
     monkeypatch.delenv("RUN_TEST_IDS_PIPE", raising=False)
+    # A terminal or CI run keeps the hour: it is not watching a panel.
     assert conftest.heavy_job_wait_s() == 3600
+    # ...and either panel marker switches the short leash on.
     monkeypatch.setenv("TEST_RUN_PIPE", "/run/user/1000/python-test-results-test")
-    assert conftest.heavy_job_wait_s() == 3600
+    assert conftest.heavy_job_wait_s() == 120
+    monkeypatch.delenv("TEST_RUN_PIPE")
+    monkeypatch.setenv("RUN_TEST_IDS_PIPE", "/run/user/1000/test-ids-test.txt")
+    assert conftest.heavy_job_wait_s() == 120
+    # The panel bound is tunable on its own, and the global override outranks both.
+    monkeypatch.setenv("TAC_HEAVY_JOB_WAIT_S_PANEL", "45")
+    assert conftest.heavy_job_wait_s() == 45
     monkeypatch.setenv("TAC_HEAVY_JOB_WAIT_S", "7")
     assert conftest.heavy_job_wait_s() == 7
 
@@ -262,7 +277,7 @@ def test_a_dash_k_python_selection_does_not_queue_behind_a_held_lock(tmp_path: P
                 "pytest",
                 "tests",
                 "-k",
-                "test_the_queue_bound_is_an_hour_for_every_runner",
+                "test_the_queue_bound_is_an_hour_for_a_terminal_run_and_short_for_the_panel",
                 "-q",
                 "--no-header",
                 "-p",
