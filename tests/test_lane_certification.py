@@ -117,8 +117,67 @@ def _row(path: Path, name: str) -> dict[str, str]:
     raise AssertionError(f"{name} is not a row of {path}")
 
 
+def _registry_rows() -> list[str]:
+    """This box's registry rows, or [] when the box has no registry at all.
+
+    Measured 2026-12-07: `/home/wayne/models/active/models.conf` did not exist and the
+    store beside it held no `.gguf`, so every caller that read the file blindly raised
+    FileNotFoundError instead of answering "this box certifies nothing".
+    """
+    registry = _registry_path()
+    if not registry.is_file():
+        return []
+    return registry.read_text(encoding="utf-8").splitlines()[1:]
+
+
+def _registry_line(
+    *,
+    num: int,
+    file: str,
+    arch: str,
+    quant_cache: str = "Q4_K_M/q8_0/q8_0",
+    gpu_layers: str = "24",
+    ctx: str = "4096",
+    threads: str = "6",
+    batch: str = "512",
+    ubatch: str = "256",
+    parallel: str = "1",
+) -> str:
+    """One registry row in the column order docs/llm.md documents.
+
+    `#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|
+    parallel|fit_target_mb|backend|…`, so a row runs well past the `parallel` column the
+    readers bound themselves by (`len(cells) > 13`).  The fixture row is written by the
+    same layout rather than by a second, looser one — a 13-cell row is REJECTED by both
+    readers, which is exactly what happened when this helper first emitted one.
+    """
+    cells = [
+        "#",
+        str(num),
+        file,
+        "4.0G",
+        quant_cache,
+        arch,
+        gpu_layers,
+        ctx,
+        ctx,
+        threads,
+        batch,
+        ubatch,
+        parallel,
+        "0",  # fit_target_mb
+        "cuda",  # backend
+    ]
+    return "|".join(cells)
+
+
 def _row_for(unit: Path) -> dict[str, str]:
     """The row certifying *unit*'s model ON THIS BOX — the registry seam the teeth replace."""
+    if _model_file(unit) == _FIXTURE_ROW["file"]:
+        # The fixture lane is certified by the fixture row, not by a registry this box may
+        # not have.  Without this branch the parametrised cases would need a monkeypatch,
+        # which a collection-time parametrisation cannot apply.
+        return dict(_FIXTURE_ROW)
     return _row(_registry_path(), _model_file(unit))
 
 
@@ -193,19 +252,36 @@ def _declared(unit: Path) -> dict[str, tuple[str, str]]:
     return out
 
 
-def _lane_units() -> list[Path]:
-    """Chat/serving lanes whose model IS a registry row.
+# A FIXTURE lane and row.  Deriving the subject from THIS box's registry has failed three
+# times — 2026-12-02 (one row), 2026-12-04 (no row: the store reshuffle removed the three
+# GGUFs the tracked units name), 2026-12-07 (no registry file and no `.gguf` at all, only
+# `archived/Qwen3.8-27B…`) — and which models a box happens to hold is not what "a lane may
+# deviate only where it declares why" means.  So the rule is proved against this lane, which
+# always exists, and the real lanes are certified as well on any box that has them.
+_FIXTURE_UNIT_PATH = Path(__file__).resolve().parent / "fixtures" / "lane-certification" / "llama-cuda-fixture-chat.service"
+_FIXTURE_UNIT = _FIXTURE_UNIT_PATH.read_text(encoding="utf-8")
+_FIXTURE_ROW = {
+    "file": "fixture-q4_k_m.gguf",
+    "quant_cache": "Q4_K_M/q8_0/q8_0",
+    "gpu_layers": "24",
+    "ctx": "4096",
+    "threads": "6",
+    "batch": "512",
+    "ubatch": "256",
+    "parallel": "1",
+}
+
+
+def _certified_units(units: list[Path], rows: list[str]) -> list[Path]:
+    """The chat/serving lanes among *units* whose model IS a row of *rows*.
 
     The embedding lanes are excluded by their ARCH, not by their name: `autotune-rows.sh
     --all` skips `arch ~ embedding` for the same reason (a fixed-function encoder is not
-    tuned on decode throughput), and the ASUS store does not register its two encoders at
-    all.  Measuring which are certified keeps the exclusion honest — a chat lane can
-    never be skipped by this rule.
+    tuned on decode throughput).  Taking `units` and `rows` as arguments is what makes the
+    rule provable on a fixture — the caller decides whether they come from this box.
     """
-    registry = _registry_path()
-    rows = registry.read_text(encoding="utf-8").splitlines()[1:] if registry.exists() else []
-    found = []
-    for unit in sorted(SYSTEMD.glob("llama-cuda-*.service")):
+    found: list[Path] = []
+    for unit in sorted(units):
         text = unit.read_text(encoding="utf-8")
         if "models/active/" not in text or "ExecStart=" not in text:
             continue
@@ -219,42 +295,57 @@ def _lane_units() -> list[Path]:
     return found
 
 
-def test_the_embedding_lanes_are_the_only_ones_excluded() -> None:
-    # The exclusion above is by ARCH, so state it: both CUDA encoders exist and are
-    # skipped, and neither is a chat lane wearing an encoder's name.  Catches an
-    # exclusion that grows to cover a chat lane, which is how a gate quietly stops
-    # covering anything.
-    certified = {u.stem for u in _lane_units()}
+def _lane_units(rows: list[str] | None = None) -> list[Path]:
+    """The tracked lanes this box certifies; `rows` defaults to this box's registry."""
+    if rows is None:
+        rows = _registry_rows()
+    return _certified_units(list(SYSTEMD.glob("llama-cuda-*.service")), rows)
+
+
+def _certification_subjects() -> list[Path]:
+    """What the parametrised cases certify: this box's lanes, or the fixture lane.
+
+    A box that certifies nothing still has to answer "is an undeclared change caught?", so
+    the fixture stands in.  Its id says `fixture`, so a substituted subject can never read
+    as a real certification of this box.
+    """
+    return _lane_units() or [_FIXTURE_UNIT_PATH]
+
+
+def test_the_embedding_lanes_are_the_only_ones_excluded(tmp_path: Path) -> None:
+    # The exclusion is by ARCH, so state it: an encoder is skipped and a chat lane is not.
+    # WHICH lanes exist is a BOX fact — the tracked units serve rows from THIS box's
+    # registry, and the XPS's registry does not hold the ASUS's 30B row (measured
+    # 2026-12-02).  What must hold EVERYWHERE is the rule itself, so the live half below
+    # checks this box when it has rows and the fixture half checks the rule always.
     all_lanes = {
         u.stem for u in SYSTEMD.glob("llama-cuda-*.service") if "models/active/" in u.read_text(encoding="utf-8")
     }
-    # WHICH lanes exist is a BOX fact: the tracked units serve rows from THIS box's
-    # registry, and the XPS's registry does not hold the ASUS's 30B row (measured
-    # 2026-12-02, nightly on XPS15-9520).  Naming two lanes made the check ASUS-shaped.
-    # What must hold everywhere is that the exclusion does not swallow a chat lane --
-    # and that at least one lane survived it, or the loop below proves nothing.
     assert all_lanes, "no llama-cuda-*.service unit names a model -- the exclusion check is vacuous"
-    # ...and WHETHER one of them is certified is a box fact too.  Measured 2026-12-04: the
-    # model-store reshuffle removed all three GGUFs the tracked units name, so this box's
-    # registry holds no row for any of them and there is nothing here for the exclusion
-    # rule to swallow.  That is a SKIP, not a pass — the loop below would prove nothing —
-    # and not a defect of the repo, which the assertion above still catches.
-    if not certified:
-        pytest.skip("no tracked lane's model is a row of THIS box's registry -- nothing to exclude here")
-    # A unit whose model has NO row in THIS box's registry is not "excluded by the arch
-    # filter" -- it is simply not certified here, and the check has nothing to say about
-    # it.  Measured 2026-12-02 on XPS15-9520: four tracked units, one row (3B), so the
-    # 30B chat lane landed in `all_lanes - certified` and was reported as an exclusion
-    # defect it had not committed.  Same class as the fix above it: the case judged the
-    # box it ran on rather than the rule.  Only a unit that HAS a row here can show that
-    # the exclusion swallowed a chat lane.
-    registry = _registry_path()
-    rows = registry.read_text(encoding="utf-8").splitlines()[1:] if registry.exists() else []
+
+    rows = _registry_rows()
+    certified = {u.stem for u in _lane_units(rows=rows)}
     for name in all_lanes - certified:
         model = _model_file(SYSTEMD / f"{name}.service")
         if not _has_row(rows, model):
             continue  # no row on this box: not certified, so not evidence of an exclusion
         assert "embed" in name, f"{name} serves a registry row but was excluded"
+
+    # The rule, on units and a registry this test owns.  A chat lane whose model is a row
+    # is CERTIFIED — the arch filter did not swallow it — and an encoder row is excluded.
+    # This is the half that used to be a SKIP on a box with no rows, which made the whole
+    # case vacuous exactly where it mattered (measured 2026-12-07: no registry, no GGUF).
+    chat = tmp_path / "llama-cuda-fixture-chat.service"
+    chat.write_text(_FIXTURE_UNIT, encoding="utf-8")
+    embed = tmp_path / "llama-cuda-fixture-embed.service"
+    embed.write_text(_FIXTURE_UNIT.replace("fixture-q4_k_m.gguf", "fixture-embed-q8_0.gguf"), encoding="utf-8")
+    fixture_rows = [
+        _registry_line(num=1, file="fixture-q4_k_m.gguf", arch="chat"),
+        _registry_line(num=2, file="fixture-embed-q8_0.gguf", arch="embedding", quant_cache="Q8_0/q8_0/q8_0"),
+    ]
+    assert [u.stem for u in _certified_units([chat, embed], fixture_rows)] == ["llama-cuda-fixture-chat"], (
+        "the arch exclusion must certify the chat lane and exclude the encoder"
+    )
 
 
 def _model_file(unit: Path) -> str:
@@ -263,7 +354,7 @@ def _model_file(unit: Path) -> str:
     return m.group(1)
 
 
-@pytest.mark.parametrize("unit", _lane_units(), ids=lambda p: p.stem)
+@pytest.mark.parametrize("unit", _certification_subjects(), ids=lambda p: p.stem)
 def test_undeclared_deviations(unit: Path) -> None:
     row = _row_for(unit)
     served = _served(unit)
@@ -281,7 +372,7 @@ def test_undeclared_deviations(unit: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("unit", _lane_units(), ids=lambda p: p.stem)
+@pytest.mark.parametrize("unit", _certification_subjects(), ids=lambda p: p.stem)
 def test_declarations_match_what_is_served(unit: Path) -> None:
     served = _served(unit)
     for field, (value, reason) in _declared(unit).items():
@@ -325,15 +416,22 @@ def test_declarations_match_what_is_served(unit: Path) -> None:
 
 def test_the_lane_set_is_not_empty() -> None:
     # A glob that matched nothing would make every case above vacuous, so a repo with no
-    # lane units still fails here.  Whether a unit's model is a row of THIS box's registry
-    # is a box fact — measured 2026-12-02: one row; 2026-12-04: none, after the model-store
-    # reshuffle — and with none, the parametrised cases are an empty set that pytest
-    # already skips.  Saying so is the honest verdict; red-ing the box for being the box
-    # it is, is the defect this file has already been repaired for twice.
+    # lane units still fails here.
     tracked = [u for u in SYSTEMD.glob("llama-cuda-*.service") if "models/active/" in u.read_text(encoding="utf-8")]
     assert tracked, "no llama-cuda-*.service unit names a model -- the check is vacuous"
-    if not _lane_units():
-        pytest.skip("no tracked lane's model is a row of THIS box's registry -- nothing to certify here")
+
+    # The parametrised cases certify THIS box's lanes when it has any, and the fixture lane
+    # otherwise, so the set they receive is never empty — and saying which is the point of
+    # this case.  It used to SKIP when the box certified nothing, which is a hole where a
+    # guarantee is wanted (measured 2026-12-07: no registry file and no `.gguf` beside it).
+    subjects = _certification_subjects()
+    assert subjects, "the parametrised cases were handed an empty set -- nothing would be certified"
+    if _lane_units():
+        assert _FIXTURE_UNIT_PATH not in subjects, "a box with real lanes must not certify the fixture"
+    else:
+        assert subjects == [_FIXTURE_UNIT_PATH], (
+            "with no certified lane the subject must be the fixture, and only the fixture"
+        )
 
 
 def _reasons(unit: Path, serving: dict[str, str], registry: dict[str, str], into: Path) -> Path:
@@ -369,29 +467,6 @@ def _served_text(text: str) -> dict[str, str]:
                     current[field] = args[i + 1]
         served = current
     return served
-
-
-# A FIXTURE lane and row for the gate's teeth.  Deriving the subject from THIS box's
-# registry has now failed twice — 2026-12-02 (one row, `declared == []` by the rule then
-# in force) and 2026-12-04 (no row at all: the store reshuffle removed the three GGUFs the
-# tracked units name) — and which models a box happens to hold is not what "an undeclared
-# change is caught" means.  `_row_for` is the seam; the gate's own functions run unaltered.
-_FIXTURE_ROW = {
-    "file": "fixture-q4_k_m.gguf",
-    "quant_cache": "Q4_K_M/q8_0/q8_0",
-    "gpu_layers": "24",
-    "ctx": "4096",
-    "threads": "6",
-    "batch": "512",
-    "ubatch": "256",
-    "parallel": "1",
-}
-_FIXTURE_UNIT = (
-    "[Unit]\nDescription=fixture lane for the certification gate\n\n"
-    "[Service]\n"
-    "ExecStart=/x/llama-server -m /srv/models/active/fixture-q4_k_m.gguf --n-gpu-layers 24"
-    " --ctx-size 4096 --batch-size 512 --ubatch-size 256 --threads 6 --parallel 1\n"
-)
 
 
 def test_an_undeclared_change_fails_the_gate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
