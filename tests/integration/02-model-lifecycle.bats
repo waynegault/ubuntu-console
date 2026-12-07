@@ -60,16 +60,13 @@ setup() {
     local fn_src
     fn_src=$(declare -f __model_list 2>/dev/null)
 
-    [[ "$fn_src" == *"RATING"* ]]
     [[ "$fn_src" == *"__llm_quant_rating"* ]]
     [[ "$fn_src" == *'"quant_rating"'* ]]
 
-    # v64: the registry's provenance columns (40-44) must reach the TABLE.  Until v64 it printed
-    # ATUNE - `autotuned`, `yes` for every row - so a CERTIFIED row and an INDICATIVE one were
-    # indistinguishable (measured 2026-10-16: grounded-ai indicative, law-chat certified, and both
-    # printed `ATUNE yes`).  Remove either column, or let either read-list stop at the old column
-    # 26, and this case fails.
-    [[ "$fn_src" == *'"STATE"'* ]]
+    # v64: the registry's provenance columns (40-44) must reach the consumer.  v165 slimmed
+    # the table for terminal width — RATING and STATE left it, DRIFT stayed — so the contract
+    # is now: every read-list still binds meas_state/meas_drift (cols 44-45) and --json/--plain/
+    # `model info N` carry them.  Let a read-list stop at the old column 26 and this fails.
     [[ "$fn_src" == *'"DRIFT"'* ]]
     [[ "$fn_src" == *"meas_state"* ]]
     [[ "$fn_src" == *"meas_drift"* ]]

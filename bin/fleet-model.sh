@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 9
+# Module Version: 10
+#   v10 (2026-12-07): _current_primary reads BOTH shapes of agents.defaults.model.
+#     The config may hold the compact string form ("provider/model@profile") or the
+#     object form ({primary: ..., fallbacks: [...]}).  The dict-only read crashed with
+#     AttributeError: 'str' object has no attribute 'get' on the string form, so
+#     `fleet-model sweep` refused blind and the clean-room warned "fleet model NOT
+#     switched".  A string value is itself the primary reference; it is returned
+#     verbatim (models set accepts and normalises it).
 #   v9 (2026-12-03): the empty restore slot no longer says "no saved primary — nothing to
 #     restore".  Read beneath this batch's own "nothing to save" it claimed the fleet had no
 #     primary, when all it means is that no switch is left un-restored.  Behaviour unchanged;
@@ -98,7 +105,12 @@ except Exception:
     print("")
     raise SystemExit(0)
 m = (d.get("agents", {}).get("defaults", {}) or {}).get("model") or {}
-print(m.get("primary") or "")
+if isinstance(m, dict):
+    print(m.get("primary") or "")
+elif isinstance(m, str):
+    print(m)
+else:
+    print("")
 PY
 }
 

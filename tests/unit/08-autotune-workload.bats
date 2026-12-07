@@ -1776,11 +1776,11 @@ EOS
     [[ "$output" == *"unacceptable"* ]]
     [[ "$output" == *"NOT CERTIFIED"* ]]
 
-    run __model_list
+    # v165 dropped the STATE column from the human table for width; the state still
+    # reaches consumers through --json/--plain and `model info N`.
+    run __model_list --json
     [[ "$status" -eq 0 ]]
-    # The word must SURVIVE the column: at 10 chars the table printed "unacceptab".
-    [[ "$output" == *"unacceptable"* ]]
-    [[ "$output" != *"unacceptab "* ]]
+    [[ "$output" == *'"meas_state":"unacceptable"'* ]]
 }
 
 # ==============================================================================

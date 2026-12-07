@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 63
+# Module Version: 64
+#   v64 (2026-12-07): __llm_engram_detect / __llm_engram_flags — Qwen4-family GGUFs
+#     carry a ~20B-param per-layer token-embedding (engram) table, usually in the
+#     LAST shard of a split file.  Unsloth's recipe keeps it out of GPU buffers
+#     (-ot per_layer_token_embd=CPU) and lets --lazy-mode page it from the file
+#     instead of holding it resident.  Detection probes tensor-name strings in a
+#     bounded header read of EVERY shard (the table is not always in shard 1);
+#     flags emit only when LLM_ENGRAM_OFFLOAD is not disabled.
 #   v63 (2026-11-28): v61's history entry no longer carries a second
 #     `# Module Version:` line; one canonical marker per module (inspection 13.4.3).
 #   v62 (2026-11-27): ORDER in __llm_stand_down_cuda_lanes is now selftest, then the
@@ -2110,6 +2117,69 @@ function __spec_launch_flags() {
             warn "spec-decode: unknown spec_type $_type ignored"
             ;;
     esac
+}
+
+# __llm_engram_detect <model_path> — 0 when the model carries a per-layer token
+# embedding (engram) table.  Qwen4 stores ~20B n-gram params in the LAST shard of
+# a split GGUF, so every sibling shard is probed: tensor names live in each
+# file's header, and a bounded head-read finds them without touching weight
+# data.  The match is the tensor-name string, not the arch — a re-quant or a
+# different arch can carry the same table.
+function __llm_engram_detect() {
+    local _model_path="${1:-}"
+    [[ -n "$_model_path" && -f "$_model_path" ]] || return 1
+    local _dir _base _stem _total _i _f _shard
+    local -a _shards=()
+    _dir="$(dirname "$_model_path")"
+    _base="$(basename "$_model_path")"
+    if [[ "$_base" =~ ^(.*)-[0-9]{5}-of-([0-9]{5})\.gguf$ ]]
+    then
+        _stem="${BASH_REMATCH[1]}"
+        _total="${BASH_REMATCH[2]}"
+        for (( _i=1; _i<=_total; _i++ ))
+        do
+            printf -v _f '%s/%s-%05d-of-%s.gguf' "$_dir" "$_stem" "$_i" "$_total"
+            [[ -f "$_f" ]] && _shards+=("$_f")
+        done
+    else
+        _shards=("$_model_path")
+    fi
+    (( ${#_shards[@]} > 0 )) || return 1
+    for _shard in "${_shards[@]}"
+    do
+        # An unreadable shard simply does not match; "no shard matched" is
+        # reported as "no engram", which launches the ordinary argv — the
+        # safe direction.
+        # swallow-ok: unreadable shard = no match = ordinary argv
+        if head -c 67108864 "$_shard" 2>/dev/null | grep -q -F "per_layer_token_embd"
+        then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# __llm_engram_flags <model_path> <lazy_ok> — emit the engram offload argv, one
+# argument per line (the caller mapfiles; patterns may contain spaces).  Empty
+# when the model has no per-layer embedding table or LLM_ENGRAM_OFFLOAD disables
+# it.  <lazy_ok> != 1 suppresses --lazy-mode: it requires mmap, so a lane that
+# resolved to --load-mode none keeps -ot (CPU placement still applies) but
+# cannot honour lazy paging.
+function __llm_engram_flags() {
+    local _model_path="${1:-}" _lazy_ok="${2:-0}"
+    case "${LLM_ENGRAM_OFFLOAD:-auto}" in
+        0|false|FALSE|no|NO|off|OFF) return 0 ;;
+        # auto (and any unrecognised value): detect-and-apply.
+        *) ;;
+    esac
+    __llm_engram_detect "$_model_path" || return 0
+    local _tensor="${LLM_ENGRAM_TENSOR:-per_layer_token_embd}"
+    local _buffer="${LLM_ENGRAM_BUFFER:-CPU}"
+    printf '%s\n' "-ot" "${_tensor}=${_buffer}"
+    if [[ "$_lazy_ok" == "1" ]]
+    then
+        printf '%s\n' "--lazy-mode" "on"
+    fi
 }
 
 # __calc_threads — CPU threads based on how much spills to CPU.

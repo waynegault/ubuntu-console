@@ -1,7 +1,42 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 161
+# Module Version: 167
+#   v167 (2026-12-07): engram detection now runs under __BENCH_MODE too, so `model
+#     bench` launches the same engram argv the autotune probes emit (phase 2 parity:
+#     serve = bench = autotune).  Phase 1's serve-only gate predated the autotune
+#     emitting the flags; leaving it would have made bench reproduce an argv no
+#     probe ever ran.
+#   v166 (2026-12-07): engram offload, phase 1 (serve path only).  A GGUF carrying a
+#     per-layer token-embedding table (__llm_engram_detect, 11d v64) now launches with
+#     `-ot per_layer_token_embd=CPU` and keeps mmap so --lazy-mode pages the ~20 GB
+#     table from the file instead of holding it resident; the exemption precedes the
+#     WSL /proc/version and ≥3 GB no-mmap rules (lazy paging is the point on this
+#     box) while explicit mmap_mode=off and the moe/low-VRAM guards still win.
+#     __BENCH_MODE
+#     is untouched — it must keep reproducing the certified argv until the autotune
+#     sweeps the flag (phase 2).  LLM_ENGRAM_OFFLOAD=0 disables.
+#   v165 (2026-12-07): `model list` down to ~111 chars — B, UB, RATING and STATE
+#     leave the table as well (tuning detail and provenance, all still in
+#     --json/--plain/model info N), so the row fits a ~115-col terminal.  GGUF
+#     ctx and DRIFT stay: the file's own ceiling and the one provenance signal
+#     that still fits the budget.
+#   v164 (2026-12-07): `model list` down to ~138 chars — THR, PAR, FIT and MMAP
+#     leave the table too (launch tuning, all still in --json/--plain/model info
+#     N), so the row fits a ~140-col terminal.  v163's GGUF/DEF/VRAM rationale
+#     stands.
+#   v163 (2026-12-07): `model list` fits one row per model on ~160-col terminals.
+#     The table was ~195 chars wide, so every row soft-wrapped on narrower
+#     terminals.  GGUF, DEF and VRAM leave the table — GGUF ctx duplicates CTX,
+#     and DEF/VRAM are already the >/* row marker — and the remaining columns
+#     tighten to a ~158-char spec.  All three fields still print in --json,
+#     --plain and `model info N`.
+#   v162 (2026-12-07): `model list` columns re-balanced — text columns left-align
+#     (MODEL, Q/CACHE, ARCH, BACK, MMAP) and the starved ones widen so values stop
+#     truncating: Q/CACHE 9->15 (Q8_K/q8_0/q8_0 fit whole), ARCH 7->10 (deepseek2,
+#     qwen3next), BACK 7->12 (llama_server no longer prints as llama_s), B/UB/FIT/TPS
+#     gain a digit for four/five-figure values.  The rule length now matches the spec
+#     (it was 7 chars short, stopping before DRIFT).
 #   v161 (2026-12-04): every positional binding follows gguf_ctx (8), inserted left of
 #     ctx.  The scan writes it from the file's own header (<arch>.context_length) on
 #     every pass, and `model list`/`model info`/`--plain`/`--json` show it beside CTX so
@@ -1527,21 +1562,19 @@ function __model_list() {
     fi
 
     # Human-readable output — compute column widths dynamically
-    local _col_spec="%4s %28s %5s %9s %7s %4s %7s %7s %4s %4s %4s %4s %4s %7s %4s %5s %5s %5s %4s %4s %11s %-12s %6s"
+    local _col_spec="%3s %-16s %5s %-15s %-9s %4s %7s %7s %-12s %4s %5s %4s %6s"
     printf '\n%s  '"${_col_spec}"'%s\n' "$C_Dim" \
-        "#" "MODEL" "SIZE" "Q/CACHE" "ARCH" "GPU" "GGUF" "CTX" "THR" "B" "UB" "PAR" "FIT" "BACK" "FA" "MMAP" "TPS" "ATUNE" "DEF" "VRAM" "RATING" "STATE" "DRIFT" "$C_Reset"
+        "#" "MODEL" "SIZE" "Q/CACHE" "ARCH" "GPU" "GGUF" "CTX" "BACK" "FA" "TPS" "ATUNE" "DRIFT" "$C_Reset"
     local _list_rule
-    printf -v _list_rule '%*s' 169 ''
+    printf -v _list_rule '%*s' 109 ''
     _list_rule="${_list_rule// /${BOX_SL}}"
     printf "${C_Dim}  %s${C_Reset}\n" "$_list_rule"
 
-    local num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+    local num name file size quant_cache arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb backend _mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
     # Trailing fields bound for position only, marked unread (SC2034).
-    while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+    while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb backend _mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
-        local quant_rating="unknown"
-        quant_rating=$(__llm_quant_rating "$file")
         local marker="  "
         local color=""
         if [[ "${in_vram:-no}" == "yes" ]]
@@ -1553,15 +1586,12 @@ function __model_list() {
             marker="* "
             color="$C_Highlight"
         fi
-        local _state_disp="${meas_state:--}"
         local _drift_disp="-"
         [[ -n "$meas_drift" ]] && _drift_disp="${meas_drift}%"
         printf '%s%s'"${_col_spec}"'%s\n' "$color" "$marker" \
-            "$num" "${name:0:28}" "$size" "${quant_cache:0:9}" "${arch:0:7}" \
-            "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" \
-            "$fit_target_mb" "${backend:0:7}" "${flash_attn:-on}" "${mmap_mode:-auto}" \
-            "${tps:--}" "${autotuned:-no}" "${is_default:-no}" "${in_vram:-no}" \
-            "${quant_rating:0:11}" "${_state_disp:0:12}" "${_drift_disp:0:6}" "$C_Reset"
+            "$num" "${name:0:16}" "$size" "${quant_cache:0:15}" "${arch:0:9}" \
+            "$gpu_layers" "${gguf_ctx:--}" "$ctx" "${backend:0:12}" "${flash_attn:-on}" \
+            "${tps:--}" "${autotuned:-no}" "${_drift_disp:0:6}" "$C_Reset"
     done < "$LLM_REGISTRY"
 
     local d_used_bytes d_total_bytes d_avail_bytes d_pct_n
@@ -2989,6 +3019,25 @@ function __model_use_build_command() {
         cmd+=("--type_k" "$type_k_val")
     fi
 
+    # Engram offload: probe once on every launch path — serve, `model bench`
+    # (__BENCH_MODE) and the systemd lane builders all come through here, and the
+    # autotune's own probes emit the same flags (phase 2), so every consumer of
+    # this argv agrees by construction.  LLM_ENGRAM_OFFLOAD=0 disables detection
+    # entirely, so a disabled row also keeps the ordinary no-mmap rules below.  The
+    # result exempts the row from the WSL/≥3 GB no-mmap rules: lazy engram paging
+    # IS page-cache-friendly, which is what those rules approximate for ordinary
+    # large files.
+    local _engram_detected="" _engram_enabled=1
+    case "${LLM_ENGRAM_OFFLOAD:-auto}" in
+        0|false|FALSE|no|NO|off|OFF) _engram_enabled=0 ;;
+        *) ;;
+    esac
+    if [[ "$llm_backend" == "native" && "$_engram_enabled" == "1" ]] \
+        && __llm_engram_detect "$model_path"
+    then
+        _engram_detected=1
+    fi
+
     # Adaptive memory-mapping behavior (video-inspired stability tuning).
     use_no_mmap=0
     local no_mmap_mode="${row_mmap_mode:-${LLAMA_NO_MMAP_MODE:-auto}}"
@@ -3013,6 +3062,14 @@ function __model_use_build_command() {
             elif [[ "$arch" == *"moe"* ]] || (( free_vram_mb > 0 && free_vram_mb < 1500 ))
             then
                 use_no_mmap=1
+            elif [[ -n "${_engram_detected:-}" ]]
+            then
+                # Engram rows keep mmap: --lazy-mode pages the table on demand, so
+                # the resident cost the no-mmap rules guard against does not apply.
+                # This deliberately precedes the WSL /proc/version check — lazy
+                # paging IS the experiment on this box, and LLM_ENGRAM_OFFLOAD=0
+                # restores the ordinary guards.
+                use_no_mmap=0
             elif grep -qi microsoft /proc/version 2>/dev/null
             then
                 use_no_mmap=1
@@ -3031,6 +3088,15 @@ function __model_use_build_command() {
         else
             cmd+=("--use_mmap" "false")
         fi
+    fi
+
+    if [[ "$llm_backend" == "native" && -n "${_engram_detected:-}" ]]
+    then
+        local -a _engram_flags=()
+        # --lazy-mode requires mmap; a lane that still resolved to --load-mode
+        # none keeps -ot (CPU placement) but cannot honour lazy paging.
+        mapfile -t _engram_flags < <(__llm_engram_flags "$model_path" "$(( 1 - use_no_mmap ))")
+        (( ${#_engram_flags[@]} > 0 )) && cmd+=("${_engram_flags[@]}")
     fi
 }
 

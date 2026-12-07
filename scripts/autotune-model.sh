@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 183
+# Module Version: 184
+#   v184 (2026-12-07): engram offload parity (phase 2).  Both probe launchers —
+#     _bench_spawn's _launch_server and ttft_probe's _launch_ttft_server — now emit
+#     __llm_engram_flags for a GGUF carrying per_layer_token_embd, the same argv the
+#     serve builder produces (11e v166/v167), so the certified ctx/tps describe the
+#     configuration actually served.  --lazy-mode is suppressed when the probe runs
+#     --load-mode none (mmap_mode=off), matching serve's lazy_ok rule; -ot stays.
+#     LLM_ENGRAM_OFFLOAD=0 disables everywhere.  HAS_ENGRAM is recorded beside
+#     HAS_MTP/HAS_MOE and announced at startup.  No new sweep dimension: the ctx
+#     ladder already prices the lazy table's smaller resident footprint, and there
+#     is no registry column to certify an "engram off" winner — the flag is
+#     auto-applied on detection, so parity IS the certification.
 #   v183 (2026-12-04): faster convergence, certified-row early stop, thread floor & UX:
 #     (1) Fallback legacy _thr_init lift to LLAMA_CPU_THREADS when LLAMA_CPU_THREADS_BASE is
 #         empty (asus-n1n-rtx-spark derives LLAMA_CPU_THREADS=10 in 01-constants.sh).
@@ -1189,6 +1200,15 @@ __autotune_file_capabilities() {
     then
         HAS_MOE=1
     fi
+    # Engram: the per-layer token-embedding table (~20 GB on Qwen4-35B-A3B) is
+    # offloaded to CPU with lazy paging when present — same detection the serve
+    # builder runs (11d __llm_engram_detect), so probe and serve agree on whether
+    # the table exists at all.
+    HAS_ENGRAM=0
+    if __llm_engram_detect "$MODEL_PATH"
+    then
+        HAS_ENGRAM=1
+    fi
     return 0
 }
 # The decode ceiling implied by the file size on this bus.  A dense model streams every
@@ -1198,6 +1218,17 @@ __autotune_file_capabilities() {
 # gave up.  Only meaningful for a DENSE file — see HAS_MOE above.
 MEM_BW_GB_S=${LLM_MEM_BW_GB_S:-273}
 __autotune_file_capabilities
+
+_ENGRAM_ENABLED=1
+case "${LLM_ENGRAM_OFFLOAD:-auto}" in
+    0|false|FALSE|no|NO|off|OFF) _ENGRAM_ENABLED=0 ;;
+    *) ;;
+esac
+if [[ "${HAS_ENGRAM:-0}" == "1" && "$_ENGRAM_ENABLED" == "1" ]]
+then
+    echo "  engram: per-layer token embedding -> CPU (-ot per_layer_token_embd=CPU)"
+fi
+unset _ENGRAM_ENABLED
 
 # Scale readiness window for large multi-shard models (>40 GiB) when AT_WINDOW_S wasn't pinned.
 if [[ -z "${_AT_WINDOW_USER_SET:-}" ]] && (( MODEL_MB >= 40960 )); then
@@ -2341,6 +2372,13 @@ _bench_spawn() {
         # The sampler fragment is built in BOTH launch helpers (the bench spawn and the
         local -a sampler_args=()
         mapfile -t sampler_args < <(_sampler_args "$MODEL_PATH")
+        # Engram offload (phase 2): the same flags the serve builder emits for this
+        # file, so the certified argv IS the served argv.  --lazy-mode requires
+        # mmap; a probe launched --load-mode none keeps -ot only.
+        local _engram_lazy=1
+        [[ "$mmap_mode" == "off" ]] && _engram_lazy=0
+        local -a engram_args=()
+        mapfile -t engram_args < <(__llm_engram_flags "$MODEL_PATH" "$_engram_lazy")
         # SPEC-DEC-004: the block-size sweep drives spec-decode via these
         local -a spec_args=()
         if [[ "${BENCH_SPEC_TYPE:-off}" == "ngram" ]]; then
@@ -2393,7 +2431,7 @@ _bench_spawn() {
             "${BENCH_MOE_FLAG[@]}" "${BENCH_MMPROJ_FLAG[@]}" \
             --parallel "${BENCH_PARALLEL:-1}" --fit "$_fit_arg" "${fa_args[@]}" --kv-offload \
             --cache-type-k "$kv_k" --cache-type-v "$kv_v" "${mmap_flag[@]}" \
-            "${spec_args[@]}" "${sampler_args[@]}" \
+            "${spec_args[@]}" "${sampler_args[@]}" "${engram_args[@]}" \
             > "$_BENCH_LOG" 2>&1 &
         _BENCH_PID=$!
         _bump_cuda_cycle
@@ -4790,6 +4828,12 @@ ttft_probe() {
         # The sampler fragment is built in BOTH launch helpers (the bench spawn and the
         local -a sampler_args=()
         mapfile -t sampler_args < <(_sampler_args "$MODEL_PATH")
+        # Engram offload (phase 2): same flags as _bench_spawn — the TTFT probe
+        # must launch the argv that will actually be served and certified.
+        local _engram_lazy=1
+        [[ "$mmap_mode" == "off" ]] && _engram_lazy=0
+        local -a engram_args=()
+        mapfile -t engram_args < <(__llm_engram_flags "$MODEL_PATH" "$_engram_lazy")
         local -a spec_args=()
         if [[ "${WIN_SPEC_TYPE:-}" == "ngram" ]]; then
             local _block="${WIN_SPEC_N_MAX:-16}"
@@ -4822,7 +4866,7 @@ ttft_probe() {
             "${BENCH_MOE_FLAG[@]}" "${BENCH_MMPROJ_FLAG[@]}" \
             --parallel 1 --fit off "${fa_args[@]}" --kv-offload \
             --cache-type-k "$kv_k" --cache-type-v "$kv_v" "${mmap_flag[@]}" \
-            "${spec_args[@]}" "${sampler_args[@]}" \
+            "${spec_args[@]}" "${sampler_args[@]}" "${engram_args[@]}" \
             > "/tmp/at-ttft-${MODEL}-c${c}.log" 2>&1 &
         pid=$!
         _bump_cuda_cycle
