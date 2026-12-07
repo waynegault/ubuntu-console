@@ -171,14 +171,25 @@ def _registry_line(
     return "|".join(cells)
 
 
-def _row_for(unit: Path) -> dict[str, str]:
-    """The row certifying *unit*'s model ON THIS BOX — the registry seam the teeth replace."""
-    if _model_file(unit) == _FIXTURE_ROW["file"]:
+def _row_for(unit: Path) -> dict[str, str] | None:
+    """The row certifying *unit*'s model ON THIS BOX, or None when nothing certifies it.
+
+    None is an ANSWER, not an error.  This box had no registry file at all on 2026-12-07,
+    and `_row` raising FileNotFoundError turned "nothing is certified here" into an
+    exception that is neither an undeclared deviation nor a stale declaration — it is the
+    absence of the thing being compared against.  `_row` still raises for a row that
+    genuinely should exist (a registry that is present but lacks the model), because that
+    is a different fact and the callers want it loud.
+    """
+    model = _model_file(unit)
+    if model == _FIXTURE_ROW["file"]:
         # The fixture lane is certified by the fixture row, not by a registry this box may
         # not have.  Without this branch the parametrised cases would need a monkeypatch,
         # which a collection-time parametrisation cannot apply.
         return dict(_FIXTURE_ROW)
-    return _row(_registry_path(), _model_file(unit))
+    if not _has_row(_registry_rows(), model):
+        return None
+    return _row(_registry_path(), model)
 
 
 def _has_row(rows: list[str], name: str) -> bool:
@@ -357,6 +368,11 @@ def _model_file(unit: Path) -> str:
 @pytest.mark.parametrize("unit", _certification_subjects(), ids=lambda p: p.stem)
 def test_undeclared_deviations(unit: Path) -> None:
     row = _row_for(unit)
+    if row is None:
+        # Not certified on this box: there is no certified value to deviate FROM, so this
+        # case has nothing to say.  The parametrised subjects are either certified lanes or
+        # the fixture, so this is reachable only when a caller names a unit by hand.
+        return
     served = _served(unit)
     declared = _declared(unit)
     undeclared = {
@@ -375,12 +391,27 @@ def test_undeclared_deviations(unit: Path) -> None:
 @pytest.mark.parametrize("unit", _certification_subjects(), ids=lambda p: p.stem)
 def test_declarations_match_what_is_served(unit: Path) -> None:
     served = _served(unit)
-    for field, (value, reason) in _declared(unit).items():
+    declared = _declared(unit)
+    # SELF-CONSISTENCY FIRST, for every declaration: does the unit serve what its own line
+    # says it serves?  This half needs no registry at all, so the gate keeps its teeth on a
+    # box that certifies nothing — tests/unit/98-lane-certification.bats drives this
+    # function directly with a mutated copy of a tracked unit and expects THIS assertion to
+    # fire.  It used to run last, so a box with no registry raised FileNotFoundError from
+    # the row lookup before the mutation was ever judged (measured 2026-12-07).
+    for field, (value, reason) in declared.items():
         assert field in FLAG, f"{unit.name} declares an unknown field: {field}"
         assert field in served, f"{unit.name} declares {field} but does not serve it"
         assert served[field] == value, f"{unit.name} declares {field}={value} but serves {served[field]}"
         assert re.search(r"[A-Za-z]{3,}", reason), f"{unit.name} declares {field} with no reason: {reason!r}"
-        row = _row_for(unit)
+
+    row = _row_for(unit)
+    if row is None:
+        # Nothing here certifies this lane, so there is no certified value to call a
+        # declaration stale against.  The half above already judged the unit against
+        # itself; inventing a comparison would be judging the box.
+        return
+
+    for field, (value, reason) in declared.items():
         certified = _certified(row, field)
         # A DECLARATION THAT EQUALS THIS BOX'S CERTIFIED VALUE IS NOT STALE, and this
         # assertion used to say it was.  Wayne's rule of 2026-12-02 — "certifications of
