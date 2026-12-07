@@ -589,7 +589,7 @@ The project uses two test frameworks: **BATS** (bash automated testing) for shel
 | `bats tests/tactical-console-fast.bats --timing` | Single BATS file directly | ~2 min |
 | `.venv/bin/python3 -m mypy` | Type checks (mypy; config in `pyproject.toml`) | ~30s |
 | `.venv/bin/pyright` | Type checks (pyright; config in `pyproject.toml`) | ~30s |
-| VS Code Testing panel (flask icon) | All tests unified in one tree — click ► on any test | Varies |
+| VS Code Testing panel (flask icon) | pytest tree plus a native BATS tree (`kherring.bats-test-runner`, recommended in `.vscode/extensions.json`) — click ► on any test; the two trees overlap, see below | Varies |
 | `tools/test-count.sh` | The accurate test count, with the BATS/Python split | ~1 s |
 
 **Counting tests: use `tools/test-count.sh`, not the Testing view's headline number.** The view sums

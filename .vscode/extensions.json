@@ -4,6 +4,7 @@
     "ms-python.vscode-pylance",
     "charliermarsh.ruff",
     "ms-python.mypy-type-checker",
-    "qwenlm.qwen-code-vscode-ide-companion"
+    "qwenlm.qwen-code-vscode-ide-companion",
+    "kherring.bats-test-runner"
   ]
 }
