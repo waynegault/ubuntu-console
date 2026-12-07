@@ -69,6 +69,45 @@ setup() {
     source "$REPO_ROOT/scripts/14-wsl-extras.sh"
 }
 
+# __no_passwordless_sudo — make `sudo -n` refuse, the shape of a box without passwordless
+# sudo.  The guard asks `sudo -n true`; a stub that exits non-zero is that answer, and it
+# keeps the suite hermetic on a box that really does have passwordless sudo (this one does).
+__no_passwordless_sudo() {
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/sudo"
+    chmod +x "$BATS_TEST_TMPDIR/bin/sudo"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+# __passwordless_sudo — a `sudo -n` that accepts and can do the one privileged thing the
+# repair needs: overwrite a mode-0444 file.  A test cannot really be root, so the stub
+# lifts the owner write bit for the duration of the write and restores it after, which is
+# the observable shape of "root wrote it, the file stays 0444 root:root".
+__passwordless_sudo() {
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat > "$BATS_TEST_TMPDIR/bin/sudo" <<'STUB'
+#!/bin/sh
+[ "$1" = "-n" ] || exit 2
+shift
+_cmd=$1; shift
+case $_cmd in
+    true) exit 0 ;;
+    cat)  exec cat "$@" ;;
+    tee)
+        _f=$1
+        chmod u+w "$_f" || exit 1
+        cat > "$_f"
+        _rc=$?
+        chmod u-w "$_f"
+        exit $_rc
+        ;;
+    *) exit 127 ;;
+esac
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/sudo"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
 @test "wsl.conf guard: a correct file with generateResolvConf = true is silent and untouched" {
     # 2026-10-22: this exact file is what the box runs (dnsTunneling=true needs WSL to
     # own /etc/resolv.conf).  Silence and an unchanged mtime/content are the fix.
@@ -167,13 +206,14 @@ EOF
     [[ "$output" == *"unparseable generateResolvConf value"* ]]
 }
 
-@test "wsl.conf guard: an unwritable file is noted as needing root, left alone, and not reported as repaired" {
-    # A file this user cannot write can never be repaired from a normal shell: the
-    # before-copy and the rewrite both fail.  The contract is "say once what needs root,
-    # leave it exactly as it was, return 0 so it does not repeat every shell" — NOT the
-    # 2026-10-22 shape where the guard aborted with rc 1 and warned forever.
+@test "wsl.conf guard: an unwritable file with no passwordless sudo is noted as needing root, and left alone" {
+    # A file this user cannot write AND cannot sudo to can never be repaired from a normal
+    # shell: the before-copy and the rewrite both fail.  The contract is "say once what
+    # needs root, leave it exactly as it was, return 0 so it does not repeat every shell" —
+    # NOT the 2026-10-22 shape where the guard aborted with rc 1 and warned forever.
     printf '[network]\n' > "$TAC_WSL_CONF"
     chmod 0444 "$TAC_WSL_CONF"
+    __no_passwordless_sudo
     local before
     before=$(sha256sum "$TAC_WSL_CONF")
 
@@ -286,11 +326,11 @@ EOF
 }
 
 @test "wsl.conf guard: a file this user cannot write is noted ONCE, actionably, and not repaired" {
-    # The live 2026-12-07 shape: /etc/wsl.conf is root:root and /etc is root-owned with no
-    # passwordless sudo, so neither the backup nor the rewrite could ever succeed.  The
-    # guard warned on EVERY shell start about a file it had no power to change — noise,
-    # not a guard.  Correct behaviour: say once what needs root, leave the file alone,
-    # return 0 so the repetition stops.
+    # The live 2026-12-07 shape: /etc/wsl.conf is root:root and /etc is root-owned, with no
+    # passwordless sudo available to the shell, so neither the backup nor the rewrite could
+    # succeed.  The guard warned on EVERY shell start about a file it had no power to
+    # change — noise, not a guard.  Correct behaviour: say once what needs root, leave the
+    # file alone, return 0 so the repetition stops.
     cat > "$TAC_WSL_CONF" <<'EOF'
 [boot]
 systemd=true
@@ -299,6 +339,7 @@ systemd=true
 default=wayne
 EOF
     chmod 0444 "$TAC_WSL_CONF"
+    __no_passwordless_sudo
     local before
     before=$(sha256sum "$TAC_WSL_CONF")
 
@@ -310,6 +351,62 @@ EOF
     [[ "$output" != *"RESTORED"* ]]
     # Left exactly as it was.
     [ "$(sha256sum "$TAC_WSL_CONF")" = "$before" ]
+}
+
+@test "wsl.conf guard: with passwordless sudo an unwritable file IS repaired, and [user] survives" {
+    # The other side of the same branch: this box has passwordless sudo, so "needs root" is
+    # a note about a power the shell had all along.  `sudo -n` cannot prompt, so repairing
+    # here cannot hang a shell start.  [user] default=... is the operator's section and must
+    # come through the repair intact — dropping it changes the default user at next boot.
+    cat > "$TAC_WSL_CONF" <<'EOF'
+[boot]
+systemd=true
+
+[user]
+default=wayne
+EOF
+    chmod 0444 "$TAC_WSL_CONF"
+    __passwordless_sudo
+
+    run __tac_ensure_wsl_conf
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"RESTORED"* ]]
+    [[ "$output" != *"needs root"* ]]
+    grep -qx 'systemd=true' "$TAC_WSL_CONF"
+    grep -qx 'appendWindowsPath = false' "$TAC_WSL_CONF"
+    grep -qx '\[user\]' "$TAC_WSL_CONF"
+    grep -qx 'default=wayne' "$TAC_WSL_CONF"
+    # The rewrite keeps the destination's mode; it must not leave the file writable.
+    [ "$(stat -c '%a' "$TAC_WSL_CONF")" = "444" ]
+}
+
+@test "wsl.conf guard: a repair carries over every section the guard does not own" {
+    # The 2026-12-07 defect: the repair template wrote only the four owned sections, so
+    # repairing this file would have deleted [user] default=wayne.  The carry-over is by
+    # rule, not by naming [user], so an unrelated section survives too.
+    cat > "$TAC_WSL_CONF" <<'EOF'
+[network]
+generateResolvConf = true
+[boot]
+systemd=true
+[user]
+default=wayne
+[experimental]
+autoMemoryReclaim = gradual
+EOF
+
+    run __tac_ensure_wsl_conf
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"RESTORED"* ]]
+    grep -qx '\[user\]' "$TAC_WSL_CONF"
+    grep -qx 'default=wayne' "$TAC_WSL_CONF"
+    grep -qx '\[experimental\]' "$TAC_WSL_CONF"
+    grep -qx 'autoMemoryReclaim = gradual' "$TAC_WSL_CONF"
+    # ...and the owned sections are still repaired onto it.
+    grep -qx 'enabled = true' "$TAC_WSL_CONF"
+    grep -qx 'mountFsTab = false' "$TAC_WSL_CONF"
 }
 
 # end of file

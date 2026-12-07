@@ -3,7 +3,18 @@
 # Module: 14-wsl-extras
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-07): the repair neither regenerates the whole file nor refuses to act
+#   when it can act.  Two defects, both measured against the live /etc/wsl.conf:
+#   (1) the template carried only [network]/[boot]/[interop]/[automount], so repairing a
+#   truncated file DELETED any [user] default=... section — a repair that could hand the
+#   next boot a different default WSL user.  Every section the guard does not own is now
+#   carried over verbatim, by name-agnostic rule rather than by naming [user].
+#   (2) the guard printed "needs root" whenever the file was not writable, though this box
+#   HAS passwordless sudo (`sudo -n true` succeeds, measured 2026-12-07 — the v13 comment
+#   claiming otherwise was wrong).  With `sudo -n` available it now repairs the file
+#   itself, the before-copy still lands user-owned, and the note is reserved for a shell
+#   that genuinely cannot act.
 #   v13 (2026-12-07): __tac_ensure_wsl_conf stops warning forever about a file it cannot
 #   write.  When $_conf exists but is not writable by this user (the live shape: /etc is
 #   root-owned, no passwordless sudo, file already has [boot] systemd=true), the old path
@@ -93,6 +104,46 @@ EOF
     fi
 }
 
+# ---------------------------------------------------------------------------
+# __tac_sudo_n_available — can this shell run ONE privileged command with no prompt?
+#
+# `sudo -n` never prompts: it fails outright when a password would be required.  That
+# is exactly the question the guard needs answered before deciding between repairing
+# /etc/wsl.conf itself and printing a note for the operator.  A prompt-detecting sudo
+# that refuses IS the answer "not available", so its failure is the result, not an
+# error to report.
+# ---------------------------------------------------------------------------
+function __tac_sudo_n_available() {
+    # swallow-ok: a refused sudo is the answer "not available", not a failure to report
+    sudo -n true 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# __tac_wsl_unowned — print every section of a wsl.conf the guard does not own.
+#
+# The repair regenerates [network], [boot], [interop] and [automount] from scratch.
+# Every OTHER section belongs to the operator and must survive: [user] default=... is
+# the one that matters (a repair that drops it changes the default WSL user at the next
+# boot), and the rule is stated by name-independence rather than by naming [user], so a
+# section added later is carried over too.  Lines before the first header are copied as
+# well — they belong to no section, but they are still the operator's.  Prints nothing
+# when there is nothing to keep.
+# ---------------------------------------------------------------------------
+function __tac_wsl_unowned() {
+    [[ -r "$1" ]] || return 0
+    awk '
+        /^[[:space:]]*\[/ {
+            _h = tolower($0)
+            gsub(/[[:space:]]/, "", _h)
+            _keep = !(_h == "[network]" || _h == "[boot]" || _h == "[interop]" || _h == "[automount]")
+            _seen = 1
+        }
+        !_seen { print; next }
+        _keep { print }
+    ' "$1"
+}
+
+# ---------------------------------------------------------------------------
 # __tac_ensure_wsl_conf — own /etc/wsl.conf's required keys, and SAY SO when it repairs one.
 #
 # WHY THIS EXISTS (2026-10-08).  /etc/wsl.conf was found truncated to a bare `[network]` block (the
@@ -112,8 +163,10 @@ EOF
 # /etc/fstab before the network exists (see the block below the fleet-key loop).  Neither is
 # cosmetic: without the first there is no interop, and with mountFsTab left at its default every
 # boot prints a mount failure the operator cannot act on.
+# ---------------------------------------------------------------------------
 function __tac_ensure_wsl_conf() {
-    local _conf="${TAC_WSL_CONF:-/etc/wsl.conf}" _key _line _resolv="true" _bakdir _bak
+    local _conf="${TAC_WSL_CONF:-/etc/wsl.conf}" _key _line _resolv="true" _bakdir _bak _as_root=""
+    local _content _keep
     local -a _missing=()
     # generateResolvConf's VALUE is a policy choice, so only its PRESENCE is required.
     # `true` lets WSL write /etc/resolv.conf — what the 2026-10-22 `dnsTunneling=true`
@@ -170,17 +223,24 @@ function __tac_ensure_wsl_conf() {
     # naming the keys that need root — and return 0: the operator's fix is the sudo
     # path, not another shell.
     # `-w` tests the EFFECTIVE uid's write bit; root can always write, so a root shell
-    # falls through to the real repair below.
+    # falls through to the real repair below.  A file this user cannot write is not
+    # automatically out of reach: with passwordless `sudo -n` (which cannot prompt, so it
+    # cannot hang a shell start) the guard repairs the file itself, and the note below is
+    # reserved for a shell that genuinely cannot act.
     if [[ -e "$_conf" && ! -w "$_conf" ]]
     then
-        local _owner
-        # swallow-ok: an unreadable stat only costs the owner's name; the fallback below names it
-        _owner="$(stat -c '%U:%G' "$_conf" 2>/dev/null || true)"
-        __wsl_warn \
-            "[wsl-extras] NOTE: $_conf needs root to add: ${_missing[*]}" \
-            "  It is owned by ${_owner:-another user} and this shell cannot write it." \
-            "  Repair as root (or with sudo) when convenient; until then the fleet keys present in the file still stand."
-        return 0
+        if __tac_sudo_n_available; then
+            _as_root=1
+        else
+            local _owner
+            # swallow-ok: an unreadable stat only costs the owner's name; the fallback below names it
+            _owner="$(stat -c '%U:%G' "$_conf" 2>/dev/null || true)"
+            __wsl_warn \
+                "[wsl-extras] NOTE: $_conf needs root to add: ${_missing[*]}" \
+                "  It is owned by ${_owner:-another user} and this shell can neither write it nor sudo to it." \
+                "  Repair as root when convenient; until then the fleet keys present in the file still stand."
+            return 0
+        fi
     fi
     # /etc is root-owned, so the old in-place backup ("$_conf.bak-<ts>") could never be
     # created by a non-root shell: the guard then aborted before repairing anything and
@@ -189,12 +249,23 @@ function __tac_ensure_wsl_conf() {
     if [[ -e "$_conf" ]]; then
         _bakdir="${TAC_STATE_DIR:-$HOME/.local/state/tactical-console}/backups"
         _bak="$_bakdir/$(basename "$_conf").bak-$(date +%Y%m%d-%H%M%S)"
-        if ! { mkdir -p "$_bakdir" && cp -p "$_conf" "$_bak"; }; then
+        # Only the READ is elevated when the repair runs as root: the redirection belongs
+        # to this shell, so the before-copy is still owned by the operator and stays
+        # readable afterwards (a root-owned copy in the operator's state dir would not be).
+        if [[ -n "$_as_root" ]]; then
+            if ! { mkdir -p "$_bakdir" && { sudo -n cat "$_conf"; } > "$_bak"; }; then
+                __wsl_warn "[wsl-extras] WARNING: cannot back up $_conf to $_bakdir — leaving it alone"
+                return 1
+            fi
+        elif ! { mkdir -p "$_bakdir" && cp -p "$_conf" "$_bak"; }; then
             __wsl_warn "[wsl-extras] WARNING: cannot back up $_conf to $_bakdir — leaving it alone"
             return 1
         fi
     fi
-    if ! printf '%s\n' \
+    # The repair owns four sections.  Everything else in the file is carried over
+    # verbatim — regenerating the whole file used to delete a [user] default=... line,
+    # which changes the default WSL user at the next boot.
+    _content="$(printf '%s\n' \
         '[network]' \
         "generateResolvConf = $_resolv" \
         '[boot]' \
@@ -203,7 +274,21 @@ function __tac_ensure_wsl_conf() {
         'appendWindowsPath = false' \
         '[automount]' \
         'enabled = true' \
-        'mountFsTab = false' > "$_conf"
+        'mountFsTab = false')"
+    _keep="$(__tac_wsl_unowned "$_conf")"
+    if [[ -n "$_keep" ]]; then
+        _content="$_content"$'\n'"$_keep"
+    fi
+
+    if [[ -n "$_as_root" ]]; then
+        # `tee` keeps the destination's inode, so the file stays root:root at mode 644 —
+        # a root-owned rewrite of a file the operator could not write.
+        if ! printf '%s\n' "$_content" | sudo -n tee "$_conf" >/dev/null
+        then
+            __wsl_warn "[wsl-extras] WARNING: cannot write $_conf (sudo did not take)"
+            return 1
+        fi
+    elif ! printf '%s\n' "$_content" > "$_conf"
     then
         __wsl_warn "[wsl-extras] WARNING: cannot write $_conf"
         return 1
