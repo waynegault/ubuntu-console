@@ -575,7 +575,7 @@ Each network/package step has a cooldown in `~/.openclaw/maintenance_cooldowns.t
 
 ## Testing
 
-The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3400 total tests: 2385 BATS + 1015 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`.
+The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3400 total tests: 2385 BATS + 1015 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`. `.vscode/settings.json` enables **both** frameworks, with `python.testing.unittestArgs` narrowed to `test_bats_unittest.py`, so the Testing view shows the per-case pytest list *and* a separate, file-level BATS list (`test_unit_69_wsl_conf_guard`, `test_integration_03_backup_restore`, …) — the only place a `.bats` name appears in that tree, since a `.bats` file is never collected as a test item.
 
 ### Running Tests
 
