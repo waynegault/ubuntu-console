@@ -10,7 +10,7 @@
 # `bash -n` parse it; it runs under the bash named in the shebang.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 14
+# Module Version: 15
 #   v14 (2026-12-01): refuse_heading_loss returns early when the store is not a git work tree.
 #   It called `git -C "$QWEN_DIR" ls-tree` unconditionally, and against a store with no `.git`
 #   git prints `fatal: not a git repository` on stderr — which breaks this hook's silent-on-clean
@@ -504,6 +504,14 @@ fix_name_budget() {
         # Only stores with a changed note: the tool scans the whole store, and most turns touch none.
         grep -qF "$store/" "$LIST.keep" || continue
         # -S skips site.py/.pth so an active project .venv's regular `tools` package cannot shadow $QWEN_DIR/tools.
+        # The shortener's imports are probed BEFORE the run (-S deliberately sees no venv), so an
+        # interpreter that cannot import them says so here instead of surfacing as the shortener's
+        # own traceback, which the caller reported as "the name budget was not enforced".
+        if ! "$PYTHON" -S -c 'import re, json, sys' >/dev/null 2>&1; then
+            echo "memory-markdownlint: $PYTHON cannot import the shortener's stdlib deps --" \
+                "note names were NOT held to their budget." >&2
+            return
+        fi
         out="$(cd "$QWEN_DIR" && PYTHONPATH="$QWEN_DIR" "$PYTHON" -S \
             tools/shorten-note-names.py --store "$store" --apply 2>&1)"
         rc=$?

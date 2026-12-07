@@ -9,7 +9,7 @@
 # SC2015 and SC1091 were listed but fire nowhere in this file and have been dropped.
 # --- Module: 09e-oc-health ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 37
+# Module Version: 38
 #   v37 (2026-11-11): one canonical version line; the historical entries below
 #     are changelog only, so the loader sums this file once (inspection 13.4.3).
 #   v36 (2026-11-01): `oc ms` (ocms) now LISTS the configured model providers and their
@@ -1500,31 +1500,35 @@ function oc-failover() {
                 __tac_info "Failover" "[No cloud API key found — set OPENAI_API_KEY or ANTHROPIC_API_KEY]" "$C_Error"
                 return 1
             fi
-            # Verify the fallback model list is configured before enabling
+            # Fallback is a PER-AGENT list in this OpenClaw schema: the chain lives at
+            # agents.defaults.model.fallbacks and an empty list IS "disabled". There is
+            # no top-level `llm.fallback.*` (that path is unknown to the schema, so the
+            # old reads returned "Unknown config path" and the old writes were no-ops).
             local fb_models
-            fb_models=$(openclaw config get llm.fallback.models 2>/dev/null)
+            fb_models=$(openclaw config get agents.defaults.model.fallbacks 2>/dev/null)
             if [[ -z "$fb_models" || "$fb_models" == "null" ]]
             then
-                __tac_info "Failover" "[No fallback models configured — set llm.fallback.models first]" "$C_Warning"
+                __tac_info "Failover" "[No fallback models configured — set agents.defaults.model.fallbacks first]" "$C_Warning"
+                return 1
             fi
-            openclaw config set llm.fallback.enabled true 2>/dev/null
-            __tac_info "Failover" "[Cloud fallback ENABLED]" "$C_Success"
+            __tac_info "Failover" "[Cloud fallback ENABLED — chain is live]" "$C_Success"
+            __tac_info "Chain" "$fb_models" "$C_Dim"
             ;;
         off)
-            openclaw config set llm.fallback.enabled false 2>/dev/null
-            __tac_info "Failover" "[Cloud fallback DISABLED]" "$C_Warning"
+            # Disabling means EMPTYING the chain: the schema has no boolean switch.
+            openclaw config set agents.defaults.model.fallbacks '[]' 2>/dev/null
+            __tac_info "Failover" "[Cloud fallback DISABLED — chain cleared]" "$C_Warning"
             ;;
         status)
-            local val
-            val=$(openclaw config get llm.fallback.enabled 2>/dev/null || echo "unknown")
-            __tac_info "Failover" "[llm.fallback.enabled = $val]" "$C_Info"
             # Show the actual fallback chain so the user knows what will activate
             local chain
-            chain=$(openclaw config get llm.fallback.models 2>/dev/null)
-            if [[ -n "$chain" && "$chain" != "null" ]]
+            chain=$(openclaw config get agents.defaults.model.fallbacks 2>/dev/null)
+            if [[ -n "$chain" && "$chain" != "null" && "$chain" != "[]" ]]
             then
+                __tac_info "Failover" "[ENABLED]" "$C_Success"
                 __tac_info "Chain" "$chain" "$C_Dim"
             else
+                __tac_info "Failover" "[DISABLED]" "$C_Warning"
                 __tac_info "Chain" "[No fallback models configured]" "$C_Warning"
             fi
             ;;
