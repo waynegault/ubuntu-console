@@ -259,7 +259,7 @@ Edit `config/quant-guide.conf` directly to adjust ratings as hardware or advice 
 | Command | What It Does |
 |---|---|
 | `model scan` | Scan `$LLAMA_MODEL_DIR` for GGUF files, read metadata, auto-calculate optimal gpu_layers/ctx/threads, rebuild registry, and auto-archive discouraged quants via `quant-guide.conf`. |
-| `model list` | Show numbered model registry with name, file, size, arch, quant, layers, TPS, autotune status/settings, and quant `RATING` from `quant-guide.conf`. Active model marked with ▶. |
+| `model list` | Show the numbered model registry one line per model: size, measured decode `TPS`, the certified `CTX` window, the file's own `GGUF` context estimate, whether `TUNED` (autotune has run), the stamped `VERDICT` (certified / indicative / untuned), measurement `DRIFT`, GPU `OFFLOAD` and quant, with a legend under the table. Active model marked with ▶. `--json`/`--plain`/`model info N` carry the full row (arch, backend, flash-attn, sampler, sample count/spread, quant `RATING`). |
 | `model use N` | Start model #N with `--n-gpu-layers` from the resolved GPU-layer count (`999` = full offload, `0` = CPU-only; MoE stores its total layer count; baseline `LLAMA_GPU_LAYERS=24`), clamped for large models on 4 GB VRAM by the quant rating, dynamic threads, `--flash-attn on`, `--jinja`, `--kv-offload`. Batch sizes come per row from the registry (values and fallbacks in the flag table above). Reports actual GPU offload count after boot. Uses shared adaptive health polling. |
 | `model stop` | `pkill` the llama-server process, remove state file |
 | `model status` | Show currently running model details. Supports `--json` and `--plain`. |

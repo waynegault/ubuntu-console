@@ -1,7 +1,21 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 169
+# Module Version: 171
+#   v171 (2026-12-08): `model list` names its measurements instead of implying them.
+#     TPS is the measured decode figure, CTX the window the autotune run actually
+#     certified, GGUF the file's own metadata estimate of its maximum (shown always,
+#     beside CTX, so "tuned below the file's ceiling" is visible without decoding
+#     WINDOW's slash), and TUNED states plainly whether autotune has run — VERDICT's
+#     untuned/unrated pair answered it only to a reader who had memorised the legend.
+#   v170 (2026-12-08): `model list` speaks to a reader who has not memorised the header.
+#     VERDICT (the stamped certified|indicative|unacceptable) is back and named, DRIFT is
+#     one decimal with a legend, WINDOW is humanised (1.0M) and pairs with the file's own
+#     ceiling only when the two differ, OFFLOAD prints the 999 sentinel as "all", and
+#     QUANT separates the weights from the K/V cache pair.  ARCH, BACK and FA leave the
+#     table; a 0 tps reads "-" (never measured, not zero speed).  A dim legend under the
+#     table defines every column, because "DRIFT 59.18%" beside "ATUNE yes" and a headline
+#     TPS was the one fact an operator could not act on: the row was INDICATIVE.
 #   v169 (2026-12-08): __model_use's entry normalisation now inserts at 8 only for
 #     PRE-gguf_ctx rows (NF <= 49).  Keyed on NF < ncols, the engram column's arrival
 #     would have shifted a live 50-field row's fields right and blanked gguf_ctx
@@ -1490,6 +1504,31 @@ function __model_scan_duplicates() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_list_ctx <tokens> — a context window in the unit a reader can hold in their
+# head: 1048576 -> 1.0M, 262144 -> 256k, 8192 -> 8k.  The registry stores the exact
+# count; a seven-digit number beside another seven-digit number is where "GGUF 1048576
+# CTX 1048576" used to read as one field printed twice.
+# @returns the humanised value on stdout (non-numeric input is echoed unchanged).
+# ---------------------------------------------------------------------------
+function __model_list_ctx() {
+    local _v="${1:-}"
+    if [[ ! "$_v" =~ ^[0-9]+$ ]]
+    then
+        printf '%s\n' "${_v:--}"
+        return 0
+    fi
+    if (( _v >= 1048576 ))
+    then
+        printf '%d.%dM\n' $(( _v / 1048576 )) $(( (_v % 1048576) * 10 / 1048576 ))
+    elif (( _v >= 1024 ))
+    then
+        printf '%dk\n' $(( _v / 1024 ))
+    else
+        printf '%s\n' "$_v"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # __model_list
 # @description Display the numbered registry with active/default markers and drive usage.
 # @returns 0 on success, 1 if the registry does not exist.
@@ -1571,18 +1610,24 @@ function __model_list() {
         return 0
     fi
 
-    # Human-readable output — compute column widths dynamically
-    local _col_spec="%3s %-16s %5s %-15s %-9s %4s %7s %7s %-12s %4s %5s %4s %6s"
-    printf '\n%s  '"${_col_spec}"'%s\n' "$C_Dim" \
-        "#" "MODEL" "SIZE" "Q/CACHE" "ARCH" "GPU" "GGUF" "CTX" "BACK" "FA" "TPS" "ATUNE" "DRIFT" "$C_Reset"
+    # Human-readable output — one line per model, in the vocabulary a reader who has
+    # never seen the registry's header can act on: how big it is, how fast it decodes,
+    # whether that figure can be trusted, how much context it holds.  Every column this
+    # drops (arch, backend, flash-attn, sampler, sample count/spread, the P2 profile)
+    # stays in --json, --plain and `model info N`, so nothing is lost, only relocated.
+    local _col_spec="%3s %-18s %6s %6s %5s %5s %-5s %-12s %6s %9s %7s %s"
+    printf '\n%s  ' "$C_Dim"
+    printf "$_col_spec" "#" "MODEL" "SIZE" "TPS" "CTX" "GGUF" "TUNED" "VERDICT" "DRIFT" "OFFLOAD" "QUANT"
+    printf '%s\n' "$C_Reset"
     local _list_rule
-    printf -v _list_rule '%*s' 109 ''
+    printf -v _list_rule '%*s' 100 ''
     _list_rule="${_list_rule// /${BOX_SL}}"
     printf "${C_Dim}  %s${C_Reset}\n" "$_list_rule"
 
-    local num name file size quant_cache arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb backend _mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
-    # Trailing fields bound for position only, marked unread (SC2034).
-    while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb backend _mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
+    # Fields this view reads, then the ones it binds for position only (underscored, so
+    # SC2034 stays quiet and a reader can see which columns this table does not show).
+    local num name _file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
+    while IFS='|' read -r num name _file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         local marker="  "
@@ -1596,13 +1641,75 @@ function __model_list() {
             marker="* "
             color="$C_Highlight"
         fi
+        # A 0 or an empty tps is "never measured", not "0 tokens per second".
+        local _tps_disp="-"
+        [[ -n "$tps" && "$tps" != "0" ]] && _tps_disp="$tps"
+        # The stamped verdict, in the word the reader needs.  `unrated` covers the rows
+        # autotuned before the registry carried a state column (v64) — they have a figure
+        # and no verdict, which is not the same as `untuned`.
+        local _verdict_disp
+        case "${_meas_state:-}" in
+            certified|indicative|unacceptable) _verdict_disp="$_meas_state" ;;
+            *) if [[ "${autotuned:-no}" == "yes" ]]
+               then _verdict_disp="unrated"
+               else _verdict_disp="untuned"
+               fi ;;
+        esac
         local _drift_disp="-"
-        [[ -n "$meas_drift" ]] && _drift_disp="${meas_drift}%"
+        # One decimal: the registry keeps the exact ratio, but 59.18 vs 59.2 is not a
+        # distinction a reader deciding whether to trust a speed can act on.
+        if [[ "$meas_drift" =~ ^[0-9]+([.][0-9]+)?$ ]]
+        then
+            _drift_disp=$(printf '%.1f%%' "$meas_drift")
+        fi
+        # CTX is the window the autotune run certified; GGUF is the file's own
+        # estimate of its maximum, printed ALWAYS so a tuned-below-ceiling row is
+        # visible at a glance rather than only when the two happen to differ.
+        local _ctx_disp _gguf_disp
+        _ctx_disp=$(__model_list_ctx "$ctx")
+        _gguf_disp="-"
+        [[ -n "$gguf_ctx" ]] && _gguf_disp=$(__model_list_ctx "$gguf_ctx")
+        local _tuned_disp="${autotuned:-no}"
+        # 999 is the registry's "every layer" sentinel (LLAMA_GPU_LAYERS=999); a reader
+        # cannot act on the number, and a partial offload is the fact worth seeing.
+        local _offload_disp="-"
+        if [[ "$gpu_layers" =~ ^[0-9]+$ ]]
+        then
+            if (( gpu_layers >= 999 ))
+            then _offload_disp="all"
+            else _offload_disp="$gpu_layers"
+            fi
+        fi
+        # "Q8_K/q8_0/q8_0" is weights, then the K and V cache types — three facts behind
+        # three slashes, which reads as one value.  Separate the weights with a middot
+        # and leave K/V as the pair they are.
+        local _quant_disp="${quant_cache}"
+        if [[ "$quant_cache" == */* ]]
+        then
+            _quant_disp="${quant_cache%%/*} · ${quant_cache#*/}"
+        fi
         printf '%s%s'"${_col_spec}"'%s\n' "$color" "$marker" \
-            "$num" "${name:0:16}" "$size" "${quant_cache:0:15}" "${arch:0:9}" \
-            "$gpu_layers" "${gguf_ctx:--}" "$ctx" "${backend:0:12}" "${flash_attn:-on}" \
-            "${tps:--}" "${autotuned:-no}" "${_drift_disp:0:6}" "$C_Reset"
+            "$num" "${name:0:18}" "$size" "${_tps_disp}" "${_ctx_disp}" "${_gguf_disp}" \
+            "${_tuned_disp}" "${_verdict_disp}" "${_drift_disp}" "${_offload_disp}" "${_quant_disp}" "$C_Reset"
     done < "$LLM_REGISTRY"
+
+    local -a _leg=(
+        "VERDICT  certified = passed every check; indicative = a check failed (see 'model info N')"
+        "         untuned = never autotuned; unrated = tuned before verdicts were recorded"
+        "TPS      measured decode speed of the tuned configuration; DRIFT = how far its two"
+        "         timed samples disagreed - over 25% the figure cannot be certified"
+        "CTX      the context window the autotune run certified (measured); '-' = not set"
+        "GGUF     the file's own estimate of its maximum context, from GGUF metadata"
+        "TUNED    yes = autotune has run for this row; no = never autotuned"
+        "OFFLOAD  all = every layer on the GPU; a number = the rest runs on the CPU (slower)"
+        "QUANT    weights, then the K/V cache types - higher is better quality and slower"
+        "> loaded now    * default    every other column: 'model info N'"
+    )
+    local _leg_line
+    for _leg_line in "${_leg[@]}"
+    do
+        printf '%s  %s%s\n' "$C_Dim" "$_leg_line" "$C_Reset"
+    done
 
     local d_used_bytes d_total_bytes d_avail_bytes d_pct_n
     d_used_bytes=$(df -B1 --output=used "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
