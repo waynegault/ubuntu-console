@@ -3,6 +3,15 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.23 (2026-12-08, the runner drop-in is per box): systemd/runner-cpu-isolation.conf
+#   declares three CI-runner destinations, and every box installed all three — on the ASUS
+#   (aarch64) that produced three /etc/systemd/system/actions.runner.*.service.d/ directories
+#   for runner units that do not exist there, because the X64 runners live on the Dell and this
+#   box's ARM64 registrations are all offline. systemd never reads a drop-in whose unit is
+#   absent, so they were three files that could only mislead (and they do: the sign that the
+#   box "should" have a runner). A declared `system/actions.runner.*` destination is now
+#   installed only where that unit is present; the skip is printed with the unit's name. Other
+#   declared units are untouched — their own installer creates them, possibly after this one.
 # v1.22 (2026-12-08, the standby defender's missing half): install dotfiles/nudge.ps1 to
 #   C:\models\nudge.ps1, the path bin/standby-keeper.sh already looks for.  Measured in the
 #   autotune-1 run of 2026-12-08: the box entered Modern Standby on Idle Timeout once a minute
@@ -622,6 +631,22 @@ do
 done
 unset _want _want_name
 
+# _unit_installed <unit> — is that system unit file present where systemd would load it?
+# A drop-in is read only by a unit that exists, so a declared destination whose unit is
+# absent on this box is a file for nobody. The search path is systemd's own; TAC_UNIT_DIRS
+# overrides it so a case can answer without reading the machine it happens to run on.
+_unit_installed() {
+    local _dir
+    local -a _dirs=(/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system
+                    /usr/lib/systemd/system /lib/systemd/system)
+    [[ -n "${TAC_UNIT_DIRS:-}" ]] && read -ra _dirs <<< "$TAC_UNIT_DIRS"
+    for _dir in "${_dirs[@]}"
+    do
+        [[ -e "$_dir/$1" ]] && return 0
+    done
+    return 1
+}
+
 # ── Drop-in sources (systemd/*.conf) ─────────────────────────────────────────
 # A .conf here is a drop-in for one or more units, and it declares every destination
 # itself on `# install-dropin: <unit> <name>` lines (`system/<unit> <name>` for the
@@ -647,6 +672,17 @@ do
         fi
         if [[ "$_target" == system/* ]]
         then
+            _unit_declared="${_target#system/}"
+            # A CI runner registration lives on ONE box — the X64 runners are on the Dell, and
+            # this aarch64 box's ARM64 registrations are all offline — so a runner drop-in is
+            # installed only where its unit is. Everything else declared here is created by its
+            # own script, which may run after this installer; skipping those would be a guess.
+            if [[ "$_unit_declared" == actions.runner.* ]] \
+                && ! _unit_installed "$_unit_declared"
+            then
+                echo "  $_unit_declared - unit not on this box (drop-in $_name skipped)"
+                continue
+            fi
             _dropin_sys+=("${_target#system/}|$_name|$_src")
         else
             _dropin_user+=("$_target|$_name|$_src")
@@ -965,7 +1001,7 @@ then
         unset _dropin_cmds
     fi
 fi
-unset _dropin_sys _dropin_user _row _unit _name _src
+unset _dropin_sys _dropin_user _row _unit _name _src _unit_declared
 
 # Git hooks — tracked in tools/hooks/ and activated through core.hooksPath, so
 # the hooks are version-controlled and reviewable.  They used to live untracked

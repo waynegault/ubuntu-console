@@ -28,6 +28,12 @@ setup() {
     FAKE_HOME="$BATS_TEST_TMPDIR/home"
     STUB_DIR="$BATS_TEST_TMPDIR/stubs"
     mkdir -p "$FAKE_HOME" "$STUB_DIR"
+    # A runner drop-in is installed only where its unit is (install.sh v1.23), so the search
+    # path is pinned to an EMPTY directory here: without that the answer would be this box's
+    # own /etc/systemd/system, and the cases below would assert the machine they run on.
+    UNIT_DIR="$BATS_TEST_TMPDIR/units"
+    mkdir -p "$UNIT_DIR"
+    export TAC_UNIT_DIRS="$UNIT_DIR"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB_DIR/systemctl"
     printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_DIR/sudo"
     chmod +x "$STUB_DIR/systemctl" "$STUB_DIR/sudo"
@@ -120,12 +126,32 @@ run_installer() {
     # longer dumps the commands — they moved behind `--print-sudo` on 2026-12-07, because a
     # wall of `sudo install` lines is paste-hostile in an interactive run — so the omission
     # is named here and the exact command is asserted on THAT output.
+    #
+    # The runner drop-ins are NOT in that output any more (v1.23): no runner unit exists in
+    # the pinned search path, and a drop-in is only installed where its unit is. The skip is
+    # named in the main output, with the unit, so a box that loses its runner drop-in can see
+    # why. `user@1000.service` is not a runner declaration, so it stays listed unconditionally.
     [ ! -e "$FAKE_HOME/.config/systemd/user/actions.runner.waynegault-ubuntu-console.wsl-console-1.service.d" ]
     [[ "$output" == *"system drop-ins NOT installed"* ]]
+    [[ "$output" == *"actions.runner.waynegault-ubuntu-console.wsl-console-1.service - unit not on this box"* ]]
     run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="intel-xe-cuda" \
         bash "$REPO_ROOT/install.sh" --print-sudo
     [ "$status" -eq 0 ]
-    [[ "$output" == *"/etc/systemd/system/actions.runner.waynegault-ubuntu-console.wsl-console-1.service.d/90-cpu-isolation.conf"* ]]
+    [[ "$output" != *"/etc/systemd/system/actions.runner."* ]]
+    [[ "$output" == *"/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf"* ]]
+}
+
+@test "a runner drop-in is installed on the box that has the unit, and only for that unit" {
+    # The Dell carries the X64 runners; this box has none. Point the search path at a
+    # directory holding exactly one of the three declared runner units: that drop-in is
+    # announced, the other two are not, and the skip names them.
+    touch "$UNIT_DIR/actions.runner.waynegault-investigator.wsl-nightly.service"
+    run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="intel-xe-cuda" \
+        bash "$REPO_ROOT/install.sh" --print-sudo
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"/etc/systemd/system/actions.runner.waynegault-investigator.wsl-nightly.service.d/90-cpu-isolation.conf"* ]]
+    [[ "$output" != *"wsl-console-1.service.d"* ]]
+    [[ "$output" != *"wsl-investigator.service.d"* ]]
 }
 
 @test "drop-in install: a stray an older install created is removed, an operator's file is not" {
