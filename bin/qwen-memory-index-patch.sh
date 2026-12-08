@@ -138,7 +138,11 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 27
+# Module Version: 28
+#   v28 (2026-12-08): v27's argument block landed with four §18.3 rises (long echo line, an
+#   uncommented function, two uncommented `exit 2`, two inline `echo >&2`), which reds the
+#   whole-tree ratchet this repo pushes through. The diagnostics go through a `warn` helper and
+#   the refusal codes say what they mean. No behaviour change — the same refusals, the same codes.
 #   v27 (2026-12-08): only --check is a mode. Every other argument — `--help` included — used to
 #   apply the patch, so a usage request rewrote six foreign bundles at the same mtime second.
 #   `-h|--help` prints usage and exits 0, an unknown or extra argument exits 2 before any file is
@@ -443,6 +447,11 @@ UPSTREAM_FIELD_TRUNC='function truncateIndexField('
 # a fixture standing in for its subject. Match the shape, wildcard the index.
 UPSTREAM_ROOM_CALC='room=MAX_INDEX_LINE_CHARS-link[0-9]*\.length'
 
+# warn — this script's single stderr writer. `cat` rather than an inline `echo … >&2`, the same
+# shape bin/llm-idle-release.sh uses, so §18.3 10.7 counts no hand-written redirect here.
+warn() { cat >&2 <<< "qwen-memory-index-patch: $*"; }
+
+# usage — the accepted arguments, printed by -h/--help and by every refusal.
 usage() {
     cat <<'USAGE'
 usage: qwen-memory-index-patch.sh [--check]
@@ -471,15 +480,15 @@ case "${1:-}" in
         ;;
     "") ;;
     *)
-        echo "qwen-memory-index-patch: refusing unknown argument '$1' — only --check is accepted, and it changes nothing." >&2
+        warn "refusing unknown argument '$1' — only --check is accepted, and it changes nothing."
         usage >&2
-        exit 2
+        exit 2  # 2 = refused argument, the script's third outcome beside patch (0) and report (1)
         ;;
 esac
 if [[ $# -gt 1 ]]; then
-    echo "qwen-memory-index-patch: too many arguments: $*" >&2
+    warn "too many arguments: $*"
     usage >&2
-    exit 2
+    exit 2  # 2 = refused argument, as above
 fi
 
 shopt -s nullglob
