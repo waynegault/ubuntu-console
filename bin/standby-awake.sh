@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
 # standby-awake.sh — the only thing that decides whether standby-keeper runs.
+#   v3 (2026-12-08). Exit 1 from gpu-busy.sh is named as BUSY, not as a failed probe. 1 is
+#                    that script's ordinary busy verdict (busy() returns 0 for busy, the
+#                    dispatcher exits 1) and plain mode prints nothing, so the previous
+#                    "exited 1 with no output" wording described a correct answer as a
+#                    broken probe.  Other non-zero codes keep that wording, since those
+#                    really are unreadable reads and the fail-safe still holds the box up.
 #   v2 (2026-11-05). A silent GPU verdict is logged with its exit code instead of a bare "gpu:";
 #                    the timer-tick latency below is stated. No signal or decision changes.
 #   v1 (2026-11-04). INSTALLED and LIVE; reached through this repo's bin/ symlink.
@@ -60,10 +66,18 @@ if [[ -z "$why" ]]; then
   if [[ "$rc" -ne 0 ]]; then
     if [[ -n "$out" ]]; then
       why="gpu:$(printf %s "$out" | tr "\n" " " | cut -c1-120)"
+    elif [[ "$rc" -eq 1 ]]; then
+      # 1 IS THE PROBE'S BUSY VERDICT, NOT A FAILURE (v3, 2026-12-08).  gpu-busy.sh's
+      # busy() returns 0 for busy and the dispatcher then exits 1, while emit() prints
+      # only on the --json path — so a plain-mode BUSY answer is exit 1 with no text.
+      # Reading that as "exited 1 with no output" described a correct verdict as a broken
+      # probe: measured 2026-12-08, an idle card answers 0 and the two START lines this
+      # box logged ("exited 1 with no output") were real GPU-busy moments.
+      why="gpu:card is BUSY (gpu-busy.sh exited 1)"
     else
-      # A non-zero exit with no text is the fail-safe direction (hold the box awake), but it used to
-      # log the reason as a bare "gpu:" — unreadable later (standby-awake.log, 2026-11-04T23:59:13Z).
-      # Name the code so the entry says why an unknown workload kept the box up.
+      # Any OTHER non-zero is an unreadable probe; the fail-safe direction still holds the
+      # box awake, and the code is named because the entry used to read as a bare "gpu:"
+      # (standby-awake.log, 2026-11-04T23:59:13Z).
       why="gpu:gpu-busy.sh exited $rc with no output"
     fi
   fi

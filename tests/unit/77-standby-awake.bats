@@ -119,6 +119,22 @@ SH
     grep -q "START keeper because gpu:gpu-busy.sh exited 3 with no output" "$STANDBY_AWAKE_LOG"
 }
 
+@test "a silent BUSY verdict is named busy, not as a failed probe" {
+    # Exit 1 is gpu-busy.sh's ordinary BUSY answer — busy() returns 0 for busy and the
+    # dispatcher exits 1 — and plain mode prints nothing (only --json does), so the silent
+    # shape IS the normal busy verdict. Logged as "exited 1 with no output" it read as a
+    # broken probe; measured 2026-12-08 against a live card: idle answered 0, and the two
+    # START lines this box logged were real GPU-busy moments.
+    printf "1\n" > "$STUB_STATE/busy_rc"
+    : > "$STUB_STATE/busy_silent"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    grep -qx "start standby-keeper.service" "$STUB_STATE/calls"
+    grep -q "START keeper because gpu:card is BUSY (gpu-busy.sh exited 1)" "$STANDBY_AWAKE_LOG"
+    # The old wording must be gone: it is what misled the 2026-12-08 report.
+    ! grep -q "exited 1 with no output" "$STANDBY_AWAKE_LOG"
+}
+
 @test "the GPU probe is not run when a cheap signal already answers" {
     : > "$STANDBY_AWAKE_MARKER"
     # The stub would record nothing here; instead prove the probe is skipped by making it explosive.
