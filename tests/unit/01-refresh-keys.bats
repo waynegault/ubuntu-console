@@ -872,6 +872,52 @@ CFG
     [[ "$output" == *": GEMINI_API_KEY"* ]]
 }
 
+@test "oc-refresh-keys reports a PERSISTED-but-deferred SecretRef patch as applied, not lost (2026-12-08)" {
+    # Criterion (v73): the report describes the config FILE, not the CLI's exit code.
+    # Measured 2026-12-08 15:00 GMT on this box: the Gateway answered "config.patch saved but
+    # deferred: Plugin google, xai reload is waiting for retained work, calls, or
+    # previous-generation cleanup … after a Gateway restart" — a non-zero exit whose error
+    # details carry the persisted config — and the refresh printed "10 config ref write(s)
+    # NOT applied" / "0 injected" while every row was already in openclaw.json. What this
+    # catches: inferring "nothing was written" from a return code. The mock persists the
+    # patch exactly as the CLI does and THEN fails, so only a read-back can settle it.
+    export OPENCLAW_CONFIG_PATH="$HOME/.openclaw/openclaw.json"
+    printf '{}\n' > "$OPENCLAW_CONFIG_PATH"
+    __mock_command_local pwsh.exe "printf '%s\\n' 'GEMINI_API_KEY=test-gemini-key'"
+    __mock_command_local openclaw "if [ \"\$*\" = 'config patch --stdin' ]; then
+        cat > \"$OC_MOCK_PATCH_FILE\"
+        \"\${TAC_PYTHON:-python3}\" - \"$OC_MOCK_PATCH_FILE\" \"$OPENCLAW_CONFIG_PATH\" <<'PERSIST'
+import json, sys
+patch = json.load(open(sys.argv[1]))
+cfg = {}
+try:
+    cfg = json.load(open(sys.argv[2]))
+except OSError:
+    pass
+def merge(dst, src):
+    for key, value in src.items():
+        if isinstance(value, dict) and isinstance(dst.get(key), dict):
+            merge(dst[key], value)
+        else:
+            dst[key] = value
+merge(cfg, patch)
+json.dump(cfg, open(sys.argv[2], 'w'))
+PERSIST
+        printf '%s\\n' 'Error: config.patch saved but deferred: Plugin google reload is waiting for retained work; it applies after a Gateway restart. | UNAVAILABLE' >&2
+        exit 1
+    fi; echo \"OPENCLAW_CALL: \$*\" >> \"$OC_MOCK_LOG\"; exit 0"
+
+    run oc-refresh-keys
+    [ "$status" -eq 0 ]
+
+    # The write landed, so it is neither counted as failed nor called unapplied.
+    [[ "$output" == *"persisted; the Gateway deferred the live reload"* ]]
+    [[ "$output" != *"NOT applied"* ]]
+    [[ "$output" != *"failed | auth profiles"* ]]
+    # ...and the env line describes the post-write config: GEMINI_API_KEY is named by a ref.
+    [[ "$output" != *"0 injected"* ]]
+}
+
 @test "oc-refresh-keys restarts a SERVING gateway whose phase aged out of the window (2026-11-01)" {
     # Criterion (v64): an UNKNOWN phase on a unit older than __so_gateway_phase's 15-minute
     # window is absence of evidence, not a start in flight. What this catches: the pre-v64

@@ -332,6 +332,17 @@ so (2026-11-01 — before that, a refused batch printed "24 injected" beside
 sentence under the count it explains, naming the ref it could not resolve and
 why, so `1 failed` is never a number with no cause.
 
+A non-zero exit is **not** proof that nothing was written. `config.patch`
+persists the file first and only then hot-applies it; when the Gateway cannot
+take the live reload (a plugin reload still waiting on retained work) it answers
+`config.patch saved but deferred: …`, exits non-zero, and the batch is already on
+disk. The refresh therefore re-reads the config and compares every path the patch
+meant to write with the ref it should hold (2026-12-08 — before that, 10 rows
+that had landed were reported `NOT applied` beside `0 injected`). Three outcomes
+are reported: **persisted** (the deferred reload is named, and the env line
+describes the post-write config), **partial** (the landed count plus the paths
+still absent), and **absent** (the refusal report above, unchanged).
+
 The last two are named, because each needs a decision. *Not injectable* is named
 with its path and source, and the refresh never rewrites such a ref itself — a
 store-backed ref may be deliberate. *On no surface* is named by variable, so an
