@@ -108,7 +108,16 @@ stub_timeout() {
     mkdir -p "$OC_AGENTS/hal/agent"
     : > "$OC_AGENTS/hal/agent/openclaw-agent.sqlite"
     # A PATH with no sqlite3: the census must say so rather than count zero stores.
-    run env PATH="/usr/bin:/bin" bash -c \
+    #
+    # EMPTY DIRECTORY, and bash by ABSOLUTE path.  This used to run under
+    # PATH="/usr/bin:/bin" on the assumption that sqlite3 lived elsewhere; the moment
+    # apt's sqlite3 landed in /usr/bin the harness found it, exited 99, and the case
+    # read as a product failure (measured 2026-12-08).  A PATH that cannot contain the
+    # tool is the only version of "unavailable" that holds on every box, and the census
+    # returns at its `command -v` guard, so nothing else has to be reachable.
+    local empty="$TAC_TEST_TMPDIR/no-sqlite3-path"
+    mkdir -p "$empty"
+    run env PATH="$empty" "$(command -v bash)" -c \
         "command -v sqlite3 >/dev/null && exit 99; source '$REPO_ROOT/scripts/09c-oc-core.sh'; __tac_info(){ :; }; OC_AGENTS='$OC_AGENTS'; __oc_purge_store_census"
     [ "$status" -eq 1 ]
 }
