@@ -20,6 +20,9 @@
 #   6. down + no record at all, at the strikes      -> STARTED
 #   7. pause marker                                 -> nothing touched
 #   8. a start that FAILS                           -> exit 1 (reported, not swallowed)
+#   9. a SYSTEM-scope runner that is down           -> STARTED, through sudo (v4)
+#  10. an ACTIVE system runner                      -> never touched (status read in its scope)
+#  11. a SYSTEM start refused by sudo               -> exit 1, and the command is named
 #
 # FALSIFICATION: case 2 is the one that matters.  Replace `_alive` with `false` and
 # case 2 goes red: the guard would fight a sweep that is correctly holding the box.
@@ -42,32 +45,59 @@ setup() {
     export SYS_LOG="$SANDBOX/systemctl.log"
     : > "$SYS_LOG"
     # The stub: list-unit-files reports one enabled runner unit; is-active answers from
-    # $ACTIVE which each case sets; anything else is recorded.
+    # The stub: list-unit-files reports one enabled runner unit per scope (the system scope
+    # only when SYS_UNIT is set), is-active answers from $ACTIVE (user) or $ACTIVE_SYS
+    # (system), and READS are never logged — a logged read would red every "nothing was
+    # touched" case.  Writes are logged with their scope.
     cat > "$SANDBOX/bin/systemctl" <<'EOS'
 #!/usr/bin/env bash
-if [[ "$1" == "--user" && "$2" == "list-unit-files" ]]; then
-    printf "actions.runner.test.unit.service enabled enabled\n"; exit 0
-fi
-if [[ "$1" == "--user" && "$2" == "is-active" ]]; then
-    [[ "${ACTIVE:-}" == "active" ]] && { echo active; exit 0; }
-    echo inactive; exit 3
-fi
-if [[ "$1" == "--user" && "$2" == "start" ]]; then
-    printf "%s\n" "$*" >> "$SYS_LOG"
-    [[ "${START_FAILS:-0}" == "1" ]] && exit 1
-    exit 0
-fi
-printf "%s\n" "$*" >> "$SYS_LOG"
+scope=system
+if [[ "${1:-}" == "--user" ]]; then scope=user; shift; fi
+case "${1:-}" in
+  list-unit-files)
+      if [[ "$scope" == user ]]; then
+          printf "actions.runner.test.unit.service enabled\n"
+      elif [[ -n "${SYS_UNIT:-}" ]]; then
+          printf "%s enabled\n" "$SYS_UNIT"
+      fi
+      exit 0 ;;
+  is-active)
+      if [[ "$scope" == user ]]; then
+          [[ "${ACTIVE:-}" == "active" ]] && { echo active; exit 0; }
+      else
+          [[ "${ACTIVE_SYS:-}" == "active" ]] && { echo active; exit 0; }
+      fi
+      echo inactive; exit 3 ;;
+  start)
+      printf "%s start %s\n" "$scope" "${2:-}" >> "$SYS_LOG"
+      if [[ "$scope" == user ]]; then
+          [[ "${START_FAILS:-0}" == "1" ]] && exit 1
+      else
+          [[ "${START_FAILS_SYS:-0}" == "1" ]] && exit 1
+      fi
+      exit 0 ;;
+esac
+printf "%s %s\n" "$scope" "$*" >> "$SYS_LOG"
 exit 0
 EOS
     chmod +x "$SANDBOX/bin/systemctl"
+    # sudo stub: a SYSTEM start goes through it, and a real sudo must never be reachable from
+    # a test.  It records that root was asked, then runs the command.
+    cat > "$SANDBOX/bin/sudo" <<'EOS'
+#!/usr/bin/env bash
+[[ "${1:-}" == "-n" ]] && shift
+printf "sudo %s\n" "$*" >> "$SYS_LOG"
+exec "$@"
+EOS
+    chmod +x "$SANDBOX/bin/sudo"
     export PATH="$SANDBOX/bin:$PATH"
     export CI_RUNNER_GUARD_SYSTEMCTL="$SANDBOX/bin/systemctl"
+    export CI_RUNNER_GUARD_SUDO="$SANDBOX/bin/sudo"
     export CI_RUNNER_GUARD_STATE="$SANDBOX/state"
     export CI_RUNNER_GUARD_LOG_GLOBS="$SANDBOX/logs"
     export CI_RUNNER_GUARD_PAUSE="$SANDBOX/absent.pause"
     export CI_RUNNER_GUARD_STRIKES=1
-    unset ACTIVE START_FAILS
+    unset ACTIVE ACTIVE_SYS START_FAILS START_FAILS_SYS SYS_UNIT
 }
 
 # _record <pid> <ts> — write a hold-request line the way the clean-room journals it.
@@ -123,6 +153,37 @@ _record() {
     run bash "$GUARD"
     [ "$status" -eq 0 ]
     [ ! -s "$SYS_LOG" ]
+}
+
+@test "a SYSTEM-scope runner that is down is restarted, through sudo" {
+    # v4.  A runner installed as a system unit was invisible to this guard: it enumerated
+    # `--user` only and reported "nothing to supervise" while that runner stayed down after a
+    # killed sweep.  The status must be read in its OWN scope too, or a live system unit reads
+    # as "down" and gets started again on every tick.
+    export SYS_UNIT="actions.runner.agent.box.service"
+    run bash "$GUARD"
+    [ "$status" -eq 0 ]
+    grep -q "system start actions.runner.agent.box.service" "$SYS_LOG"
+    grep -q "sudo .*systemctl start actions.runner.agent.box.service" "$SYS_LOG"
+}
+
+@test "an ACTIVE system runner is not touched" {
+    # Both scopes active: the system unit must not be re-started on every tick, which is what
+    # a status read in the WRONG scope would produce (a system unit answers nothing to --user).
+    export SYS_UNIT="actions.runner.agent.box.service"
+    export ACTIVE=active
+    export ACTIVE_SYS=active
+    run bash "$GUARD"
+    [ "$status" -eq 0 ]
+    [ ! -s "$SYS_LOG" ]
+}
+
+@test "a SYSTEM start refused by sudo exits 1 and names the command" {
+    export SYS_UNIT="actions.runner.agent.box.service"
+    export START_FAILS_SYS=1
+    run bash "$GUARD"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"sudo -n systemctl start actions.runner.agent.box.service"* ]]
 }
 
 @test "a start that FAILS exits 1" {

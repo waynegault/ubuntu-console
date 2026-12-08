@@ -16,6 +16,19 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 48
+#   v48 (2026-12-08): the runner hold sees BOTH systemd scopes.  It enumerated
+#     `systemctl --user` only, while systemd/runner-cpu-isolation.conf declares its drop-in
+#     destinations as `system/actions.runner.*` — i.e. it prepares SYSTEM units, whose
+#     <unit>.d lives in /etc/systemd/system.  A runner installed that way was invisible to
+#     this hold and to bin/ci-runner-guard.sh, so it would have competed for CPU through
+#     every measured row while both reported nothing to hold (unproven as a live failure:
+#     no actions.runner.* unit exists on this box in either scope today, which is precisely
+#     why the mismatch survived).  Listing needs no privilege in either scope; a system
+#     unit's stop/start goes through `sudo -n` (seam: _TAC_CLEANROOM_SUDO) and a refusal is
+#     NAMED, so a box without passwordless sudo reads as "could not hold", never as "clear".
+#     Under a `systemctl` function stub the system half is refused outright, because no such
+#     stub can cover the sudo path a test must never take.
 # Module Version: 47
 #   v47 (2026-12-08): _tac_cleanroom_drain_card settles on a TOLERANCE BAND (default
 #     64 MiB, TAC_CLEANROOM_DRAIN_TOL_MIB) instead of three bit-exact consecutive
@@ -1702,6 +1715,93 @@ _tac_cleanroom_stops_allowed() {
 # clean-room measurement.  Switches fleet model off the primary lane, holds watchdogs,
 # stops declared census tenants, holds actions.runner.* CI services, reaps unsupervised
 # CUDA servers, stops the primary lane, and waits for VRAM to drain.
+# _tac_cleanroom_runner_ctl <scope> <action> <unit> [flags...] — one runner unit driven in its
+# OWN systemd scope.  A user unit needs `--user`; a SYSTEM unit needs root, so its action goes
+# through `sudo -n` (never a prompt: a sweep must not hang waiting for a password) and its
+# failure is the caller's to report.
+_tac_cleanroom_runner_ctl() {
+    local _scope="$1" _action="$2" _unit="$3"
+    shift 3
+    if [[ "$_scope" == system ]]; then
+        "${_TAC_CLEANROOM_SUDO:-sudo}" -n systemctl "$_action" "$@" "$_unit"
+    else
+        systemctl --user "$_action" "$@" "$_unit"
+    fi
+}
+
+# _tac_cleanroom_runner_units — every actions.runner.* unit on this box as "<scope>|<unit>".
+#
+# BOTH SCOPES (v48, measured 2026-12-08).  This box's own registrations are user units, but
+# systemd/runner-cpu-isolation.conf declares its destinations as `system/<unit>` — its drop-ins
+# land in /etc/systemd/system/ and describe SYSTEM units.  So a runner installed the way that
+# file prepares for was invisible to this hold AND to bin/ci-runner-guard.sh, and would have
+# competed for CPU through every measured row while both reported a clean box.  Listing needs no
+# privilege in either scope; only acting on a system unit does.
+_tac_cleanroom_runner_units() {
+    local _scope _u
+    for _scope in user system; do
+        while IFS= read -r _u; do
+            [[ -n "$_u" ]] && printf '%s|%s\n' "$_scope" "$_u"
+        done < <(if [[ "$_scope" == user ]]; then
+                     # swallow-ok: an unreadable USER manager yields no units, an answer (none)
+                     systemctl --user list-unit-files 'actions.runner.*' --no-legend 2>/dev/null
+                 else
+                     # swallow-ok: as above, for the SYSTEM manager
+                     systemctl list-unit-files 'actions.runner.*' --no-legend 2>/dev/null
+                 fi | awk '{print $1}')
+    done
+}
+
+# _tac_cleanroom_hold_runners — stand every CI runner down for the sweep, journaling the
+# request that brings it back.  Its own function since v48: the two-scope version pushed
+# _tac_cleanroom_enter past the 100-line counter (§18.3 10.4), and the hold is a unit of work
+# that reads better on its own.
+_tac_cleanroom_hold_runners() {
+    local _runner_units="" _rscope="" _r=""
+    _runner_units=$(_tac_cleanroom_runner_units)
+    while IFS='|' read -r _rscope _r; do
+        [[ -n "$_r" ]] || continue
+        # The stop seam opens only for a `systemctl` FUNCTION (see the header of
+        # tests/unit/88-cleanroom-stop-seam.bats), and a SYSTEM unit's stop goes through
+        # sudo, which no such function can cover — so under a stub the system half is
+        # refused rather than run against the real root manager.
+        if [[ "$_rscope" == system ]] && declare -F systemctl >/dev/null; then
+            _tac_cleanroom_msg \
+                "clean-room: NOT holding system runner $_r - systemctl is a stub (test)"
+            continue
+        fi
+        # swallow-ok: inactive runner units have nothing to hold
+        _tac_cleanroom_runner_ctl "$_rscope" is-active --quiet "$_r" 2>/dev/null || continue
+        # A job in flight is not a free unit -- see _tac_cleanroom_runner_busy above, which
+        # owns the whole finding (v40).
+        if _tac_cleanroom_runner_busy "$_r" "$_rscope"; then
+            _tac_cleanroom_msg \
+                "clean-room: NOT holding $_r - a job is IN FLIGHT; killing it would mark CI red"
+            continue
+        fi
+        # Journal the REQUEST to start it back before taking it down (v38).  A hard
+        # kill of the sweep (SIGKILL, OOM, `wsl --shutdown`) skips restore() entirely,
+        # and the stop above is lost with the stopped-list that held it — measured
+        # 2026-11-25: two autotune sweeps were killed at 00:13 and 00:47 and all three
+        # actions.runner.* units stayed stopped for 30+ min, so ubuntu-console CI
+        # received nothing (CI-RUNNER-OFFLINE-001).  bin/ci-runner-guard.sh reads these
+        # lines and holds the request for a bounded TTL, which keeps a LIVE sweep's
+        # hold intact; here it is only the fallback for the process that dies.
+        _tac_cleanroom_msg "clean-room: runner-hold-request $_r pid=$$ ts=$(date +%s)"
+        # swallow-ok: a failed hold is reported by the else branch below, never hidden
+        if _tac_cleanroom_runner_ctl "$_rscope" stop "$_r" >/dev/null 2>&1; then
+            _TAC_CLEANROOM_RUNNERS_STOPPED+=("$_rscope|$_r")
+            _tac_cleanroom_msg "clean-room: held runner $_r (prevents CI contention)"
+        elif [[ "$_rscope" == system ]]; then
+            _tac_cleanroom_msg \
+                "clean-room: could NOT hold system runner $_r - needs passwordless sudo" \
+                "(sudo -n systemctl stop $_r); CI may contend"
+        else
+            _tac_cleanroom_msg "clean-room: could NOT hold runner $_r - CI may contend"
+        fi
+    done <<< "$_runner_units"
+}
+
 # _tac_cleanroom_runner_busy <unit> — is a GitHub Actions job running in this runner right now?
 #
 # A RUNNING JOB IS NOT A FREE UNIT.  `is-active` is true whenever the listener is up, including
@@ -1719,14 +1819,16 @@ _tac_cleanroom_stops_allowed() {
 # both are reasons not to stop the unit, and the bias is deliberately toward leaving CI alone:
 # a contended reading is a cost, a killed CI run is a false red on main.
 #
-# Returns 0 when a job is in flight (caller must NOT stop), 1 otherwise.
+# Returns 0 when a job is in flight (caller must NOT stop), 1 otherwise.  The SCOPE is
+# required for the `show` query (v48): a system-scope unit answers nothing to `--user show`,
+# which read as "no job in flight" and would have stopped a system runner mid-job.
 _tac_cleanroom_runner_busy() {
-    local _unit="$1" _dir="" _dg="" _work=""
+    local _unit="$1" _scope="${2:-user}" _dir="" _dg="" _work=""
     [[ -n "$_unit" ]] || return 1
     # `if !` rather than `|| _dir=""`: the assignment's status is the substitution's, so this
     # reads a failed probe without a swallow operator and stays safe under `set -e` in any caller.
     # swallow-ok: a unit with no WorkingDirectory yields empty, handled by the -d test below
-    if ! _dir="$(systemctl --user show "$_unit" -p WorkingDirectory --value 2>/dev/null)"; then
+    if ! _dir="$(_tac_cleanroom_runner_ctl "$_scope" show "$_unit" -p WorkingDirectory --value 2>/dev/null)"; then
         _dir=""
     fi
     [[ -n "$_dir" && -d "$_dir/_diag" ]] || return 1
@@ -1833,38 +1935,7 @@ _tac_cleanroom_enter() {
             fi
         done
         # Codes, not words (v38): the file-state column is OFFSET from `first` and
-        # `is-active` says `active`/`inactive` exactly, so neither is parsed by name.
-        # swallow-ok: systemctl error listing runner units is handled by empty output
-        _runner_units=$(systemctl --user list-unit-files 'actions.runner.*' --no-legend 2>/dev/null \
-            | awk '{print $1}') || _runner_units=""
-        for _r in $_runner_units; do
-            [[ -n "$_r" ]] || continue
-            # swallow-ok: inactive runner units have nothing to hold
-            systemctl --user is-active --quiet "$_r" 2>/dev/null || continue
-            # A job in flight is not a free unit -- see _tac_cleanroom_runner_busy below, which
-            # owns the whole finding (v40) and keeps this function inside its 100-line counter.
-            if _tac_cleanroom_runner_busy "$_r"; then
-                _tac_cleanroom_msg \
-                    "clean-room: NOT holding $_r - a job is IN FLIGHT; killing it would mark CI red"
-                continue
-            fi
-            # Journal the REQUEST to start it back before taking it down (v38).  A hard
-            # kill of the sweep (SIGKILL, OOM, `wsl --shutdown`) skips restore() entirely,
-            # and the stop above is lost with the stopped-list that held it — measured
-            # 2026-11-25: two autotune sweeps were killed at 00:13 and 00:47 and all three
-            # actions.runner.* units stayed stopped for 30+ min, so ubuntu-console CI
-            # received nothing (CI-RUNNER-OFFLINE-001).  bin/ci-runner-guard.sh reads these
-            # lines and holds the request for a bounded TTL, which keeps a LIVE sweep's
-            # hold intact; here it is only the fallback for the process that dies.
-            _tac_cleanroom_msg "clean-room: runner-hold-request $_r pid=$$ ts=$(date +%s)"
-            # swallow-ok: a failed hold is reported by the else branch below, never hidden
-            if systemctl --user stop "$_r" >/dev/null 2>&1; then
-                _TAC_CLEANROOM_RUNNERS_STOPPED+=("$_r")
-                _tac_cleanroom_msg "clean-room: held runner $_r (prevents CI contention)"
-            else
-                _tac_cleanroom_msg "clean-room: could NOT hold runner $_r - CI may contend"
-            fi
-        done
+        _tac_cleanroom_hold_runners
         # The reap is NOT covered by the seam: a stop is restorable and recorded in the
         # stopped-list, a kill is neither, and no systemctl stub can cover a `kill`.
         if [[ "${AUTOTUNE_CLEAN_ROOM_REAP_UNSUPERVISED:-1}" == "1" ]]; then
@@ -1901,7 +1972,7 @@ _tac_cleanroom_enter() {
 _tac_cleanroom_restore() {
     (( ${_TAC_CLEANROOM_ENTERED:-0} == 1 )) || return 0
     _TAC_CLEANROOM_ENTERED=0
-    local _w _t _r
+    local _w _t _r _rscope _runit
     for _w in "${_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]:-}"; do
         [[ -n "$_w" ]] || continue
         # swallow-ok: a failed release is reported by the else branch below, never hidden
@@ -1924,11 +1995,14 @@ _tac_cleanroom_restore() {
     _TAC_CLEANROOM_TENANTS_STOPPED=()
     for _r in "${_TAC_CLEANROOM_RUNNERS_STOPPED[@]:-}"; do
         [[ -n "$_r" ]] || continue
+        # "<scope>|<unit>": a system unit goes back through sudo, a user unit through --user.
+        _rscope="${_r%%|*}"
+        _runit="${_r#*|}"
         # swallow-ok: a failed release is reported by the else branch below, never hidden
-        if systemctl --user start "$_r" >/dev/null 2>&1; then
-            _tac_cleanroom_msg "clean-room: released runner $_r"
+        if _tac_cleanroom_runner_ctl "$_rscope" start "$_runit" >/dev/null 2>&1; then
+            _tac_cleanroom_msg "clean-room: released runner $_runit"
         else
-            _tac_cleanroom_warn "clean-room: FAILED to release $_r - start it by hand"
+            _tac_cleanroom_warn "clean-room: FAILED to release $_runit - start it by hand"
         fi
     done
     _TAC_CLEANROOM_RUNNERS_STOPPED=()

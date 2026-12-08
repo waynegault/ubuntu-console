@@ -29,8 +29,10 @@
 #      shorter than a lost night).  That is what keeps it from fighting a live sweep —
 #      llm/lib/llama-watchdog-guard.sh learned the same lesson the hard way (its v6 note).
 #
-# RESTART means `systemctl --user start`: the units are `Restart=always`, so a start that
-#        finds nothing wrong is enough, and no unit file is edited here.
+# RESTART means `systemctl --user start` for a USER unit and `sudo -n systemctl start` for a
+#        SYSTEM one: the units are `Restart=always`, so a start that finds nothing wrong is
+#        enough, and no unit file is edited here.  The status is read in the unit's own scope,
+#        because a system unit answers nothing to `--user is-active`.
 #
 # OPT OUT: `touch /dev/shm/ci-runner-guard.pause` for a deliberate, operator-owned stop.
 #
@@ -42,7 +44,14 @@
 # and never touches a production unit.  See --selftest-* options at the foot of the file.
 #
 # AI INSTRUCTION: Increment Module Version on any change.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-08): BOTH SCOPES.  This guard enumerated `--user` only, while
+#     systemd/runner-cpu-isolation.conf declares its drop-ins for SYSTEM units
+#     (`system/actions.runner.*` -> /etc/systemd/system/<unit>.d), so a runner installed the way
+#     that file prepares for would have been stopped by a sweep and then never restarted here —
+#     the same silent offline CI-RUNNER-OFFLINE-001 describes, and the guard would have printed
+#     "nothing to supervise" over it.  Enumeration and status now cover both scopes; a system
+#     start goes through `sudo -n` (CI_RUNNER_GUARD_SUDO is the seam) and a failure names it.
 #   v3 (2026-11-26): the file's missing `# end of file` marker.  `tests/tactical-console-fast.bats`
 #     ("hygiene: all scripts end with # end of file marker") requires it of every bin/*.sh, and
 #     the suite was red at the pushed tip.  Marker only; no behaviour change.
@@ -69,6 +78,9 @@ STRIKES="$STATE_DIR/ci-runner-guard.strikes"
 # legitimately down without a dead requester to explain it.
 STRIKE_THRESHOLD="${CI_RUNNER_GUARD_STRIKES:-2}"
 SYSTEMCTL="${CI_RUNNER_GUARD_SYSTEMCTL:-systemctl}"
+# A SYSTEM-scope unit needs root.  `-n` so an unattended tick can never sit on a password
+# prompt; the failure is reported with the command that would fix it.
+SUDO="${CI_RUNNER_GUARD_SUDO:-sudo}"
 
 # Logs read for hold requests.  Tests point these at fixtures.
 LOG_DIRS=()
@@ -95,10 +107,43 @@ warn() {
 
 # ── the units this box is meant to be running ────────────────────────────────
 # Enabled runner units only: an intentionally-disabled unit is not owed anything.
+# Prints "<scope>\t<unit>" for the USER and the SYSTEM manager, because a runner registration
+# can live in either (v4) and a scope this guard cannot see is a runner it would leave down.
 _enabled_runner_units() {
-    # swallow-ok: no runner units on the box is an answer (empty list), not an error
-    "$SYSTEMCTL" --user list-unit-files 'actions.runner.*' --no-legend 2>/dev/null \
-        | awk '$2 == "enabled" {print $1}'
+    local scope
+    for scope in user system; do
+        if [[ "$scope" == user ]]; then
+            # swallow-ok: no runner units in that scope is an answer (empty list), not an error
+            "$SYSTEMCTL" --user list-unit-files 'actions.runner.*' --no-legend 2>/dev/null
+        else
+            # swallow-ok: as above, for the SYSTEM manager
+            "$SYSTEMCTL" list-unit-files 'actions.runner.*' --no-legend 2>/dev/null
+        fi | awk -v s="$scope" '$2 == "enabled" {print s"\t"$1}'
+    done
+}
+
+# _unit_state <scope> <unit> — the word systemd answers for that unit in its own scope.
+_unit_state() {
+    local scope="$1" unit="$2"
+    # swallow-ok: is-active exits 3 for inactive; its WORD is the answer, not the code
+    if [[ "$scope" == system ]]; then
+        # swallow-ok: is-active exits 3 for inactive; the WORD on stdout is the answer
+        "$SYSTEMCTL" is-active "$unit" 2>/dev/null || true
+    else
+        # swallow-ok: as above, in the user manager
+        "$SYSTEMCTL" --user is-active "$unit" 2>/dev/null || true
+    fi
+}
+
+# _start_unit <scope> <unit> — start it where it lives; the return code is the verdict, so a
+# refusal (no passwordless sudo, say) reaches the caller's failure branch instead of vanishing.
+_start_unit() {
+    local scope="$1" unit="$2"
+    if [[ "$scope" == system ]]; then
+        "$SUDO" -n "$SYSTEMCTL" start "$unit"
+    else
+        "$SYSTEMCTL" --user start "$unit"
+    fi
 }
 
 # ── the journal of hold requests ─────────────────────────────────────────────
@@ -160,16 +205,15 @@ main() {
     local units
     units=$(_enabled_runner_units)
     if [[ -z "$units" ]]; then
-        warn "no enabled actions.runner.* units on this box — nothing to supervise"
+        warn "no enabled actions.runner.* units in either scope on this box — nothing to supervise"
         return 0
     fi
 
-    local had_failure=0 acted=0 unit state pid ts now req
+    local had_failure=0 acted=0 scope unit state pid ts now req
     now=$(date +%s)
-    while IFS= read -r unit; do
+    while IFS=$'\t' read -r scope unit; do
         [[ -n "$unit" ]] || continue
-        # swallow-ok: is-active exits 3 for inactive; its WORD is the answer, not the code
-        state=$("$SYSTEMCTL" --user is-active "$unit" 2>/dev/null || true)
+        state=$(_unit_state "$scope" "$unit")
         if [[ "$state" == "active" ]]; then
             _strike_set "$unit" 0
             continue
@@ -201,12 +245,16 @@ main() {
             warn "$unit is down with no hold record (strike $n) — restart owed"
         fi
 
-        if "$SYSTEMCTL" --user start "$unit"; then
-            warn "STARTED $unit (CI listeners were down with nothing holding them)"
+        if _start_unit "$scope" "$unit"; then
+            warn "STARTED $unit ($scope scope; CI listeners were down with nothing holding them)"
             _strike_set "$unit" 0
             acted=$((acted + 1))
         else
-            warn "START FAILED for $unit — needs a hand: systemctl --user start $unit"
+            if [[ "$scope" == system ]]; then
+                warn "START FAILED for $unit — a SYSTEM unit needs root: sudo -n systemctl start $unit"
+            else
+                warn "START FAILED for $unit — needs a hand: systemctl --user start $unit"
+            fi
             had_failure=1
         fi
     done <<< "$units"

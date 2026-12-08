@@ -121,4 +121,39 @@ EOS
     [[ "$output" != *"REAPED"* ]]
 }
 
-# end of file
+@test "seam open: a SYSTEM-scope runner is named and refused, never stopped through sudo" {
+    # v48 enumerates both scopes, because the drop-ins this repo declares are for SYSTEM units.
+    # A system unit's stop needs root, which no `systemctl` function can stand in for — so the
+    # seam must refuse the system half rather than reach the real root manager.  The sudo stub
+    # would leave a marker if it were ever called; it must not be.
+    export TAC_CLEANROOM_ALLOW_STOPS=1
+    local bin="$SANDBOX/bin"
+    mkdir -p "$bin"
+    cat > "$bin/sudo" <<'EOS'
+#!/usr/bin/env bash
+printf "SUDO CALLED: %s\n" "$*" >> "$SYS_LOG"
+exit 0
+EOS
+    chmod +x "$bin/sudo"
+    run env PATH="$bin:$PATH" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() {
+            if [[ "${1:-}" == "--user" && "$2" == "list-unit-files" ]]; then
+                printf "actions.runner.user.service enabled\n"; return 0
+            fi
+            if [[ "${1:-}" == "list-unit-files" ]]; then
+                printf "actions.runner.sys.service enabled\n"; return 0
+            fi
+            if [[ "${1:-}" == "is-active" || "${2:-}" == "is-active" ]]; then return 0; fi
+            printf "%s\n" "$*" >> "$SYS_LOG"
+            return 0
+        }
+        LLM_AUTOTUNE_CENSUS=""
+        _tac_cleanroom_enter "$1" "" ""
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    grep -q "stop actions.runner.user.service" "$SYS_LOG"
+    ! grep -q "actions.runner.sys.service" "$SYS_LOG"
+    ! grep -q "SUDO CALLED" "$SYS_LOG"
+    [[ "$output" == *"NOT holding system runner actions.runner.sys.service"* ]]
+}
