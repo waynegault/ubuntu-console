@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
 # standby-keeper.sh — keep this box OUT of Windows Modern Standby (S0ix) while a run is in progress.
+# Module Version: 3
+#   v3 (2026-12-08): records the measured present state of the thing this defends against.
+#     powercfg now reads STANDBYIDLE 300 s on AC / 180 s on DC (the v1 header's "BOTH 0" is
+#     stale) and this box offers S0 Low Power Idle only.  Measured in the autotune-1 run of
+#     2026-12-08: Modern Standby entered once per minute from 10:36 and clamped the dGPU to
+#     27% of max clock for the whole second position, which is what the autotune now refuses
+#     as card_clamped (autotune-model v187).  No behaviour change here; the owed fix is the
+#     install (enable standby-awake.timer, provision C:\models\nudge.ps1), which this script
+#     cannot do to itself.
 #   v2 (2026-11-22): one sample row now carries the three fields a thermal-soak plateau is judged
 #     from — temperature.gpu, clocks.max.sm and the throttle-reason bitmask — so clocks.log can
 #     explain a damped row (663 vs 2411 MHz) instead of only showing it.  Columns are APPENDED after
@@ -17,11 +25,21 @@
 #   A3  (standby) single 10.85  c=4 25.10  c=16 39.91
 #   A3R (awake)   single 39.27  c=4 62.75  c=16 90.02
 #
-# WHY INJECTED INPUT AND NOT A POWER SETTING. VIDEOIDLE and STANDBYIDLE are BOTH 0 on this machine
-# (verified with powercfg /query SCHEME_CURRENT) and the box still entered Modern Standby 3m47s later
-# with Reason: Idle Timeout. The display timer is not the governing timer, so the only intervention
-# with a measurement behind it is a synthetic input event. The keeper also samples pstate / SM clock /
-# power / utilisation every 30 s, so no benchmark row can be quoted without knowing the card was awake.
+# WHY INJECTED INPUT AND NOT A POWER SETTING. When this was written, VIDEOIDLE and STANDBYIDLE were
+# BOTH 0 on this machine (verified with powercfg /query SCHEME_CURRENT) and the box still entered
+# Modern Standby 3m47s later with Reason: Idle Timeout. The display timer is not the governing timer,
+# so the only intervention with a measurement behind it is a synthetic input event. The keeper also
+# samples pstate / SM clock / power / utilisation every 30 s, so no benchmark row can be quoted
+# without knowing the card was awake.
+#
+# THE TIMEOUTS ARE NO LONGER 0 (measured 2026-12-08).  powercfg now reads STANDBYIDLE at 0x12c
+# (300 s) on AC and 0xb4 (180 s) on DC, and `powercfg /a` reports this box offers S0 Low Power Idle
+# ONLY — S1/S2/S3 are unavailable, so there is no classic sleep to fall back on.  That is exactly the
+# 10:36 onset of the autotune-1 clamp: Kernel-Power 506 "entering Modern Standby, Reason: Idle
+# Timeout" once per minute, woken only by a mouse move at 10:41:53.  Two links were missing and both
+# are still owed: this unit had never run (standby-awake.timer was linked but never enabled) and
+# C:\models\nudge.ps1 does not exist, so even an armed keeper logs `nudge rc=1` and nothing wakes the
+# box.  A comment cannot fix either; the install has to.
 #
 # LIFECYCLE (Wayne, 2026-11-04: "standby-keeper.service should only operate during runs"). This unit
 # has NO [Install] section and is deliberately STATIC: `systemctl --user enable` fails, so it cannot

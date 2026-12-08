@@ -3,6 +3,15 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.22 (2026-12-08, the standby defender's missing half): install dotfiles/nudge.ps1 to
+#   C:\models\nudge.ps1, the path bin/standby-keeper.sh already looks for.  Measured in the
+#   autotune-1 run of 2026-12-08: the box entered Modern Standby on Idle Timeout once a minute
+#   from 10:36 with STANDBYIDLE at 300 s on AC, clamped the dGPU to 27% of max clock, and the
+#   keeper could not have prevented it — the file did not exist, nor did its directory, so an
+#   armed keeper logs `nudge rc=1` forever.  The timer is deliberately NOT enabled here (it
+#   holds the box awake during runs, which is a scheduling decision); the command is printed.
+#   The shipped script is verified in place by `nudge.ps1 -Check`, which reports the host idle
+#   counter either side of its tap (measured 2026-12-08: 4000 ms -> 47 ms).
 # v1.21 (2026-12-02, the GPU clock lock gets a grant): `model bench` cannot lift the Modern
 #   Standby clamp through `sudo nvidia-smi` — the binary is only on PATH via ~/.npm-global/bin,
 #   which sudo strips, and sudoers grants nothing for it ("sudo: 'nvidia-smi': command not
@@ -874,6 +883,43 @@ else
          "           Recorded, not run. Apply with: ./install.sh --print-sudo | sudo bash"
 fi
 unset _clock_src _clock_dest _clock_sudoers _want_rule
+
+# ── Standby nudge (the host half of bin/standby-keeper.sh) ───────────────────
+# The keeper's only intervention is a synthetic F15 event, and it looks for that script at
+# C:\models\nudge.ps1 (STANDBY_KEEPER_NUDGE_PS).  Measured 2026-12-08: the file did not exist and
+# the directory did not either, so the keeper — even when started — logged `nudge rc=1` every 30 s
+# and the box still entered Modern Standby on Idle Timeout, clamping the dGPU to 27% of max clock
+# during an autotune row.  The script now lives in the repo (dotfiles/nudge.ps1) and is placed
+# here, so the defender's one dependency is versioned and installed rather than remembered.
+#
+# The TIMER IS NOT ENABLED HERE.  standby-awake.timer keeps the box awake whenever a measurement
+# holds the card, which is a scheduling decision rather than an install step; the command is
+# printed instead.  `nudge.ps1 -Check` verifies the tap in place (it reports the idle counter
+# either side) — run it from Windows PowerShell if a row still reads clamped.
+_nudge_src="$REPO/dotfiles/nudge.ps1"
+_nudge_dir="/mnt/c/models"
+_nudge_dest="$_nudge_dir/nudge.ps1"
+if [[ ! -f "$_nudge_src" ]]
+then
+    warn "  WARNING: dotfiles/nudge.ps1 is missing — the standby keeper cannot nudge the host"
+elif [[ ! -d /mnt/c ]]
+then
+    echo "  $_nudge_dest - skipped (no /mnt/c: this is not a WSL install)"
+elif mkdir -p "$_nudge_dir" 2>/dev/null && cmp -s "$_nudge_src" "$_nudge_dest" 2>/dev/null
+then
+    echo "  $_nudge_dest - already current (skipped)"
+elif cp -f "$_nudge_src" "$_nudge_dest" 2>/dev/null
+then
+    echo "  $_nudge_dest - installed"
+else
+    warn "  WARNING: could not write $_nudge_dest — the standby keeper cannot nudge the host"
+fi
+if [[ -d /mnt/c ]]
+then
+    echo "  NOTE: standby-awake.timer is NOT enabled by this installer (it holds the box awake" \
+         "during runs). Arm it with: systemctl --user enable --now standby-awake.timer"
+fi
+unset _nudge_src _nudge_dir _nudge_dest
 
 # ── System drop-ins (/etc/systemd/system/<unit>.service.d) ───────────────────
 # The same declarations, at the root-owned destinations: `system/<unit> <name>`.
