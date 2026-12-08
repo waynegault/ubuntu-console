@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 186
+# Module Version: 187
 #   v186 (2026-12-08): the engram OFF arm is PRICED before it is launched.
 #     __autotune_engram_off_footprint computes what `off` must hold on the device
 #     (model minus what ngl leaves on the host, via __autotune_host_weight_bytes, plus
@@ -10,11 +10,28 @@
 #     untouched, instead of being launched to prove it.  Measured in the autotune-1 run
 #     of 2026-12-08 (Qwen4-35B-A3B, 59405 MiB, ctx 1048576, f16/f16): the off arm spent
 #     ~2 min loading and died in common_init_from_params with `CUDA error`
-#     (at-fail: classification=resource_exhausted), and every probe AFTER it measured a
-#     degraded card — on 48.91 tps, threads 40.83, then the second position 20.54 against
-#     p1 50.32 at 27% of max SM clock, the drift term that stamped the row INDICATIVE.
+#     (at-fail: classification=resource_exhausted).  CORRECTED 2026-12-08: this header
+#     first blamed that OOM for the damped probes that followed, and the host's own log
+#     refutes it — Windows entered Modern Standby at 10:36, three minutes AFTER the
+#     10:33 OOM, and the 27%-of-max clock that stamped the row INDICATIVE is that clamp
+#     (see v187).  The arm's OOM is still worth not spending: it costs a load and it
+#     leaves a CUDA error behind, but it was not the cause of the bad measurement.
 #     __autotune_kv_bytes_per_element (q8_0 1.06, f16 2.0, q4_0 0.56) feeds the estimate
 #     with the LARGER of the two dtypes, because an arm that only just misses still dies.
+#   v187 (2026-12-08): a CLAMPED card refuses the row instead of stamping it indicative.
+#     The clock-floor arm used to save the damped figure with meas_state=indicative; the
+#     autotune-1 run of 2026-12-08 wrote 20.54 tps at 27% of max clock beside the real
+#     50.32 that way.  Wayne ruled on 2026-12-02 that a bench is either not run while
+#     clamped or the clamp is lifted, and 11e's `model bench` already implements it as
+#     VOID (__bench_clock_note); this is that ruling in the autotune path.  The refusal
+#     names `card_clamped`, files stage=clock, and points at the lift.  Root cause of the
+#     2026-12-08 clamp, from the host: Kernel-Power 506 "entering Modern Standby, Reason:
+#     Idle Timeout" once per minute from 10:36, woken only by a mouse move at 10:41:53 —
+#     with STANDBYIDLE at 300 s on AC (0x12c) and 180 s on DC (0xb4), and this box
+#     offering S0 Low Power Idle only.  The guest cannot lift it; bin/standby-keeper.sh is
+#     the mechanism, and it had never run (timer linked, not enabled; C:\models\nudge.ps1
+#     absent).  The bounded wait-and-retry that `model bench` runs inside 900 s is still
+#     owed here: it needs this block's verdict order inverted to re-measure the position.
 #   v185 (2026-12-07): engram offload becomes a swept, recorded dimension.  New
 #     registry column engram (51, 01-constants v67): the sweep compares the
 #     certified on-argv (-ot per_layer_token_embd=CPU + --lazy-mode, mmap kept)
@@ -715,6 +732,9 @@ ngl, plus any staged shard) exceeds MemAvailable — guest RAM is the wall, not 
 (a slow load or a degraded adapter, NOT an OOM)" ;;
         adapter_degraded)   printf '%s%s\n' "WSL2 GPU adapter degraded (CUDA cycle budget, " \
             "stalls, a tps collapse, or kernel dxgkrnl errors; restart WSL)" ;;
+        card_clamped)       printf '%s%s%s\n' "the card was CLAMPED (below the " \
+            "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}% clock floor) for the whole measurement — a clamp " \
+            "measures the HOST's power state, not the model; arm bin/standby-keeper.sh and re-run" ;;
         missing_dependency) printf "missing required autotune components or shell functions" ;;
         certified)          printf 'certified' ;;
         *)                  printf 'unclassified (the launch output matched no known signature)' ;;
@@ -744,7 +764,9 @@ __autotune_write_result() {
         # is the adapter degrading under load, and the bench must say so (v144).
         _stage="collapse"; _cls="adapter_degraded"
     elif [[ -n "${_PREFLIGHT_CLASS:-}" ]]; then
-        _stage="preflight"; _cls="$_PREFLIGHT_CLASS"
+        # A refusal is usually a PREFLIGHT one, but not always: the clock gate refuses at
+        # Phase 6, after the measurement, so the stage is nameable by the caller (v187).
+        _stage="${_PREFLIGHT_STAGE:-preflight}"; _cls="$_PREFLIGHT_CLASS"
     elif [[ -r "/tmp/at-fail-$$" ]]; then
         _stage="launch"
         _cls=$(sed -n 's/^classification=//p' "/tmp/at-fail-$$" | head -1)
@@ -5562,12 +5584,40 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
                 _clk_verdict=$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")
                 case "$_clk_verdict" in
-                    floor) echo "  SM clock is ${_clock_of_max}% of its maximum — below the" \
-                                "${AUTOTUNE_CLOCK_FLOOR_PCT}% floor — stamping this row INDICATIVE:"
-                           echo "  the card was clamped, so the number is a measurement of the clamp,"
-                           echo "  not of the configuration."
-                           _meas_state="indicative"
-                           _append_verdict_reason "SM clock ${_clock_of_max}% < ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor" ;;
+                    floor)
+                           # A CLAMPED CARD IS NOT A MEASUREMENT (v187, 2026-12-08).  Wayne ruled
+                           # 2026-12-02 that a bench is either not run while the card is clamped or
+                           # the clamp is lifted, and `model bench` implements that as VOID in
+                           # 11e-llm-model.sh (__bench_clock_note).  Autotune only STAMPED the row
+                           # indicative and saved the figure, which is how 20.54 tps at 27% of max
+                           # clock was written beside a real 50.32 — the level is a measurement of
+                           # the host's power state, so keeping it as any kind of tps is a lie.
+                           #
+                           # The clamp is host-side and the guest cannot lift it: the driver refuses
+                           # --lock-gpu-clocks and --reset-gpu-clocks at any level (measured
+                           # 2026-12-02 via the path-named root helper).  Measured 2026-12-08: the
+                           # box entered Windows Modern Standby on Idle Timeout once per minute
+                           # from 10:36 (Kernel-Power 506) with STANDBYIDLE at 300 s on AC, and the
+                           # only thing that woke it was a mouse move at 10:41:53 — after the save.
+                           # So this REFUSES the row and names the lift (bin/standby-keeper.sh via
+                           # standby-awake.timer), rather than persisting a damped figure.
+                           # `model bench` additionally waits and retries inside a 900 s budget; this
+                           # path does not yet, because its verdict order (drift, then clocks) would
+                           # have to be inverted to re-measure the position.  Owed, not forgotten.
+                           echo "  VOID: card clamped at ${_clock_of_max}% of max clock" \
+                                "(floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%) — a clamp is not measured"
+                           echo "  the clamp is the HOST's power state (Modern Standby); this guest" \
+                                "cannot lift it, so the figure is refused rather than saved."
+                           _clamp_reason="SM clock ${_clock_of_max}% < ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor (VOID)"
+                           _append_verdict_reason "$_clamp_reason"
+                           # stage=clock: this refusal happens AFTER the measurement, so it must
+                           # not be filed as a preflight refusal in the batch's result file.
+                           _PREFLIGHT_STAGE="clock"
+                           _clamp_detail="card clamped at ${_clock_of_max}% of max clock"
+                           _clamp_detail+=" (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%) at ctx $(fmt "$BEST_CTX")"
+                           _clamp_detail+=" — the row is VOID, not indicative; arm bin/standby-keeper.sh"
+                           _clamp_detail+=" via standby-awake.timer (nudge.ps1) and re-run"
+                           _preflight_refuse card_clamped 1 "$_clamp_detail" ;;
                     trend) echo "  SM clock still trending ${_clock_trend_pct}% between the halves of its sample"
                            echo "  window (tolerance ${AUTOTUNE_PLATEAU_TOL_PCT}%) — stamping this row INDICATIVE:"
                            echo "  the card was not at a steady clock, so the number is not comparable."

@@ -1364,12 +1364,55 @@ EOF
     run __autotune_clock_state "$stub"
     [[ "$status" -eq 2 ]] || { echo "an unreadable clock must return 2, not demote (rc=$status)"; return 1; }
 
-    # WIRING: both terms run at certification and both demote the row.
+    # WIRING: both terms run at certification.  A TRENDING clock demotes the row to
+    # indicative; a CLAMPED one refuses it outright (v187, see the case below).
     local src
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
     [[ "$src" == *'__autotune_clock_state nvidia-smi'* ]]
     [[ "$src" == *'was not at a steady clock'* ]]
-    [[ "$src" == *'the card was clamped'* ]]
+    [[ "$src" == *'VOID: card clamped at'* ]]
+}
+
+@test "3d: a CLAMPED card is refused as VOID, not stamped indicative and saved" {
+    # Criterion: Wayne's 2026-12-02 ruling ("there is absolutely no point running bench when
+    # the pc is clamped") as implemented for `model bench` in 11e (__bench_clock_note writes
+    # VOID).  Autotune only stamped meas_state=indicative and SAVED the figure, which is how
+    # the autotune-1 run of 2026-12-08 persisted 20.54 tps at 27% of max clock beside the real
+    # 50.32 — a clamp measures the HOST's power state, so any tps derived from it is a lie.
+    #
+    # WHAT THIS CASE CATCHES: the floor arm regressing to a demotion, the refusal losing its
+    # classification, and the refusal being placed AFTER the profile save (a gate that fires
+    # too late to stop the write).  The floor arm is inline top-level code, so this is a
+    # SOURCE assertion — it pins the form of the fix, not a run; the label is exercised for
+    # real below, because that one is a function.
+    local src floor_line save_line
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'_PREFLIGHT_STAGE="clock"'* ]] \
+        || { echo "the clamp refusal must not be filed as a preflight refusal"; return 1; }
+    [[ "$src" == *'_preflight_refuse card_clamped 1'* ]] \
+        || { echo "a clamped row must be refused with the card_clamped classification"; return 1; }
+    if grep -qF 'floor — stamping this row INDICATIVE' "$REPO_ROOT/scripts/autotune-model.sh"; then
+        echo "the floor arm must not demote-and-save any more"; return 1
+    fi
+
+    # ORDER: the refusal must precede the save, or the row is written anyway.
+    floor_line=$(grep -nF '_preflight_refuse card_clamped 1' "$REPO_ROOT/scripts/autotune-model.sh" \
+        | head -1 | cut -d: -f1)
+    save_line=$(grep -nF '__llm_autotune_profile_save "$MODEL_FILE"' \
+        "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    [[ -n "$floor_line" && -n "$save_line" && "$floor_line" -lt "$save_line" ]] \
+        || { echo "the clamp refusal must run before the profile save (clamp=$floor_line save=$save_line)"; return 1; }
+
+    # BEHAVIOURAL: the classification renders the reason an operator reads, naming the lift.
+    run bash -c '
+        set -u
+        '"$(sed -n '/^__autotune_failure_label() {/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"'
+        __autotune_failure_label card_clamped'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"CLAMPED"* ]]
+    [[ "$output" == *"60% clock floor"* ]]
+    [[ "$output" == *"standby-keeper"* ]]
+    [[ "$output" != *"unclassified"* ]]
 }
 
 @test "3c: a collapsed row exits 3 BEFORE the profile save" {
