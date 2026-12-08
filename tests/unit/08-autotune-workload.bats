@@ -1436,6 +1436,16 @@ EOF
     [[ "$src" == *'__autotune_window_clock_state'* ]] \
         || { echo "the retry must re-read the loaded window, not a bare clock"; return 1; }
 
+    # v189: the re-measure must RECOMPUTE _meas_drift_pct from the new p2 — v188 reassigned
+    # _meas_pos2 but left drift holding the clamped measurement's figure, so the reordered
+    # verdict still scored the discarded measurement.  Pin the assignment between the
+    # re-measure and the clock re-read.
+    local lift_seg
+    lift_seg=$(sed -n '/_BENCH_WARM_LABEL="drift-p2-lift"/,/__autotune_window_clock_state/p' \
+        "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$lift_seg" == *'_meas_drift_pct=$(__autotune_position_drift'* ]] \
+        || { echo "the lift re-measure must recompute _meas_drift_pct, not reuse the clamped one"; return 1; }
+
     local gate_line drift_line
     gate_line=$(grep -nF 'VOID: card clamped at' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
     drift_line=$(grep -nF 'if (( _pos2_skipped == 1 )); then' "$REPO_ROOT/scripts/autotune-model.sh" \

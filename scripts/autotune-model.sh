@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 188
+# Module Version: 189
+#   v189 (2026-12-08): the clamp-lift re-measure now RECOMPUTES the drift term it was moved
+#     below the clock gate to judge.  v188 reassigned _meas_pos2 but left _meas_drift_pct
+#     holding the clamped first measurement's drift (computed at the original p2 site), so
+#     the reordered verdict still scored the discarded figure — a lifted healthy p2 kept
+#     the phantom 59% drift, and a bad re-measure passed on a stale-good one.  The lift
+#     block clears and recomputes drift from the new p2, mirroring the original site's
+#     `[[ -n ]]` guard so a failed re-measure leaves drift empty rather than stale.
 #   v186 (2026-12-08): the engram OFF arm is PRICED before it is launched.
 #     __autotune_engram_off_footprint computes what `off` must hold on the device
 #     (model minus what ngl leaves on the host, via __autotune_host_weight_bytes, plus
@@ -5625,6 +5632,9 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                _BENCH_WARM_LABEL=""
                                _autotune_absorb_warm_state _P2_WARM_COLD
                                _clear_bench_spec
+                               _meas_drift_pct=""
+                               [[ -n "$_meas_pos2" ]] \
+                                   && _meas_drift_pct=$(__autotune_position_drift "${BEST_TPS:-0}" "$_meas_pos2")
                                __autotune_window_clock_state
                                if (( _clock_rc == 0 )); then
                                    IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
