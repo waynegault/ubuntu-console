@@ -2,7 +2,16 @@
 # ─── Module: 06-hooks ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-08): the (.venv) badge also reports a TREE that ships one.  The badge used
+#   to require $VIRTUAL_ENV, which only VS Code's python-envs extension set — and both of its
+#   modes cost more than the badge was worth here: `command` types `source …/activate` into
+#   the scrollback (Wayne objected to the line), `shellStartup` edits the shell rc and failed
+#   EACCES against the read-only ~/.bashrc.  Activation is off, so a repo with a .venv showed
+#   no badge at all.  __tac_project_venv_label walks up to 8 ancestors with builtin tests only
+#   (no fork per prompt) and requires an executable .venv/bin/python{,3}, so an empty .venv
+#   directory earns nothing.  An ACTIVE venv still wins, keeping the two meanings separate:
+#   set means this shell is in it, derived means this tree has one.
 #   v15 (2026-12-08): the preexec trap no longer PRINTS a blank line, only records that a
 #   command ran.  It used to `echo` for "visual breathing room" before every command's
 #   output, but PS1 already begins with \n, so a command producing no output (source,
@@ -117,6 +126,38 @@ else
     _TAC_ADMIN_BADGE=""
 fi
 
+# __tac_project_venv_label — set _TAC_VENV_LABEL when the CWD is inside a tree that ships a
+#   .venv.  Returns 0 when it found one.  Sets a variable instead of printing, because the
+#   caller would otherwise need $(…) and fork on every prompt.
+#
+#   WHY.  The badge used to mean exactly one thing: $VIRTUAL_ENV is set, so this shell is in
+#   that venv.  VS Code's python-envs extension is what set it, and its two modes both cost
+#   more than the badge is worth here — `command` TYPES `source …/activate` into the
+#   scrollback (measured 2026-12-08, the line Wayne objected to), and `shellStartup` edits
+#   the shell's rc file, which failed EACCES against the read-only ~/.bashrc (0444, by
+#   ruling).  Activation is therefore off, and the badge had to come from somewhere that
+#   does not lie about the shell: it now reports the TREE.  An active venv still wins, so
+#   the two meanings never conflict — set means active, derived means "this repo has one".
+#
+#   COST.  A builtin-only upward walk (at most _TAC_VENV_MAX_HOPS stat pairs, no forks) on
+#   every prompt.  Bounded because a venv above the workspace root is not the project's.
+function __tac_project_venv_label() {
+    local _dir="$PWD" _hops=0 _max="${_TAC_VENV_MAX_HOPS:-8}"
+    _TAC_VENV_LABEL=""
+    while (( _hops < _max )); do
+        if [[ -x "$_dir/.venv/bin/python" || -x "$_dir/.venv/bin/python3" ]]
+        then
+            _TAC_VENV_LABEL=".venv"
+            return 0
+        fi
+        [[ -z "$_dir" || "$_dir" == "/" ]] && break
+        _dir="${_dir%/*}"
+        [[ -z "$_dir" ]] && _dir="/"
+        _hops=$(( _hops + 1 ))
+    done
+    return 1
+}
+
 # custom_prompt_command — PROMPT_COMMAND handler: updates PS1, history, error badge.
 function custom_prompt_command() {
     local lastExit=$?
@@ -153,10 +194,16 @@ function custom_prompt_command() {
     local exit_badge=" \[${C_Error}\]${CROSS_MARK}\[${C_Reset}\] "
     (( lastExit == 0 )) && exit_badge=" \[${C_Success}\]${CHECK_MARK}\[${C_Reset}\] "
     local ps1_path="\[${C_Info}\]\w\[${C_Reset}\]"
-    local ps1_venv=""
-    # Fork-free basename: the prompt runs on every command, and a $(basename …)
-    # subshell is a fork of this (large) shell's address space on each one.
-    [[ -n "${VIRTUAL_ENV:-}" ]] && ps1_venv=" \[${C_Success}\](${VIRTUAL_ENV##*/})\[${C_Reset}\]"
+    local ps1_venv="" _venv_label=""
+    # An ACTIVE venv wins, and its name is taken without a fork ($(basename …) would fork
+    # this large shell's address space on every prompt).  With no venv active, fall back to
+    # the tree's own .venv — see __tac_project_venv_label for why that exists.
+    if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+        _venv_label="${VIRTUAL_ENV##*/}"
+    elif __tac_project_venv_label; then
+        _venv_label="${_TAC_VENV_LABEL:-}"
+    fi
+    [[ -n "$_venv_label" ]] && ps1_venv=" \[${C_Success}\](${_venv_label})\[${C_Reset}\]"
 
     PS1="\n${ps1_user}${_TAC_ADMIN_BADGE}${exit_badge}${ps1_path}${ps1_venv} \[${C_Dim}\]> \[${C_Reset}\]"
 }

@@ -327,4 +327,65 @@ FEED
     [[ "$output" == *"BADGE=CHECK"* ]]
 }
 
+# ── the (.venv) badge: the tree, when no venv is active (06-hooks v16) ────────
+# The badge used to require $VIRTUAL_ENV, which only VS Code's python-envs extension set.
+# Its echo-free mode edits the shell rc and failed EACCES against the read-only ~/.bashrc,
+# so activation is off and a repo carrying a .venv showed nothing.  Wayne, 2026-12-08: keep
+# the badge in a repo with a venv.  These three cases pin both halves of the rule:
+# derived from the TREE when nothing is active, and still overridden by an ACTIVE venv.
+# Assertions read the badge via a printed sentinel, because the typed command itself
+# contains the literal "(.venv)" and would satisfy a naive substring test.
+
+@test "prompt badge: a repo that ships a .venv shows it from a subdirectory" {
+    local proj="$BATS_TEST_TMPDIR/proj" feed="$BATS_TEST_TMPDIR/venv-badge.feed"
+    mkdir -p "$proj/.venv/bin" "$proj/src/deep"
+    printf '#!/bin/sh\nexit 0\n' > "$proj/.venv/bin/python"
+    chmod +x "$proj/.venv/bin/python"
+    # From a SUBDIRECTORY, so the upward walk is what is being tested.
+    cat > "$feed" <<FEED
+cd "$proj/src/deep"
+printf 'VENVBADGE=%s\n' "\$([[ "\$PS1" == *"(.venv)"* ]] && echo BADGE || echo NONE)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VENVBADGE=BADGE"* ]] \
+        || { printf '%s\n' "$output" | tail -5; return 1; }
+}
+
+@test "prompt badge: a tree without a .venv shows no venv badge (the control)" {
+    local plain="$BATS_TEST_TMPDIR/plain" feed="$BATS_TEST_TMPDIR/no-venv.feed"
+    mkdir -p "$plain/deep"
+    cat > "$feed" <<FEED
+cd "$plain/deep"
+printf 'VENVBADGE=%s\n' "\$([[ "\$PS1" == *"(.venv)"* ]] && echo BADGE || echo NONE)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VENVBADGE=NONE"* ]] \
+        || { printf '%s\n' "$output" | tail -5; return 1; }
+}
+
+@test "prompt badge: an ACTIVE venv still wins over the tree's .venv" {
+    local proj="$BATS_TEST_TMPDIR/proj2" feed="$BATS_TEST_TMPDIR/active-venv.feed"
+    mkdir -p "$proj/.venv/bin" "$BATS_TEST_TMPDIR/other-venv/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$proj/.venv/bin/python"
+    chmod +x "$proj/.venv/bin/python"
+    export VIRTUAL_ENV="$BATS_TEST_TMPDIR/other-venv"
+    # The label must be the ACTIVE venv's, not the tree's.
+    cat > "$feed" <<FEED
+cd "$proj"
+printf 'VENVBADGE=%s\n' "\$([[ "\$PS1" == *"(other-venv)"* ]] && echo ACTIVE || echo WRONG)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VENVBADGE=ACTIVE"* ]] \
+        || { printf '%s\n' "$output" | tail -5; return 1; }
+}
+
 # end of file
