@@ -138,7 +138,17 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-08): the discovery list gains Positron's WSL tree. Measured that day: the
+#   Positron copy sat at MAX_SCANNED_MEMORY_FILES=200, MAX_INDEX_CHARS=25e3,
+#   MAX_INDEX_LINES=200 and no corefilter marker while every VS Code copy was patched, because
+#   this list named no `.positron-server`. A Positron-hosted session then rendered
+#   memories/MEMORY.md as 171 entries (130 non-core) carrying the writer's own notice: 29 of
+#   200 entries and 140 of 340 topic files dropped. `--check` over the default list called the
+#   fleet clean throughout, so the shape to remember is a population defined by a list -- a
+#   green is only ever a claim about the members the list names. tools/memory_index_caps.py
+#   reads the same set back, and now reds on a `*-server` tree the list omits.
+#   v25: no changelog entry was written for this bump (measured 2026-12-08).
 #   v24 (2026-11-30): three defects, all found because the hostcap case was red on main and the
 #   alarm about it was about something else.  The hunk rewrote the byte cap at its call site
 #   (`25e3-`) and LEFT THE PAIRED ENTRY CAP at its stock 198 -- a rewrite v22 carried inside its
@@ -444,6 +454,10 @@ else
         "$HOME"/.npm-global/lib/node_modules/@qwen-code/qwen-code/chunks
         # WSL-side (remote) IDE companion — a WSL session runs this copy
         "$HOME"/.vscode-server/extensions/qwenlm.qwen-code-vscode-ide-companion-*/dist/qwen-cli/chunks
+        # Positron's WSL extension tree — a Positron-hosted session runs this copy. Measured
+        # 2026-12-08: it sat at 200 scanned files / 25e3 units / 200 lines with no corefilter
+        # while every VS Code copy above was patched, because this list did not name it.
+        "$HOME"/.positron-server/extensions/qwenlm.qwen-code-vscode-ide-companion-*/dist/qwen-cli/chunks
         # Windows-side IDE companion — a Windows-hosted session runs this copy
         /mnt/c/Users/*/.vscode/extensions/qwenlm.qwen-code-vscode-ide-companion-*/dist/qwen-cli/chunks
         # npm update cache
