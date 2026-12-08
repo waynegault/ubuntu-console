@@ -868,13 +868,20 @@ STUB
         echo "the model must not come from a caller-scope MODEL_PATH"
         return 1
     }
-    [[ "$src" == *'local _f="${1##*/}"'* ]]
+    # The registry key is the row's `file` value, NOT a basename: 11a matches that column
+    # with `==`, and every `file` in the live registry carries sub-directories, so the
+    # basename shape resolved no row at all and the probe launched without the row's
+    # sampler (measured 2026-12-08, autotune-model.sh:2333's note).
+    [[ "$src" == *'local _f _rp="" _rln=""'* ]]
+    [[ "$src" != *'local _f="${1##*/}"'* ]]
+    [[ "$src" == *'_f=$(_sampler_registry_key "$1")'* ]]
     # ...and both spawn sites pass it explicitly, so neither can silently emit nothing.
     local _sites
     _sites=$(grep -c 'mapfile -t sampler_args < <(_sampler_args "$MODEL_PATH")' \
         "$REPO_ROOT/scripts/autotune-model.sh")
     [[ "$_sites" -eq 2 ]]
 
+    eval "$(sed -n '/^_sampler_registry_key()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^_sampler_args()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     # The refusal goes through the UI helper (ratchet 10.7 forbids a hand-written >&2),
     # so the helper has to be loaded here — the shipped script sources it.
@@ -888,6 +895,7 @@ STUB
     # Catches: the spawn flags drifting from the registry column (the drift the function
     # exists to prevent), and a blank column emitting a flag with NO value — which would
     # hand llama-server a bare `--repeat-penalty`.
+    eval "$(sed -n '/^_sampler_registry_key()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^_sampler_args()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
 
     cat > "$LLM_REGISTRY" <<'EOF'
@@ -908,6 +916,25 @@ EOF
     run _sampler_args plain.gguf
     [[ "$status" -eq 0 ]]
     [[ -z "$output" ]]
+}
+
+@test "sampler-args: a model in a sub-directory still gets its row's policy" {
+    # Catches: the shape every live row has — `file` = "qwen4-35b-a3b/UD-Q8_K_XL/…gguf",
+    # reached through MODEL_PATH="$LLAMA_MODEL_DIR/$file".  Keyed on the basename, this
+    # resolved no row, emitted no flags, and reported the columns as blank, so the run
+    # certified a tps under llama.cpp's defaults while the served lane applied 1.1/256.
+    eval "$(sed -n '/^_sampler_registry_key()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^_sampler_args()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|repeat_penalty|repeat_last_n
+1|Nested|sub/dir/nested.gguf|1.1|256
+EOF
+
+    run _sampler_args "$LLAMA_MODEL_DIR/sub/dir/nested.gguf"
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"--repeat-penalty"* ]]
+    [[ "$output" == *"1.1"* ]]
 }
 
 @test "cuda-suspend: live owner refuses, stale is taken over, release is owner-checked" {

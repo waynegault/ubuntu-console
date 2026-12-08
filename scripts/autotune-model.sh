@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 190
+# Module Version: 191
+#   v191 (2026-12-08): the sampler policy now RESOLVES the row it runs.  _sampler_args
+#     passed `${1##*/}` but __llm_registry_field matches the `file` column EXACTLY
+#     (11a:225), and every live `file` carries sub-directories, so no row ever matched:
+#     each probe launched without --repeat-penalty/--repeat-last-n while the serve path
+#     applied them, and the runner reported "columns 39/40 blank" instead of a miss.
+#     Measured in autotune-20261208-101553: :66 "none configured — defaults apply",
+#     :145 "sampler=1.1/256".  _sampler_registry_key strips LLAMA_MODEL_DIR and leaves
+#     any other path untouched; _log_sampler_policy_once now names a MISS as a miss.
+#     Consequence to note when reading old rows: a tps certified before this version
+#     was measured under llama.cpp's defaults, not the sampler the row serves with.
+#     The ngram note also loses its "on 4 GB" clause — a Dell literal in a message every
+#     box prints, wrong on this box's 24 GiB carve.
 #   v190 (2026-12-08): the engram OFF arm is priced against the pool that actually binds.
 #     On shared-memory hosts weights and KV draw the SAME guest pool — the footprint's
 #     "device" part and the host-offloaded part are the same MemAvailable — so the arm
@@ -2322,14 +2334,37 @@ _bench_stop_unknown() {
     _BENCH_FAIL_TYPE="loader_crash_unknown"
 }
 
-# _bench_spawn — launch llama-server once (flash-attn retry), pre-flight, and
+# _sampler_registry_key <model path> — the value the registry's `file` column holds for
+# THIS model, which is what __llm_registry_field matches on (11a:225 compares $3 with
+# `==`).  MODEL_PATH is built as "$LLAMA_MODEL_DIR/$file" (this file, :527) and `file`
+# carries sub-directories, so the basename this used to pass matched no row at all:
+# every probe launched WITHOUT the row's --repeat-penalty/--repeat-last-n while the
+# serve path applied them, and the run reported the columns as "blank".  Measured
+# 2026-12-08: autotune-20261208-101553 logged "columns 39/40 blank — llama.cpp defaults
+# apply" at :66 and saved sampler=1.1/256 at :145, so the certified 50.32 tps was taken
+# under a sampler the served lane never uses.
+# @returns the registry key on stdout (the input unchanged when it is not under the dir).
+_sampler_registry_key() {
+    local _p="${1:-}"
+    if [[ -n "${LLAMA_MODEL_DIR:-}" && "$_p" == "$LLAMA_MODEL_DIR"/* ]]
+    then
+        printf '%s\n' "${_p#"$LLAMA_MODEL_DIR"/}"
+    else
+        printf '%s\n' "$_p"
+    fi
+}
+
+# _sampler_args <model path> — the row's decode-sampler flags, one argv word per line.
+# Prints nothing (and returns 0) when the row carries no policy, so a caller can hand
+# the list straight to an argv array without testing it first.
 _sampler_args() {
-    local _f="${1##*/}" _rp="" _rln=""
+    local _f _rp="" _rln=""
     # The model is an ARGUMENT, not a caller-scope global.  It used to read
     if [[ -z "${1:-}" ]]; then
         __tac_info "Sampler" "[needs the model path - refusing to guess]" "${C_Warning:-}"
         return 1
     fi
+    _f=$(_sampler_registry_key "$1")
     _rp=$(__llm_registry_field "$_f" repeat_penalty)
     _rln=$(__llm_registry_field "$_f" repeat_last_n)
     if [[ -n "$_rp" ]]
@@ -2446,7 +2481,9 @@ _bench_sync_remedy_state() {
     done < "/tmp/at-remedy-$$"
 }
 
-# sampler flags sit next to the launch sites that use them.
+# _bench_spawn <ctx> <batch> <ubatch> [mmap] [ngl] [kv_k] [kv_v] — launch llama-server
+# once for a probe (with the flash-attn retry and the pre-flight that names a refusal),
+# leaving _BENCH_PID/_BENCH_LOG for the sampler and the failure classifier.
 _bench_spawn() {
     _bench_sync_remedy_state
     local c="$1" b="$2" u="$3" mmap_mode="${4:-auto}" override_ngl="${5:-}" kv_k="${6:-q8_0}" kv_v="${7:-q8_0}"
@@ -3509,6 +3546,9 @@ kv_pair_status() {
 }
 
 # _log_sampler_policy_once — print the active decode sampler policy once per autotune row.
+# A lookup that matched no row is NOT the same as a row with blank columns: the first
+# means "the launch is running a different policy from the one this row serves with",
+# and saying "columns 39/40 blank" there hides it (measured 2026-12-08, :2333's note).
 _log_sampler_policy_once() {
     if [[ -z "${_SAMPLER_POLICY_LOGGED:-}" ]]; then
         _SAMPLER_POLICY_LOGGED=1
@@ -3516,8 +3556,11 @@ _log_sampler_policy_once() {
         mapfile -t _policy_args < <(_sampler_args "$MODEL_PATH")
         if (( ${#_policy_args[@]} > 0 )); then
             echo "  sampler: ${_policy_args[*]}   (registry columns 39/40)"
-        else
+        elif [[ -n "$(__llm_registry_field "$(_sampler_registry_key "$MODEL_PATH")" name)" ]]; then
             echo "  sampler: none configured (registry columns 39/40 blank) — llama.cpp defaults apply"
+        else
+            echo "  sampler: NO registry row for '$(_sampler_registry_key "$MODEL_PATH")' —" \
+                 "llama.cpp defaults apply, not this row's policy"
         fi
     fi
 }
@@ -4810,7 +4853,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             echo "  spec-decode winner: ${WIN_SPEC_TYPE} block ${WIN_SPEC_N_MAX}" \
                  "(${BEST_TPS} tps, accept len ${WIN_SPEC_ACCEPT_LEN:-0})"
             echo "  spec-decode is LOSSLESS (rejects preserve the target distribution) — preferred over"
-            echo "  lossy quantization for quality-critical paths; ngram needs no extra model on 4 GB."
+            echo "  lossy quantization for quality-critical paths; ngram needs no extra model file."
         fi
     else
         echo "  spec-decode: no block beat the no-spec baseline — leaving spec-decode off"
