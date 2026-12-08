@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 187
+# Module Version: 188
 #   v186 (2026-12-08): the engram OFF arm is PRICED before it is launched.
 #     __autotune_engram_off_footprint computes what `off` must hold on the device
 #     (model minus what ngl leaves on the host, via __autotune_host_weight_bytes, plus
@@ -18,6 +18,16 @@
 #     leaves a CUDA error behind, but it was not the cause of the bad measurement.
 #     __autotune_kv_bytes_per_element (q8_0 1.06, f16 2.0, q4_0 0.56) feeds the estimate
 #     with the LARGER of the two dtypes, because an arm that only just misses still dies.
+#   v188 (2026-12-08): the clamp gate WAITS and re-measures instead of only refusing, and the
+#     verdict order is inverted to make that sound.  v187 refused a clamped row outright; Wayne
+#     asked for parity with `model bench`, which waits a bounded 900 s for the host to lift the
+#     clamp and retries the row.  AUTOTUNE_CLAMP_WAIT_SECONDS (300, bench's retry step; 0 =
+#     refuse immediately) gates the wait, and it is skipped when the CUDA cycle budget cannot pay
+#     for the extra launch.  On a lift the second position is re-measured and the drift term
+#     judges THAT figure — which is why the position verdict moved below the clock gate: judged
+#     earlier it described the measurement the wait had just discarded, the same defect that made
+#     a clamped p2 read as model instability.  __autotune_window_clock_state is extracted so the
+#     retry re-reads the same loaded-window source rather than a hand-copied parse.
 #   v187 (2026-12-08): a CLAMPED card refuses the row instead of stamping it indicative.
 #     The clock-floor arm used to save the damped figure with meas_state=indicative; the
 #     autotune-1 run of 2026-12-08 wrote 20.54 tps at 27% of max clock beside the real
@@ -1972,6 +1982,10 @@ AUTOTUNE_PLATEAU_INTERVAL_S="${AUTOTUNE_PLATEAU_INTERVAL_S:-0.5}"
 AUTOTUNE_PLATEAU_TOL_PCT="${AUTOTUNE_PLATEAU_TOL_PCT:-10}"
 AUTOTUNE_CLOCK_FLOOR_PCT="${AUTOTUNE_CLOCK_FLOOR_PCT:-60}"
 AUTOTUNE_SPREAD_WARN_PCT="${AUTOTUNE_SPREAD_WARN_PCT:-25}"
+# Seconds to wait for the HOST to lift a clamp before re-measuring the second position once.
+# 0 restores the refuse-immediately behaviour; the wait is skipped anyway when the CUDA cycle
+# budget cannot pay for the extra launch.  300 matches `model bench`'s retry step.
+AUTOTUNE_CLAMP_WAIT_SECONDS="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
 
 # __autotune_clock_state <smi> — the two clock facts a certification needs, from ONE window.
 # Prints "<half-median drift pct>,<median SM clock as pct of median max>" on stdout.  Exit 0
@@ -2020,6 +2034,29 @@ __autotune_clock_verdict() {
     if (( ofmax < AUTOTUNE_CLOCK_FLOOR_PCT )); then printf 'floor'; return 0; fi
     if (( drift > AUTOTUNE_PLATEAU_TOL_PCT )); then printf 'trend'; return 0; fi
     printf 'ok'
+}
+
+# __autotune_window_clock_state — the LOADED clock state of the position just measured.
+#   Sets _clock_state ("<drift pct>,<pct of max>") and _clock_rc.  Reads the samples taken
+#   DURING the bench (/tmp/at-clock-$$, written by bench_once_multi) and falls back to a bare
+#   nvidia-smi read only when no loaded sample exists — an idle read cannot see a clamp.
+#   Extracted (v188) because the clamp retry has to re-read exactly the same source after its
+#   own re-measure, and two hand-copied parse blocks is how the two drift.
+__autotune_window_clock_state() {
+    _clock_state=""
+    _clock_rc=2
+    if [[ -r "/tmp/at-clock-$$" ]]; then
+        if IFS=, read -r _cs_d _cs_p _cs_rest < "/tmp/at-clock-$$"; then
+            if [[ "${_cs_d:-}" =~ ^[0-9]+$ && "${_cs_p:-}" =~ ^[0-9]+$ ]]; then
+                _clock_state="${_cs_d},${_cs_p}"
+                _clock_rc=0
+            fi
+        fi
+    fi
+    if (( _clock_rc != 0 )); then
+        _clock_state=$(__autotune_clock_state nvidia-smi)
+        _clock_rc=$?
+    fi
 }
 
 # _append_verdict_reason <msg> — record every indicative/refuse reason in __AUTOTUNE_VERDICT_REASON.
@@ -5525,6 +5562,129 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             [[ -n "$_meas_pos2" ]] \
                 && _meas_drift_pct=$(__autotune_position_drift "${BEST_TPS:-0}" "$_meas_pos2")
         fi
+        # THE POSITION VERDICT IS EVALUATED FURTHER DOWN, after the clock gate (v188).  A clamp
+        # there re-measures this position, and a drift judged before that would describe the
+        # discarded measurement — the exact defect that made a clamped p2 look like instability.
+        # v85: a thermally throttled card is NOT a comparable measurement.  The SW Thermal
+        if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
+            _throttle=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" nvidia-smi --query-gpu=clocks_throttle_reasons.active \
+                --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+            if [[ "$_throttle" =~ ^0x[0-9a-fA-F]+$ ]] && (( _throttle & 0x20 )); then
+                echo "  SW Thermal Slowdown is ACTIVE at certification — stamping this row INDICATIVE"
+                _meas_state="indicative"
+                _append_verdict_reason "SW Thermal Slowdown active"
+            fi
+            # Sample clocks DURING _meas_pos2 (saved in /tmp/at-clock-$$); the helper falls
+            # back to __autotune_clock_state only when no loaded sample is present (v188).
+            __autotune_window_clock_state
+            if (( _clock_rc == 0 )); then
+                IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
+                _clk_verdict=$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")
+                case "$_clk_verdict" in
+                    floor)
+                           # A CLAMPED CARD IS NOT A MEASUREMENT (v187, 2026-12-08).  Wayne ruled
+                           # 2026-12-02 that a bench is either not run while the card is clamped or
+                           # the clamp is lifted, and `model bench` implements that as VOID in
+                           # 11e-llm-model.sh (__bench_clock_note).  Autotune only STAMPED the row
+                           # indicative and saved the figure, which is how 20.54 tps at 27% of max
+                           # clock was written beside a real 50.32 — the level is a measurement of
+                           # the host's power state, so keeping it as any kind of tps is a lie.
+                           #
+                           # The clamp is host-side and the guest cannot lift it: the driver refuses
+                           # --lock-gpu-clocks and --reset-gpu-clocks at any level (measured
+                           # 2026-12-02 via the path-named root helper).  Measured 2026-12-08: the
+                           # box entered Windows Modern Standby on Idle Timeout once per minute
+                           # from 10:36 (Kernel-Power 506) with STANDBYIDLE at 300 s on AC, and the
+                           # only thing that woke it was a mouse move at 10:41:53 — after the save.
+                           # So this REFUSES the row and names the lift (bin/standby-keeper.sh via
+                           # standby-awake.timer), rather than persisting a damped figure.
+                           # `model bench` waits and retries inside a 900 s budget; v188 brought that
+                           # here — this gate now runs BEFORE the drift verdict, so a lift can
+                           # re-measure the position and the drift judges the figure that stands.
+                           echo "  VOID: card clamped at ${_clock_of_max}% of max clock" \
+                                "(floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%) — a clamp is not measured"
+                           echo "  the clamp is the HOST's power state (Modern Standby); this guest" \
+                                "cannot lift it on its own."
+                           # BOUNDED WAIT (v188) — parity with `model bench`, which waits rather
+                           # than throwing away a run the host was about to let finish.  The wait
+                           # can only help if the HOST lifts the clamp (the keeper's nudge does),
+                           # so it is skipped when the cycle budget cannot pay for another launch;
+                           # AUTOTUNE_CLAMP_WAIT_SECONDS=0 keeps the refuse-immediately form.
+                           _clamp_wait="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
+                           if [[ "$_clamp_wait" =~ ^[0-9]+$ ]] && (( _clamp_wait > 0 )) \
+                               && _cuda_budget_has_headroom 1; then
+                               echo "  waiting ${_clamp_wait}s for the host to lift it, then" \
+                                    "re-measuring the second position"
+                               sleep "$_clamp_wait"
+                               _P2_WARM_COLD=0
+                               rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$"
+                               _apply_win_spec
+                               _BENCH_WARM_LABEL="drift-p2-lift"
+                               _meas_pos2=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" \
+                                   "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _meas_pos2=""
+                               _BENCH_WARM_LABEL=""
+                               _autotune_absorb_warm_state _P2_WARM_COLD
+                               _clear_bench_spec
+                               __autotune_window_clock_state
+                               if (( _clock_rc == 0 )); then
+                                   IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
+                                   _clk_verdict=$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")
+                               else
+                                   _clk_verdict="unknown"
+                               fi
+                               case "$_clk_verdict" in
+                                   floor) echo "  the clamp did NOT lift within ${_clamp_wait}s" ;;
+                                   trend) echo "  the clamp lifted, but the clock now trends" \
+                                                "${_clock_trend_pct}% — stamping this row INDICATIVE"
+                                          _meas_state="indicative"
+                                          _tr_after="SM clock trend ${_clock_trend_pct}% > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
+                                          _append_verdict_reason "$_tr_after (after the clamp wait)" ;;
+                                   # ok, or unknown (unreadable): the re-measure stands and the
+                                   # drift term below judges the position it produced.
+                                   *) echo "  the clamp lifted: the second position re-measured at" \
+                                             "${_clock_of_max}% of max clock" ;;
+                               esac
+                           fi
+                           if [[ "$_clk_verdict" == "floor" ]]; then
+                               echo "  the figure is refused rather than saved."
+                               _clamp_reason="SM clock ${_clock_of_max}% < ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor (VOID)"
+                               _append_verdict_reason "$_clamp_reason"
+                               # stage=clock: this refusal happens AFTER the measurement, so it must
+                               # not be filed as a preflight refusal in the batch's result file.
+                               _PREFLIGHT_STAGE="clock"
+                               _clamp_detail="card clamped at ${_clock_of_max}% of max clock"
+                               _clamp_detail+=" (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%) at ctx $(fmt "$BEST_CTX")"
+                               _clamp_detail+=" — the row is VOID, not indicative; arm bin/standby-keeper.sh"
+                               _clamp_detail+=" via standby-awake.timer (nudge.ps1) and re-run"
+                               _preflight_refuse card_clamped 1 "$_clamp_detail"
+                           fi ;;
+                    trend) echo "  SM clock still trending ${_clock_trend_pct}% between the halves of its sample"
+                           echo "  window (tolerance ${AUTOTUNE_PLATEAU_TOL_PCT}%) — stamping this row INDICATIVE:"
+                           echo "  the card was not at a steady clock, so the number is not comparable."
+                           _meas_state="indicative"
+                           _tr_msg="SM clock trend ${_clock_trend_pct}% > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
+                           _append_verdict_reason "$_tr_msg" ;;
+                    # ok, and unknown (the rc-2 path already reported an unreadable clock)
+                    *) ;;
+                esac
+                # The pre-launch warm-up is an ATTEMPT; this window is the measurement.  Say
+                # which one decided, so a warm-up that expired on a clamped card is not read
+                # as a finding when the sample it precedes held the floor (measured 2026-12-03:
+                # warm-up capped at 656 MHz, in-window 2421 MHz, row certified).
+                if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
+                    if [[ "$_clk_verdict" == "ok" ]]; then
+                        echo "  warm-up notes: ${__AUTOTUNE_WARM_NOTES} — the in-window sample held the floor,"
+                        echo "                so the pre-launch level is not a finding"
+                    else
+                        echo "  warm-up notes: ${__AUTOTUNE_WARM_NOTES} — the in-window verdict above decides"
+                    fi
+                fi
+            else
+                echo "  clocks.sm could not be read — the clock terms are skipped for this row"
+            fi
+        fi
+        # 1a — the POSITION verdict (v188: after the clock gate, so it judges the FINAL
+        # second position — the first measurement, or the one the clamp wait produced).
         if (( _pos2_skipped == 1 )); then
             _meas_state="indicative"
             _append_verdict_reason "second-position recheck skipped (cycle budget)"
@@ -5554,94 +5714,6 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         else
             echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) —" \
                  "within the ${AUTOTUNE_DRIFT_WARN_PCT}% hazard bound"
-        fi
-        # v85: a thermally throttled card is NOT a comparable measurement.  The SW Thermal
-        if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
-            _throttle=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" nvidia-smi --query-gpu=clocks_throttle_reasons.active \
-                --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
-            if [[ "$_throttle" =~ ^0x[0-9a-fA-F]+$ ]] && (( _throttle & 0x20 )); then
-                echo "  SW Thermal Slowdown is ACTIVE at certification — stamping this row INDICATIVE"
-                _meas_state="indicative"
-                _append_verdict_reason "SW Thermal Slowdown active"
-            fi
-            # Sample clocks DURING _meas_pos2 (saved in /tmp/at-clock-$$); fall back to
-            # __autotune_clock_state nvidia-smi only when loaded samples are absent.
-            _clock_state=""
-            _clock_rc=2
-            if [[ -r "/tmp/at-clock-$$" ]]; then
-                if IFS=, read -r _cs_d _cs_p _cs_rest < "/tmp/at-clock-$$"; then
-                    if [[ "${_cs_d:-}" =~ ^[0-9]+$ && "${_cs_p:-}" =~ ^[0-9]+$ ]]; then
-                        _clock_state="${_cs_d},${_cs_p}"
-                        _clock_rc=0
-                    fi
-                fi
-            fi
-            if (( _clock_rc != 0 )); then
-                _clock_state=$(__autotune_clock_state nvidia-smi)
-                _clock_rc=$?
-            fi
-            if (( _clock_rc == 0 )); then
-                IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                _clk_verdict=$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")
-                case "$_clk_verdict" in
-                    floor)
-                           # A CLAMPED CARD IS NOT A MEASUREMENT (v187, 2026-12-08).  Wayne ruled
-                           # 2026-12-02 that a bench is either not run while the card is clamped or
-                           # the clamp is lifted, and `model bench` implements that as VOID in
-                           # 11e-llm-model.sh (__bench_clock_note).  Autotune only STAMPED the row
-                           # indicative and saved the figure, which is how 20.54 tps at 27% of max
-                           # clock was written beside a real 50.32 — the level is a measurement of
-                           # the host's power state, so keeping it as any kind of tps is a lie.
-                           #
-                           # The clamp is host-side and the guest cannot lift it: the driver refuses
-                           # --lock-gpu-clocks and --reset-gpu-clocks at any level (measured
-                           # 2026-12-02 via the path-named root helper).  Measured 2026-12-08: the
-                           # box entered Windows Modern Standby on Idle Timeout once per minute
-                           # from 10:36 (Kernel-Power 506) with STANDBYIDLE at 300 s on AC, and the
-                           # only thing that woke it was a mouse move at 10:41:53 — after the save.
-                           # So this REFUSES the row and names the lift (bin/standby-keeper.sh via
-                           # standby-awake.timer), rather than persisting a damped figure.
-                           # `model bench` additionally waits and retries inside a 900 s budget; this
-                           # path does not yet, because its verdict order (drift, then clocks) would
-                           # have to be inverted to re-measure the position.  Owed, not forgotten.
-                           echo "  VOID: card clamped at ${_clock_of_max}% of max clock" \
-                                "(floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%) — a clamp is not measured"
-                           echo "  the clamp is the HOST's power state (Modern Standby); this guest" \
-                                "cannot lift it, so the figure is refused rather than saved."
-                           _clamp_reason="SM clock ${_clock_of_max}% < ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor (VOID)"
-                           _append_verdict_reason "$_clamp_reason"
-                           # stage=clock: this refusal happens AFTER the measurement, so it must
-                           # not be filed as a preflight refusal in the batch's result file.
-                           _PREFLIGHT_STAGE="clock"
-                           _clamp_detail="card clamped at ${_clock_of_max}% of max clock"
-                           _clamp_detail+=" (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%) at ctx $(fmt "$BEST_CTX")"
-                           _clamp_detail+=" — the row is VOID, not indicative; arm bin/standby-keeper.sh"
-                           _clamp_detail+=" via standby-awake.timer (nudge.ps1) and re-run"
-                           _preflight_refuse card_clamped 1 "$_clamp_detail" ;;
-                    trend) echo "  SM clock still trending ${_clock_trend_pct}% between the halves of its sample"
-                           echo "  window (tolerance ${AUTOTUNE_PLATEAU_TOL_PCT}%) — stamping this row INDICATIVE:"
-                           echo "  the card was not at a steady clock, so the number is not comparable."
-                           _meas_state="indicative"
-                           _tr_msg="SM clock trend ${_clock_trend_pct}% > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
-                           _append_verdict_reason "$_tr_msg" ;;
-                    # ok, and unknown (the rc-2 path already reported an unreadable clock)
-                    *) ;;
-                esac
-                # The pre-launch warm-up is an ATTEMPT; this window is the measurement.  Say
-                # which one decided, so a warm-up that expired on a clamped card is not read
-                # as a finding when the sample it precedes held the floor (measured 2026-12-03:
-                # warm-up capped at 656 MHz, in-window 2421 MHz, row certified).
-                if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
-                    if [[ "$_clk_verdict" == "ok" ]]; then
-                        echo "  warm-up notes: ${__AUTOTUNE_WARM_NOTES} — the in-window sample held the floor,"
-                        echo "                so the pre-launch level is not a finding"
-                    else
-                        echo "  warm-up notes: ${__AUTOTUNE_WARM_NOTES} — the in-window verdict above decides"
-                    fi
-                fi
-            else
-                echo "  clocks.sm could not be read — the clock terms are skipped for this row"
-            fi
         fi
         if [[ "${WORKLOAD:-chat}" != "chat" ]]; then
             # The contract probe is a launch of its own (a chat row's probe spawns nothing).

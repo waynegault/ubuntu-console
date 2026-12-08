@@ -1415,6 +1415,35 @@ EOF
     [[ "$output" != *"unclassified"* ]]
 }
 
+@test "3e: a clamped row WAITS and re-measures once before refusing (v188)" {
+    # Criterion: `model bench` waits a bounded budget for the host to lift a clamp and retries
+    # the row (11e __bench_clock_note).  v187 brought the refusal to autotune but not the wait;
+    # Wayne ordered parity.  Three things must hold: the wait is bounded and disableable, the
+    # cycle budget is consulted, and a lift RE-MEASURES rather than merely waiting.
+    #
+    # ORDER is the part that makes it sound.  The position verdict must sit BELOW the clamp
+    # gate: judged earlier it describes the measurement the wait just discarded — the same
+    # shape that let a clamped p2 read as model instability and stamped a good row indicative.
+    local src
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'AUTOTUNE_CLAMP_WAIT_SECONDS="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"'* ]] \
+        || { echo "the wait must default to 300 s and be overridable"; return 1; }
+    [[ "$src" == *'(( _clamp_wait > 0 ))'* ]] \
+        || { echo "AUTOTUNE_CLAMP_WAIT_SECONDS=0 must disable the wait"; return 1; }
+    [[ "$src" == *'sleep "$_clamp_wait"'* ]]
+    [[ "$src" == *'_BENCH_WARM_LABEL="drift-p2-lift"'* ]] \
+        || { echo "the lift must RE-MEASURE the position, not only wait"; return 1; }
+    [[ "$src" == *'__autotune_window_clock_state'* ]] \
+        || { echo "the retry must re-read the loaded window, not a bare clock"; return 1; }
+
+    local gate_line drift_line
+    gate_line=$(grep -nF 'VOID: card clamped at' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    drift_line=$(grep -nF 'if (( _pos2_skipped == 1 )); then' "$REPO_ROOT/scripts/autotune-model.sh" \
+        | head -1 | cut -d: -f1)
+    [[ -n "$gate_line" && -n "$drift_line" && "$gate_line" -lt "$drift_line" ]] \
+        || { echo "the drift verdict must follow the clamp gate (gate=$gate_line drift=$drift_line)"; return 1; }
+}
+
 @test "3c: a collapsed row exits 3 BEFORE the profile save" {
     # Catches the shape that let the 2026-11-16 rows be written: the guard warned and
     # the row was saved anyway.  The exit must sit between the guard and the save, and

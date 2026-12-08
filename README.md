@@ -575,7 +575,7 @@ Each network/package step has a cooldown in `~/.openclaw/maintenance_cooldowns.t
 
 ## Testing
 
-The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3431 total tests: 2416 BATS + 1015 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`.
+The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3432 total tests: 2417 BATS + 1015 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`.
 
 ### Running Tests
 
@@ -652,10 +652,10 @@ Counts are enforced by `tools/docs-sync-check.sh`; the suite list and its per-ca
 | Full behavioural | `tactical-console.bats` | 402 | 900s | 2700s |
 | Fast static analysis | `tactical-console-fast.bats` | 69 | 300s | 900s |
 | Function availability | `tactical-console-function-availability.bats` | 2 | 60s | 300s |
-| Unit | `tests/unit/*.bats` | 1773 |
+| Unit | `tests/unit/*.bats` | 1774 |
 | Integration | `tests/integration/*.bats` | 170 | 300s | 1200s |
 | Python | `tests/test_*.py` | 1015 | 1000s (`pytest.ini`) | — |
-| **Total** | | **3431** | | |
+| **Total** | | **3432** | | |
 
 **Run pytest from the virtualenv:** `.venv/bin/python3 -m pytest …`. Every pytest on this box is **9.1.1** (checked 2026-09-23, `pytest-timeout` 2.4.0 throughout) and CI pins those two versions. A bare `pytest` is safe here too: `~/.local/bin/pytest` is a **wrapper** that execs the *enclosing project's* `.venv/bin/pytest` (nearest ancestor wins, falling back to the investigator venv outside any project). It used to always exec the investigator venv, so a bare run in this directory used python 3.12.3 with the investigator's site-packages instead of this venv's python 3.14.3 — fixed 2026-09-23, though naming the interpreter remains the unambiguous form. The apt `python3-pytest` (7.4.4) was removed the same day, so the **system python3.12 has no pytest** (and PEP 668 blocks a pip replacement) — nothing here needs it, since CI, VS Code (`python.testing.pytestPath`) and these docs all resolve a virtualenv. `pytest.ini` carries `--strict-markers --strict-config` so a misspelled marker or ini key fails loudly instead of silently filtering nothing, and every marker the BATS bridge applies dynamically (`bats`, `bats_unit`, `bats_fast`, `bats_full`, `bats_integration`, `slow`) is registered there. There is deliberately no `bats_default`: each suite's marker now comes by name from `tests/bats-suites.tsv`, so a name the table gets wrong fails collection instead of quietly filing the suite under a marker no `-m` selection asks for. **Do not add `-n`/`pytest-xdist`**: `tests/conftest.py` serialises each BATS file with an `flock` so two suites never run one file at once, and parallelism fights that. A run that selects BATS suites also takes the box's `bin/heavy-job` lock at collection, so it never competes with an autotune or bench: `bin/heavy-job --status` names the holder, and the wait is bounded — `TAC_HEAVY_JOB_WAIT_S` (default 3600) before the session exits 3 without running anything. A **VS Code Testing panel** run gets a short bound instead (`TAC_HEAVY_JOB_WAIT_S_PANEL`, default 120s): the panel streams nothing while a collection-time wait runs, so an hour-long queue there is indistinguishable from a hung run (measured 2026-12-07 — a live `model bench` held the lock and every BATS selection sat silent), and it now fails within two minutes naming the holder. Wait for the lock rather than killing the run — the earlier behaviour, starting beside a heavy job, made suites 8-15x slower and reported failures that pass in isolation (measured 2026-11-04 at load average 181). Note also that the full run is ~30 min because it bridges all 397 BATS cases, and one of them restarts the **live gateway** — prefer targeted files.
 
@@ -1325,7 +1325,7 @@ where it was last present.)
 │   ├── test_report.py                 # Tests for kgraph.report
 │   ├── test_update.py                 # Tests for kgraph.update
 │   ├── test_validate.py               # Tests for kgraph.validate
-│   ├── unit/                          # BATS unit tests (1773 tests: 46+49+14+7+5+11+77+6+4+105+10+13+6+15+12+17+6+8+57+70+37+6+1+15+13+2+3+3+20+28+59+41+15+33+6+8+11+8+3+4+6+13+36+29+16+9+17+21+6+4+4+6+3+31+4+5+4+13+2+11+29+1+8+6+16+28+34+26+5+7+2+14+36+32+2+11+8+8+10+6+4+5+24+8+10+12+4+4+3+13+38+1+4+15+10+8+10+6+6+15+16+9+18+6+8+4+13+15+12+4+9+7+7+8+13+9+3+11+4+4+10))
+│   ├── unit/                          # BATS unit tests (1774 tests: 46+49+14+7+5+11+78+6+4+105+10+13+6+15+12+17+6+8+57+70+37+6+1+15+13+2+3+3+20+28+59+41+15+33+6+8+11+8+3+4+6+13+36+29+16+9+17+21+6+4+4+6+3+31+4+5+4+13+2+11+29+1+8+6+16+28+34+26+5+7+2+14+36+32+2+11+8+8+10+6+4+5+24+8+10+12+4+4+3+13+38+1+4+15+10+8+10+6+6+15+16+9+18+6+8+4+13+15+12+4+9+7+7+8+13+9+3+11+4+4+10))
 │   └── integration/                   # BATS integration tests (170 tests: 14+50+10+64+3+29)
 ├── systemd/
     ├── system/                        #   SYSTEM scope: copied to /etc/systemd/system (root)
