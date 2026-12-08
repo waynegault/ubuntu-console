@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 173
+# Module Version: 174
+#   v174 (2026-12-08): `model list`'s legend puts each row marker on its own line under a
+#     blank separator.  One crowded line ("> loaded now    * default    model info N = the
+#     full row …") read as a sentence rather than as two legend entries, which is how a
+#     reader ended up asking what it meant.
 #   v173 (2026-12-08): the table keeps v172's measured widths and folded drift, and
 #     restores the two facts v172 folded away: GGUF (the file's own metadata estimate
 #     of its maximum context, ALWAYS shown beside the certified CTX so "tuned below
@@ -1891,11 +1895,18 @@ function __model_list() {
         "TUNED    yes = autotune has run for this row; no = never autotuned."
         "GPU      \"all\" = every layer runs on the card; a number = the rest runs on the CPU."
         "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
-        "> loaded now    * default    model info N = the full row (sampler, samples, file)"
+        ""
+        "> loaded now"
+        "*  default"
     )
     local _leg_line
     for _leg_line in "${_leg[@]}"
     do
+        if [[ -z "$_leg_line" ]]
+        then
+            printf '\n'
+            continue
+        fi
         printf '%s  %s%s\n' "$C_Dim" "$_leg_line" "$C_Reset"
     done
 
