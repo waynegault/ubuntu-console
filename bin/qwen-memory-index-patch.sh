@@ -138,7 +138,11 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 26
+# Module Version: 27
+#   v27 (2026-12-08): only --check is a mode. Every other argument — `--help` included — used to
+#   apply the patch, so a usage request rewrote six foreign bundles at the same mtime second.
+#   `-h|--help` prints usage and exits 0, an unknown or extra argument exits 2 before any file is
+#   touched, and no argument still applies, unchanged.
 #   v26 (2026-12-08): the discovery list gains Positron's WSL tree. Measured that day: the
 #   Positron copy sat at MAX_SCANNED_MEMORY_FILES=200, MAX_INDEX_CHARS=25e3,
 #   MAX_INDEX_LINES=200 and no corefilter marker while every VS Code copy was patched, because
@@ -439,8 +443,44 @@ UPSTREAM_FIELD_TRUNC='function truncateIndexField('
 # a fixture standing in for its subject. Match the shape, wildcard the index.
 UPSTREAM_ROOM_CALC='room=MAX_INDEX_LINE_CHARS-link[0-9]*\.length'
 
+usage() {
+    cat <<'USAGE'
+usage: qwen-memory-index-patch.sh [--check]
+
+  (no argument)  re-apply the hunks to every discovered bundle
+  --check        report each bundle's state, change nothing, exit 1 if any is unpatched
+  -h, --help     print this and exit 0
+
+Scope override: QWEN_INDEX_PATCH_CHUNK_DIRS (colon-separated chunk directories).
+
+CAUTION: an unrecognised argument is REFUSED. Before 2026-12-08 every argument other than
+--check APPLIED the patch, so `--help` rewrote every bundle it could find (measured on six,
+including Positron's).
+USAGE
+}
+
+# ARGUMENTS ARE STRICT. Only --check is a mode and it reports; the absence of an argument is the
+# apply. Anything else exits non-zero before a single file is touched, because this script
+# rewrites FOREIGN bundles and a typo must not be an apply (measured 2026-12-08).
 check_only=0
-[[ "${1:-}" == "--check" ]] && check_only=1
+case "${1:-}" in
+    --check) check_only=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    "") ;;
+    *)
+        echo "qwen-memory-index-patch: refusing unknown argument '$1' — only --check is accepted, and it changes nothing." >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+if [[ $# -gt 1 ]]; then
+    echo "qwen-memory-index-patch: too many arguments: $*" >&2
+    usage >&2
+    exit 2
+fi
 
 shopt -s nullglob
 if [[ -n "${QWEN_INDEX_PATCH_CHUNK_DIRS:-}" ]]; then

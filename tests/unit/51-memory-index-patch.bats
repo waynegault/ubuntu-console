@@ -817,3 +817,21 @@ EOPY
 }
 
 # end of file
+
+@test "index patch: only --check is a mode — --help and an unknown flag apply NOTHING" {
+    # Measured 2026-12-08: `--help` fell through to the apply and rewrote six foreign bundles
+    # (both VS Code copies, Positron's, the Windows one and the npm cache) because the script
+    # recognised exactly one argument. An argument that reads like help must not mutate.
+    before=$(sha256sum "$PATCHED" | cut -d' ' -f1)
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS" bash "$PATCHER" --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"usage: qwen-memory-index-patch.sh"* ]]
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS" bash "$PATCHER" --bogus
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"refusing unknown argument"* ]]
+
+    after=$(sha256sum "$PATCHED" | cut -d' ' -f1)
+    [ "$before" = "$after" ]
+}
