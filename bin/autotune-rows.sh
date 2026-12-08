@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 38
+# Module Version: 39
+#   v39 (2026-12-08): freeze the harness before the batch — see bin/_tac-freeze.sh.  A
+#     peer lane's in-place edit mid-run shifts bash's byte offsets and the corruption
+#     was filed against the MODEL (measured 2026-12-08); the snapshot makes the whole
+#     batch immune for its duration.
 #   v38 (2026-12-04): fix _heartbeat phase breadcrumb read by replacing
 #     `$(< "$_pfile" 2>/dev/null)` (which bash evaluates empty when 2>/dev/null is attached)
 #     with `IFS= read -r _phase < "$_pfile" 2>/dev/null || _phase=""`.
@@ -179,6 +183,14 @@
 # On halt the batch prints how to resume, and autotune-resume.service re-derives the
 # remainder and arms the next restart by itself after a budget halt that made progress.
 set -uo pipefail
+
+# Freeze the harness BEFORE the long run: bash reads this script (and the per-row
+# autotune-model.sh it spawns) lazily, so a peer lane's in-place edit mid-run corrupts
+# the byte offsets — measured 2026-12-08, filed against the model as "unclassified".
+# Re-execs into a ~7 MB snapshot; nested scripts see TAC_HARNESS_SNAPSHOT and return.
+# shellcheck source=_tac-freeze.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_tac-freeze.sh"
+__tac_freeze_reexec "$@"
 
 # Shared helpers (_tac_suspend_*, _tac_gpu_wait_used_below) — see bin/_tac-bin-lib.sh.
 # Sourced by realpath so the ~/.local/bin symlink, worktrees, and secondary clones all resolve.

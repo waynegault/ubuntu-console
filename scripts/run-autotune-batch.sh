@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 42
+# Module Version: 43
+#   v43 (2026-12-08): freeze the harness before the batch — see bin/_tac-freeze.sh.  Bash
+#     reads this script and the per-row autotune-model.sh lazily for hours, so a peer
+#     lane's in-place edit mid-run shifts the byte offsets (measured 2026-12-08, filed
+#     against the model as "unclassified"); the snapshot makes the run immune.
 #   v42 (2026-12-04): fix __rab_footer meas_state tally (_rab_row_meas_state reads col 45
 #     from __llm_registry_entry_by_num / __llm_registry_entry_by_file and falls back to
 #     per-row result meas_state rather than passing a row number to awk -F'|' $45).
@@ -149,6 +153,15 @@ if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
     exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
+
+# Freeze the harness before the batch: bash reads this script (and the per-row
+# autotune-model.sh it spawns) lazily for hours, so a peer lane's in-place edit mid-run
+# shifts the byte offsets — measured 2026-12-08, filed against the model as
+# "unclassified".  Re-execs into a ~7 MB snapshot; nested scripts see
+# TAC_HARNESS_SNAPSHOT and return.  "$@" is still the caller's original list here.
+# shellcheck source=../bin/_tac-freeze.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../bin/_tac-freeze.sh"
+__tac_freeze_reexec "$@"
 
 _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _BATCH_ROOT="$(cd "$_SELF_DIR/.." && pwd)"

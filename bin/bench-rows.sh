@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-08): freeze the harness before the sweep — see bin/_tac-freeze.sh.  A
+#     peer lane's in-place edit mid-run shifts bash's byte offsets (measured
+#     2026-12-08); the snapshot makes the whole run immune for its duration.
 #   v16 (2026-12-03): the pre-flight line says "card at start", not "card free before start" —
 #     it prints a USED figure, so the old label inverted its own direction.
 #   v15 (2026-12-03): refuse BEFORE the clean-room when another agent holds the investigator
@@ -66,6 +69,14 @@
 #   — the budget meters autotune spawns only (verified: _bump_cuda_cycle lives only in
 #   autotune-model.sh), and that distinction is deliberate until it is fixed.
 set -uo pipefail
+
+# Freeze the harness BEFORE the sweep: bash reads this script (and the model bench it
+# drives) lazily, so a peer lane's in-place edit mid-run corrupts the byte offsets —
+# measured 2026-12-08.  Re-execs into a ~7 MB snapshot; nested scripts see
+# TAC_HARNESS_SNAPSHOT and return.
+# shellcheck source=_tac-freeze.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_tac-freeze.sh"
+__tac_freeze_reexec "$@"
 
 # Shared helpers (_tac_suspend_*, _tac_gpu_wait_used_below) — see bin/_tac-bin-lib.sh.
 # Sourced by realpath so the ~/.local/bin symlink, worktrees, and secondary clones all resolve.
