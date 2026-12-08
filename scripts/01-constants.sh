@@ -2,7 +2,13 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 66
+# Module Version: 67
+#   v67 (2026-12-07): the registry header gains engram (51) — the certified engram
+#     (per-layer token-embedding) offload choice: "" = never swept (auto-detect at
+#     launch), "on"/"off" = the sweep's verdict.  Before it, serve and autotune could
+#     only agree by re-running detection, so a row whose certified tps was measured
+#     with -ot per_layer_token_embd=CPU had no way to record that the OFF arm lost —
+#     or won.  Appended at the end so every existing column keeps its index.
 #   v66 (2026-12-04): the registry header gains gguf_ctx (8) — the window the model file
 #     itself declares (<arch>.context_length), placed immediately left of ctx.  Before it,
 #     a row sitting at 32768 because its GGUF declares 32768 was indistinguishable from one
@@ -509,7 +515,12 @@ fi
 #                 means experts are in RAM.
 # A value outside those forms is REJECTED by the writer rather than stored as a label, so a
 # consumer can trust any non-empty value it reads.
-export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement'
+#
+# engram (51) is the autotune's certified verdict on per-layer token-embedding offload
+# (-ot per_layer_token_embd=CPU + --lazy-mode): "" = the sweep never ran and launch
+# auto-detects (11d __llm_engram_detect); "on"/"off" = measured.  "off" suppresses the
+# flags AND the mmap exemption, reproducing the pre-offload argv exactly.
+export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram'
 # A DRAFT HEAD is a GGUF architecture in its own right, passed beside its target as
 # --spec-draft-model (docs/speculative.md: `--spec-type draft-dflash` / `draft-eagle3`).
 # It is not a standalone chat model, so a registry row or an autotune sweep for one can

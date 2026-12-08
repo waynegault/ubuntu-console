@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 24
+# Module Version: 25
+#   v25 (2026-12-08): the gguf_ctx insert-at-8 now fires only on PRE-gguf_ctx rows
+#     (NF <= 49 — the schema was 49 fields wide before the column).  Every writer
+#     keyed it on NF < ncols, so the day the engram column made the header 51 wide,
+#     each live 50-field row — post-gguf_ctx, missing only a TRAILING column —
+#     would have had fields 8..50 shifted right and gguf_ctx blanked by the next
+#     sync_state / set_field.  Post-gguf_ctx short rows now pad at the end, and
+#     sync_state's width list names 49 again so pre-gguf_ctx rows are not skipped
+#     as "unexpected width".
 #   v24 (2026-12-04): sync_state follows gguf_ctx (8), inserted left of ctx.  is_default/
 #     in_vram move 19/20 -> 20/21 and mmap/flash_attn 15/16 -> 16/17; a pre-gguf_ctx row
 #     (ncols-1) gets the blank inserted AT 8 rather than padded at the end, so ctx keeps
@@ -92,11 +100,15 @@ function __llm_registry_set_field() {
     awk -F'|' -v f="$row_file" -v i="$field_index" -v v="$value" -v n="$_set_ncols" \
         'BEGIN{OFS="|"}
          $3 == f {
-             if (NF < n) {
+             # Only a PRE-gguf_ctx row (at most 49 fields — the schema width before
+             # the column existed) still has ctx AT 8 and needs the insert.  A
+             # post-gguf_ctx row short of the header is missing TRAILING columns only:
+             # an insert at 8 would shift every field right and blank gguf_ctx.
+             if (NF <= 49) {
                  for (j = n; j > 8; j--) $j = $(j - 1)
                  $8 = ""
-                 for (j = NF + 1; j <= n; j++) $j = ""
              }
+             for (j = NF + 1; j <= n; j++) $j = ""
              $i = v
          }
          {print}' \
@@ -389,13 +401,18 @@ function __llm_registry_sync_state() {
         # Preserve rows of unexpected width verbatim rather than dropping
         # them: a stray pipe character in a value (or a partially-written
         # row) must not make a model silently vanish from the registry.
-        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != ncols-1 && NF != ncols) { print; next }
+        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != 49 && NF != ncols-1 && NF != ncols) { print; next }
         {
             # A row written before gguf_ctx (col 8) existed has ctx AT 8.  Insert the
             # blank window there — shifting every old field from 8 up by one — instead
             # of appending at the end, which would leave ctx at 8 and blank the last
-            # column.  This holds for every pre-gguf_ctx width (20/26/32/37/49).
-            if (NF < ncols) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
+            # column.  This holds for every pre-gguf_ctx width (20/26/32/37/49), which
+            # is exactly NF <= 49: the post-gguf_ctx schema has never been narrower
+            # than 50 fields, so a 50+-field row short of the header is missing only
+            # TRAILING columns and the pad below is the whole fix — an insert here
+            # would shift every field right and blank gguf_ctx (the engram column
+            # arrival made every live 50-field row this case).
+            if (NF <= 49) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
             d = ($3 == def ? "yes" : "no")
             a = (run == 1 && af != "" && $3 == af ? "yes" : "no")
             $20=d; $21=a

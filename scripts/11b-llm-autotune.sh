@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 54
+# Module Version: 56
+#   v56 (2026-12-08): the gguf_ctx insert-at-8 in profile_save and the snapshot
+#     remap now fires only on PRE-gguf_ctx rows (NF <= 49).  Keyed on NF < ncols,
+#     the engram column's arrival (header 51 wide) would have shifted every live
+#     50-field row's fields 8..50 right and blanked gguf_ctx on the next save —
+#     post-gguf_ctx short rows pad at the end instead.
+#   v55 (2026-12-07): profile_save takes engram at slot 38 and writes col 51 — the
+#     certified engram-offload verdict ("" / on / off).  An unrecognised value is
+#     DROPPED with a warning, and an empty one leaves the column alone, exactly like
+#     moe_placement at slot 37.
 #   v54 (2026-12-04): every positional read/write follows gguf_ctx (8), inserted left of
 #     ctx.  profile_save records what was SERVED (ctx 9, tps 18, autotuned 19), and the
 #     remap normalises a pre-gguf_ctx row by INSERTING the blank window at 8 before it
@@ -620,7 +629,7 @@ function __llm_autotune_done_for_model() {
 #       [spec_accept_len] [workload] [ttft_ms] [meas_load] [meas_n]
 #       [meas_spread_pct] [meas_drift_pct] [meas_state] [ctx_policy]
 #       [llama_build] [gpu_carve] [threads_override] [mmap_mode] [flash_attn]
-#       [moe_placement]
+#       [moe_placement] [engram]
 #   Profile 1 (existing columns) = max-ctx config; prefill_tps (col 21) is its
 #   prompt-eval throughput. Profile 2 (cols 22-26) = max-decode-TPS config for
 #   interactive flows. kv_quant (col 5, "QUANT/type-k/type-v"), ngl (col 7)
@@ -681,6 +690,11 @@ function __llm_autotune_profile_save() {
     # caller that did not place the experts must not erase the placement a measured run
     # recorded.
     local moe_placement="${37:-}"
+    # engram (col 51) — the certified per-layer-embedding offload verdict.  Slot 38,
+    # after moe_placement, so no existing positional caller shifts.  Empty means "this
+    # caller has no verdict to report" and the awk leaves the column ALONE: a re-tune
+    # that never reached the sweep must not erase a recorded choice.
+    local engram="${38:-}"
     if [[ -n "$threads_override" ]] && [[ ! "$threads_override" =~ ^[1-9][0-9]*$ ]]
     then
         warn "  ERROR: threads must be a positive integer (got '$threads_override')"
@@ -767,6 +781,15 @@ function __llm_autotune_profile_save() {
              "(cpu-moe, cpu-moe:N, tensor, moe-cache:MiB[,share]) — column left unchanged"
         moe_placement=""
     fi
+    # engram (col 51): the only recorded verdicts are on/off — anything else is a
+    # caller bug, dropped with a warning like moe_placement rather than stored.
+    case "$engram" in
+        ""|on|off) ;;
+        *)
+            warn "  ERROR: engram '$engram' is not a recorded verdict (on|off) — column left unchanged"
+            engram=""
+            ;;
+    esac
 
     # Registry hygiene: persist measured floats at a maximum of 2 decimal
     # places. The server timings carry full float64 precision (e.g. prefill
@@ -848,6 +871,7 @@ function __llm_autotune_profile_save() {
         -v llama_build_val="$llama_build" \
         -v gpu_carve_val="$gpu_carve" \
         -v moe_placement_val="$moe_placement" \
+        -v engram_val="$engram" \
         -v thread_cap="$_thread_cap" \
         -v threads_override="$_threads_override" \
         -v mmap_val="$mmap_mode_override" \
@@ -866,10 +890,16 @@ function __llm_autotune_profile_save() {
             # Pad legacy rows to the CURRENT schema (ncols, from the header) BEFORE
             # any field writes — awk extends NF only as far as the highest assigned
             # column, so a later write would otherwise cap the padded row at that
-            # column.  A pre-gguf_ctx row has ctx AT 8, so the blank window is
-            # INSERTED there (shifting 8..oldNF up by one) before the pad; appending
-            # instead would leave ctx at 8 and misread every field after it.
-            if (NF < ncols) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
+            # column.  A pre-gguf_ctx row has ctx AT 8 (the schema width before the
+            # column existed was 49 fields, so NF <= 49 is exactly that case), so the
+            # blank window is INSERTED there (shifting 8..oldNF up by one); appending
+            # instead would leave ctx at 8 and misread every field after it.  A
+            # post-gguf_ctx row short of the header — every live row the day the
+            # engram column landed — is missing TRAILING columns only, so it pads at
+            # the end; an insert at 8 would shift every field right and blank
+            # gguf_ctx.
+            if (NF <= 49) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
+            else if (NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
             if ($3 == f) {
                 # gguf_ctx (8) belongs to the model FILE and is written by scan, never
                 # here: a save records what was SERVED (ctx, 9), not the ceiling it was
@@ -933,6 +963,9 @@ function __llm_autotune_profile_save() {
                 # quotes below: the awk program is single-quoted and either would end it early.  No double quotes below:
                 # the awk program is single-quoted, and one would end it early.
                 if (moe_placement_val != "") $50 = moe_placement_val
+                # ENGRAM OFFLOAD VERDICT (51): on/off only, written when the sweep
+                # reached a verdict; empty leaves a previously recorded choice alone.
+                if (engram_val != "") $51 = engram_val
                 # THREADS (10): the tuner measured this count, so it is written where every
                 # launch reads it.  The CLAMP below still applies afterwards, so a probe
                 # can never store more than the host allows.
@@ -1579,9 +1612,12 @@ function __llm_autotune_profiles_remap_by_registry() {
             # blank window at 8 — the same rule the writers apply.  Judging by the
             # snapshot header instead would be wrong for the exact case this guards:
             # a current header sitting over rows written before the column existed.
+            # NF <= 49 is exactly pre-gguf_ctx (the schema was 49 fields wide before
+            # the column); a wider short row is post-gguf_ctx missing only TRAILING
+            # columns, which the positional capture below already reads correctly.
             if ($1 != "#" && NF >= 8) {
                 key = $3
-                if (NF < ncols) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
+                if (NF <= 49) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
                 for (i = 8; i <= NF && i <= ncols; i++) old[key, i] = $i
                 oldnf[key] = NF
             }

@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 184
+# Module Version: 185
+#   v185 (2026-12-07): engram offload becomes a swept, recorded dimension.  New
+#     registry column engram (51, 01-constants v67): the sweep compares the
+#     certified on-argv (-ot per_layer_token_embd=CPU + --lazy-mode, mmap kept)
+#     against the pre-offload argv (--load-mode none, no engram flags — what
+#     serve produces for engram=off) at the winning spec/thread configuration,
+#     and writes the verdict through profile_save slot 38.  BENCH_ENGRAM=off in
+#     both probe launchers suppresses __llm_engram_flags; an off verdict also
+#     pins EFFECTIVE_MMAP=off so every later probe (threads, TTFT, quality,
+#     drift) launches the certified argv.  AUTOTUNE_ENGRAM_SWEEP=0 skips;
+#     LLM_ENGRAM_OFFLOAD=0 already disables detection and skips the sweep.
 #   v184 (2026-12-07): engram offload parity (phase 2).  Both probe launchers —
 #     _bench_spawn's _launch_server and ttft_probe's _launch_ttft_server — now emit
 #     __llm_engram_flags for a GGUF carrying per_layer_token_embd, the same argv the
@@ -2374,11 +2384,14 @@ _bench_spawn() {
         mapfile -t sampler_args < <(_sampler_args "$MODEL_PATH")
         # Engram offload (phase 2): the same flags the serve builder emits for this
         # file, so the certified argv IS the served argv.  --lazy-mode requires
-        # mmap; a probe launched --load-mode none keeps -ot only.
+        # mmap; a probe launched --load-mode none keeps -ot only.  BENCH_ENGRAM=off
+        # is the sweep's off arm: no engram flags at all (registry col 51 verdict).
         local _engram_lazy=1
         [[ "$mmap_mode" == "off" ]] && _engram_lazy=0
         local -a engram_args=()
-        mapfile -t engram_args < <(__llm_engram_flags "$MODEL_PATH" "$_engram_lazy")
+        if [[ "${BENCH_ENGRAM:-on}" != "off" ]]; then
+            mapfile -t engram_args < <(__llm_engram_flags "$MODEL_PATH" "$_engram_lazy")
+        fi
         # SPEC-DEC-004: the block-size sweep drives spec-decode via these
         local -a spec_args=()
         if [[ "${BENCH_SPEC_TYPE:-off}" == "ngram" ]]; then
@@ -4408,6 +4421,12 @@ fi
 # ── SPEC-DEC-004: speculative-decoding sweep (type x block) ─────────────────
 WIN_SPEC_TYPE=""; WIN_SPEC_DRAFT_MODEL=""; WIN_SPEC_DRAFT_PATH=""
 WIN_SPEC_N_MAX=""; WIN_SPEC_NGL=""; WIN_SPEC_ACCEPT_LEN=""
+# Engram verdict (registry col 51): "" = sweep never ran (column untouched),
+# "on"/"off" = the measured winner.  BENCH_ENGRAM carries it into every probe
+# launch after the sweep; EFFECTIVE_MMAP is pinned to "off" when off wins,
+# because serve's engram=off resolves to --load-mode none on this box.
+WIN_ENGRAM=""
+BENCH_ENGRAM="on"
 SPEC_N_MAX_LIST=${LLM_AUTOTUNE_SPEC_N_MAX_LIST:-"4 8 16 32"}
 DFLASH_N_MAX_LIST=${LLM_AUTOTUNE_DFLASH_N_MAX_LIST:-"4 5 8 16"}
 # MTP's ladder is 2/3/4/8, not 4/8/16/32: the head proposes a few tokens ahead, and its
@@ -4716,6 +4735,126 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
 fi
 
+# ── Engram offload verdict (registry col 51) ────────────────────────────────
+# Since v184 every probe launches the engram argv (-ot per_layer_token_embd=CPU
+# + --lazy-mode, mmap kept), but nothing measured the alternative: OFF is the
+# pre-offload argv — --load-mode none, no engram flags — which is exactly what
+# serve emits for a row whose engram column says off.  Two arms at the winning
+# spec configuration; OFF must beat ON by ENGRAM_MIN_GAIN_PCT in a same-window
+# recheck to take the row, because ON is the incumbent and a noisy single sample
+# must not flip a placement.  A skipped or unmeasurable sweep leaves the column
+# untouched (""), so the next run asks again rather than inheriting a guess.
+if [[ $ANY_OK == true && -n $BEST_COMBO && "${HAS_ENGRAM:-0}" == "1" \
+    && "${AUTOTUNE_ENGRAM_SWEEP:-1}" != "0" \
+    && "${LLM_ENGRAM_OFFLOAD:-auto}" != "0" \
+    && "${LLM_ENGRAM_OFFLOAD:-auto}" != "false" \
+    && "${LLM_ENGRAM_OFFLOAD:-auto}" != "FALSE" \
+    && "${LLM_ENGRAM_OFFLOAD:-auto}" != "no" \
+    && "${LLM_ENGRAM_OFFLOAD:-auto}" != "NO" \
+    && "${LLM_ENGRAM_OFFLOAD:-auto}" != "off" \
+    && "${LLM_ENGRAM_OFFLOAD:-auto}" != "OFF" ]]
+then
+    _autotune_set_phase "Engram offload"
+    IFS=':' read -r _eg_b _eg_u <<< "$BEST_COMBO"
+    _EG_MIN_GAIN_PCT=${LLM_AUTOTUNE_ENGRAM_MIN_GAIN_PCT:-5}
+    echo ""
+    echo "  ── Engram offload sweep: on (lazy CPU table) vs off (--load-mode none) ──"
+    echo "  -------------------------------------"
+    _eg_skip=0
+    if ! _cuda_budget_has_headroom "$_POST_CERT_RESERVE"; then
+        _eg_skip=1
+        echo "  (budget tight ($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) —" \
+             "skipping engram sweep to preserve certification save)"
+    fi
+    _eg_t_on=""; _eg_t_off=""
+    if (( _eg_skip == 0 )); then
+        _cuda_guard_or_exit
+        _apply_win_spec
+        BENCH_ENGRAM="on"
+        # samples=1: the sweep is a SELECTION, same contract as the spec blocks.
+        _eg_t_on=$(bench_ctx "$BEST_CTX" "$_eg_b" "$_eg_u" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+            "filled" "$WIN_KVK" "$WIN_KVV") || _eg_t_on=""
+        # swallow-ok: bc on empty/garbage yields 0, normalized below
+        _eg_t_on=$(echo "$_eg_t_on" | bc 2>/dev/null || echo "0"); [[ -z "$_eg_t_on" ]] && _eg_t_on=0
+        _cuda_guard_or_exit
+        BENCH_ENGRAM="off"
+        _eg_t_off=$(bench_ctx "$BEST_CTX" "$_eg_b" "$_eg_u" 1 "off" "$WIN_NGL" \
+            "filled" "$WIN_KVK" "$WIN_KVV") || _eg_t_off=""
+        # swallow-ok: bc on empty/garbage yields 0, normalized below
+        _eg_t_off=$(echo "$_eg_t_off" | bc 2>/dev/null || echo "0"); [[ -z "$_eg_t_off" ]] && _eg_t_off=0
+        _clear_bench_spec
+        echo "  engram on : ${_eg_t_on} tps    engram off: ${_eg_t_off} tps"
+        _eg_prov="on"
+        if awk -v o="$_eg_t_off" -v n="$_eg_t_on" -v g="$_EG_MIN_GAIN_PCT" \
+            'BEGIN{exit !(o+0 > 0 && (n+0 <= 0 || o+0 > n+0*(1+g/100)))}'
+        then
+            _eg_prov="off"
+        fi
+        _eg_ok=0
+        if [[ "$_eg_prov" == "off" ]]; then
+            # Same-window recheck (v174 pattern): the selection sample is ONE
+            # launch minutes after certification; re-measure BOTH arms adjacent,
+            # median-of-3, and require off to beat on by the larger of the gain
+            # floor and the drift the recheck itself exposes vs its own sample.
+            _cuda_guard_or_exit
+            _apply_win_spec
+            BENCH_ENGRAM="off"
+            _eg_rc_off=$(bench_ctx "$BEST_CTX" "$_eg_b" "$_eg_u" 3 "off" "$WIN_NGL" \
+                "filled" "$WIN_KVK" "$WIN_KVV") || _eg_rc_off=""
+            # swallow-ok: bc on empty/garbage yields 0, normalized below
+            _eg_rc_off=$(echo "$_eg_rc_off" | bc 2>/dev/null || echo "0"); [[ -z "$_eg_rc_off" ]] && _eg_rc_off=0
+            _cuda_guard_or_exit
+            BENCH_ENGRAM="on"
+            _eg_rc_on=$(bench_ctx "$BEST_CTX" "$_eg_b" "$_eg_u" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+                "filled" "$WIN_KVK" "$WIN_KVV") || _eg_rc_on=""
+            # swallow-ok: bc on empty/garbage yields 0, normalized below
+            _eg_rc_on=$(echo "$_eg_rc_on" | bc 2>/dev/null || echo "0"); [[ -z "$_eg_rc_on" ]] && _eg_rc_on=0
+            _clear_bench_spec
+            if awk -v a="$_eg_rc_off" -v b="$_eg_rc_on" 'BEGIN{exit !(a+0 > 0 && b+0 > 0)}'; then
+                _eg_drift=$(awk -v a="$_eg_rc_on" -v b="$_eg_t_on" \
+                    'BEGIN{if (b+0>0){d=(a-b<0?b-a:a-b)/b*100; printf "%.4f", d}else print "0"}')
+                _eg_margin=$(awk -v g="$_EG_MIN_GAIN_PCT" -v d="$_eg_drift" \
+                    'BEGIN{m=(g+0>d+0?g+0:d+0); printf "%.4f", m}')
+                _eg_need=$(awk -v b="$_eg_rc_on" -v m="$_eg_margin" \
+                    'BEGIN{printf "%.4f", b*(1+m/100)}')
+                if awk -v a="$_eg_rc_off" -v n="$_eg_need" 'BEGIN{exit !(a+0 > n+0)}'; then
+                    _eg_ok=1
+                    WIN_ENGRAM="off"
+                    BEST_TPS="$_eg_rc_off"
+                    __autotune_capture_cert_spread
+                    if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
+                        P2_TPS="$BEST_TPS"
+                    fi
+                    echo "  engram off confirmed in-window: ${_eg_rc_off} tps vs on ${_eg_rc_on}" \
+                         "(margin $(awk -v m="$_eg_margin" 'BEGIN{printf "%.1f", m+0}')%)"
+                else
+                    echo "  engram off FAILED same-window recheck: ${_eg_rc_off} tps <" \
+                         "required ${_eg_need} (on ${_eg_rc_on}) — keeping on"
+                fi
+            else
+                echo "  engram off recheck unmeasurable (off=${_eg_rc_off} on=${_eg_rc_on})" \
+                     "— keeping on"
+            fi
+        fi
+        if [[ "$_eg_ok" != 1 ]]; then
+            WIN_ENGRAM="on"
+        fi
+        BENCH_ENGRAM="$WIN_ENGRAM"
+        if [[ "$WIN_ENGRAM" == "off" ]]; then
+            # Serve's engram=off resolves to --load-mode none (the WSL/>=3 GB
+            # no-mmap rules apply once the exemption is gone), so the certified
+            # mmap IS off — pin it for every probe that follows (threads, TTFT,
+            # quality, drift) and for the mmap_mode column this save writes.
+            EFFECTIVE_MMAP="off"
+        fi
+        echo "  engram verdict: ${WIN_ENGRAM} — recorded to the row's engram column"
+    else
+        echo "  engram sweep: skipped — column left untouched"
+    fi
+elif [[ "${HAS_ENGRAM:-0}" == "1" && "${AUTOTUNE_ENGRAM_SWEEP:-1}" == "0" ]]; then
+    echo "  (AUTOTUNE_ENGRAM_SWEEP=0 — skipping the engram sweep)"
+fi
+
 
 # ── Where the other two knobs stand (2026-11-18) ────────────────────────────
 # threads and flash attention were ASSUMED, never measured: every row here certified at
@@ -4830,10 +4969,13 @@ ttft_probe() {
         mapfile -t sampler_args < <(_sampler_args "$MODEL_PATH")
         # Engram offload (phase 2): same flags as _bench_spawn — the TTFT probe
         # must launch the argv that will actually be served and certified.
+        # BENCH_ENGRAM=off is the sweep's off arm (registry col 51 verdict).
         local _engram_lazy=1
         [[ "$mmap_mode" == "off" ]] && _engram_lazy=0
         local -a engram_args=()
-        mapfile -t engram_args < <(__llm_engram_flags "$MODEL_PATH" "$_engram_lazy")
+        if [[ "${BENCH_ENGRAM:-on}" != "off" ]]; then
+            mapfile -t engram_args < <(__llm_engram_flags "$MODEL_PATH" "$_engram_lazy")
+        fi
         local -a spec_args=()
         if [[ "${WIN_SPEC_TYPE:-}" == "ngram" ]]; then
             local _block="${WIN_SPEC_N_MAX:-16}"
@@ -5433,6 +5575,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
                 "$LLAMA_BUILD_ID" "$_save_carve" \
                 "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
+                "" "$WIN_ENGRAM" \
                 || { echo "  ERROR: registry write not verified - the winner was NOT saved"; exit 1; }
         fi
     else
@@ -5477,6 +5620,9 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
     if [[ "$WIN_KVK:$WIN_KVV" != "q8_0:q8_0" ]]; then
         echo "  ✓ KV quant swept: cache k=$WIN_KVK v=$WIN_KVV"
+    fi
+    if [[ -n "$WIN_ENGRAM" ]]; then
+        echo "  ✓ engram offload swept: verdict ${WIN_ENGRAM} (registry col 51)"
     fi
     if [[ $P2_CTX -gt 0 ]]; then
         echo "  profile 2: ctx=$(fmt "$P2_CTX")  batch=$(fmt "$P2_B")/$(fmt "$P2_U")  ${P2_TPS} tps (prefill $(fmtf "${P2_PREFILL:-0}"))"

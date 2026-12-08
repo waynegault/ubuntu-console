@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 167
+# Module Version: 169
+#   v169 (2026-12-08): __model_use's entry normalisation now inserts at 8 only for
+#     PRE-gguf_ctx rows (NF <= 49).  Keyed on NF < ncols, the engram column's arrival
+#     would have shifted a live 50-field row's fields right and blanked gguf_ctx
+#     before the positional read — post-gguf_ctx rows missing only trailing columns
+#     resolve correctly without it.
+#   v168 (2026-12-07): the row's engram column (51) now gates the offload.  A
+#     certified "off" suppresses detection, the mmap exemption and the flags —
+#     reproducing the pre-offload argv the autotune measured — while "" and "on"
+#     keep auto-detect.  LLM_ENGRAM_OFFLOAD=0/1 still overrides the row for ops.
+#     `model info` surfaces the recorded verdict beside moe_placement.
 #   v167 (2026-12-07): engram detection now runs under __BENCH_MODE too, so `model
 #     bench` launches the same engram argv the autotune probes emit (phase 2 parity:
 #     serve = bench = autotune).  Phase 1's serve-only gate predated the autotune
@@ -1737,11 +1747,15 @@ function __model_use_resolve_model() {
     # legacy row resolves to its own ctx instead of its neighbour.
     # The schema width comes from the CODE's header, not the registry's own: a legacy
     # registry carries a legacy header, and trusting that would compare a 20-field row
-    # against 20 columns and call it current.
+    # against 20 columns and call it current.  NF <= 49 is exactly pre-gguf_ctx (the
+    # schema was 49 fields wide before the column): a wider row short of the header —
+    # e.g. a 50-field row the day engram landed — is post-gguf_ctx missing only
+    # TRAILING columns, which the positional read below already resolves correctly;
+    # inserting at 8 would shift every field right and blank gguf_ctx.
     local _entry_ncols _entry_nf
     _entry_ncols=$(awk -F'|' '{print NF; exit}' <<< "$LLM_REGISTRY_HEADER")
     _entry_nf=$(awk -F'|' '{print NF}' <<< "$entry")
-    if [[ "$_entry_nf" =~ ^[0-9]+$ && "$_entry_ncols" =~ ^[0-9]+$ ]] && (( _entry_nf < _entry_ncols ))
+    if [[ "$_entry_nf" =~ ^[0-9]+$ && "$_entry_ncols" =~ ^[0-9]+$ ]] && (( _entry_nf <= 49 ))
     then
         entry=$(awk -F'|' -v n="$_entry_ncols" '
             BEGIN { OFS = "|" }
@@ -3027,10 +3041,29 @@ function __model_use_build_command() {
     # result exempts the row from the WSL/≥3 GB no-mmap rules: lazy engram paging
     # IS page-cache-friendly, which is what those rules approximate for ordinary
     # large files.
-    local _engram_detected="" _engram_enabled=1
+    #
+    # The ROW's engram column (51) sits between the env kill-switch and detection:
+    # a certified "off" means the autotune measured the pre-offload argv as the
+    # winner, so detection, the exemption and the flags all stay off — serve then
+    # reproduces exactly what was certified.  "" (never swept) and "on" both fall
+    # through to auto-detect.  The lookup is by NAME, not position, so a registry
+    # that predates the column reads as "" — auto — rather than misparsing.
+    local _engram_detected="" _engram_enabled=1 _engram_row=""
     case "${LLM_ENGRAM_OFFLOAD:-auto}" in
         0|false|FALSE|no|NO|off|OFF) _engram_enabled=0 ;;
-        *) ;;
+        # An explicit 1 is the ops override: it bypasses the row verdict, so a
+        # certified "off" can be forced back on for a diagnostic launch.
+        1|true|TRUE|yes|YES|on|ON) _engram_enabled=1 ;;
+        *)
+            if [[ -n "${file:-}" ]]; then
+                # No suppression: __llm_registry_field (11a:207) returns 0 for an
+                # absent file, an absent column, and an awk failure alike, and its
+                # warning is the only signal that the column read broke.  The other
+                # five reads in this file call it the same way.
+                _engram_row=$(__llm_registry_field "$file" engram)
+                [[ "$_engram_row" == "off" ]] && _engram_enabled=0
+            fi
+            ;;
     esac
     if [[ "$llm_backend" == "native" && "$_engram_enabled" == "1" ]] \
         && __llm_engram_detect "$model_path"
@@ -3906,7 +3939,7 @@ function __model_info() {
         _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx \
         _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n \
         _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy \
-        _llama_build _llama_build_prev _gpu_carve _moe_placement
+        _llama_build _llama_build_prev _gpu_carve _moe_placement _engram
     # The trailing fields are bound for position only, and marked unread (SC2034)
     # so the positional binding needs no suppression.  The list runs to column 50
     # because meas_state (45) is the registry's own not-certified flag and DEF-024
@@ -3920,7 +3953,7 @@ function __model_info() {
         _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms \
         _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty \
         _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state \
-        _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement <<< "$entry"
+        _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement _engram <<< "$entry"
     local quant_rating="unknown"
     quant_rating=$(__llm_quant_rating "$file")
 
@@ -3951,6 +3984,9 @@ function __model_info() {
     # but when present it is the difference between "fits the card" and "experts in host RAM",
     # which the tps above cannot show on its own.
     [[ -n "${_moe_placement:-}" ]] && __tac_info "moe_placement" "${_moe_placement}" "$C_Text"
+    # engram (51): the certified offload verdict, printed only when the sweep ran —
+    # "" means auto-detect at launch, which is the ordinary state and stays quiet.
+    [[ -n "${_engram:-}" ]] && __tac_info "engram" "${_engram}" "$C_Text"
     __tac_info "autotuned" "${autotuned:-no}" "$C_Text"
     __tac_info "is_default" "${is_default:-no}" "$C_Text"
     __tac_info "in_vram" "${in_vram:-no}" "$C_Text"
