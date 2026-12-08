@@ -1,6 +1,6 @@
 [Unit]
 # install-profile: asus-n1n-rtx-spark
-# CARD: CUDA0 (RTX Spark N1X, Blackwell sm_121a)   MODEL: Qwen3-Coder-30B-A3B (Q4_K_M)   FUNCTION: serving
+# CARD: CUDA0 (RTX Spark N1X, Blackwell sm_121a)   MODEL: Qwen3-Coder-Next (Q4_K_M, 80B/3B MoE)   FUNCTION: serving
 # Port 18087: 18086 is the CPU-only tier (build-cpu), 18083/18085 are the retired
 # CUDA/Xe cards, 18084 the retired Qwen2.5-3B CPU tier.
 #
@@ -12,7 +12,7 @@
 # auto-promoted to 121a. Measured: 78.2 and 69.5 tok/s generation, 125-151 tok/s
 # prefill, 49/49 layers offloaded, ~20 GiB VRAM — against a CPU tier that was the
 # reason a 17k-token prompt needed a 24576 window.
-Description=llama.cpp server — CUDA tier, Qwen3-Coder-30B-A3B, chat (port 18087)
+Description=llama.cpp server — CUDA tier, Qwen3-Coder-Next, chat (port 18087)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=600
@@ -70,26 +70,25 @@ Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
 # box runs the sweep, so a certified number quoted here would be true on one box and false on
 # the other. The reasons below argue from the MEASUREMENT and name no certified number.
 #
-# lane-deviation: ctx 131072 — the provider advertises 131072, so a 262144 window paid
-#                 12.75 GiB of KV for a window no client can use; 131072 keeps 6.38 GiB.
-# lane-deviation: parallel 4 — measured 2026-11-07: 189-218 ms for four concurrent 8-token
-#                 requests against 305 ms sequential; the single-slot autotune never
-#                 measured four.
-# lane-deviation: batch 2048 — the unit's serving choice for 30k-104k token prompts; no
-#                 measurement against the autotune's own batch exists.
-# lane-deviation: ubatch 512 — same provenance and same untested status as batch: the
-#                 autotune's value is its starting point and no run compared the two.
-# lane-deviation: threads 10 — this box's threads_base is 10; the autotune's thread count
-#                 is a sweep starting point, and threads do not bound the GPU decode.
+# lane-deviation: NONE — the lane serves the configuration the 2026-12-08 autotune saved
+#                 (ctx 262144, batch 1024, ubatch 256, parallel 1, threads 10).  Four
+#                 deviations stood here for the retired Qwen3-Coder-30B unit (ctx 131072,
+#                 parallel 4, batch 2048, ubatch 512); each is discharged by serving the
+#                 row rather than arguing with it, and the reasons they carried are kept in
+#                 git history rather than restated under a model they were not measured on.
 # --metrics (SWITCH-CONSOLE-METRICS-001): serves llama.cpp's Prometheus counters on
 # the SAME listener as the model API.  --host 127.0.0.1 is the only bind, so
 # /metrics is loopback-only — never a wider interface.
 # REF: "The Hidden Cost of LLM Routing: Why Switching Models Costs More"
 # (Nhu Hoang, TDS 2026-10-20) — https://towardsdatascience.com/the-hidden-cost-of-llm-routing-why-switching-models-costs-more/
 # CARD: SWITCH-CONSOLE-METRICS-001
-# The window is 131072, not 262144: see the SERVED vs CERTIFIED block above for the
-# measurement (98.6% VRAM at 262144) and for why the registry row says otherwise.
-ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf --alias qwen3-coder-30b-gpu --port 18087 --host 127.0.0.1 --ctx-size 131072 --batch-size 2048 --ubatch-size 512 --threads 10 --parallel 4 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --jinja --metrics -ngl 999
+# The window is 262144 at batch 1024/256, parallel 1: that is what the 2026-12-08 autotune
+# of Qwen3-Coder-Next measured (54.62 tps, prefill 1371, SM 2327 MHz of 3003, temp 66 °C;
+# row INDICATIVE only because the CUDA cycle budget hit 60/60 before the second-position
+# recheck).  No --spec-type: the same run's ngram sweep was skipped for budget, so neither
+# spec setting is measured for this model — the old drop-in that carried `ngram-mod` was
+# measured for the 30B at 131072 and is not evidence here.
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf --alias qwen3-coder-30b-gpu --port 18087 --host 127.0.0.1 --ctx-size 262144 --batch-size 1024 --ubatch-size 256 --threads 10 --parallel 1 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --jinja --metrics -ngl 999
 # Model load is 18.6 GiB from disk through the Windows driver into VRAM; the CPU tier
 # needed 600 s cold, so this gets the same.
 Restart=always
