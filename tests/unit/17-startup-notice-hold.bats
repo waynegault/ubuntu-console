@@ -230,12 +230,13 @@ _line_of() {
     [[ "$output" == *"startup log: $log (0 bytes)"* ]]
 }
 
-@test "preexec blank line: the guard starts armed, so startup sourcing stays silent" {
-    # 06-hooks installs a DEBUG trap that prints a blank line before each real
-    # command.  It is installed part-way through the module loop, so if its guard
-    # started at 0, the next module-sourcing command would emit a blank line into
-    # the startup hold file — and replaying that after the banner put a SECOND
-    # blank line between the header and the first prompt.
+@test "preexec: the guard records a command without printing a blank line" {
+    # 06-hooks installs a DEBUG trap that records "a command ran" for the exit badge.
+    # It must NOT print (v15, 2026-12-08): it used to `echo` a blank line as breathing
+    # room, but PS1 already begins with \n, so a command with no output (source,
+    # export, cd) left TWO blank lines between its prompt line and the next prompt.
+    # This case pins both halves: the guard arms, and no newline is emitted — a
+    # regression to `echo` would put a blank line between the two markers again.
     #
     # Run in a child shell so the real trap cannot interfere with BATS's own
     # traps.  PS1 is set so 06-hooks installs the trap at all; HISTFILE is
@@ -250,12 +251,12 @@ _line_of() {
     ' _ "$REPO_ROOT/scripts/06-hooks.sh"
     [ "$status" -eq 0 ]
 
-    # No leading blank line before the marker: the guard was already armed.
+    # Armed at install time, so the startup sourcing that follows stays silent.
     [ "${lines[0]}" = "STARTUP_GUARD=1" ]
-    # After the first prompt resets the guard, the preexec blank line returns
-    # for the next real command — a double newline between the two markers.
+    # Reset by the first prompt, then the next command records the guard again — and
+    # emits nothing, so the two markers are adjacent lines.
     # (BATS collapses empty lines out of `lines`, so assert on raw $output.)
-    [[ "$output" == $'STARTUP_GUARD=1\n\nAFTER_RESET' ]]
+    [[ "$output" == $'STARTUP_GUARD=1\nAFTER_RESET' ]]
 }
 
 # __drive_prompt — run <feed> through an interactive bash that sources the real

@@ -2,7 +2,16 @@
 # ─── Module: 06-hooks ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-08): the preexec trap no longer PRINTS a blank line, only records that a
+#   command ran.  It used to `echo` for "visual breathing room" before every command's
+#   output, but PS1 already begins with \n, so a command producing no output (source,
+#   export, cd) left TWO blank lines between its prompt line and the next prompt — read as
+#   the console emitting an empty line.  Wayne removed it on sight: one blank before each
+#   prompt, none after the command.  The __tac_preexec_fired guard stays because it is one
+#   of custom_prompt_command's two "a command actually ran" signals, and the only one that
+#   survives HISTCONTROL=ignoreboth suppressing a repeated command (v14, measured
+#   2026-12-01).
 #   v14 (2026-12-01): the error badge decides "no command ran" from the DEBUG
 #   trap's guard instead of the history number.  HISTORY duplication suppression
 #   left the number unchanged for a command that DID run, so a repeated failing
@@ -163,20 +172,17 @@ then
         PROMPT_COMMAND="custom_prompt_command${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
     fi
 
-    # Print a blank line before every command's output so there is visual breathing
-    # room between the prompt and the result.  The __tac_preexec_fired guard ensures
-    # the newline prints only once per interactive command (not again for each
-    # pipeline segment, PROMPT_COMMAND, or subshell).
+    # Record that a command RAN, for the exit badge in custom_prompt_command.  Nothing is
+    # printed (v15): this trap used to `echo` a blank line before every command's output,
+    # but PS1 already begins with \n, so a command with no output left two blank lines
+    # between its prompt line and the next one.
     #
-    # Initialised to 1 so the guard reads "already fired" through the module
-    # sourcing that follows this trap's installation: the first simple command
-    # there would otherwise emit a blank line into the startup-notice hold file,
-    # and replaying it after the banner put a second blank line between the
-    # header and the first prompt.  custom_prompt_command resets it to 0 on the
-    # first real prompt, where the preexec newline is wanted.
+    # Initialised to 1 so the guard reads "already fired" through the module sourcing that
+    # follows this trap's installation: the first prompt's badge must not claim the status
+    # of a module-sourcing command.  custom_prompt_command resets it to 0 on each prompt.
     __tac_preexec_fired=1
     trap '[[ "$BASH_COMMAND" == "$PROMPT_COMMAND" || "$BASH_COMMAND" == custom_prompt_command ]] || \
-          (( __tac_preexec_fired )) || { __tac_preexec_fired=1; echo; }' DEBUG
+          (( __tac_preexec_fired )) || __tac_preexec_fired=1' DEBUG
 fi
 
 # ---------------------------------------------------------------------------
