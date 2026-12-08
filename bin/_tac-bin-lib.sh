@@ -16,7 +16,16 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 46
+# Module Version: 47
+#   v47 (2026-12-08): _tac_cleanroom_drain_card settles on a TOLERANCE BAND (default
+#     64 MiB, TAC_CLEANROOM_DRAIN_TOL_MIB) instead of three bit-exact consecutive
+#     readings.  On the unified-memory box memory.used never repeats — the WSL2
+#     compositor holds 1.6-2.4 GiB and drifts (idle samples 2026-12-08: 1639 1619 1608
+#     1591 1612 1606 1604 1607 1608 1606 1605 1626) — so the equality form returned 1 on
+#     every run and stamped EVERY row INDICATIVE via AUTOTUNE_DRAIN_UNSETTLED.  The
+#     autotune-1 run of 2026-12-08 printed "still moving (2347 MiB) after 30s" beside a
+#     census that proved single tenancy (tenant_count=0, held 2361 of 6144).  The teeth
+#     that matter are kept: a tenant still unloading moves hundreds of MiB per sample.
 #   v46 (2026-12-07): _tac_suspend_journal creates its log directory and can no longer
 #     fail its caller.  It appended to `${TAC_SUSPEND_JOURNAL:-/home/wayne/logs/…}` without
 #     creating the directory, and this box had no /home/wayne/logs at all, so the append's
@@ -1557,31 +1566,62 @@ _tac_cleanroom_reap_unsupervised() {
 }
 
 # _tac_cleanroom_drain_card — wait (bounded) for VRAM usage to settle after stops.
+#
+# SETTLED IS A BAND, NOT AN EQUALITY (v47, 2026-12-08).  This gate used to require three
+# BIT-EXACT consecutive readings, which no unified-memory box can produce: the WSL2
+# compositor holds 1.6-2.4 GiB and drifts by tens of MiB between samples, so memory.used
+# never repeats (measured at idle on the RTX Spark N1X, 2026-12-08: 1639 1619 1608 1591
+# 1612 1606 1604 1607 1608 1606 1605 1626).  It returned 1 on EVERY run, exported
+# AUTOTUNE_DRAIN_UNSETTLED=1, and stamped every row on this box INDICATIVE — the autotune-1
+# run of 2026-12-08 printed "still moving (2347 MiB) after 30s" and then, in the same
+# breath, a census that PROVED single tenancy (tenant_count=0, held 2361 MiB of 6144).
+# A tenant that is still unloading releases hundreds of MiB per sample; a desktop releases
+# none.  Settling on a tolerance band keeps the teeth against a draining tenant and stops
+# refusing a card that is merely breathing.  TAC_CLEANROOM_DRAIN_TOL_MIB overrides the band.
 _tac_cleanroom_drain_card() {
     command -v nvidia-smi >/dev/null 2>&1 || return 0
-    local _cr_prev="" _cr_stable=0 _cr_waited=0 _cr_used=""
-    while (( _cr_waited < 30 )); do
+    local _cr_used="" _cr_waited=0 _cr_n=0 _cr_tries=15
+    local _cr_band="${TAC_CLEANROOM_DRAIN_TOL_MIB:-64}"
+    local _cr_gap="${TAC_CLEANROOM_DRAIN_INTERVAL_S:-2}"
+    local _cr_i _cr_lo _cr_hi
+    local -a _cr_hist=()
+    [[ "$_cr_band" =~ ^[0-9]+$ ]] || _cr_band=64
+    [[ "$_cr_gap" =~ ^[0-9]+$ ]] || _cr_gap=2
+    # A SAMPLE COUNT, not a seconds counter: the window stays the 15 readings the gate has
+    # always taken, and the poll interval is a seam the suite can set to 0.
+    while (( _cr_n < _cr_tries )); do
         _cr_used="$(_tac_gpu_used_mib)"
         [[ -n "$_cr_used" ]] || break
         if [[ "$_cr_used" =~ ^[0-9]+$ ]]; then
-            if [[ "$_cr_used" == "$_cr_prev" ]]; then
-                _cr_stable=$(( _cr_stable + 1 ))
-            else
-                _cr_stable=0
+            _cr_hist+=("$_cr_used")
+            # Only the last three readings decide: a tenant's release is visible there,
+            # and an older floor says nothing about what the card is doing now.
+            if (( ${#_cr_hist[@]} > 3 )); then _cr_hist=("${_cr_hist[@]:1}"); fi
+            if (( ${#_cr_hist[@]} == 3 )); then
+                _cr_lo="${_cr_hist[0]}"
+                _cr_hi="${_cr_hist[0]}"
+                for _cr_i in "${_cr_hist[@]}"; do
+                    # `if`, not `(( )) && x=`: a false test would make the loop body fail
+                    # under the `set -e` some suites run this helper under.
+                    if (( _cr_i < _cr_lo )); then _cr_lo="$_cr_i"; fi
+                    if (( _cr_i > _cr_hi )); then _cr_hi="$_cr_i"; fi
+                done
+                if (( _cr_hi - _cr_lo <= _cr_band )); then
+                    _tac_cleanroom_msg \
+                        "clean-room: card drained - ${_cr_used} MiB held within a ${_cr_band} MiB band after ${_cr_waited}s"
+                    return 0
+                fi
             fi
-            (( _cr_stable >= 2 )) && break
         fi
-        _cr_prev="$_cr_used"
-        sleep 2
-        _cr_waited=$(( _cr_waited + 2 ))
+        _cr_n=$(( _cr_n + 1 ))
+        if (( _cr_n < _cr_tries )); then
+            sleep "$_cr_gap"
+            _cr_waited=$(( _cr_waited + _cr_gap ))
+        fi
     done
-    if (( _cr_stable >= 2 )); then
+    if [[ -n "$_cr_used" ]]; then
         _tac_cleanroom_msg \
-            "clean-room: card drained - ${_cr_used} MiB driver floor after ${_cr_waited}s"
-        return 0
-    elif [[ -n "$_cr_used" ]]; then
-        _tac_cleanroom_msg \
-            "clean-room: WARNING still moving (${_cr_used} MiB) after ${_cr_waited}s"
+            "clean-room: WARNING still moving (${_cr_used} MiB, above a ${_cr_band} MiB band) after ${_cr_waited}s"
         # 1 = the baseline below would judge a card another process still owns.  The caller
         # exports the flag so every row this hold measures is stamped INDICATIVE.
         return 1

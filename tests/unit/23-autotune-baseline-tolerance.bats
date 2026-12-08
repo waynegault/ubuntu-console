@@ -442,3 +442,68 @@ _am_fn() {
     [[ "$output" == *"CONTENDED"* ]]
     [[ "$output" != *"single-tenant"* ]]
 }
+
+# ── The drain term itself: a BAND, not an equality (2026-12-08) ────────────────
+# Measured in the autotune-1 run of 2026-12-08: the drain printed "still moving
+# (2347 MiB) after 30s" and stamped the row INDICATIVE, while the census in the same
+# run proved single tenancy (tenant_count=0, held 2361 of 6144).  The gate required
+# three BIT-EXACT consecutive memory.used readings, and on a unified-memory box the
+# value never repeats — the WSL2 compositor holds 1.6-2.4 GiB and drifts by tens of
+# MiB (idle samples the same day: 1639 1619 1608 1591 1612 1606 1604 1607 1608
+# 1606 1605 1626).  Both directions are pinned below: the jitter must SETTLE, and a
+# tenant still unloading must still be refused, or the term has lost its teeth.
+_drain_harness() {
+    local _out="$1"
+    {
+        awk '/^_tac_cleanroom_msg\(\) \{/,/^}/' "$BINLIB"
+        awk '/^_tac_gpu_used_mib\(\) \{/,/^}/' "$BINLIB"
+        awk '/^_tac_cleanroom_drain_card\(\) \{/,/^}/' "$BINLIB"
+    } > "$_out"
+    grep -q '_tac_cleanroom_drain_card() {' "$_out" &&
+        grep -q '_tac_gpu_used_mib() {' "$_out"
+}
+
+# _seq_smi <name> <v1> <v2> ... — a stub nvidia-smi that walks the list, holding the
+# last value, so the drain sees a scripted card.
+_seq_smi() {
+    local _name="$1"
+    shift
+    local _stub="$BATS_TEST_TMPDIR/$_name"
+    local _state="$BATS_TEST_TMPDIR/$_name.state"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'vals=(%s)\n' "$*"
+        printf 'n=$(cat "%s" 2>/dev/null || echo 0)\n' "$_state"
+        printf 'printf "%%s\\n" "${vals[$(( n >= ${#vals[@]} ? ${#vals[@]} - 1 : n ))]}"\n'
+        printf 'echo $(( n + 1 )) > "%s"\n' "$_state"
+    } > "$_stub"
+    chmod +x "$_stub"
+    printf '%s' "$_stub"
+}
+
+@test "drain: a card that only BREATHES settles instead of stamping every row INDICATIVE" {
+    local harness="$BATS_TEST_TMPDIR/drain.sh"
+    _drain_harness "$harness" || { echo "FAIL: drain helpers not extracted from $BINLIB"; return 1; }
+    # The measured idle sequence.  No three readings are equal, so the old equality form
+    # could never settle on this box.
+    local smi
+    smi=$(_seq_smi smi-jitter 1639 1619 1608 1591 1612 1606 1604 1607 1608 1606 1605 1626)
+    run env TAC_SMI_BIN="$smi" TAC_CLEANROOM_DRAIN_INTERVAL_S=0 \
+        bash -c 'source "$1"; _tac_cleanroom_drain_card' _ "$harness"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"card drained"* ]]
+    [[ "$output" == *"band"* ]]
+}
+
+@test "drain: a tenant still UNLOADING is still refused (the control)" {
+    local harness="$BATS_TEST_TMPDIR/drain.sh"
+    _drain_harness "$harness" || { echo "FAIL: drain helpers not extracted from $BINLIB"; return 1; }
+    # 1.4 GiB released per sample: a model that is still going away.  This is the fact the
+    # term exists to catch, so the band must not swallow it.
+    local smi
+    smi=$(_seq_smi smi-drain 24000 22600 21200 19800 18400 17000 15600 14200 12800 11400 10000 8600 7200 5800 4400)
+    run env TAC_SMI_BIN="$smi" TAC_CLEANROOM_DRAIN_INTERVAL_S=0 \
+        bash -c 'source "$1"; _tac_cleanroom_drain_card' _ "$harness"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"still moving"* ]]
+}

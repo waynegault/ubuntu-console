@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 185
+# Module Version: 186
+#   v186 (2026-12-08): the engram OFF arm is PRICED before it is launched.
+#     __autotune_engram_off_footprint computes what `off` must hold on the device
+#     (model minus what ngl leaves on the host, via __autotune_host_weight_bytes, plus
+#     the KV at BEST_CTX in the certified dtype) and __autotune_engram_off_fits compares
+#     it with EFFECTIVE_POOL_MB; LLM_AUTOTUNE_ENGRAM_FIT_MARGIN_MB (512) is the band.
+#     An arm that cannot fit is skipped with the arithmetic named and the column left
+#     untouched, instead of being launched to prove it.  Measured in the autotune-1 run
+#     of 2026-12-08 (Qwen4-35B-A3B, 59405 MiB, ctx 1048576, f16/f16): the off arm spent
+#     ~2 min loading and died in common_init_from_params with `CUDA error`
+#     (at-fail: classification=resource_exhausted), and every probe AFTER it measured a
+#     degraded card — on 48.91 tps, threads 40.83, then the second position 20.54 against
+#     p1 50.32 at 27% of max SM clock, the drift term that stamped the row INDICATIVE.
+#     __autotune_kv_bytes_per_element (q8_0 1.06, f16 2.0, q4_0 0.56) feeds the estimate
+#     with the LARGER of the two dtypes, because an arm that only just misses still dies.
 #   v185 (2026-12-07): engram offload becomes a swept, recorded dimension.  New
 #     registry column engram (51, 01-constants v67): the sweep compares the
 #     certified on-argv (-ot per_layer_token_embd=CPU + --lazy-mode, mmap kept)
@@ -4744,6 +4758,60 @@ fi
 # recheck to take the row, because ON is the incumbent and a noisy single sample
 # must not flip a placement.  A skipped or unmeasurable sweep leaves the column
 # untouched (""), so the next run asks again rather than inheriting a guess.
+
+# __autotune_kv_bytes_per_element <cache-type> — bytes per KV element for the pool arithmetic.
+# q8_0 is 1.06 (32 values per 34 bytes), the figure __kv_mb_per_1k documents; f16/bf16 are
+# 2.0.  An unknown type answers 1.06 so the estimate stays at the probe's own assumption.
+__autotune_kv_bytes_per_element() {
+    case "${1:-q8_0}" in
+        f16|bf16|FP16|BF16) printf '2.0' ;;
+        f32|FP32)           printf '4.0' ;;
+        q4_0|q4_1)          printf '0.56' ;;
+        *)                  printf '1.06' ;;
+    esac
+}
+
+# __autotune_engram_off_footprint <ctx> <ngl> <kv_k> <kv_v> — what the OFF arm must hold on
+# the DEVICE, as "<device weights MiB> <kv MiB>".  Empty when the row cannot be priced.
+# OFF means the offloaded layer set is resident again, so the device part is the model MINUS
+# whatever ngl leaves on the host — the same split __autotune_host_weight_bytes already
+# makes — plus the KV cache at this ctx in the certified dtype.
+__autotune_engram_off_footprint() {
+    local _ctx="${1:-0}" _ngl="${2:-999}" _kvk="${3:-q8_0}" _kv_v="${4:-q8_0}"
+    local _model="${MODEL_BYTES:-0}" _layers="${_n_layers:-0}"
+    local _host_bytes _dev_mib _bpe_k _bpe_v _bpe _per_1k _kv_mib
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || return 1
+    [[ "$_model" =~ ^[0-9]+$ ]] && (( _model > 0 )) || return 1
+    [[ "$_layers" =~ ^[0-9]+$ ]] && (( _layers > 0 )) || return 1
+    declare -f __autotune_host_weight_bytes >/dev/null 2>&1 || return 1
+    declare -f __kv_mb_per_1k >/dev/null 2>&1 || return 1
+    _host_bytes=$(__autotune_host_weight_bytes "$_model" "$_layers" "$_ngl")
+    [[ "$_host_bytes" =~ ^[0-9]+$ ]] || return 1
+    _dev_mib=$(( (_model - _host_bytes) / 1048576 ))
+    (( _dev_mib > 0 )) || return 1
+    # The LARGER of the two dtypes: an arm that only just misses is still an arm that dies
+    # in the loader, and the cost of guessing low is a wasted launch plus a CUDA error.
+    _bpe_k=$(__autotune_kv_bytes_per_element "$_kvk")
+    _bpe_v=$(__autotune_kv_bytes_per_element "$_kv_v")
+    _bpe="$_bpe_k"
+    if awk -v a="$_bpe_v" -v b="$_bpe_k" 'BEGIN{exit !(a+0 > b+0)}'; then _bpe="$_bpe_v"; fi
+    _per_1k=$(__kv_mb_per_1k "$_layers" "${_kv_heads:-0}" "${_kv_dim:-0}" "$_bpe")
+    [[ "$_per_1k" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    _kv_mib=$(awk -v p="$_per_1k" -v c="$_ctx" 'BEGIN{printf "%d", p * c / 1000}')
+    [[ "$_kv_mib" =~ ^[0-9]+$ ]] || return 1
+    printf '%d %d\n' "$_dev_mib" "$_kv_mib"
+}
+
+# __autotune_engram_off_fits <device MiB> <kv MiB> <pool MiB> [margin MiB] — 0 fits,
+# 1 does not, 2 cannot be priced (the launch is then left to decide, not guessed at).
+__autotune_engram_off_fits() {
+    local _dev="${1:-}" _kv="${2:-}" _pool="${3:-}" _margin="${4:-512}"
+    [[ "$_dev" =~ ^[0-9]+$ && "$_kv" =~ ^[0-9]+$ && "$_pool" =~ ^[0-9]+$ ]] || return 2   # 2 = not priced
+    [[ "$_margin" =~ ^[0-9]+$ ]] || _margin=512
+    if (( _dev + _kv + _margin > _pool )); then return 1; fi
+    return 0
+}
+
 if [[ $ANY_OK == true && -n $BEST_COMBO && "${HAS_ENGRAM:-0}" == "1" \
     && "${AUTOTUNE_ENGRAM_SWEEP:-1}" != "0" \
     && "${LLM_ENGRAM_OFFLOAD:-auto}" != "0" \
@@ -4765,6 +4833,36 @@ then
         _eg_skip=1
         echo "  (budget tight ($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) —" \
              "skipping engram sweep to preserve certification save)"
+    fi
+    # PRICE THE OFF ARM BEFORE LAUNCHING IT (v186, 2026-12-08).  `off` puts the offloaded
+    # layer set back on the device, and at a ctx the row certifies BECAUSE of the offload
+    # that is the one configuration it has already proved it cannot afford.  Measured in
+    # the autotune-1 run of 2026-12-08: the arm was launched anyway, spent ~2 min loading
+    # at ctx 1048576, and died in common_init_from_params with `CUDA error`
+    # (/tmp/at-fail-*, classification=resource_exhausted, cache=q8_0/q8_0).  Every probe
+    # after it then measured a degraded card — engram on 48.91 tps, threads 40.83, and the
+    # second POSITION 20.54 against p1 50.32 at 27% of max SM clock — which is the drift
+    # term that stamped the row INDICATIVE.  A structural OOM is arithmetic, not a
+    # measurement: decide it here so the launch is never spent and nothing is poisoned.
+    if (( _eg_skip == 0 )); then
+        _eg_foot=""
+        if declare -f __autotune_engram_off_footprint >/dev/null 2>&1; then
+            _eg_foot=$(__autotune_engram_off_footprint "$BEST_CTX" "$WIN_NGL" \
+                "$WIN_KVK" "$WIN_KVV") || _eg_foot=""
+        fi
+        if [[ -n "$_eg_foot" ]]; then
+            read -r _eg_dev _eg_kv <<< "$_eg_foot"
+            _eg_fits_rc=0
+            __autotune_engram_off_fits "$_eg_dev" "$_eg_kv" "$EFFECTIVE_POOL_MB" \
+                "${LLM_AUTOTUNE_ENGRAM_FIT_MARGIN_MB:-512}" || _eg_fits_rc=$?
+            if (( _eg_fits_rc == 1 )); then
+                _eg_skip=1
+                echo "  engram offload sweep: skipped — off needs ${_eg_dev} MiB of weights +" \
+                     "${_eg_kv} MiB of KV at ctx $(fmt "$BEST_CTX"), which does not fit the" \
+                     "${EFFECTIVE_POOL_MB} MiB pool; loading it would only spend a launch" \
+                     "and a CUDA error, so the on-arm stands (column left untouched)"
+            fi
+        fi
     fi
     _eg_t_on=""; _eg_t_off=""
     if (( _eg_skip == 0 )); then
