@@ -434,6 +434,7 @@ jobs:
                tests/unit/102-autotune-report-fixes.bats \
                tests/unit/103-autotune-hardening-and-ux.bats \
                tests/unit/104-engram-offload.bats \
+               tests/unit/105-engram-column.bats \
             2>&1 | tee "$RUNNER_TEMP/unit-tests.tap"
 
       - name: Upload the unit suite's output
