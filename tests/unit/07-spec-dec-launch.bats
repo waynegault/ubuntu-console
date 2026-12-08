@@ -47,6 +47,30 @@ teardown() {
     [[ "$output" != *"--draft-model"* ]]
 }
 
+@test "spec-dec-004: the row's columns can be passed positionally, and env still wins" {
+    # Catches: SPEC-DEC-004 going quiet again.  `model use` handed the row to this
+    # builder through caller-locals that nothing read in its own body, so a change to
+    # that handoff was invisible — shellcheck called the five locals unused and was
+    # right to.  Passing them positionally makes the handoff textual; the flags must
+    # appear with NO row_spec_*/LLM_SPEC_* in the environment.
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        unset LLM_SPEC_TYPE LLM_SPEC_DRAFT_MODEL LLM_SPEC_DRAFT_N_MAX LLM_SPEC_DRAFT_NGL LLM_SPEC_DRAFT_DEVICE
+        __spec_launch_flags draft-mtp "" 2 "" ""
+    ' _ "$REPO_ROOT"
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"--spec-type"* ]] && [[ "$output" == *"draft-mtp"* ]]
+    [[ "$output" == *"--spec-draft-n-max"* ]]
+
+    # An operator override outranks the row: env > positional > defaults.
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        LLM_SPEC_TYPE=ngram LLM_SPEC_DRAFT_N_MAX=8 __spec_launch_flags draft-mtp "" 2 "" ""
+    ' _ "$REPO_ROOT"
+    [[ "$output" == *"ngram-mod"* ]]
+    [[ "$output" != *"draft-mtp"* ]]
+}
+
 @test "spec-dec-004: __spec_launch_flags CPU-places a draft model by default" {
     run bash -c '
         source "$1/scripts/11d-llm-gpu.sh"

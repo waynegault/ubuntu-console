@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 65
+# Module Version: 66
+#   v66 (2026-12-08): __spec_launch_flags accepts the row's five spec columns as
+#     POSITIONAL arguments, with LLM_SPEC_* still outranking them (an operator override
+#     must beat the row) and the old dynamic-scope row_spec_* fallback kept for
+#     cache-ram-probe.sh.  `model use` handed them through caller-locals that shellcheck
+#     reported unused — correctly, since nothing in the builder's own body read them —
+#     so the handoff was invisible and one refactor away from SPEC-DEC-004 breaking
+#     again.  The call site now passes them, which also silences the five SC2034s at
+#     the source instead of suppressing them.
 #   v65 (2026-12-07): __llm_engram_detect's shard probe counts matches (grep -c)
 #     instead of grep -q: -q exits on first match, SIGPIPEs head, and pipefail
 #     (autotune-model.sh's set -uo pipefail) reported rc=141 — a false "no
@@ -2013,10 +2021,15 @@ function __spec_block_size() {
 # llama.cpp @1692f9e50 names — the removed --draft-model / --speculative-ngram
 # crash llama-server at launch, common/arg.cpp:825).
 #
-# Resolution priority: LLM_SPEC_* env overrides > registry row_spec_* fields
-# (dynamic scope) > defaults.  Reads: LLM_SPEC_DRAFT_ENABLED, LLM_SPEC_TYPE,
-# LLM_SPEC_DRAFT_MODEL, LLM_SPEC_DRAFT_N_MAX, LLM_SPEC_DRAFT_NGL,
-# LLM_SPEC_DRAFT_DEVICE, LLM_SPECULATIVE_NGRAM and the row_spec_* variables.
+# Resolution priority: positional arguments (the registry row, passed explicitly by
+# `model use`) > LLM_SPEC_* env overrides > registry row_spec_* fields (dynamic
+# scope, kept for cache-ram-probe.sh which sets them around the call) > defaults.
+# Pass the row's five columns positionally: a `local row_spec_*` handed to a callee
+# only through dynamic scope is invisible to shellcheck and to the next reader, which
+# is how SPEC-DEC-004 stayed broken for a day (v105 in 11e).
+# Reads: LLM_SPEC_DRAFT_ENABLED, LLM_SPEC_TYPE, LLM_SPEC_DRAFT_MODEL,
+# LLM_SPEC_DRAFT_N_MAX, LLM_SPEC_DRAFT_NGL, LLM_SPEC_DRAFT_DEVICE,
+# LLM_SPECULATIVE_NGRAM and the row_spec_* variables.
 #
 # 4 GB VRAM rule: a draft model must NEVER steal VRAM from the target, so the
 # default draft placement is CPU-only (--spec-draft-device none) unless the
@@ -2039,8 +2052,8 @@ function __spec_launch_flags() {
         0|false|FALSE|no|NO|off|OFF) return 0 ;;
     esac
 
-    local _type="${LLM_SPEC_TYPE:-${row_spec_type:-}}"
-    local _draft="${LLM_SPEC_DRAFT_MODEL:-${row_spec_draft_model:-}}"
+    local _type="${LLM_SPEC_TYPE:-${1:-${row_spec_type:-}}}"
+    local _draft="${LLM_SPEC_DRAFT_MODEL:-${2:-${row_spec_draft_model:-}}}"
     # A registry row names its file RELATIVE to the model store — that is the convention
     # the row's own `file` column follows, and every consumer joins it to
     # $LLAMA_MODEL_DIR.  The draft column was passed through verbatim, so the server (whose
@@ -2051,11 +2064,11 @@ function __spec_launch_flags() {
     then
         _draft="$LLAMA_MODEL_DIR/$_draft"
     fi
-    local _n_max="${LLM_SPEC_DRAFT_N_MAX:-${row_spec_n_max:-0}}"
+    local _n_max="${LLM_SPEC_DRAFT_N_MAX:-${3:-${row_spec_n_max:-0}}}"
     [[ "$_n_max" =~ ^[0-9]+$ ]] || _n_max=0
-    local _ngl="${LLM_SPEC_DRAFT_NGL:-${row_spec_ngl:-0}}"
+    local _ngl="${LLM_SPEC_DRAFT_NGL:-${4:-${row_spec_ngl:-0}}}"
     [[ "$_ngl" =~ ^[0-9]+$ ]] || _ngl=0
-    local _device="${LLM_SPEC_DRAFT_DEVICE:-${row_spec_device:-}}"
+    local _device="${LLM_SPEC_DRAFT_DEVICE:-${5:-${row_spec_device:-}}}"
     local _ngram="${LLM_SPECULATIVE_NGRAM:-0}"
     [[ "$_ngram" =~ ^[0-9]+$ ]] || _ngram=0
 
