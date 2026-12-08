@@ -2,7 +2,16 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 67
+# Module Version: 68
+#   v68 (2026-12-08): __resolve_vscode_bin prefers the CLI of the editor that launched the
+#     shell.  Positron is a VS Code fork with its own remote CLI named `positron`, but it
+#     reports TERM_PROGRAM=vscode, so the old resolver — a hardcoded
+#     `Microsoft VS Code/bin/code` then `type -P code` — sent `so` and every other editor
+#     alias to VS Code from a Positron window.  Each server injects its own remote-cli
+#     directory into PATH (this box's PATH `code` resolves into .vscode-server/…/remote-cli),
+#     so `type -P positron` identifies a Positron window without hardcoding a build hash that
+#     changes on every update.  The branch runs BEFORE the cache on purpose: the cache holds
+#     one absolute path, so a value written in one editor would redirect the other's edits.
 #   v67 (2026-12-07): the registry header gains engram (51) — the certified engram
 #     (per-layer token-embedding) offload choice: "" = never swept (auto-detect at
 #     launch), "on"/"off" = the sweep's verdict.  Before it, serve and autotune could
@@ -621,6 +630,28 @@ function __tac_ppid_is_init() {
 # Uses a timestamp file to implement TTL-based cache expiry.
 function __resolve_vscode_bin() {
     [[ -n "$VSCODE_BIN" ]] && return
+    # THE EDITOR THAT LAUNCHED THIS SHELL COMES FIRST (v68, 2026-12-08).  Positron is a
+    # VS Code fork and reports the same TERM_PROGRAM=vscode, so the program name cannot
+    # tell them apart.  What does: each IDE's server injects its own remote-cli directory
+    # into the terminal's PATH, and the binaries carry different names — VS Code ships
+    # `code`, Positron ships `positron` (measured 2026-12-08: Positron's WSL CLI is
+    # ~/.positron-server/bin/<sha>/bin/remote-cli/positron, and that directory holds no
+    # `code`, while this box's PATH `code` resolves into .vscode-server/.../remote-cli).
+    # So a Positron window resolves `positron`, a VS Code window resolves `code`, and no
+    # build hash has to be kept current — the hash changes on every update.
+    #
+    # THIS RUNS BEFORE THE CACHE, deliberately.  The cache holds ONE absolute path, so a
+    # value written in a VS Code window would send a Positron window's edits to the other
+    # editor for the life of the TTL (and afterwards still, if that path exists).  The
+    # lookup is a PATH search, so returning early costs nothing to cache.
+    local _launcher_cli=""
+    # swallow-ok: `type -P` exiting 1 IS the answer — no `positron` means not a Positron shell
+    _launcher_cli=$(type -P positron 2>/dev/null || echo "")
+    if [[ -n "$_launcher_cli" ]]
+    then
+        VSCODE_BIN="$_launcher_cli"
+        return
+    fi
     local cache_file="$TAC_CACHE_DIR/vscode_path"
     local timestamp_file="$TAC_CACHE_DIR/vscode_path.ts"
     # Check if cache is fresh (within TTL)

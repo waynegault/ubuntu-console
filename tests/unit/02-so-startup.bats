@@ -1509,4 +1509,51 @@ MOCK
     ! grep -q 'KEPT - this run' <<< "$output"
 }
 
+# ── __resolve_vscode_bin: which editor's CLI does `so` open? (01-constants v68) ──
+# `so` opens a file in the editor, and the binary it uses is resolved once per shell.
+# Positron is a VS Code fork that reports the same TERM_PROGRAM=vscode, and its remote CLI
+# is named `positron` rather than `code` (measured 2026-12-08: that directory holds no
+# `code`).  A resolver that only knows `code` sends a Positron window's edits to VS Code —
+# the wrong editor, silently, with no error to notice.
+#
+# Both directions are pinned: a Positron window must resolve `positron`, and a window
+# without it must keep resolving `code`.  The control is what stops the fix from becoming
+# "prefer positron if it exists anywhere on the box", which would break VS Code.
+
+# _stub_cli <dir> <name> — an executable stand-in for a remote CLI; echoes its path.
+_stub_cli() {
+    mkdir -p "$1"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$1/$2"
+    chmod +x "$1/$2"
+    printf '%s' "$1/$2"
+}
+
+@test "vscode-bin: a Positron window resolves Positron's CLI, not VS Code's" {
+    local positron_cli code_cli
+    positron_cli=$(_stub_cli "$TAC_TEST_TMPDIR/positron-rc" positron)
+    code_cli=$(_stub_cli "$TAC_TEST_TMPDIR/vscode-rc" code)
+    # Both are on PATH, as each is inside its own window; which one wins is the question.
+    PATH="$TAC_TEST_TMPDIR/positron-rc:$TAC_TEST_TMPDIR/vscode-rc:$PATH"
+    export PATH TAC_SKIP_PWSH=1
+    VSCODE_BIN=""
+
+    __resolve_vscode_bin
+    [ "$VSCODE_BIN" = "$positron_cli" ] \
+        || { echo "expected the Positron CLI ($positron_cli), got '${VSCODE_BIN}'"; return 1; }
+    [ "$VSCODE_BIN" != "$code_cli" ]
+}
+
+@test "vscode-bin: a VS Code window still resolves code (the control)" {
+    local code_cli
+    code_cli=$(_stub_cli "$TAC_TEST_TMPDIR/vscode-only" code)
+    # No `positron` anywhere on PATH: the Positron branch must not fire.
+    PATH="$TAC_TEST_TMPDIR/vscode-only:$PATH"
+    export PATH TAC_SKIP_PWSH=1
+    VSCODE_BIN=""
+
+    __resolve_vscode_bin
+    [ "$VSCODE_BIN" = "$code_cli" ] \
+        || { echo "expected VS Code's CLI ($code_cli), got '${VSCODE_BIN}'"; return 1; }
+}
+
 # end of file
