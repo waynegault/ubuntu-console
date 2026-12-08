@@ -1,18 +1,33 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 192
+# Module Version: 194
+#   v194 (2026-12-08): two measurement-reporting defects of the "value read, then
+#     silently not used" shape.  (1) The thread probe could only offer counts ABOVE the
+#     recorded one, so an overshoot was permanent — row 1 recorded 16 of 20 threads on a
+#     box whose profile names 10, and 10 was never launched; candidates now come from
+#     __autotune_thread_candidates, which offers the profile base either way.  (2) The
+#     engram OFF arm printed a FAILED LAUNCH as "0 tps" beside a real figure, so the
+#     verdict read as if it had beaten a measurement ("engram on : 48.91 tps    engram
+#     off: 0 tps", 10:41 log); each arm now says UNMEASURABLE and names the failure, and
+#     the verdict says it is not a measured preference.
+#   v193 (2026-12-08): freeze the harness at entry — see bin/_tac-freeze.sh.  This is the
+#     script the 2026-12-08 byte-offset corruption landed in, and `model bench` and
+#     direct invocations reach it WITHOUT passing through a frozen parent, so the guard
+#     lives here too: every caller, frozen or not, runs the snapshot copy.
 #   v192 (2026-12-08): the layout preflight passes the model PATH to
 #     __gguf_layout_verdict, so a split whose every part sits beside part 1 is accepted as
-#     loadable instead of refused as a shard that cannot load alone (llama.cpp resolves the
-#     set by that naming convention).  Measured 2026-12-08: Qwen3-Coder-Next Q4_K_M's four
-#     parts were all present and the row was still refused; with this and 11b v57 it
-#     certified at 54.62 tps on a 262144 window.
-# Module Version: 191
+#     loadable instead of refused as "a shard cannot load alone" (llama.cpp resolves the set
+#     by that naming convention).  Measured 2026-12-08: Qwen3-Coder-Next Q4_K_M's four parts
+#     were all present and the row was refused; with this and 11b v57 it certified at
+#     54.62 tps on 262144 ctx.
 #   v191 (2026-12-08): the sampler policy now RESOLVES the row it runs.  _sampler_args
 #     passed `${1##*/}` but __llm_registry_field matches the `file` column EXACTLY
 #     (11a:225), and every live `file` carries sub-directories, so no row ever matched:
-#     each probe launched without --repeat-penalty/--repeat-last-n while the serve path
-#     applied them, and the runner reported "columns 39/40 blank" instead of a miss.
+#     each probe launched without --repeat-penalty/--repeat-last-n.  [CORRECTED by v194:
+#     this entry first read "while the serve path applied them" — it did not.  11e keyed
+#     its own lookup on a basename too, so BOTH paths launched without the row's sampler
+#     and the row's "sampler=1.1/256" described no argv at all.]  The runner reported
+#     "columns 39/40 blank" instead of a miss.
 #     Measured in autotune-20261208-101553: :66 "none configured — defaults apply",
 #     :145 "sampler=1.1/256".  _sampler_registry_key strips LLAMA_MODEL_DIR and leaves
 #     any other path untouched; _log_sampler_policy_once now names a MISS as a miss.
@@ -505,6 +520,16 @@ case "$WORKLOAD" in
 esac
 
 _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Freeze the harness BEFORE the run: bash reads this ~6k-line script lazily for the
+# whole sweep, so a peer lane's in-place edit mid-run shifts the byte offsets — the
+# measured 2026-12-08 corruption.  Re-execs into a snapshot of the tree; when a frozen
+# parent already set TAC_HARNESS_SNAPSHOT this returns immediately.  "$@" is the
+# caller's ORIGINAL arg list (_AUTOTUNE_ORIG_ARGS), not the post-shift remainder.
+# shellcheck source=../bin/_tac-freeze.sh
+source "$_SELF_DIR/../bin/_tac-freeze.sh"
+__tac_freeze_reexec "${_AUTOTUNE_ORIG_ARGS[@]}"
+
 cd "$_SELF_DIR/.." || exit 1
 # swallow-ok: env.sh failure is handled by the explicit exit 1 and TAC_LOAD_DEGRADED check below
 source env.sh 2>/dev/null || { echo "Failed to source env.sh"; exit 1; }
@@ -596,6 +621,27 @@ else
 fi
 BENCH_NGL="${gpu_layers:-999}"
 [[ ${gpu_layers:-999} -eq 0 ]] && TUNE_THREADS=$(__llm_thread_cap "$CPU_COUNT")
+
+# __autotune_thread_candidates <recorded> <profile base> <ceiling> — the thread counts
+# to probe, one per line.  The profile's base is a candidate whether it sits ABOVE or
+# BELOW the recorded count: only offering values above the recorded one made an
+# overshoot permanent (measured 2026-12-08 — row 1 recorded 16 of 20 threads on a box
+# whose profile names 10, the 10 X925 cores, so 10 was never launched and could not
+# win).  A count equal to the recorded one is not a candidate: re-measuring what the
+# row already says costs a launch and settles nothing.
+__autotune_thread_candidates() {
+    local recorded="${1:-0}" base="${2:-}" cap="${3:-}"
+    if [[ ! "$base" =~ ^[0-9]+$ ]] || [[ ! "$cap" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+    if (( base != recorded && base < cap )); then
+        printf '%s\n' "$base"
+    fi
+    if (( cap != recorded )); then
+        printf '%s\n' "$cap"
+    fi
+    return 0
+}
 
 # __autotune_thread_probe <cap> — two launches that differ ONLY in the thread count.
 #
@@ -5029,7 +5075,22 @@ then
         # swallow-ok: bc on empty/garbage yields 0, normalized below
         _eg_t_off=$(echo "$_eg_t_off" | bc 2>/dev/null || echo "0"); [[ -z "$_eg_t_off" ]] && _eg_t_off=0
         _clear_bench_spec
-        echo "  engram on : ${_eg_t_on} tps    engram off: ${_eg_t_off} tps"
+        # A zero is a FAILED LAUNCH, not a measurement of 0 tps.  Printed as "0 tps" it
+        # read like a datum, and the verdict then said "on" as if it had beaten one
+        # (measured 2026-12-08, autotune-20261208-101553: "engram on : 48.91 tps
+        # engram off: 0 tps").  Name the arm that produced no figure.
+        if [[ "$_eg_t_off" == "0" ]]; then
+            echo "  engram on : ${_eg_t_on} tps    engram off: UNMEASURABLE" \
+                 "($(_last_fail_label)) — keeping on: off produced no figure"
+            _eg_off_unmeasured=1
+        elif [[ "$_eg_t_on" == "0" ]]; then
+            echo "  engram on : UNMEASURABLE ($(_last_fail_label))    engram off: ${_eg_t_off} tps" \
+                 "— keeping on: the launch that defines this row failed"
+            _eg_off_unmeasured=1
+        else
+            echo "  engram on : ${_eg_t_on} tps    engram off: ${_eg_t_off} tps"
+            _eg_off_unmeasured=0
+        fi
         _eg_prov="on"
         if awk -v o="$_eg_t_off" -v n="$_eg_t_on" -v g="$_EG_MIN_GAIN_PCT" \
             'BEGIN{exit !(o+0 > 0 && (n+0 <= 0 || o+0 > n+0*(1+g/100)))}'
@@ -5093,7 +5154,12 @@ then
             # quality, drift) and for the mmap_mode column this save writes.
             EFFECTIVE_MMAP="off"
         fi
-        echo "  engram verdict: ${WIN_ENGRAM} — recorded to the row's engram column"
+        if [[ "${_eg_off_unmeasured:-0}" == "1" ]]; then
+            echo "  engram verdict: ${WIN_ENGRAM} — recorded to the row's engram column," \
+                 "but NOT a measured preference: the other arm produced no figure"
+        else
+            echo "  engram verdict: ${WIN_ENGRAM} — recorded to the row's engram column"
+        fi
     else
         echo "  engram sweep: skipped — column left untouched"
     fi
@@ -5117,12 +5183,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO && "${AUTOTUNE_THREAD_SWEEP:-1}" != "0" 
     _th_cap=$(__llm_thread_cap "$CPU_COUNT")
     _th_base=$(__llm_thread_cap "${LLAMA_CPU_THREADS:-$_th_cap}")
     _th_candidates=()
-    if [[ "$_th_base" =~ ^[0-9]+$ ]] && (( _th_base > TUNE_THREADS && _th_base < _th_cap )); then
-        _th_candidates+=("$_th_base")
-    fi
-    if [[ "$_th_cap" =~ ^[0-9]+$ ]] && (( _th_cap > TUNE_THREADS )); then
-        _th_candidates+=("$_th_cap")
-    fi
+    mapfile -t _th_candidates < <(__autotune_thread_candidates "$TUNE_THREADS" "$_th_base" "$_th_cap")
     if (( ${#_th_candidates[@]} > 0 )); then
         echo ""
         if ! _cuda_budget_has_headroom "$_POST_CERT_RESERVE"; then

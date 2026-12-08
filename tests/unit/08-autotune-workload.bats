@@ -859,6 +859,35 @@ STUB
 # NOTHING and looked like dead wiring; three probes concluded wrongly.  The model is
 # an argument now, and the run records its own policy.
 
+@test "thread-candidates: the profile's own base is offered even below the recorded count" {
+    # Catches: an overshoot that can never be corrected.  Row 1 recorded 16 of 20
+    # threads on a box whose profile names 10 (the 10 X925 cores); the old candidate
+    # rule offered only values ABOVE the recorded one, so 10 was never launched and
+    # could not win (measured 2026-12-08).
+    eval "$(sed -n '/^__autotune_thread_candidates()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+
+    run __autotune_thread_candidates 16 10 20
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"10"* ]]
+    [[ "$output" == *"20"* ]]
+
+    # A count equal to the recorded one costs a launch and settles nothing.
+    run __autotune_thread_candidates 10 10 20
+    [[ "$output" == "20" ]]
+    run __autotune_thread_candidates 20 10 20
+    [[ "$output" == "10" ]]
+    # Nothing to probe when the profile and the recorded count agree.
+    run __autotune_thread_candidates 20 20 20
+    [[ -z "$output" ]]
+}
+
+@test "thread-candidates: a non-numeric profile fact probes nothing" {
+    eval "$(sed -n '/^__autotune_thread_candidates()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    run __autotune_thread_candidates 16 "" 20
+    [[ "$status" -eq 0 ]]
+    [[ -z "$output" ]]
+}
+
 @test "sampler-args: the model is an argument, and a bare call refuses loudly" {
     # Catches: the hidden-global shape answering "no flags" for a model that HAS them —
     # a false negative that reads as "the autotune does not apply the sampler".
