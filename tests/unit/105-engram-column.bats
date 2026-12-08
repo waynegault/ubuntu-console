@@ -101,6 +101,44 @@ save_with_engram() {
         || { echo "an unrecognised verdict was stored, so serve could trust it"; return 1; }
 }
 
+@test "engram-column: a 50-field row keeps gguf_ctx through every writer (the NF<=49 pin)" {
+    # The insert-at-8 landmine: every writer that shifts fields at position 8 must
+    # gate on NF <= 49 — the PRE-gguf_ctx schema's maximum width, fixed history.
+    # Keyed on NF < ncols instead, the day the engram column made the header 51
+    # wide every live 50-field row got fields 8+ shifted right and gguf_ctx
+    # blanked.  49 is not derived from the header; do not "fix" it into ncols-1.
+    # This row is exactly that case: the current schema minus the engram column.
+    local header50 row
+    header50=$(printf '%s\n' "$LLM_REGISTRY_HEADER" | cut -d'|' -f1-50)
+    row=$(printf '%s\n' "$header50" | awk -F'|' 'BEGIN{OFS="|"}
+        { $1="1"; $2="Fifty Field"; $3="fifty-field.gguf"; $8="777777"; print }')
+    {
+        printf '%s\n' "$LLM_REGISTRY_HEADER"
+        printf '%s\n' "$row"
+    } > "$LLM_REGISTRY"
+    : > "$LLAMA_MODEL_DIR/fifty-field.gguf"
+
+    # set_field normalises then writes — field 8 must survive both.
+    __llm_registry_set_field "1" "9" "12345"
+    row=$(grep "^1|" "$LLM_REGISTRY")
+    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "51" ] \
+        || { echo "row did not converge to the 51-field header (got $(echo "$row" | awk -F'|' '{print NF}'))"; return 1; }
+    [ "$(echo "$row" | cut -d'|' -f8)" = "777777" ] \
+        || { echo "gguf_ctx was shifted/blanked: field 8 is '$(echo "$row" | cut -d'|' -f8)'"; return 1; }
+    [ "$(echo "$row" | cut -d'|' -f9)" = "12345" ] \
+        || { echo "the field-9 write did not land on ctx"; return 1; }
+
+    # profile_save is the second writer that carried the same gate.
+    save_with_engram "on"
+    row=$(grep "^1|" "$LLM_REGISTRY")
+    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "51" ] \
+        || { echo "profile_save did not converge the row to 51 fields"; return 1; }
+    [ "$(echo "$row" | cut -d'|' -f8)" = "777777" ] \
+        || { echo "profile_save shifted gguf_ctx: field 8 is '$(echo "$row" | cut -d'|' -f8)'"; return 1; }
+    [ "$(echo "$row" | cut -d'|' -f51)" = "on" ] \
+        || { echo "the engram verdict did not land on col 51"; return 1; }
+}
+
 @test "engram-column: model info surfaces a stated verdict and stays quiet otherwise" {
     source "$REPO_ROOT/scripts/05-ui-engine.sh"
     source "$REPO_ROOT/scripts/11c-llm-server.sh"

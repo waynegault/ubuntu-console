@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 189
+# Module Version: 190
+#   v190 (2026-12-08): the engram OFF arm is priced against the pool that actually binds.
+#     On shared-memory hosts weights and KV draw the SAME guest pool — the footprint's
+#     "device" part and the host-offloaded part are the same MemAvailable — so the arm
+#     must price the WHOLE model plus KV against a FRESH /proc/meminfo reading less the
+#     keep reserve.  EFFECTIVE_POOL_MB was sampled at script start, before the probes'
+#     own footprint existed, and its discrete-GPU shape misprices a borderline row on
+#     unified memory: too high launches the structural OOM v186 exists to prevent,
+#     too low skips a winner.  Discrete cards keep EFFECTIVE_POOL_MB — there the
+#     device part really is VRAM-bound.
 #   v189 (2026-12-08): the clamp-lift re-measure now RECOMPUTES the drift term it was moved
 #     below the clock gate to judge.  v188 reassigned _meas_pos2 but left _meas_drift_pct
 #     holding the clamped first measurement's drift (computed at the original p2 site), so
@@ -4918,14 +4927,35 @@ then
         fi
         if [[ -n "$_eg_foot" ]]; then
             read -r _eg_dev _eg_kv <<< "$_eg_foot"
+            _eg_pool="$EFFECTIVE_POOL_MB"
+            _eg_pool_desc="${EFFECTIVE_POOL_MB} MiB effective pool"
+            if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]; then
+                # Unified memory: one guest pool for weights AND KV, so price the whole
+                # model (MODEL_MB already counts every shard, engram included — the OFF
+                # arm has no lazy table) plus KV against a FRESH MemAvailable.  A stale
+                # or VRAM-shaped ceiling misprices a borderline arm both ways.
+                # swallow-ok: an unreadable /proc/meminfo keeps the EFFECTIVE_POOL_MB fallback
+                _eg_avail=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
+                if [[ "$_eg_avail" =~ ^[0-9]+$ ]] && (( _eg_avail > 0 )) \
+                    && [[ "$MODEL_MB" =~ ^[0-9]+$ ]] && (( MODEL_MB > 0 ))
+                then
+                    _eg_reserve="${LLAMA_FIT_KEEP_RESERVE_MB:-12288}"
+                    [[ "$_eg_reserve" =~ ^[0-9]+$ ]] || _eg_reserve=12288
+                    _eg_pool=$(( _eg_avail - _eg_reserve ))
+                    (( _eg_pool < 0 )) && _eg_pool=0
+                    _eg_dev="$MODEL_MB"
+                    _eg_pool_desc="${_eg_pool} MiB fresh host pool"
+                    _eg_pool_desc="${_eg_pool_desc} (${_eg_avail} MiB MemAvailable, reserve ${_eg_reserve} MiB)"
+                fi
+            fi
             _eg_fits_rc=0
-            __autotune_engram_off_fits "$_eg_dev" "$_eg_kv" "$EFFECTIVE_POOL_MB" \
+            __autotune_engram_off_fits "$_eg_dev" "$_eg_kv" "$_eg_pool" \
                 "${LLM_AUTOTUNE_ENGRAM_FIT_MARGIN_MB:-512}" || _eg_fits_rc=$?
             if (( _eg_fits_rc == 1 )); then
                 _eg_skip=1
                 echo "  engram offload sweep: skipped — off needs ${_eg_dev} MiB of weights +" \
                      "${_eg_kv} MiB of KV at ctx $(fmt "$BEST_CTX"), which does not fit the" \
-                     "${EFFECTIVE_POOL_MB} MiB pool; loading it would only spend a launch" \
+                     "${_eg_pool_desc}; loading it would only spend a launch" \
                      "and a CUDA error, so the on-arm stands (column left untouched)"
             fi
         fi
