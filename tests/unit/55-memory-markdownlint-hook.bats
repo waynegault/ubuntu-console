@@ -327,3 +327,28 @@ print(n.budget_for(sys.argv[1]))
     [ -z "$output" ]
     [ "$before" = "$(md5sum "$FIX/.qwen/memories/note.md" | cut -d' ' -f1)" ]
 }
+
+# THE CRITERION, AND WHY THIS CASE IS NOT THE HOOK'S (measured 2026-12-08).  `bin/markdownlint`
+# resolves the real linter from fixed prefixes and only THEN from PATH.  On this box the real
+# linter lives solely in the npm global prefix and the listed linuxbrew prefix does not exist, so
+# a caller with a minimal PATH -- a systemd unit, a hook -- got "no real markdownlint found" and
+# `qwen-gate.service` reddened on a tool that WAS installed (`markdownlint_sweep.py` exited 2 with
+# "linter exited 127 with no MD finding (it did not run)").  The expectation is the shim's own
+# CONTRACT: an invocation without `--fix` passes through to the real linter, whatever the PATH.
+# THIS CASE FAILS IF: the npm-global prefix is dropped from the candidate list, a caller with no
+# npm-global on PATH is refused again, or the shim stops exec'ing the resolved linter through node.
+@test "markdownlint shim: a minimal PATH still resolves the npm-global linter" {
+    command -v node >/dev/null 2>&1 || skip "node is not installed, so the real linter cannot run"
+    shim_home="$BATS_TEST_TMPDIR/shim-home"
+    stub_dir="$shim_home/.npm-global/lib/node_modules/markdownlint-cli"
+    mkdir -p "$stub_dir"
+    # A stand-in linter: the shim resolves the Node interpreter itself and execs `node <js>`.
+    printf '#!/usr/bin/env node\nprocess.stdout.write("STUB-LINTER RAN\\n");\n' \
+        > "$stub_dir/markdownlint.js"
+    chmod +x "$stub_dir/markdownlint.js"
+    node_dir="$(dirname "$(command -v node)")"
+    run env -i HOME="$shim_home" PATH="$node_dir:/usr/bin:/bin" bash "$REPO_ROOT/bin/markdownlint"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STUB-LINTER RAN"* ]]
+}
+

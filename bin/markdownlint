@@ -109,7 +109,13 @@ then
 fi
 if [[ -z "$REAL_MARKDOWNLINT" ]]
 then
+    # The npm global prefix comes FIRST and home-relative: on this box the real linter lives
+    # only there (`~/.npm-global/lib/node_modules/markdownlint-cli/markdownlint.js`) while the
+    # linuxbrew prefix below does not exist, so a caller with a minimal PATH — a systemd unit,
+    # the memory-lint hook — reported "no real markdownlint found" and the store gate reddened
+    # on a tool that WAS installed. Measured 2026-12-08 running qwen-gate.service by hand.
     for _candidate in \
+        "$HOME"/.npm-global/lib/node_modules/markdownlint-cli/markdownlint.js \
         /home/linuxbrew/.linuxbrew/lib/node_modules/markdownlint-cli/markdownlint.js \
         /home/linuxbrew/.linuxbrew/bin/markdownlint \
         /usr/local/bin/markdownlint \
