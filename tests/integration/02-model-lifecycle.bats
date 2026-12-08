@@ -64,14 +64,41 @@ setup() {
     [[ "$fn_src" == *'"quant_rating"'* ]]
 
     # v64: the registry's provenance columns (40-44) must reach the consumer.  v165 slimmed
-    # the table for terminal width — RATING and STATE left it, DRIFT stayed — so the contract
-    # is now: every read-list still binds meas_state/meas_drift (cols 44-45) and --json/--plain/
-    # `model info N` carry them.  Let a read-list stop at the old column 26 and this fails.
-    [[ "$fn_src" == *'"DRIFT"'* ]]
+    # the table for terminal width, then v172 folded the drift into the verdict itself
+    # ("indicative (drift 59.2%)") because a bare DRIFT column left the reader to infer
+    # both what had disagreed and what it cost.  The contract is now: every read-list
+    # still binds meas_state/meas_drift (cols 44-45), the human table renders a verdict
+    # from them, and --json/--plain/`model info N` carry them.  Let a read-list stop at
+    # the old column 26, or let the verdict stop reading meas_state, and this fails.
+    [[ "$fn_src" == *"_verdict_disp"* ]]
     [[ "$fn_src" == *"meas_state"* ]]
     [[ "$fn_src" == *"meas_drift"* ]]
     [[ "$fn_src" == *'"meas_state"'* ]]
     echo "$fn_src" | grep -q '_p2_prefill _spec_type'
+}
+
+@test "integration: the serve path resolves a row's sampler from its file column" {
+    # Catches: `model use` launching with llama.cpp's defaults while the row advertises
+    # 1.1/256.  The lookup keyed on a basename but __llm_registry_field matches the
+    # `file` column exactly, and every live file carries sub-directories — so no row
+    # matched and no flag was emitted (measured 2026-12-08, autotune-model.sh v191 in
+    # the other half of the pair).
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|repeat_penalty|repeat_last_n
+1|Nested|sub/dir/nested.gguf|1.1|256
+2|Plain|plain.gguf||
+EOF
+    run __model_launch_sampler_flags sub/dir/nested.gguf
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"--repeat-penalty"* ]] && [[ "$output" == *"1.1"* ]]
+    [[ "$output" == *"--repeat-last-n"* ]] && [[ "$output" == *"256"* ]]
+    run __model_launch_sampler_flags plain.gguf
+    [[ -z "$output" ]]
+    # ...and the builder hands it the row's file column, not a basename.
+    local fn_src
+    fn_src=$(declare -f __model_use_build_command 2>/dev/null)
+    [[ "$fn_src" == *'(__model_launch_sampler_flags "$file")'* ]]
+    [[ "$fn_src" != *'_model_file="${model_path##*/}"'* ]]
 }
 
 @test "integration: model has scan subcommand" {

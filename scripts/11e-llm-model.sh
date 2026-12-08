@@ -1,7 +1,31 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 171
+# Module Version: 173
+#   v173 (2026-12-08): the table keeps v172's measured widths and folded drift, and
+#     restores the two facts v172 folded away: GGUF (the file's own metadata estimate
+#     of its maximum context, ALWAYS shown beside the certified CTX so "tuned below
+#     the file's ceiling" is visible without decoding a slash pair) and TUNED (yes/no —
+#     whether autotune has run at all, which VERDICT's untuned/unrated pair only
+#     answered to a reader who had memorised the legend).  Owner ask, same day.
+#   v172 (2026-12-08): `model list` measures its own columns.  The rows are rendered
+#     first and every width comes from them, so each header sits over its own column and
+#     the rule matches the table; the previous fixed spec drew a rule wider than the
+#     header and let a long model name push every later field off its column.  The drift
+#     folds into VERDICT ("indicative (drift 59.2%)") — a bare DRIFT column made the
+#     reader pair a number with a consequence — and the GGUF/TUNED/DRIFT columns go,
+#     their facts living in CTX's "tuned/file-max" pair and in the verdict.  The legend
+#     is rewritten to explain each column and what a verdict means, with a blank line
+#     separating it from the table.
+#     Also: the serve path's anti-repetition lookup keyed on a BASENAME while
+#     __llm_registry_field matches the row's `file` column exactly, so `model use` had
+#     been launching with llama.cpp's defaults while the row advertised 1.1/256 — the
+#     same defect autotune-model.sh v191 fixed on the measurement side.  The lookup is
+#     now __model_launch_sampler_flags, keyed on `$file` and testable without an argv.
+#     `model info` also NAMES the evidence behind a non-certified verdict ("why: the
+#     run's two timed samples disagreed by 59.2% (bound 25%)", plus the sample count,
+#     spread and load), and says so plainly when the failing term is not one the schema
+#     carries — a clamped clock or a clean-room that never settled lived only in the log.
 #   v171 (2026-12-08): `model list` names its measurements instead of implying them.
 #     TPS is the measured decode figure, CTX the window the autotune run actually
 #     certified, GGUF the file's own metadata estimate of its maximum (shown always,
@@ -905,7 +929,35 @@ function __model_split_shard_moves() {
 }
 
 # __model_scan — rebuild the registry from the store.
+# __model_in_flight <path> — is this file probably still being written?
+# @returns 0 when the file's mtime is inside LLM_SCAN_WRITE_GUARD_SEC (default 0 =
+# off), 1 otherwise.  A *.gguf mid-download has a fresh mtime; registering it produces
+# a row for a file that keeps changing under the registry (measured need 2026-12-08:
+# a 4-shard download was live in active/ while scan ran).  The window is a knob, not
+# a constant, because "recently copied" is indistinguishable from "still downloading"
+# by mtime alone — the skip is always logged with the override named.
+# ---------------------------------------------------------------------------
+function __model_in_flight() {
+    local _guard="${LLM_SCAN_WRITE_GUARD_SEC:-0}"
+    [[ "$_guard" =~ ^[0-9]+$ ]] || _guard=0
+    (( _guard > 0 )) || return 1
+    local _mt=0 _now
+    # swallow-ok: an unreadable mtime reads 0, which is never recent, so the file is judged on merit
+    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0)
+    [[ "$_mt" =~ ^[0-9]+$ ]] || return 1
+    _now=$(date +%s)
+    (( _now - _mt < _guard ))
+}
+
 function __model_scan() {
+    local _scan_dry_run=0
+    while (( $# > 0 ))
+    do
+        case "$1" in
+            --dry-run|-n) _scan_dry_run=1; shift ;;
+            *) __tac_info "Usage" "[model scan [--dry-run]]" "$C_Error"; return 2 ;;
+        esac
+    done
     if (( ! __LLAMA_DRIVE_MOUNTED ))
     then
         # The two shapes fail differently and the remedy differs: an absent mount is
@@ -966,9 +1018,18 @@ function __model_scan() {
     while IFS=$'\t' read -r _src _dst
     do
         [[ -n "$_src" && -n "$_dst" ]] || continue
-        if mv -n -- "$_src" "$_dst"
+        # A shard still being written must not be mv'd out from under the downloader.
+        if __model_in_flight "$_src"
+        then
+            __tac_info "Skipping" "reunite of ${_src##*/} — file is in-flight (fresh mtime)" "$C_Warning"
+            continue
+        fi
+        if (( _scan_dry_run == 0 )) && mv -n -- "$_src" "$_dst"
         then
             __tac_info "Reunited" "${_src##*/} -> ${_dst%/*}" "$C_Dim"
+        elif (( _scan_dry_run == 1 ))
+        then
+            __tac_info "Dry-run" "would reunite ${_src##*/} -> ${_dst%/*}" "$C_Dim"
         else
             __tac_info "Warning" "could not move $_src beside its shards" "$C_Warning"
         fi
@@ -985,6 +1046,13 @@ function __model_scan() {
         [[ -f "$gguf" ]] || continue
         rel="${gguf#"$LLAMA_MODEL_DIR"/}"
         fname="${rel##*/}"
+        # In-flight download guard: a *.gguf still being written has a fresh mtime and
+        # would register as a row for a file that keeps changing underneath it.
+        if __model_in_flight "$gguf"
+        then
+            __tac_info "Skipping" "possibly in-flight $rel (mtime inside LLM_SCAN_WRITE_GUARD_SEC)" "$C_Warning"
+            continue
+        fi
         # The same model seen twice: a nested entry whose basename also exists at the top
         # level is a flattened hardlink, and the FLAT one scans.  Without this a rescan after
         # flattening would add a second row for every model that was flattened.
@@ -1006,7 +1074,11 @@ function __model_scan() {
         # Empty byte count = a LATER shard of a split GGUF: it gets no row of its own, and
         # the first shard's row carries the group's summed size (see the helper above).
         [[ -n "$fbytes" ]] || continue
-        (( fbytes < 300000000 )) && continue
+        if (( fbytes < 300000000 ))
+        then
+            __tac_info "Skipping" "${rel} — under the 300 MB model floor (${fbytes} bytes)" "$C_Dim"
+            continue
+        fi
 
         # A projector is not a model: it rides beside its weights and is passed as
         # --mmproj, so a row for one is a model that can never load.  Checked before the
@@ -1077,6 +1149,12 @@ function __model_scan() {
         # had gone through exactly that loop.  An EXISTING row still wins, including a
         # deliberately blank one — this seeds a new row, it does not repair an old one.
         local prev_repeat_penalty="${LLAMA_REPEAT_PENALTY:-1.1}" prev_repeat_last_n="${LLAMA_REPEAT_LAST_N:-256}"
+        # Columns 41-51 carry forward like every other prev_* — declared here so a file
+        # with NO previous row resets them instead of inheriting the last matched row's
+        # verdict (the "Embeddinggemma 300m" leak this block exists to prevent).
+        local prev_meas_load="" prev_meas_n="" prev_meas_spread="" prev_meas_drift=""
+        local prev_meas_state="" prev_ctx_policy="" prev_llama_build="" prev_llama_build_prev=""
+        local prev_gpu_carve="" prev_moe_placement="" prev_engram=""
         # prefill/p2_* are ALSO read from the previous row — they must be declared and
         # initialised here like the rest.  They used to be assigned only by the `read`
         # below, which is skipped when the model has no previous row, so a newly added
@@ -1100,7 +1178,17 @@ function __model_scan() {
             prev_row=$(awk -F'|' -v f="$rel" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null || true)
             if [[ -n "$prev_row" ]]
             then
-                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n <<< "$prev_row"
+                # Normalise a PRE-gguf_ctx row (NF <= 49 — fixed history, NOT ncols-derived)
+                # before the positional read, or every carried field lands one column left.
+                # The same rule the registry writers and the remap apply; without it an
+                # old snapshot's ctx would be carried into gguf_ctx.
+                local _prev_nf
+                _prev_nf=$(awk -F'|' '{print NF}' <<< "$prev_row")
+                if (( _prev_nf <= 49 ))
+                then
+                    prev_row=$(awk -F'|' 'BEGIN{OFS="|"} {$0=$0; for(i=NF+1;i>=9;i--)$i=$(i-1); $8=""; print}' <<< "$prev_row")
+                fi
+                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n prev_meas_load prev_meas_n prev_meas_spread prev_meas_drift prev_meas_state prev_ctx_policy prev_llama_build prev_llama_build_prev prev_gpu_carve prev_moe_placement prev_engram <<< "$prev_row"
                 [[ -z "${prev_flash_attn:-}" ]] && prev_flash_attn="on"
             fi
         fi
@@ -1152,6 +1240,11 @@ function __model_scan() {
         # same class of loss this file already records for the KV quant and the curated
         # name, both of which had to be carried for the same reason.
         _reg_line+="|${prev_repeat_penalty:-}|${prev_repeat_last_n:-}"
+        # Columns 41-51 (meas_*, ctx_policy, llama_build(+prev), gpu_carve, moe_placement,
+        # engram) are carried EXPLICITLY now: the row is emitted at full schema width, so a
+        # failed remap no longer silently drops the verdict and engram columns.  The remap
+        # still runs afterwards as the normaliser for pre-gguf_ctx snapshots.
+        _reg_line+="|${prev_meas_load:-}|${prev_meas_n:-}|${prev_meas_spread:-}|${prev_meas_drift:-}|${prev_meas_state:-}|${prev_ctx_policy:-}|${prev_llama_build:-}|${prev_llama_build_prev:-}|${prev_gpu_carve:-}|${prev_moe_placement:-}|${prev_engram:-}"
         echo "$_reg_line" >> "$tmpconf"
 
         # Progress: not printing each model individually
@@ -1166,6 +1259,45 @@ function __model_scan() {
     fi
 
     __tac_info "Found" "${num} models" "$C_Success"
+
+    # --dry-run: report what a real scan WOULD do and leave every byte untouched — no
+    # registry write, no remap, no archive moves, no renumber.  The diff keys on the
+    # `file` column (col 3, the row's identity), never the row number, which renumbering
+    # makes meaningless across the two files.
+    if (( _scan_dry_run == 1 ))
+    then
+        local _dry_old _dry_new _add_n=0 _del_n=0 _keep_n=0 _dry_line
+        _dry_old=$(mktemp) || { rm -f "$tmpconf"; return 1; }
+        _dry_new=$(mktemp) || { rm -f "$tmpconf" "$_dry_old"; return 1; }
+        if [[ -f "$LLM_REGISTRY" ]]
+        then
+            awk -F'|' '$1 != "#" && NF > 2 {print $3 "\t" $2}' "$LLM_REGISTRY" | sort > "$_dry_old"
+        fi
+        awk -F'|' '$1 != "#" && NF > 2 {print $3 "\t" $2}' "$tmpconf" | sort > "$_dry_new"
+        _add_n=$(comm -13 "$_dry_old" "$_dry_new" | wc -l)
+        _del_n=$(comm -23 "$_dry_old" "$_dry_new" | wc -l)
+        _keep_n=$(comm -12 "$_dry_old" "$_dry_new" | wc -l)
+        __tac_info "Dry-run" "[+${_add_n} new  -${_del_n} removed  ${_keep_n} kept — nothing written]" "$C_Highlight"
+        local _shown=0
+        while IFS=$'\t' read -r _dry_line
+        do
+            (( _shown >= 15 )) && { __tac_info "Dry-run" "[... more additions omitted]" "$C_Dim"; break; }
+            __tac_info "Dry-run" "[+ ${_dry_line#*$'\t'} (${_dry_line%%$'\t'*})]" "$C_Success"
+            ((++_shown))
+        done < <(comm -13 "$_dry_old" "$_dry_new")
+        _shown=0
+        while IFS=$'\t' read -r _dry_line
+        do
+            (( _shown >= 15 )) && { __tac_info "Dry-run" "[... more removals omitted]" "$C_Dim"; break; }
+            __tac_info "Dry-run" "[- ${_dry_line#*$'\t'} (${_dry_line%%$'\t'*})]" "$C_Warning"
+            ((++_shown))
+        done < <(comm -23 "$_dry_old" "$_dry_new")
+        __tac_info "Dry-run" "[quant-guide archive enforcement not previewed — a real scan may still move discouraged quants]" "$C_Dim"
+        rm -f "$tmpconf" "$_dry_old" "$_dry_new"
+        [[ -n "$old_registry_snapshot" ]] && rm -f "$old_registry_snapshot"
+        return 0
+    fi
+
     # Safety: never replace the registry with an empty or header-only file.
     # A failed scan (disk full, I/O error, drive unmounted mid-scan) can
     # produce a tmpconf with only the header line.  Require ≥ 2 lines
@@ -1504,6 +1636,32 @@ function __model_scan_duplicates() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_launch_sampler_flags <registry file value> — the row's anti-repetition
+# flags (BENCH-SAMPLER-001), one argv word per line; empty when the row carries no
+# policy, in which case llama.cpp's own default applies and nothing was chosen here.
+#
+# Keyed on the row's `file` column, which 11a:225 matches EXACTLY and which is relative
+# to LLAMA_MODEL_DIR.  A basename matched no row, so this path launched with no
+# --repeat-penalty while the row advertised 1.1/256 (measured 2026-12-08 — the same
+# defect as autotune-model.sh v191, in the other half of the pair).
+# ---------------------------------------------------------------------------
+function __model_launch_sampler_flags() {
+    local _row_file="${1:-}" _rp _rln
+    [[ -n "$_row_file" ]] || return 0
+    _rp=$(__llm_registry_field "$_row_file" repeat_penalty)
+    _rln=$(__llm_registry_field "$_row_file" repeat_last_n)
+    if [[ -n "$_rp" ]]
+    then
+        printf '%s\n' "--repeat-penalty" "$_rp"
+    fi
+    if [[ -n "$_rln" ]]
+    then
+        printf '%s\n' "--repeat-last-n" "$_rln"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # __model_list_ctx <tokens> — a context window in the unit a reader can hold in their
 # head: 1048576 -> 1.0M, 262144 -> 256k, 8192 -> 8k.  The registry stores the exact
 # count; a seven-digit number beside another seven-digit number is where "GGUF 1048576
@@ -1610,19 +1768,15 @@ function __model_list() {
         return 0
     fi
 
-    # Human-readable output — one line per model, in the vocabulary a reader who has
-    # never seen the registry's header can act on: how big it is, how fast it decodes,
-    # whether that figure can be trusted, how much context it holds.  Every column this
+    # Human-readable output — one line per model.  The rows are rendered FIRST and the
+    # column widths come from them, so every header sits over its own column and the
+    # rule matches the table exactly: a fixed spec made the rule wider than the header
+    # and pushed long model names off theirs (measured 2026-12-08).  Every column this
     # drops (arch, backend, flash-attn, sampler, sample count/spread, the P2 profile)
-    # stays in --json, --plain and `model info N`, so nothing is lost, only relocated.
-    local _col_spec="%3s %-18s %6s %6s %5s %5s %-5s %-12s %6s %9s %7s %s"
-    printf '\n%s  ' "$C_Dim"
-    printf "$_col_spec" "#" "MODEL" "SIZE" "TPS" "CTX" "GGUF" "TUNED" "VERDICT" "DRIFT" "OFFLOAD" "QUANT"
-    printf '%s\n' "$C_Reset"
-    local _list_rule
-    printf -v _list_rule '%*s' 100 ''
-    _list_rule="${_list_rule// /${BOX_SL}}"
-    printf "${C_Dim}  %s${C_Reset}\n" "$_list_rule"
+    # stays in --json, --plain and `model info N`.
+    local -a _r_mark=() _r_num=() _r_name=() _r_size=() _r_tps=() _r_verd=()
+    local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_color=()
+    local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5
 
     # Fields this view reads, then the ones it binds for position only (underscored, so
     # SC2034 stays quiet and a reader can see which columns this table does not show).
@@ -1655,16 +1809,18 @@ function __model_list() {
                else _verdict_disp="untuned"
                fi ;;
         esac
-        local _drift_disp="-"
-        # One decimal: the registry keeps the exact ratio, but 59.18 vs 59.2 is not a
-        # distinction a reader deciding whether to trust a speed can act on.
-        if [[ "$meas_drift" =~ ^[0-9]+([.][0-9]+)?$ ]]
+        # A drift past the 25% hazard bound is the CAUSE of an indicative stamp, so it
+        # travels in the verdict.  A bare "DRIFT 59.2%" column left the reader to infer
+        # both what disagreed and what it cost; one phrase answers both, and a row with
+        # no drift to report no longer prints a dash.
+        if [[ "$meas_drift" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            && awk -v d="$meas_drift" 'BEGIN{exit !(d+0 > 25)}'
         then
-            _drift_disp=$(printf '%.1f%%' "$meas_drift")
+            _verdict_disp+="$(printf ' (drift %.1f%%)' "$meas_drift")"
         fi
-        # CTX is the window the autotune run certified; GGUF is the file's own
-        # estimate of its maximum, printed ALWAYS so a tuned-below-ceiling row is
-        # visible at a glance rather than only when the two happen to differ.
+        # CTX is the window the autotune certified; GGUF is the file's own estimate of
+        # its maximum, its own column and ALWAYS shown (v173): "tuned below the file's
+        # ceiling" must be visible at a glance, not only when the two happen to differ.
         local _ctx_disp _gguf_disp
         _ctx_disp=$(__model_list_ctx "$ctx")
         _gguf_disp="-"
@@ -1688,22 +1844,54 @@ function __model_list() {
         then
             _quant_disp="${quant_cache%%/*} · ${quant_cache#*/}"
         fi
-        printf '%s%s'"${_col_spec}"'%s\n' "$color" "$marker" \
-            "$num" "${name:0:18}" "$size" "${_tps_disp}" "${_ctx_disp}" "${_gguf_disp}" \
-            "${_tuned_disp}" "${_verdict_disp}" "${_drift_disp}" "${_offload_disp}" "${_quant_disp}" "$C_Reset"
+        _r_mark+=("$marker"); _r_num+=("$num"); _r_name+=("$name")
+        _r_size+=("$size"); _r_tps+=("$_tps_disp"); _r_verd+=("$_verdict_disp")
+        _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
+        _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp")
+        _r_color+=("$color")
+        (( ${#name} > _w_name )) && _w_name=${#name}
+        (( ${#size} > _w_size )) && _w_size=${#size}
+        (( ${#_tps_disp} > _w_tps )) && _w_tps=${#_tps_disp}
+        (( ${#_verdict_disp} > _w_verd )) && _w_verd=${#_verdict_disp}
+        (( ${#_ctx_disp} > _w_ctx )) && _w_ctx=${#_ctx_disp}
+        (( ${#_gguf_disp} > _w_gguf )) && _w_gguf=${#_gguf_disp}
+        (( ${#_tuned_disp} > _w_tuned )) && _w_tuned=${#_tuned_disp}
+        (( ${#_offload_disp} > _w_off )) && _w_off=${#_offload_disp}
+        (( ${#_quant_disp} > _w_quant )) && _w_quant=${#_quant_disp}
     done < "$LLM_REGISTRY"
 
+    local _col_spec _list_rule _rule_w _line
+    _col_spec="%s%2s  %-${_w_name}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
+    _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
+        + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
+    printf -v _list_rule '%*s' "$_rule_w" ''
+    _list_rule="${_list_rule// /${BOX_SL}}"
+
+    printf '\n%s' "$C_Dim"
+    printf -v _line "$_col_spec" "  " "#" "MODEL" "SIZE" "TOK/S" "VERDICT" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
+    printf '%s%s\n' "${_line%"${_line##*[! ]}"}" "$C_Reset"
+    printf '%s%s%s\n' "$C_Dim" "$_list_rule" "$C_Reset"
+    local _i _line
+    for _i in "${!_r_num[@]}"
+    do
+        printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" \
+            "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_ctx[$_i]}" \
+            "${_r_gguf[$_i]}" "${_r_tuned[$_i]}" "${_r_off[$_i]}" "${_r_quant[$_i]}"
+        printf '%s%s%s\n' "${_r_color[$_i]}" "${_line%"${_line##*[! ]}"}" "$C_Reset"
+    done
+
+    printf '\n'
     local -a _leg=(
-        "VERDICT  certified = passed every check; indicative = a check failed (see 'model info N')"
-        "         untuned = never autotuned; unrated = tuned before verdicts were recorded"
-        "TPS      measured decode speed of the tuned configuration; DRIFT = how far its two"
-        "         timed samples disagreed - over 25% the figure cannot be certified"
-        "CTX      the context window the autotune run certified (measured); '-' = not set"
-        "GGUF     the file's own estimate of its maximum context, from GGUF metadata"
-        "TUNED    yes = autotune has run for this row; no = never autotuned"
-        "OFFLOAD  all = every layer on the GPU; a number = the rest runs on the CPU (slower)"
-        "QUANT    weights, then the K/V cache types - higher is better quality and slower"
-        "> loaded now    * default    every other column: 'model info N'"
+        "TOK/S    decode speed from the last autotune; '-' means it has not been measured yet."
+        "VERDICT  whether that speed can be trusted: certified = it repeats on a quiet box;"
+        "         indicative = a check failed, so treat it as a best effort (the failed check"
+        "         is named, e.g. \"drift 59.2%\"); untuned = autotune has never run."
+        "CTX      the context window this row runs at; for a tuned row, the window autotune certified."
+        "GGUF     the most context this file supports, estimated from its own metadata."
+        "TUNED    yes = autotune has run for this row; no = never autotuned."
+        "GPU      \"all\" = every layer runs on the card; a number = the rest runs on the CPU."
+        "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
+        "> loaded now    * default    model info N = the full row (sampler, samples, file)"
     )
     local _leg_line
     for _leg_line in "${_leg[@]}"
@@ -3106,28 +3294,22 @@ function __model_use_build_command() {
         # Speculative decoding (SPEC-DEC-004): verified llama.cpp flags from
         # the registry row / env overrides; empty when disabled.  CPU draft
         # placement by default on the 4 GB card — see __spec_launch_flags.
-        mapfile -t _spec_flags < <(__spec_launch_flags)
+        # The row's five columns are passed POSITIONALLY: handing a `local` to a
+        # callee through dynamic scope is invisible to shellcheck and to the next
+        # reader, which is how these went unset for a day (v105).
+        mapfile -t _spec_flags < <(__spec_launch_flags \
+            "$row_spec_type" "$row_spec_draft_model" "$row_spec_n_max" \
+            "$row_spec_ngl" "$row_spec_device")
         (( ${#_spec_flags[@]} > 0 )) && cmd+=("${_spec_flags[@]}")
 
         # Anti-repetition sampler (BENCH-SAMPLER-001).  Applied HERE so the serve path
         # and the bench path - which both come through this builder, and the autotune,
         # which reads the same registry columns - cannot disagree about the decode
-        # policy.  Read BY NAME from the registry row: blank means "not configured"
-        # and emits no flag, which is llama.cpp's own default, never a value chosen
-        # here.  Deliberately NOT an env knob, for the same reason the KV gate is not
-        # one - a setting two paths can be given different values for is not a setting
-        # they agree on.
-        local _model_file="${model_path##*/}" _row_repeat_penalty _row_repeat_last_n
-        _row_repeat_penalty=$(__llm_registry_field "$_model_file" repeat_penalty)
-        _row_repeat_last_n=$(__llm_registry_field "$_model_file" repeat_last_n)
-        if [[ -n "$_row_repeat_penalty" ]]
-        then
-            cmd+=("--repeat-penalty" "$_row_repeat_penalty")
-        fi
-        if [[ -n "$_row_repeat_last_n" ]]
-        then
-            cmd+=("--repeat-last-n" "$_row_repeat_last_n")
-        fi
+        # policy.  The lookup lives in __model_launch_sampler_flags so it can be tested
+        # without building an argv: it keys on the row's `file` (the column 11a matches
+        # EXACTLY), never a basename.
+        mapfile -t _samp_flags < <(__model_launch_sampler_flags "$file")
+        (( ${#_samp_flags[@]} > 0 )) && cmd+=("${_samp_flags[@]}")
     else
         cmd=("$python_bin" "-m" "$LLM_SERVER_MODULE")
         cmd+=("--model" "$model_path" "--port" "$LLM_PORT" "--host" "127.0.0.1")
@@ -3595,10 +3777,13 @@ function __model_use() {
     local ctx threads batch_size ubatch_size parallel_slots fit_target_mb
     local row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram
     local row_kv_k row_kv_v
-    # SPEC-DEC-004 inputs, consumed by __spec_launch_flags through dynamic scope.  That
-    # builder reads row_spec_* but nothing ever SET them here, so a row's spec columns
-    # reached no launch at all (measured 2026-11-09: row 11 carries spec_type=ngram and
-    # spec_n_max=16 while the lane it serves runs with no spec flag in its argv).
+    # SPEC-DEC-004 inputs.  __model_use_resolve_model fills these from the row (they
+    # were declared and never set until v105, which is why a row's spec columns once
+    # reached no launch at all — measured 2026-11-09: row 11 carried spec_type=ngram
+    # and spec_n_max=16 while its lane's argv had no spec flag).  They are READ at the
+    # __spec_launch_flags call below, passed positionally: the callee's dynamic-scope
+    # fallback stays for cache-ram-probe.sh, but a handoff nothing reads is a handoff
+    # the next reader cannot see.
     local row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device
     local model_path model_bytes quant_rating llm_backend python_bin
     local smi_cmd free_vram_mb type_k_val use_no_mmap
@@ -4045,7 +4230,7 @@ function __model_info() {
     local _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl \
         _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx \
         _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n \
-        _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy \
+        meas_load meas_n meas_spread meas_drift meas_state _ctx_policy \
         _llama_build _llama_build_prev _gpu_carve _moe_placement _engram
     # The trailing fields are bound for position only, and marked unread (SC2034)
     # so the positional binding needs no suppression.  The list runs to column 50
@@ -4059,7 +4244,7 @@ function __model_info() {
         _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max \
         _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms \
         _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty \
-        _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state \
+        _repeat_last_n meas_load meas_n meas_spread meas_drift meas_state \
         _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement _engram <<< "$entry"
     local quant_rating="unknown"
     quant_rating=$(__llm_quant_rating "$file")
@@ -4112,6 +4297,33 @@ function __model_info() {
         __tac_info "certification" \
             "[${meas_state} — retuning advised; the recorded numbers are not a certification]" \
             "$C_Warning"
+        # WHY, from the row's own evidence.  The autotune stamps the verdict but the row
+        # only stores the numbers behind it, so "indicative" arrived without a reason
+        # (measured 2026-12-08: row 1 printed indicative beside tps 50.32 and
+        # meas_drift_pct 59.18, and nothing said the two belonged together).
+        local _cert_why=""
+        if [[ "$meas_drift" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            && awk -v d="$meas_drift" 'BEGIN{exit !(d+0 > 25)}'
+        then
+            _cert_why="the run's two timed samples disagreed by $(printf '%.1f' "$meas_drift")% (bound 25%)"
+        elif [[ "$meas_spread" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            && awk -v s="$meas_spread" 'BEGIN{exit !(s+0 > 25)}'
+        then
+            _cert_why="the ${meas_n:-?} samples spread $(printf '%.1f' "$meas_spread")% (bound 25%)"
+        fi
+        if [[ -n "$_cert_why" ]]
+        then
+            __tac_info "why" "[$_cert_why]" "$C_Warning"
+        else
+            # A row can be demoted for a reason the schema does not carry — a clamped
+            # clock, a clean-room that never settled.  Say so instead of implying the
+            # numbers above are the whole story.
+            __tac_info "why" "[no failing term is recorded in this row — the run's own log names it]" \
+                "$C_Dim"
+        fi
+        [[ -n "${meas_n:-}" ]] && __tac_info "run" \
+            "[${meas_n} samples, spread ${meas_spread:-?}%, load ${meas_load:-?} when this figure was taken]" \
+            "$C_Dim"
     fi
     if [[ -f "$LLAMA_MODEL_DIR/$file" ]]
     then
@@ -5131,8 +5343,29 @@ function __bench_unclamp() {
                 # use the standalone autotune script (no --fit bug, verified).
                 # DEF-024: the result file is how the failure gets a REASON — the
                 # autotuner writes it on every exit path, including a pre-flight refusal.
+                # HARNESS INTEGRITY: bash reads this script incrementally BY BYTE OFFSET,
+                # and the bench runs the shared tree's copy, so a peer lane's in-place
+                # edit shifts every later line under the running interpreter.  Measured
+                # 2026-12-08 16:41-17:00: v190 inserted 9 lines at line 3 while this run
+                # was at ~line 4800; bash then re-read valid source at the wrong offsets,
+                # executed a fragment ("ho: command not found") and hit an unmatched `fi`
+                # — and the failure was filed against the model as "unclassified".
+                # Hash before and after: if the file moved, the verdict is about the
+                # tree, not the model, and must not reach the row as a model failure.
+                local _at_script _at_sha_before _at_sha_after _harness_changed=0
+                _at_script=$(__autotune_script_path)
+                # swallow-ok: an unreadable script hashes empty, and the check below skips rather than assumes
+                _at_sha_before=$(sha256sum "$_at_script" 2>/dev/null | awk '{print $1}')
                 LLM_AUTOTUNE_RESULT_FILE="$_autotune_result" \
-                    bash "$(__autotune_script_path)" "${b_file[$i]}" 2>&1 || _autotune_rc=$?
+                    bash "$_at_script" "${b_file[$i]}" 2>&1 || _autotune_rc=$?
+                # swallow-ok: as above, an empty after-hash cannot prove a change
+                _at_sha_after=$(sha256sum "$_at_script" 2>/dev/null | awk '{print $1}')
+                if [[ -n "$_at_sha_before" && "$_at_sha_before" != "$_at_sha_after" ]]
+                then
+                    _harness_changed=1
+                    # 4, not 3: 3 is the batch's "adapter degraded, restart WSL" code.
+                    (( _autotune_rc == 0 )) && _autotune_rc=4
+                fi
                 if (( _autotune_rc != 0 ))
                 then
                     # Clear any lifted/safe overrides before skipping this model so
@@ -5143,10 +5376,20 @@ function __bench_unclamp() {
                     local _autotune_why=""
                     # swallow-ok: the helper's non-zero return means "no result file", which its own stdout already states; the bench line below must still print
                     _autotune_why=$(__bench_autotune_failure_why "$_autotune_result" "$_autotune_rc") || true
-                    __tac_info "Bench" \
-                        "[Autotune failed for model #${b_num[$i]}: ${_autotune_why} - skipping benchmark]" \
-                        "$C_Error"
-                    b_tps+=("FAIL_AUTOTUNE")
+                    if (( _harness_changed == 1 ))
+                    then
+                        local _harness_msg="HARNESS: scripts/autotune-model.sh was REWRITTEN"
+                        _harness_msg+=" while the run was reading it — this verdict is about"
+                        _harness_msg+=" the tree, not model #${b_num[$i]}. Re-run on a quiet"
+                        _harness_msg+=" tree; a row may still have been saved."
+                        __tac_info "Bench" "[${_harness_msg}]" "$C_Error"
+                        b_tps+=("FAIL_HARNESS")
+                    else
+                        __tac_info "Bench" \
+                            "[Autotune failed for model #${b_num[$i]}: ${_autotune_why} - skipping benchmark]" \
+                            "$C_Error"
+                        b_tps+=("FAIL_AUTOTUNE")
+                    fi
                     sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
                     # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
                     __model_stop 2>/dev/null || true
@@ -6584,7 +6827,7 @@ function model() {
 
     case "$action" in
         scan)
-            __model_scan
+            __model_scan "$@"
             ;;
 
         list)
