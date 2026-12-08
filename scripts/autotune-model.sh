@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 192
+#   v192 (2026-12-08): the layout preflight passes the model PATH to
+#     __gguf_layout_verdict, so a split whose every part sits beside part 1 is accepted as
+#     loadable instead of refused as a shard that cannot load alone (llama.cpp resolves the
+#     set by that naming convention).  Measured 2026-12-08: Qwen3-Coder-Next Q4_K_M's four
+#     parts were all present and the row was still refused; with this and 11b v57 it
+#     certified at 54.62 tps on a 262144 window.
 # Module Version: 191
 #   v191 (2026-12-08): the sampler policy now RESOLVES the row it runs.  _sampler_args
 #     passed `${1##*/}` but __llm_registry_field matches the `file` column EXACTLY
@@ -1624,7 +1631,9 @@ fi
 if declare -f __gguf_layout_census &>/dev/null && declare -f __gguf_layout_verdict &>/dev/null; then
     _layout_row=$(__gguf_layout_census "$MODEL_PATH")
     IFS='|' read -r _l_blocks _l_split _l_maxblk _l_ntensors <<< "$_layout_row"
-    _layout_verdict=$(__gguf_layout_verdict "$_l_blocks" "$_l_split" "$_l_maxblk")
+    # The PATH goes to the verdict: a split whose every part sits beside part 1 is loadable —
+    # llama.cpp resolves the set by that naming convention — so only a LONE shard is refused.
+    _layout_verdict=$(__gguf_layout_verdict "$_l_blocks" "$_l_split" "$_l_maxblk" "$MODEL_PATH")
     case "$_layout_verdict" in
         short)
             echo "  layout: header declares block_count=${_l_blocks}, highest physical block is" \

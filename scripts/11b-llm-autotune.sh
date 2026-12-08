@@ -1,6 +1,14 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 57
+#   v57 (2026-12-08): a complete split model is no longer refused as a short file.  Two
+#   faults made Qwen3-Coder-Next Q4_K_M (4 parts, byte-exact against the hub) refuse in
+#   pre-flight as loader_vintage after 74 s: the layout census skipped u16 values, so its
+#   split.count (u16 here) read 0 and max_blk 44 of 48 looked like a missing tail; and a
+#   split was refused even when every part sat beside part 1, although llama.cpp loads the
+#   set from part 1 by that naming convention.  The census now reads u16/u8 values, and
+#   __gguf_layout_verdict takes the file path and answers ok for a complete set.
 # Module Version: 56
 #   v56 (2026-12-08): the gguf_ctx insert-at-8 in profile_save and the snapshot
 #     remap now fires only on PRE-gguf_ctx rows (NF <= 49).  Keyed on NF < ncols,
@@ -1308,7 +1316,15 @@ function __gguf_layout_verdict() {
     [[ "$split"   =~ ^[0-9]+$ ]] || split=0
     [[ "$max_blk" =~ ^-?[0-9]+$ ]] || max_blk=-1
     if (( split > 1 )); then
-        printf 'split\n'
+        # A SPLIT IS BROKEN ONLY WHEN A PART IS MISSING (v57).  llama.cpp loads part 1 by
+        # naming convention when every `-0000N-of-0000M` sibling sits beside it, so the path
+        # decides: measured 2026-12-08, Qwen3-Coder-Next Q4_K_M's four parts were all present
+        # and the row was still refused as "a shard cannot load alone".
+        if [[ -n "${4:-}" ]] && __gguf_split_set_complete "${4}" "$split"; then
+            printf 'ok\n'
+        else
+            printf 'split\n'
+        fi
         return 0
     fi
     if (( blocks <= 0 || max_blk < 0 )); then
@@ -1320,6 +1336,26 @@ function __gguf_layout_verdict() {
     else
         printf 'ok\n'
     fi
+}
+
+# __gguf_split_set_complete <path> <count> — do all the shards of a split sit beside <path>?
+# llama.cpp's naming is <prefix>-NNNNN-of-MMMMM.gguf, and it loads the set from part 1, so a
+# part-1 whose declared count matches and whose siblings are all present is loadable.
+function __gguf_split_set_complete() {
+    local path="${1:-}" count="${2:-}" dir base prefix declared i cand
+    [[ -n "$path" && "$count" =~ ^[0-9]+$ ]] || return 1
+    [[ -f "$path" ]] || return 1
+    dir="$(dirname -- "$path")"
+    base="$(basename -- "$path")"
+    [[ "$base" =~ ^(.+)-[0-9]{5}-of-([0-9]{5})\.gguf$ ]] || return 1
+    prefix="${BASH_REMATCH[1]}"
+    declared="${BASH_REMATCH[2]}"
+    (( 10#$declared == count )) || return 1
+    for (( i = 1; i <= count; i++ )); do
+        printf -v cand '%s/%s-%05d-of-%05d.gguf' "$dir" "$prefix" "$i" "$count"
+        [[ -f "$cand" ]] || return 1
+    done
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1388,9 +1424,19 @@ function __gguf_layout_census() {
                     if (key == "split.count") n_split = val
                     if (key ~ /^[A-Za-z0-9_.-]+\.block_count$/) blocks = val
                 } else if (vt == 0 || vt == 1 || vt == 7) {
+                    val = b[off]
                     off += 1
+                    if (key == "split.count") n_split = val
                 } else if (vt == 2 || vt == 3) {
+                    # u16/i16 VALUES are read, not skipped (v53).  Measured 2026-12-08 on
+                    # Qwen3-Coder-Next Q4_K_M: its split.no/split.count are u16, the reader
+                    # advanced two bytes without taking the value, split.count read 0, and a
+                    # complete 4-part model was refused as "MISSING ITS TAIL" — a certification
+                    # run spent 74 s to produce a false loader_vintage.
+                    val = b[off] + b[off+1]*256
                     off += 2
+                    if (key == "split.count") n_split = val
+                    if (key ~ /^[A-Za-z0-9_.-]+\.block_count$/) blocks = val
                 } else if (vt == 10 || vt == 11 || vt == 12) {
                     val = rd_u32(off); off += 8
                     if (key == "split.count") n_split = val
