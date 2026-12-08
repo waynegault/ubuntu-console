@@ -832,3 +832,83 @@ HARNESS
     [ "$(awk -F'|' '$3 == "dup.gguf" {print $1}' "$LLM_REGISTRY")" = "4" ]
     [ "$(awk -F'|' '$3 == "gamma.gguf" {print $1}' "$LLM_REGISTRY")" = "3" ]
 }
+
+@test "model scan: an in-flight download is skipped, an old file is not" {
+    # LLM_SCAN_WRITE_GUARD_SEC (11e v173): a *.gguf whose mtime is inside the window is
+    # probably an `hf download --local-dir` still writing — registering it produces a
+    # row for a file that keeps changing under the registry (measured need 2026-12-08:
+    # a 4-shard Qwen3-Coder-Next download was live in active/ during a scan).  BATS
+    # forces the knob to 0 at the 01-constants chokepoint, so this test sets it itself.
+    # A second, aged file keeps the scan non-empty: with every candidate skipped the
+    # scan refuses on "No models found" before the guard's own verdict can be read.
+    truncate -s 400M "$LLAMA_MODEL_DIR/steady.gguf"
+    touch -d '2 hours ago' "$LLAMA_MODEL_DIR/steady.gguf"
+    truncate -s 400M "$LLAMA_MODEL_DIR/fresh.gguf"
+    __gguf_metadata() { printf 'Meta|qwen2|40|8192|8\n'; }
+
+    LLM_SCAN_WRITE_GUARD_SEC=3600
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [[ "$output" == *"possibly in-flight fresh.gguf"* ]] \
+        || { echo "the in-flight skip was not logged: $output"; return 1; }
+    [ "$(awk -F'|' '$3 == "fresh.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 0 ] \
+        || { echo "an in-flight file was registered"; return 1; }
+    [ "$(awk -F'|' '$3 == "steady.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
+        || { echo "the aged control was not registered"; return 1; }
+
+    # The same file once its mtime ages out registers normally — the guard is a window,
+    # not a blacklist.
+    touch -d '2 hours ago' "$LLAMA_MODEL_DIR/fresh.gguf"
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [ "$(awk -F'|' '$3 == "fresh.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
+        || { echo "an aged file was still skipped"; return 1; }
+}
+
+@test "model scan --dry-run reports the diff and writes nothing" {
+    # The dry-run builds the would-be registry, diffs it against the live one on the
+    # `file` column, and returns before the backup/write/archive steps.
+    truncate -s 400M "$LLAMA_MODEL_DIR/newcomer.gguf"
+    __gguf_metadata() { printf 'Newcomer|qwen2|40|8192|8\n'; }
+    local before
+    before=$(cksum "$LLM_REGISTRY")
+
+    run __model_scan --dry-run
+    [ "$status" -eq 0 ] || { echo "dry-run failed: $output"; return 1; }
+    [[ "$output" == *"+1 new"* && "$output" == *"nothing written"* ]] \
+        || { echo "the diff summary was not printed: $output"; return 1; }
+    [[ "$output" == *"newcomer.gguf"* ]] \
+        || { echo "the addition was not named: $output"; return 1; }
+    [ "$(cksum "$LLM_REGISTRY")" = "$before" ] \
+        || { echo "the registry changed under --dry-run"; return 1; }
+    # ...and the registry still lacks the row a real scan would have added.
+    [ "$(awk -F'|' '$3 == "newcomer.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 0 ] \
+        || { echo "--dry-run registered the model anyway"; return 1; }
+}
+
+@test "model scan: a rescan carries columns 41-51 (meas_*, engram) from the previous row" {
+    # The prev-row read used to stop at col 40 and rely on the remap pass to restore
+    # 41-51; it now binds them explicitly so a failed remap cannot silently drop the
+    # verdict and engram columns.  Sentinel values pin the carry, not the values.
+    local gguf="$LLAMA_MODEL_DIR/carry.gguf"
+    truncate -s 400M "$gguf"
+    __gguf_metadata() { printf 'Carry|qwen2|40|8192|8\n'; }
+    # A 51-field row for carry.gguf: cols 41-51 are meas_load|meas_n|meas_spread|
+    # meas_drift|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|
+    # moe_placement|engram — sentinels MARKER41..MARKER51 make a dropped column visible.
+    awk -F'|' -v OFS='|' 'BEGIN {
+        print "#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_n_max|spec_ngl|spec_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread|meas_drift|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram"
+        n=split("1|Carry|carry.gguf|2.0G|Q4_K_M/q8_0|qwen2|24|131072|65536|10|1024|256|1|256|llama_server|auto|on|50.0|yes|no|no|900.0|4096|512|128|55.0|950.0|ngram||8|||0|chat|1000|4096|8|1200|1.1|256", a, "|")
+        row=a[1]
+        for (i=2;i<=n;i++) row=row "|" a[i]
+        for (i=41;i<=50;i++) row=row "|MARKER" i
+        print row "|ENGRAM-SENTINEL"
+    }' > "$LLM_REGISTRY"
+
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    local carried
+    carried=$(awk -F'|' '$3 == "carry.gguf" {print $41"|"$45"|"$51}' "$LLM_REGISTRY")
+    [ "$carried" = "MARKER41|MARKER45|ENGRAM-SENTINEL" ] \
+        || { echo "cols 41-51 did not carry: got '$carried'"; grep 'carry.gguf' "$LLM_REGISTRY"; return 1; }
+}

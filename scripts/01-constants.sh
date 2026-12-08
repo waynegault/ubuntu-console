@@ -2,6 +2,11 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
+# Module Version: 69
+#   v69 (2026-12-08): under BATS, LLM_SCAN_WRITE_GUARD_SEC is forced to 0 beside the
+#     LLM_STATE_DIR chokepoint — fixture *.gguf files are born with a fresh mtime, so
+#     the host profile's in-flight window would skip the whole fixture store.  A suite
+#     exercising the guard assigns the var after sourcing and still wins.
 # Module Version: 68
 #   v68 (2026-12-08): __resolve_vscode_bin prefers the CLI of the editor that launched the
 #     shell.  Positron is a VS Code fork with its own remote CLI named `positron`, but it
@@ -567,6 +572,15 @@ if [[ -n "${BATS_RUN_TMPDIR:-}" ]]; then
     # does for backups), so this file creates nothing and takes no error to suppress.
 else
     export LLM_STATE_DIR="${LLM_STATE_DIR:-$HOME/.llm}"
+fi
+# The scan's in-flight-download guard is OFF under BATS for the same reason: every
+# fixture *.gguf is born with a fresh mtime, so the host profile's window would skip
+# the whole fixture store (measured 2026-12-08 — 14-registry-identity and
+# 02-model-lifecycle went red the moment the conf declared the knob).  A suite that
+# exercises the guard assigns LLM_SCAN_WRITE_GUARD_SEC after sourcing, which still
+# wins — the same contract as LLM_STATE_DIR above.
+if [[ -n "${BATS_RUN_TMPDIR:-}" ]]; then
+    export LLM_SCAN_WRITE_GUARD_SEC=0
 fi
 export LLM_REGISTRY="${LLM_REGISTRY:-$LLM_STATE_DIR/models.conf}"
 export LLM_DEFAULT_FILE="${LLM_DEFAULT_FILE:-$LLM_STATE_DIR/default_model.conf}"

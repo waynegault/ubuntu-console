@@ -37,9 +37,8 @@ unclassified	scripts/07-telemetry.sh	21
 unclassified	scripts/09a-oc-gateway.sh	36
 unclassified	scripts/09b-gog.sh	3
 unclassified	scripts/09d-oc-agents.sh	83
-unclassified	scripts/09e-oc-health.sh	27
+unclassified	scripts/09e-oc-health.sh	25
 unclassified	scripts/09f-oc-misc.sh	15
-unclassified	scripts/10-deployment.sh	2
 unclassified	scripts/11a-llm-registry.sh	6
 unclassified	scripts/11c-llm-server.sh	12
 unclassified	scripts/11d-llm-gpu.sh	85
@@ -49,7 +48,7 @@ unclassified	scripts/12-dashboard-help.sh	13
 unclassified	scripts/13-init.sh	7
 unclassified	scripts/14-wsl-extras.sh	9
 unclassified	scripts/_startup-env.sh	3
-unclassified	scripts/autotune-model.sh	152
+unclassified	scripts/autotune-model.sh	151
 unclassified	scripts/load-vault-env.sh	9
 unclassified	bin/bench-timeout-runner.sh	9
 unclassified	bin/gpu-busy.sh	17
