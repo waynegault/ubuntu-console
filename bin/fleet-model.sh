@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 11
+#   v11 (2026-12-08): a failed switch says WHY.  _set_primary discarded the writer's stderr
+#     (`>/dev/null 2>&1`), so on this box every sweep printed only "FAILED to set
+#     cheaper-inference/deepseek-v4.1-flash-1017 — the fleet will keep being denied the lane"
+#     while `openclaw` was answering "Unknown model provider cheaper-inference … Config was not
+#     changed": the provider id here is `cheaperinference-deepseek-flash`, and the fleet was
+#     already on that hosted lane, so the warning was a false alarm over a stale constant.  The
+#     id is now per box through the existing TAC_SWEEP_PRIMARY override (config/hosts.d), and
+#     the writer's own message reaches stderr.  No change to which lane is chosen.
 # Module Version: 10
 #   v10 (2026-12-07): _current_primary reads BOTH shapes of agents.defaults.model.
 #     The config may hold the compact string form ("provider/model@profile") or the
@@ -115,10 +124,18 @@ PY
 }
 
 # _set_primary <model-id> - write the global default through the documented writer; the
-# caller reports the failure, so this stays quiet and returns the writer's status.
+# caller reports the failure, so this stays quiet on success and returns the writer's status.
+# The writer's OWN message is KEPT (v11): `openclaw` answers "Unknown model provider x" when a
+# box's provider id has moved, and discarding that turned an exact diagnosis into a sweep that
+# said only "FAILED to set ... the fleet will keep being denied the lane" (2026-12-08).
 _set_primary() {
-    # swallow-ok: the failure is reported by the caller on the next line, which names the model
-    openclaw models set "$1" >/dev/null 2>&1
+    local _err=""
+    # 2>&1 >/dev/null: capture STDERR only; stdout is the writer's own chatter.
+    if _err=$(openclaw models set "$1" 2>&1 >/dev/null); then
+        return 0
+    fi
+    warn "${_err:-openclaw models set $1 failed with no message}"
+    return 1
 }
 
 # _save_primary <model-id> - persist the previous primary atomically, then READ IT BACK.

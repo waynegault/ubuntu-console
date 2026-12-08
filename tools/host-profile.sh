@@ -28,6 +28,12 @@
 #   tac_host_profile_apply
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 22
+#   v22 (2026-12-08): TAC_SWEEP_PRIMARY joins the cleared and exported set.  The hosted lane a
+#   sweep moves the fleet to is a per-box fact (this box's openclaw config declares the provider
+#   `cheaperinference-deepseek-flash`, the Dell's does not), so a repo default alone makes every
+#   sweep on one box fail with "Unknown model provider" while warning that agents will be denied
+#   a lane they already are not using.  Measured 2026-12-08 in the autotune-20261208-174402 log.
 # Module Version: 21
 #   v21 (2026-11-30): LLAMA_CTX_WINDOW and LLAMA_MAX_CTX_SIZE join the cleared and exported
 #   profile-owned set, so context_window / max_context_window reach tools/box/profiles.py
@@ -524,6 +530,7 @@ tac_host_profile_apply() {
           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT \
           LLAMA_MODEL_DIR LLAMA_ARCHIVE_DIR \
           HF_HOME HF_HUB_CACHE \
+          TAC_SWEEP_PRIMARY \
           LLAMA_QUANT_GUIDE_REL QUANT_GUIDE
     # LLM_REGISTRY / LLM_DEFAULT_FILE / LLM_STATE_DIR are deliberately NOT cleared here
     # (v15): they are PATHS, not machine facts, and the confs declare them with `:=`.
@@ -602,7 +609,7 @@ tac_host_profile_apply() {
            LLM_REGISTRY LLM_STATE_DIR \
            HF_HOME HF_HUB_CACHE \
            TAC_HOST_PRIMARY_LANE VRAM_TOTAL_BYTES_FALLBACK TAC_HOST_GPU_LABEL \
-           TAC_HOST_BASELINE_MODEL \
+           TAC_HOST_BASELINE_MODEL TAC_SWEEP_PRIMARY \
            TAC_HOST_IGPU_LABEL TAC_HOST_PROFILE_XE TAC_HOST_PROFILE_DESCRIPTION \
            TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT
     # The quant guide is a PATH, and `""` is meaningful (this host has no guide),

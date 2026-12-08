@@ -119,6 +119,28 @@ primary() {
     [ "$(wc -l < "$STUB_LOG")" -eq 1 ]
 }
 
+@test "the sweep lane follows the box's TAC_SWEEP_PRIMARY, not the repo default" {
+    # The provider ID is a fact of each box's openclaw config (measured 2026-12-08: this box
+    # declares `cheaperinference-deepseek-flash`, and the repo default answers "Unknown model
+    # provider").  A sweep must use the id its host conf supplies.
+    export TAC_SWEEP_PRIMARY="cheaperinference-deepseek-flash/deepseek-v4.1-flash-1017"
+    run bash "$SRC" sweep
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$TAC_SWEEP_PRIMARY" ]
+    grep -qF "models set $TAC_SWEEP_PRIMARY" "$STUB_LOG"
+}
+
+@test "a failed switch reports the writer's own reason, not only the model name" {
+    # v11: `_set_primary` used to discard stderr, so a wrong provider ID read as a bare
+    # "FAILED to set … the fleet will keep being denied the lane".  The writer's message is
+    # the diagnosis, so it must survive to the caller's stderr.
+    export STUB_SET_FAILS=1
+    run bash "$SRC" sweep
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"stub: refusing to write config"* ]]
+    [ ! -f "$TAC_STATE_DIR/fleet-model.saved" ]
+}
+
 @test "restore puts back the saved primary and consumes the state file" {
     bash "$SRC" sweep
     run bash "$SRC" restore
