@@ -1,7 +1,20 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 180
+# Module Version: 182
+#   v182 (2026-12-09): bench hygiene around the eval hand-off.  __bench_rc_reason
+#     sent its operator-facing __tac_info lines to stdout, where the caller's
+#     capture filed them into bench_reason — bracketed noise in every notes
+#     column; they now go to stderr and display live instead.  And
+#     __bench_cleanup unsets the __BENCH_EVAL_* hand-off variables, so a
+#     finished bench leaves nothing exported for whatever runs next.
+#   v181 (2026-12-09): __bench_row_attempt sends the row runner's stdout to stderr.
+#     The per-row capture exists to read the clock verdict alone, but the runner
+#     inherits the substitution's fd1, so the whole burn/eval transcript landed in
+#     _clk_note — non-empty reads as "clamped", every row burned the wait budget
+#     and stamped VOID (measured: bench_20261209_001841.tsv notes held the full
+#     transcript).  >&2 keeps the transcript live for the operator and leaves the
+#     capture carrying only __bench_clock_note's verdict.
 #   v180 (2026-12-09): __model_use_claim_cuda_card disposes of lanes the table does not
 #     name.  Measured 11:02-11:37 that day: 12de1ef3 removed llama-cuda-qwen3coder-30b-chat
 #     from LLAMA_LANE_SPECS ("start it by hand only after stopping Qwen4"); the operator
@@ -5077,6 +5090,11 @@ function __model_bench() {
         fi
         rm -f "$bench_lock_file"
         __bench_heavy_lock_release
+        # The capability-eval hand-off to the row runner is per-attempt state;
+        # do not leave it exported for whatever runs in this shell next.  The
+        # eval functions themselves stay defined like every other __bench_*
+        # helper — only the export attribute and the env vars are per-run.
+        unset __BENCH_EVAL_RUN_ID __BENCH_EVAL_LOG_DIR __BENCH_EVAL_TSV
         __bench_restore_traps
         return "$_exit_code"
     }
@@ -5302,7 +5320,13 @@ function __bench_row_attempt() {
     fi
     __BENCH_ROW_RC=0
     __BENCH_ROW_TIMEOUT="$_row_timeout"
-    __bench_run_with_timeout "$_row_timeout" __bench_run_single_model "${b_file[$_i]}" \
+    # >&2 keeps the row transcript OUT of this function's stdout: the caller
+    # captures it as the clock note, and any runner output there reads as a
+    # clamp — measured 2026-12-09, bench_20261209_001841.tsv filed the whole
+    # burn transcript under notes and stamped the row VOID after the wait
+    # budget.  stderr keeps the output live for the operator exactly as it
+    # was before the capture existed.
+    __bench_run_with_timeout "$_row_timeout" __bench_run_single_model "${b_file[$_i]}" >&2 \
         || __BENCH_ROW_RC=$?
     __bench_clock_stop
     if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
@@ -5314,19 +5338,22 @@ function __bench_row_attempt() {
 
 # __bench_rc_reason <rc> <i> — the sentence an attempt earned, printed and echoed.
 function __bench_rc_reason() {
+    # stdout is the payload (the caller captures it as bench_reason); the
+    # operator-facing __tac_info lines go to stderr so they display live
+    # instead of landing in the notes column.
     local _rc="$1" _i="$2" _t
     case "$_rc" in
         124) __tac_info "Bench" \
                  "[Timed out after ${__BENCH_ROW_TIMEOUT:-$bench_model_timeout}s for model #${b_num[$_i]}]" \
-                 "$C_Error"
+                 "$C_Error" >&2
              printf 'timed out after %ss\n' "${__BENCH_ROW_TIMEOUT:-$bench_model_timeout}" ;;
         2)   _t=$(__llm_health_timeout "${b_size[$_i]}" "${b_gpu[$_i]}" "${b_name[$_i]}")
-             __tac_info "Bench" "[Model did not reach healthy state in ${_t}s]" "$C_Error"
+             __tac_info "Bench" "[Model did not reach healthy state in ${_t}s]" "$C_Error" >&2
              printf 'never reached healthy in %ss\n' "$_t" ;;
-        3)   __tac_info "Bench" "[Burn failed for model #${b_num[$_i]}]" "$C_Error"
+        3)   __tac_info "Bench" "[Burn failed for model #${b_num[$_i]}]" "$C_Error" >&2
              printf 'burn failed\n' ;;
         0)   : ;;
-        *)   __tac_info "Bench" "[Model run failed for model #${b_num[$_i]} (rc=${_rc})]" "$C_Error"
+        *)   __tac_info "Bench" "[Model run failed for model #${b_num[$_i]} (rc=${_rc})]" "$C_Error" >&2
              printf 'run failed (rc=%s)\n' "$_rc" ;;
     esac
 }
