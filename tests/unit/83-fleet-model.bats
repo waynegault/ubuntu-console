@@ -43,7 +43,7 @@ SWEEP_MODEL="cheaper-inference/deepseek-v4.1-flash-1017"
 # It is now a HOST PROFILE fact (TAC_HOST_BASELINE_MODEL) because the two boxes serve
 # different CUDA rows, so the fixture STATES it instead of reading whatever this box
 # happens to declare — and the last case proves the script follows the profile.
-BASELINE_MODEL="cuda-qwen3coder-30b/qwen3-coder-30b-gpu"
+BASELINE_MODEL="cuda-qwen4-35b-a3b/qwen4-35b-a3b"
 
 setup() {
     TMP="$(mktemp -d)"
@@ -60,7 +60,7 @@ setup() {
     unset TAC_SWEEP_PRIMARY
     mkdir -p "$TMP/bin"
     cat > "$OPENCLAW_CONFIG" <<'JSON'
-{"agents":{"defaults":{"model":{"primary":"cuda-qwen3coder-30b/qwen3-coder-30b-gpu","fallbacks":["cheaper-inference/deepseek-v4.1-flash-1017"]}}}}
+{"agents":{"defaults":{"model":{"primary":"cuda-qwen4-35b-a3b/qwen4-35b-a3b","fallbacks":["cheaper-inference/deepseek-v4.1-flash-1017"]}}}}
 JSON
     # The stub performs the same write the real CLI performs, and records the call.
     cat > "$TMP/bin/openclaw" <<'STUB'
@@ -105,7 +105,7 @@ primary() {
     run bash "$SRC" sweep
     [ "$status" -eq 0 ]
     [ "$(primary)" = "$SWEEP_MODEL" ]
-    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     grep -qF "models set $SWEEP_MODEL" "$STUB_LOG"
 }
 
@@ -120,7 +120,7 @@ primary() {
     run bash "$SRC" sweep
     [ "$status" -eq 0 ]
     [[ "$output" == *"nothing to save"* ]]
-    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     [ "$(wc -l < "$STUB_LOG")" -eq 1 ]
 }
 
@@ -150,7 +150,7 @@ primary() {
     bash "$SRC" sweep
     run bash "$SRC" restore
     [ "$status" -eq 0 ]
-    [ "$(primary)" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     [ ! -f "$TAC_STATE_DIR/fleet-model.saved" ]
 }
 
@@ -171,7 +171,7 @@ primary() {
     run bash "$SRC" restore
     [ "$status" -eq 2 ]
     [[ "$output" == *"leaving the fleet on the sweep model"* ]]
-    [ "$(primary)" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     [ ! -s "$STUB_LOG" ] || [ ! -f "$STUB_LOG" ]
 }
 
@@ -180,7 +180,7 @@ primary() {
     [ "$status" -eq 2 ]
     [[ "$output" == *"FAILED to set"* ]]
     [ ! -f "$TAC_STATE_DIR/fleet-model.saved" ]
-    [ "$(primary)" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
 }
 
 @test "sweep refuses to switch blind when the current primary is unreadable" {
@@ -195,12 +195,12 @@ primary() {
 @test "status reports both sides, and 'none' when no switch is pending" {
     run bash "$SRC" status
     [ "$status" -eq 0 ]
-    [[ "$output" == *"primary=cuda-qwen3coder-30b/qwen3-coder-30b-gpu"* ]]
+    [[ "$output" == *"primary=cuda-qwen4-35b-a3b/qwen4-35b-a3b"* ]]
     [[ "$output" == *"saved=none"* ]]
     bash "$SRC" sweep
     run bash "$SRC" status
     [[ "$output" == *"primary=$SWEEP_MODEL"* ]]
-    [[ "$output" == *"saved=cuda-qwen3coder-30b/qwen3-coder-30b-gpu"* ]]
+    [[ "$output" == *"saved=cuda-qwen4-35b-a3b/qwen4-35b-a3b"* ]]
 }
 
 # ── the slot itself: durable, atomic, verified (card FLEET-MODEL-SAVED-SLOT-EMPTY-001) ──

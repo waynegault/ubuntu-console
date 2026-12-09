@@ -1,10 +1,14 @@
 """Target hardware profile definitions for the repository.
 
-Module Version: 9 (2026-11-30)
+Module Version: 10 (2026-12-09)
 Declares profile definitions for:
 - Asus ProArt P16 / RTX Spark N1X (128GB unified memory)
 - Dell XPS 15 (Intel i9 / 4GB discrete CUDA)
 
+v10 (2026-12-09): the ASUS baseline_model follows the new serving row,
+    cuda-qwen4-35b-a3b/qwen4-35b-a3b.  It mirrors TAC_HOST_BASELINE_MODEL in
+    config/hosts.d/asus-n1n-rtx-spark.conf; this default answers only when that
+    conf cannot be read.
 v9 (2026-11-30): the ASUS probe ceiling rises to 1048576 alongside the serving max.  262144
     was an artefact of one batch-1024 compute-buffer allocation; the same 1M window served
     28.80 tps at 512/128, and a compute-buffer OOM now retries a smaller batch at the same
@@ -245,7 +249,7 @@ ASUS_RTX_SPARK_PROFILE = HardwareProfile(
     hf_hub_cache=_txt(_ASUS, "HF_HUB_CACHE", "$HOME/models/active"),
     registry_path=_txt(_ASUS, "LLM_REGISTRY", "$HOME/models/active/models.conf"),
     state_dir=_txt(_ASUS, "LLM_STATE_DIR", "$HOME/models/.llm"),
-    baseline_model=_txt(_ASUS, "TAC_HOST_BASELINE_MODEL", "cuda-qwen3coder-30b/qwen3-coder-30b-gpu"),
+    baseline_model=_txt(_ASUS, "TAC_HOST_BASELINE_MODEL", "cuda-qwen4-35b-a3b/qwen4-35b-a3b"),
 )
 
 

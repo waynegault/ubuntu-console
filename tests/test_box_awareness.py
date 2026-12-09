@@ -36,7 +36,7 @@ def test_hardware_profiles_registry_contains_target_boxes() -> None:
     assert ASUS_RTX_SPARK_PROFILE.total_memory_mb == 131072
     assert ASUS_RTX_SPARK_PROFILE.serving.gpu_layers == 999
     assert ASUS_RTX_SPARK_PROFILE.serving.parallel_slots == 4
-    assert ASUS_RTX_SPARK_PROFILE.serving.primary_port == 18087
+    assert ASUS_RTX_SPARK_PROFILE.serving.primary_port == 18091
     assert ASUS_RTX_SPARK_PROFILE.autotune_max_probe_ctx == 1048576
     assert DELL_XPS_PROFILE.memory_arch == MemoryArchitecture.DISCRETE
     assert DELL_XPS_PROFILE.total_memory_mb == 4096
@@ -151,7 +151,7 @@ def test_cli_export_query_and_detect(capsys: pytest.CaptureFixture[str]) -> None
     assert main(["--profile", "asus-n1n-rtx-spark", "export-env"]) == 0
     out = capsys.readouterr().out
     assert 'export TAC_HOST_PROFILE_ID="asus-n1n-rtx-spark"' in out
-    assert 'export LLM_SERVICE_PORT="18087"' in out
+    assert 'export LLM_SERVICE_PORT="18091"' in out
 
     assert main(["--profile", "intel-xe-cuda", "query", "serving.primary_port"]) == 0
     assert capsys.readouterr().out.strip() == "18081"

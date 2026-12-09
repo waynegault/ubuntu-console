@@ -190,7 +190,11 @@ selected_with() {
     [ "$status" -eq 0 ]
     [[ "$output" == "asus-n1n-rtx-spark|"*"|asus-rtx-spark-quant-guide.conf|0" ]]
     [[ "$output" != *"|quant-guide.conf|"* ]]
-    [[ "$output" == *"llama-cuda-qwen3coder-30b-chat.service|18087"* ]]
+    [[ "$output" == *"llama-cuda-qwen4-35b-a3b-chat.service|18091"* ]]
+    [[ "$output" == *"llama-cuda-qwen25-3b-measure.service|18089"* ]]
+    # The Coder lane is NOT expected here since 2026-12-09: it cannot be resident beside
+    # Qwen4 (77,064 MiB needed vs a 77,264 MiB fresh pool), so the watchdog must not revive it.
+    [[ "$output" != *"llama-cuda-qwen3coder-30b-chat.service"* ]]
     [[ "$output" == *"llama-cuda-qwen3embedding-embed.service|18080"* ]]
     [[ "$output" != *"llama-xe-"* ]]
     [[ "$output" != *"llama-cpu-"* ]]
@@ -205,7 +209,7 @@ selected_with() {
         bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s\n" \
             "$LLM_SERVICE_PORT" "$TAC_HOST_PRIMARY_LANE"' _ "$LIB"
     [ "$status" -eq 0 ]
-    [ "$output" = "18087|llama-cuda-qwen3coder-30b-chat.service" ]
+    [ "$output" = "18091|llama-cuda-qwen4-35b-a3b-chat.service" ]
 }
 
 @test "each profile declares the thread ceiling its CPU needs and exports it" {
@@ -233,7 +237,7 @@ selected_with() {
     # this assertion pinned that string, which is why the fault survived two fixes -- the
     # test was holding the wrong answer in place.  The comment above it said "both non-kept
     # lanes" while listing a kept one, so the prose agreed with the bug.
-    [ "$output" = "0|llama-cuda-qwen3coder-30b-chat.service llama-cuda-qwen25-3b-measure.service|6144|16" ]
+    [ "$output" = "0|llama-cuda-qwen4-35b-a3b-chat.service llama-cuda-qwen25-3b-measure.service|6144|16" ]
 }
 
 @test "an unmatched host keeps generic defaults and says so once" {

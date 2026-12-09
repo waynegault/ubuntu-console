@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-09): the fallback baseline moves to this box's new CUDA row,
+#     cuda-qwen4-35b-a3b/qwen4-35b-a3b.  The host profile declares it and this literal
+#     answers only when that profile cannot be read, so the two must not disagree; the
+#     serving lane moved to the Qwen4 unit in the same change-set.
 #   v11 (2026-12-08): a failed switch says WHY.  _set_primary discarded the writer's stderr
 #     (`>/dev/null 2>&1`), so on this box every sweep printed only "FAILED to set
 #     cheaper-inference/deepseek-v4.1-flash-1017 — the fleet will keep being denied the lane"
@@ -9,7 +13,6 @@
 #     already on that hosted lane, so the warning was a false alarm over a stale constant.  The
 #     id is now per box through the existing TAC_SWEEP_PRIMARY override (config/hosts.d), and
 #     the writer's own message reaches stderr.  No change to which lane is chosen.
-# Module Version: 10
 #   v10 (2026-12-07): _current_primary reads BOTH shapes of agents.defaults.model.
 #     The config may hold the compact string form ("provider/model@profile") or the
 #     object form ({primary: ..., fallbacks: [...]}).  The dict-only read crashed with
@@ -49,8 +52,8 @@
 #       still exits 2 while usage still exits 64.
 # fleet-model.sh — keep the FLEET off a lane that a measurement run is about to deny.
 #
-# WHY. A clean-room sweep stops llama-cuda-qwen3coder-30b-chat.service to free ~20 GB, and that
-# service is the fleet's PRIMARY model (agents.defaults.model.primary).  Measured 2026-11-06
+# WHY. A clean-room sweep stops the CUDA chat lane to free ~20 GB, and that service is the
+# fleet's PRIMARY model (agents.defaults.model.primary).  Measured 2026-11-06
 # 23:41-23:42: the gateway then logged ECONNREFUSED for cuda-qwen3coder-30b on every subagent
 # run and failover fired each time - a denied lane tried, failed, and only then fell back to
 # the hosted API.  Wayne's ruling 2026-11-07: during a sweep the fleet USES a hosted
@@ -95,7 +98,7 @@ if source "$_FLEET_REPO_ROOT/tools/host-profile.sh" >/dev/null 2>&1; then
 fi
 # The arm64 value answers only when the profile could not: the message this feeds must
 # print something actionable rather than an empty name.
-BASELINE_PRIMARY="${TAC_HOST_BASELINE_MODEL:-cuda-qwen3coder-30b/qwen3-coder-30b-gpu}"
+BASELINE_PRIMARY="${TAC_HOST_BASELINE_MODEL:-cuda-qwen4-35b-a3b/qwen4-35b-a3b}"
 CONFIG="${OPENCLAW_CONFIG:-$HOME/.openclaw/openclaw.json}"
 
 # warn - the tool's ONE stderr path, so every refusal has the same shape (10.7).
