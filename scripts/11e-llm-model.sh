@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 176
+# Module Version: 177
+#   v177 (2026-12-09): the stdin keeper's stdout goes to /dev/null.  The keeper lives up
+#     to an hour; an orphaned one inherited the caller's fd1, so `model bench`'s row
+#     capture sat in anon_pipe_read until the sleep expired (measured 2026-12-09).
 #   v176 (2026-12-08): `model list` gains an EVAL column — the held-out correctness
 #     accuracy the last bench capability eval recorded for the row
 #     (evals/latest/<safe-file>.outcomes.json), '-' when never evaluated; --json
@@ -3609,7 +3612,11 @@ function __model_use_launch_server() {
             rm -f "$stdin_fifo" "$stdin_keeper_pid_file" 2>/dev/null || true
             # swallow-ok: stdin-fifo directory cleanup: a second pass has nothing left to remove
             rm -rf "$stdin_fifo_dir" 2>/dev/null || true
-        } &
+        # stdout goes to /dev/null: this keeper lives up to an hour and must never
+        # hold a caller's pipe (or command-substitution) open — measured 2026-12-09,
+        # an orphaned keeper's inherited fd1 wedged `model bench`'s row capture
+        # in anon_pipe_read until the sleep expired.
+        } >/dev/null &
         local stdin_keeper_pid=$!
         # Write the ACTUAL keeper PID (from $!) to the PID file.
         # Previously we wrote $$ inside the block, which was the parent's PID.
