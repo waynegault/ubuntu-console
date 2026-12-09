@@ -1,6 +1,13 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 58
+#   v58 (2026-12-08): __llm_autotune_done_for_model read the backend from field 14,
+#     which is fit_target_mb — backend is field 15 (schema v7; profile_save's own
+#     writer says "$14 = fit; $15 = backend").  norm_backend("256") never matched a
+#     real backend, so the check answered "not done" for EVERY row and `model bench`
+#     re-ran a full autotune sweep on models already certified — measured live
+#     2026-12-08 on row 1, which entered a 262144-ctx probe despite autotuned=yes.
 # Module Version: 57
 #   v57 (2026-12-08): a complete split model is no longer refused as a short file.  Two
 #   faults made Qwen3-Coder-Next Q4_K_M (4 parts, byte-exact against the hub) refuse in
@@ -569,7 +576,7 @@ function __llm_backend_normalize() {
 # ---------------------------------------------------------------------------
 # __llm_autotune_done_for_model — Check autotune status for a model/backend.
 # models.conf schema (single supported format):
-# ...|backend(14)|mmap_mode(15)|flash_attn(16)|tps(17)|autotuned(18)|...
+# ...|fit_target_mb(14)|backend(15)|mmap_mode(16)|flash_attn(17)|tps(18)|autotuned(19)|...
 # @returns 0 when autotuned=yes for the requested backend, 1 otherwise.
 # ---------------------------------------------------------------------------
 function __llm_autotune_done_for_model() {
@@ -605,7 +612,7 @@ function __llm_autotune_done_for_model() {
         }
         $3==f {
             found=1
-            row_backend=norm_backend($14)
+            row_backend=norm_backend($15)
             if ($19 == "yes" && (want_backend == "" || row_backend == want_backend)) exit 0
             exit 1
         }
