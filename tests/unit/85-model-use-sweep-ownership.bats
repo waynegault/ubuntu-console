@@ -195,6 +195,14 @@ EOF
         export LLM_BENCH_PID_FILE="$8/bench.pid"
         export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
         export LLM_BENCH_COOLDOWN_SEC=0
+        # The capability-eval stage is opt-in (11e v179) and MUST stay off here: it
+        # would reach 127.0.0.1:$LLM_PORT, and its per-request bound is 300 s, so a
+        # row could wait hours inside a unit test.  Bounded anyway, in case a caller
+        # exports LLM_BENCH_EVAL=1 into the run.
+        export LLM_BENCH_EVAL=0
+        export LLM_BENCH_EVAL_REQUEST_TIMEOUT=5
+        export LLM_BENCH_EVAL_PERF_TIMEOUT=30
+        export LLM_BENCH_EVAL_OUTCOMES_TIMEOUT=30
         export TIMEOUT_LOG="$8/timeouts.log"
         export SUSPEND_SEEN_LOG="$8/suspend_seen.log"
         export RESTORE_LOG="$8/restore.log"
@@ -255,7 +263,9 @@ EOF
     [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ]
     [ "$(grep -c . "$suspend_seen_log")" -eq 2 ]
     [ "$(cat "$restore_log")" = "RELEASED" ]
-    # Model 1 (1.0G) gets health(120) + burn(600) = 720s; Model 2 (73.3G) scales to 876 + 900 = 1776s.
+    # Model 1 (1.0G) gets health(90) + burn(600) = 690s; Model 2 (73.3G) scales to
+    # 876 + 900 = 1776s (measured 2026-12-09 from __llm_health_timeout and
+    # __llm_burn_request_timeout for these two rows).  The floor is 600s.
     [ "$(sed -n '1p' "$timeout_log")" -ge 600 ]
     [ "$(sed -n '2p' "$timeout_log")" -gt "$(sed -n '1p' "$timeout_log")" ]
     [ "$(sed -n '2p' "$timeout_log")" -ge 1500 ]
