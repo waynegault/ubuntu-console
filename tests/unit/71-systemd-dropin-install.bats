@@ -131,9 +131,9 @@ run_installer() {
     # the pinned search path, and a drop-in is only installed where its unit is. The skip is
     # named in the main output, with the unit, so a box that loses its runner drop-in can see
     # why. `user@1000.service` is not a runner declaration, so it stays listed unconditionally.
-    [ ! -e "$FAKE_HOME/.config/systemd/user/actions.runner.waynegault-ubuntu-console.wsl-console-1.service.d" ]
+    [ ! -e "$FAKE_HOME/.config/systemd/user/actions.runner.waynegault-ubuntu-console.wsl-console-x64.service.d" ]
     [[ "$output" == *"system drop-ins NOT installed"* ]]
-    [[ "$output" == *"actions.runner.waynegault-ubuntu-console.wsl-console-1.service - unit not on this box"* ]]
+    [[ "$output" == *"actions.runner.waynegault-ubuntu-console.wsl-console-x64.service - unit not on this box"* ]]
     run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="intel-xe-cuda" \
         bash "$REPO_ROOT/install.sh" --print-sudo
     [ "$status" -eq 0 ]
@@ -150,7 +150,7 @@ run_installer() {
         bash "$REPO_ROOT/install.sh" --print-sudo
     [ "$status" -eq 0 ]
     [[ "$output" == *"/etc/systemd/system/actions.runner.waynegault-investigator.wsl-nightly.service.d/90-cpu-isolation.conf"* ]]
-    [[ "$output" != *"wsl-console-1.service.d"* ]]
+    [[ "$output" != *"wsl-console-x64.service.d"* ]]
     [[ "$output" != *"wsl-investigator.service.d"* ]]
 }
 

@@ -245,7 +245,7 @@ jobs:
   behavioral:
     name: Behavioral BATS (unit + integration) (${{ matrix.box }})
     # PER-BOX MATRIX (2026-11-16).  Two runners answer the `wsl-console` label — 21
-    # wsl-console-1 (X64, on the XPS 15) and 22 wsl-console-arm64 (this box) — and a bare
+    # wsl-console-x64 (X64, on the XPS 15) and 22 wsl-console-arm64 (this box) — and a bare
     # label lets GitHub give this job to either.  Measured: run 43907073203 on 6bd3ad12
     # reported `box=XPS15-9520 arch=x86_64 profile=intel-xe-cuda`, so an ASUS-lane
     # expectation ran against the Intel profile's empty census and case 85 failed there.
