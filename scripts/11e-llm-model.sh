@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 178
+# Module Version: 179
+#   v179 (2026-12-09): the capability-eval stage is OPT-IN.  Owner decision, 2026-12-09:
+#     a routine `model bench` must be deterministic and must not depend on whatever
+#     answers 127.0.0.1:$LLM_PORT.  Measured the same day: with the stage on by default
+#     it curled a dead :8081, and the per-request knob is 300 s, so a single row could
+#     wait hours — an accidental server on that port would have scored a different model
+#     as if it were this one.  `--eval` / LLM_BENCH_EVAL=1 turns it on; the default is
+#     off, and `--no-eval` still forces it off.
 #   v178 (2026-12-09): the capability eval runs INSIDE the row runner, and the served
 #     model's subshell no longer inherits the caller's stdout.  An eval after
 #     __bench_run_with_timeout returned found the endpoint already stopped by the
@@ -4803,13 +4810,14 @@ function __bench_heavy_lock_release() {
 }
 
 # __bench_eval_enabled — is the capability-eval stage on for this bench run?
-# LLM_BENCH_EVAL=0 (or `model bench --no-eval`) restores the speed-only bench.
+# OPT-IN (v179): LLM_BENCH_EVAL=1 or `model bench --eval` turns it on; unset is OFF,
+# because a bench must not depend on whatever answers 127.0.0.1:$LLM_PORT.
 # Top-level (not inside __model_bench) because the evals-TSV init calls it before
 # the inner __bench_* helper definitions execute.
 function __bench_eval_enabled() {
-    case "${LLM_BENCH_EVAL:-1}" in
-        0|false|no|off) return 1 ;;
-        *) return 0 ;;
+    case "${LLM_BENCH_EVAL:-0}" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -7382,13 +7390,14 @@ function model() {
 
         bench)
             # Capability-eval flags are consumed HERE, before selector matching:
-            # a "--no-eval" left in "$@" would be substring-matched against model
-            # names like any other selector text.
+            # a "--eval" left in "$@" would be substring-matched against model
+            # names like any other selector text.  The stage is opt-in (v179).
             local -a _bench_eval_args=()
             local _bench_eval_arg
             for _bench_eval_arg in "$@"
             do
                 case "$_bench_eval_arg" in
+                    --eval|--with-eval) export LLM_BENCH_EVAL=1 ;;
                     --no-eval|--skip-eval) export LLM_BENCH_EVAL=0 ;;
                     *) _bench_eval_args+=("$_bench_eval_arg") ;;
                 esac
@@ -7402,7 +7411,7 @@ function model() {
             # Check subcommand: --check / check queries lock status without running.
             case "${1:-}" in
                 --help|-h|help)
-                    echo "Usage: model bench [--no-eval] [MODEL ...]"
+                    echo "Usage: model bench [--eval|--no-eval] [MODEL ...]"
                     echo ""
                     echo "Selectors (OR semantics):"
                     echo "  - Number: exact model row match (e.g. 6 15)"
@@ -7412,10 +7421,11 @@ function model() {
                     echo "  model bench"
                     echo "  model bench 6 15"
                     echo "  model bench qwen phi"
-                    echo "  model bench --no-eval        (speed-only, skip capability eval)"
+                    echo "  model bench --eval 6         (also rate what the model can do)"
+                    echo "  model bench --no-eval        (speed-only; this is the default)"
                     echo ""
                     echo "Environment knobs:"
-                    echo "  LLM_BENCH_EVAL               0 disables the capability-eval stage"
+                    echo "  LLM_BENCH_EVAL               1 enables the capability-eval stage (default: off)"
                     echo "  LLM_BENCH_SKIP_PERF/OUTCOMES/CONTRACT   Skip one eval axis"
                     echo "  LLM_BENCH_EVAL_REPETITIONS   Perf workload repetitions (default 3)"
                     echo "  LLM_BENCH_CONTRACT_REPEAT    Contract probes per workload (default 3)"

@@ -35,7 +35,7 @@ def test_bench_no_eval_flag_is_consumed_not_matched_as_selector() -> None:
     res = _run(
         _source()
         + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
-        + 'model bench --no-eval 5 qwen\n'
+        + "model bench --no-eval 5 qwen\n"
         + 'printf "EVAL=%s\\n" "${LLM_BENCH_EVAL-<unset>}"\n'
     )
     assert res.returncode == 0, res.stderr
@@ -48,7 +48,7 @@ def test_bench_without_flag_passes_selectors_through() -> None:
     res = _run(
         _source()
         + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
-        + 'model bench 5 qwen\n'
+        + "model bench 5 qwen\n"
         + 'printf "EVAL=%s\\n" "${LLM_BENCH_EVAL-<unset>}"\n'
     )
     assert res.returncode == 0, res.stderr
@@ -58,18 +58,37 @@ def test_bench_without_flag_passes_selectors_through() -> None:
 
 def test_bench_no_eval_alone_sends_no_selectors() -> None:
     """`model bench --no-eval` benches every row with the eval stage off."""
-    res = _run(
-        _source()
-        + '__model_bench() { printf "ARGS:[%s]\\n" "$*"; }\n'
-        + 'model bench --no-eval\n'
-    )
+    res = _run(_source() + '__model_bench() { printf "ARGS:[%s]\\n" "$*"; }\n' + "model bench --no-eval\n")
     assert res.returncode == 0, res.stderr
     assert "ARGS:[]" in res.stdout
 
 
-def test_bench_eval_enabled_honours_env() -> None:
-    """__bench_eval_enabled is the single gate for LLM_BENCH_EVAL."""
-    for value, expected in (("0", "1"), ("false", "1"), ("1", "0"), ("", "0")):
+def test_bench_eval_flag_is_consumed_not_matched_as_selector() -> None:
+    """`model bench --eval 5` must reach __model_bench as `5`, stage on.
+
+    Criterion: owner decision 2026-12-09 — the stage is opt-in, and `--eval`
+    is the per-run opt-in.
+    """
+    res = _run(
+        _source()
+        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
+        + "model bench --eval 5\n"
+        + 'printf "EVAL=%s\\n" "${LLM_BENCH_EVAL-<unset>}"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "ARGS:5" in res.stdout
+    assert "EVAL=1" in res.stdout
+
+
+def test_bench_eval_enabled_is_opt_in() -> None:
+    """__bench_eval_enabled: OFF unless LLM_BENCH_EVAL asks for it.
+
+    Criterion: owner decision 2026-12-09 — a routine bench must be deterministic
+    and must not depend on whatever answers 127.0.0.1:$LLM_PORT, so unset is off
+    and only an explicit on-value enables the stage.
+    """
+    cases = (("", "1"), ("0", "1"), ("false", "1"), ("off", "1"), ("1", "0"), ("true", "0"), ("yes", "0"), ("on", "0"))
+    for value, expected in cases:
         res = _run(
             _source() + "__bench_eval_enabled; printf 'RC=%s\\n' \"$?\"\n",
             env={"LLM_BENCH_EVAL": value} if value else {},
@@ -79,7 +98,12 @@ def test_bench_eval_enabled_honours_env() -> None:
 
 
 def test_bench_eval_row_defined_inside_model_bench() -> None:
-    """__bench_eval_row lives inside __model_bench (dynamic scope over b_* rows)."""
-    res = _run(_source() + 'declare -f __model_bench | grep -c "__bench_eval_row"\n')
+    """__bench_eval_row is DEFINED inside __model_bench (dynamic scope over b_* rows).
+
+    Asserted on the definition line, not on a count of mentions: v178 added a
+    `declare -fx __bench_eval_row …` line inside the same body, so a bare count
+    read 3 where the property still held.
+    """
+    res = _run(_source() + 'declare -f __model_bench | grep -c "function __bench_eval_row ()"\n')
     assert res.returncode == 0, res.stderr
-    assert res.stdout.strip() == "2"  # the call site plus its definition line
+    assert res.stdout.strip() == "1"

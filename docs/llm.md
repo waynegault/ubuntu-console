@@ -427,14 +427,16 @@ summarises every row (accuracy, outcome counts, contract pass ratios, perf
 medians). Each phase has its own timeout and a skip knob; a failed phase is
 named in the TSV notes column and never aborts the sweep.
 
-Knobs: `LLM_BENCH_EVAL=0` or `model bench --no-eval` restores the speed-only
-bench; `LLM_BENCH_SKIP_PERF` / `LLM_BENCH_SKIP_OUTCOMES` /
+The stage is **opt-in**: `model bench --eval` (or `LLM_BENCH_EVAL=1`) runs it, and
+a plain `model bench` stays speed-only, because the stage talks to whatever answers
+`127.0.0.1:$LLM_PORT` and its per-request bound is 300 s — a stray server on that
+port would be scored as if it were this row's model.
+`LLM_BENCH_SKIP_PERF` / `LLM_BENCH_SKIP_OUTCOMES` /
 `LLM_BENCH_SKIP_CONTRACT` skip one axis;
 `LLM_BENCH_EVAL_REPETITIONS` (default 3), `LLM_BENCH_CONTRACT_REPEAT`
 (default 3), `LLM_BENCH_EVAL_REQUEST_TIMEOUT` (default 300s) and the per-phase
 `LLM_BENCH_EVAL_{PERF,OUTCOMES}_TIMEOUT` bounds tune the cost. Expect roughly
-15–40 extra minutes per model for the full stage — it is opt-out, not opt-in,
-because capability rating is the point of the sweep.
+15–40 extra minutes per model for the full stage.
 
 ## Reproducible Performance Benchmark
 
