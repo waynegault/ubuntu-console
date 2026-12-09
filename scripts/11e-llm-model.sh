@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 183
+# Module Version: 184
+#   v184 (2026-12-09): the eval stage skips its perf phase on a clamped card.
+#     The row's VOID verdict only exists after the runner exits, so eval inside
+#     __bench_run_single_model could not see it; the still-running clock
+#     sampler's .clock-<num>.log is now read before eval, and a median under
+#     LLM_BENCH_CLOCK_FLOOR_PCT sets LLM_BENCH_SKIP_PERF for the row — outcomes
+#     and contract are clock-independent and still recorded, while a depressed
+#     TPS profile can no longer clobber a good evals/latest/ measurement.
 #   v183 (2026-12-09): wrap the v180 lane-stop notice past the 120-column bar —
 #     the §18.3 ratchet counts non-comment lines, and the one-line __tac_info
 #     call had pushed 8.1.8 to 289.  The continuation form matches the calls
@@ -5311,7 +5318,8 @@ function __bench_row_attempt() {
         # swallow-ok: exporting function definitions into the runner shell; a
         # failure leaves the eval stage off for the row, not the bench broken
         declare -fx __bench_eval_row __bench_eval_perf __bench_eval_outcomes \
-            __bench_eval_contract __bench_eval_summary 2>/dev/null || true  # swallow-ok: best-effort export
+            __bench_eval_contract __bench_eval_summary __bench_clock_level \
+            2>/dev/null || true  # swallow-ok: best-effort export
         # The eval phases self-bound, but the row runner must outlive all of
         # them: budget = model timeout + perf + outcomes + contract probes.
         local _evp="${LLM_BENCH_EVAL_PERF_TIMEOUT:-3600}" \
@@ -5443,6 +5451,11 @@ function __bench_eval_row() {
     local _req_timeout="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
     [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
     local _notes=""
+    # v184: __bench_run_single_model sets LLM_BENCH_SKIP_PERF when its own read
+    # of the still-running clock sampler saw a clamp — name the skip in the TSV
+    # so an absent perf profile is explained rather than looking like a failure.
+    [[ "${LLM_BENCH_SKIP_PERF:-0}" == "1" ]] &&
+        _notes="${_notes:+$_notes; }perf skipped (card clamped)"
 
     # The id the served endpoint reports is the identity the outcomes artefact
     # records, and the one llm_selection_report.py joins on (basename-normalised
@@ -5720,6 +5733,26 @@ PYEOF
                 local bench_run_id="${__BENCH_EVAL_RUN_ID:-manual}"
                 local bench_log_dir="${__BENCH_EVAL_LOG_DIR:-${LLM_STATE_DIR:-/tmp}/evals}"
                 local _bench_eval_tsv="${__BENCH_EVAL_TSV:-}"
+                # The row's VOID verdict only exists AFTER this runner exits, so
+                # a clamped card is invisible to the parent-side gate.  The clock
+                # sampler is still writing .clock-<num>.log while eval runs —
+                # read it here: correctness and contract are clock-independent
+                # and still worth recording, but a perf profile taken under a
+                # clamp would land depressed TPS in evals/latest/ and could
+                # clobber a good prior measurement.  Empty/unreadable reads as
+                # sane, mirroring __bench_clock_note.
+                local _clk_pct _clk_floor="${LLM_BENCH_CLOCK_FLOOR_PCT:-60}"
+                [[ "$_clk_floor" =~ ^[0-9]+$ ]] || _clk_floor=60
+                # swallow-ok: an unreadable clock log reads as sane — the same default __bench_clock_note takes
+                _clk_pct=$(__bench_clock_level "${bench_log_dir}/.clock-${bench_num}.log" 2>/dev/null) || _clk_pct=""
+                if [[ "$_clk_pct" =~ ^[0-9]+$ ]] && (( _clk_pct < _clk_floor ))
+                then
+                    local LLM_BENCH_SKIP_PERF=1
+                    __tac_info "Bench" \
+                        "[eval #${bench_num}: card clamped at ${_clk_pct}% of max clock" \
+                        "— perf profile skipped, outcomes/contract still run]" \
+                        "$C_Warning"
+                fi
                 # swallow-ok: eval is best-effort by contract; each phase bounds itself
                 __bench_eval_row 0 || true
             fi

@@ -107,3 +107,20 @@ def test_bench_eval_row_defined_inside_model_bench() -> None:
     res = _run(_source() + 'declare -f __model_bench | grep -c "function __bench_eval_row ()"\n')
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == "1"
+
+
+def test_bench_eval_skips_perf_on_clamped_card() -> None:
+    """v184: a clamped card skips only the perf phase inside the row runner.
+
+    The row's VOID verdict does not exist until the runner exits, so the
+    runner reads the still-running clock sampler itself and sets
+    LLM_BENCH_SKIP_PERF for the eval frame — outcomes and contract are
+    clock-independent and must still run.
+    """
+    res = _run(
+        _source()
+        + "declare -f __model_bench | grep -q 'LLM_BENCH_SKIP_PERF=1'; echo SKIP=$?\n"
+        + "declare -f __model_bench | grep -q 'declare -fx.*__bench_clock_level'; echo EXPORTED=$?\n"
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.split() == ["SKIP=0", "EXPORTED=0"]
