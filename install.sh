@@ -3,6 +3,14 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.24 (2026-12-09, the commit hook's Python gates get installed): tools/hooks/pre-commit
+#   runs `.venv/bin/pre-commit run` over the staged .py set, but nothing installed the
+#   runner — a fresh venv made the hook print "pre-commit not found — Python gates
+#   skipped" and call the commit green (measured 2026-12-08 and 2026-12-09).  The venv
+#   is created by uv and carries no pip, so uv installs the pin first and a pip-bearing
+#   venv is the fallback; the exact command is printed when neither exists.  The hook
+#   config pins the HOOK REPOS, this pins the binary that executes them.  This entry
+#   also reconciles VERSION, which read 1.17 while the changelog had reached v1.23.
 # v1.23 (2026-12-08, the runner drop-in is per box): systemd/runner-cpu-isolation.conf
 #   declares three CI-runner destinations, and every box installed all three — on the ASUS
 #   (aarch64) that produced three /etc/systemd/system/actions.runner.*.service.d/ directories
@@ -97,7 +105,12 @@
 #   systemd/* linking loop (it ran before it, so on a FIRST install the target
 #   units did not exist yet and every alias was skipped), and a skipped alias now
 #   names its missing target on stderr instead of passing silently.
-VERSION="1.17"
+VERSION="1.24"
+# The pre-commit RUNNER, not a hook: .pre-commit-config.yaml pins the hook repos (ruff
+# v0.15.20, pre-commit-hooks v5.0.0) and this pins the binary that executes them.
+# precommit_install below puts it in the repo venv; the version matters because a
+# runner update can change hook dispatch, so it is a deliberate change, like ruff.
+PRE_COMMIT_VERSION="4.7.0"
 set -euo pipefail
 
 # --version (diagnostic; also keeps VERSION referenced, so no SC2034 suppression).
@@ -286,6 +299,60 @@ pythonpath_pth() {
     then
         echo "  no .venv/lib/python3*/site-packages — the repo import shim is skipped"
     fi
+    return 0
+}
+
+# precommit_install <repo> — install the pinned pre-commit RUNNER into the repo venv.
+#
+# tools/hooks/pre-commit runs `.venv/bin/pre-commit run` over the staged .py set.  Nothing
+# installed the runner, so a fresh venv made the hook print "pre-commit not found — Python
+# gates skipped" and report the commit green while only the shell gates had run (measured
+# 2026-12-08 and 2026-12-09).  This venv is created by uv and carries NO pip, so uv is the
+# first path; a pip-bearing venv is the fallback; with neither, the exact command is
+# printed rather than the install being called complete.  Already-at-the-pin is silent, so
+# a re-install does not churn the venv.
+precommit_install() {
+    local repo="$1" uv_bin have
+    local pc="$repo/.venv/bin/pre-commit"
+    if [[ ! -x "$repo/.venv/bin/python3" ]]
+    then
+        echo "  no .venv/bin/python3 — pre-commit is skipped (create the venv, then re-run)"
+        return 0
+    fi
+    have=""
+    if [[ -x "$pc" ]]
+    then
+        have="$("$pc" --version)" || have=""
+    fi
+    if [[ "$have" == "pre-commit $PRE_COMMIT_VERSION" ]]
+    then
+        echo "  $pc — already at pre-commit $PRE_COMMIT_VERSION (skipped)"
+        return 0
+    fi
+    if uv_bin="$(command -v uv)"
+    then
+        if "$uv_bin" pip install --python "$repo/.venv/bin/python3" "pre-commit==$PRE_COMMIT_VERSION"
+        then
+            echo "  $pc (pre-commit $PRE_COMMIT_VERSION via uv)"
+            return 0
+        fi
+        warn "  pre-commit install via uv FAILED — the commit hook will skip the Python gates"
+        warn "    $uv_bin pip install --python $repo/.venv/bin/python3 pre-commit==$PRE_COMMIT_VERSION"
+        return 0
+    fi
+    if [[ -x "$repo/.venv/bin/pip" ]]
+    then
+        if "$repo/.venv/bin/pip" install --quiet "pre-commit==$PRE_COMMIT_VERSION"
+        then
+            echo "  $pc (pre-commit $PRE_COMMIT_VERSION via pip)"
+            return 0
+        fi
+        warn "  pre-commit install via pip FAILED — the commit hook will skip the Python gates"
+        warn "    $repo/.venv/bin/pip install pre-commit==$PRE_COMMIT_VERSION"
+        return 0
+    fi
+    warn "  no uv and no pip in the venv — the commit hook will skip the Python gates"
+    warn "    uv pip install --python $repo/.venv/bin/python3 pre-commit==$PRE_COMMIT_VERSION"
     return 0
 }
 
@@ -1048,6 +1115,10 @@ fi
 echo ""
 echo "Repo import resolution:"
 pythonpath_pth "$REPO"
+
+echo ""
+echo "Commit-hook Python gates:"
+precommit_install "$REPO"
 
 if [[ "${PRINT_SUDO:-0}" == "1" ]]
 then
