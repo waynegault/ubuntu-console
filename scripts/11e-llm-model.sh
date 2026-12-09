@@ -1,7 +1,18 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 179
+# Module Version: 180
+#   v180 (2026-12-09): __model_use_claim_cuda_card disposes of lanes the table does not
+#     name.  Measured 11:02-11:37 that day: 12de1ef3 removed llama-cuda-qwen3coder-30b-chat
+#     from LLAMA_LANE_SPECS ("start it by hand only after stopping Qwen4"); the operator
+#     started it anyway, `model use 2` displaced only what the table named, and Qwen4 died
+#     6.5 s into its load with `cudaMalloc failed` on a 5,936 MiB compute buffer (77,064 MiB
+#     weights+KV + 1,914 MiB MTP draft against 82.1 GiB MemAvailable).  The table is a
+#     DECLARATION; a declaration cannot displace what it deliberately omits.  A census of
+#     resident CUDA servers (shared _tac_vram_holder_identities, cgroup unit, Xe/CPU builds
+#     excluded) now runs after the table loop and stops any unnamed llama-cuda-* unit, or
+#     names and keeps it when it is in LLAMA_LANE_KEEP_UNITS.  Units already displaced or
+#     kept by the table pass are remembered (_displaced) so none is stopped twice.
 #   v179 (2026-12-09): the capability-eval stage is OPT-IN.  Owner decision, 2026-12-09:
 #     a routine `model bench` must be deterministic and must not depend on whatever
 #     answers 127.0.0.1:$LLM_PORT.  Measured the same day: with the stage on by default
@@ -2571,6 +2582,9 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
     #    box this stopped nothing and left the LIVE lane serving — two LLMs, one card.
     local _unit _keep _kept
     local -a _cuda_lanes=()
+    # Every unit this run has ALREADY dealt with (displaced above, or skipped as a keep),
+    # so the census below cannot stop one of them a second time.
+    local -a _displaced=()
     [[ -n "${LLAMA_CUDA_LANE_UNIT:-}" ]] && _cuda_lanes+=("$LLAMA_CUDA_LANE_UNIT")
     while IFS='|' read -r _lane _port
     do
@@ -2585,6 +2599,47 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
         # operator read "CUDA lanes displaced" and believed the card was cleared.
         _cuda_lanes=()
         __tac_info "CUDA" "[no host profile — no CUDA lane known, nothing displaced]" "$C_Warning"
+    fi
+    # 2b. A LANE THE TABLE DOES NOT NAME IS STILL ON THE CARD (added 2026-12-09).
+    #
+    #     Measured 11:02-11:37 on this box: llama-cuda-qwen3coder-30b-chat (:18087) was
+    #     started and held the shared pool; `model use 2` then loaded Qwen4-35B-A3B on top
+    #     of it and died 6.5 s in with `cudaMalloc failed` on a 5,936 MiB compute buffer
+    #     (Qwen4 needs 77,064 MiB of weights+KV plus a 1,914 MiB MTP draft against 82.1 GiB
+    #     MemAvailable).  The table did not name the Coder lane because commit 12de1ef3
+    #     REMOVED it from LLAMA_LANE_SPECS the same day — "start it by hand only after
+    #     stopping Qwen4".  The operator instruction was real; nothing enforced it.  A
+    #     displacement loop driven by a declaration cannot displace what the declaration
+    #     deliberately omits, and the table is the wrong instrument for "what is on the
+    #     card" — the cgroup of every resident CUDA server is the right one.
+    #
+    #     So the census runs AFTER the table loop and a unit found only here is STOPPED
+    #     (with a notice naming it) or, when it is a keep-unit, kept.  It is NOT a refusal:
+    #     the table's gap is not the operator's problem to resolve before serving a model.
+    if declare -f _tac_vram_holder_identities &>/dev/null
+    then
+        local _cpid _cunit _cexe
+        while IFS='|' read -r _cpid _cunit _cexe
+        do
+            [[ -n "$_cunit" ]] || continue
+            [[ "$_cunit" == llama-cuda-* ]] || continue
+            [[ " ${_cuda_lanes[*]-} " == *" $_cunit "* ]] && continue
+            [[ " ${_displaced[*]-} " == *" $_cunit "* ]] && continue
+            _kept=""
+            for _keep in ${LLAMA_LANE_KEEP_UNITS:-}
+            do
+                [[ "$_cunit" == "$_keep" ]] && _kept=1
+            done
+            if [[ -n "$_kept" ]]
+            then
+                [[ -z "${__BENCH_MODE:-}" ]] \
+                    && __tac_info "CUDA" "keeping $_cunit (always-on; it backs memory search)" "$C_Dim"
+                continue
+            fi
+            __tac_info "CUDA" "stopping $_cunit (resident on the card but not in this box's lane table; one LLM per card)" "$C_Warning"
+            # swallow-ok: a best-effort stop; step 3's marker is the real gate and the post-load health check proves the card was cleared
+            systemctl --user stop "$_cunit" 2>/dev/null || true
+        done < <(_tac_vram_holder_identities)
     fi
     # An INERT keep entry is worse than none: the operator reads "always-on" and believes
     # memory search is protected while the loop below stops it.  Measured 2026-11-05
@@ -2625,6 +2680,7 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
             then
                 __tac_info "CUDA" "keeping $_unit (always-on; it backs memory search)" "$C_Dim"
             fi
+            _displaced+=("$_unit")
             continue
         fi
         # swallow-ok: the probe's failure IS the answer: a unit that is not active has nothing to stop
@@ -2634,6 +2690,7 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
             # swallow-ok: a best-effort stop inside a loop already gated on the unit being active; the flock claim below is the real gate
             systemctl --user stop "$_unit" 2>/dev/null || true
         fi
+        _displaced+=("$_unit")
     done
 
     # 3. Hold the CUDA lane down for the life of this server.  `model stop`

@@ -636,3 +636,76 @@ _fake_server() {
     [ "$status" -eq 2 ]
     [[ "$output" == *"unknown declared card"* ]] || { echo "got: $output"; return 1; }
 }
+
+# ---------------------------------------------------------------------------
+# The census (2b): a lane RESIDENT on the card but absent from the lane table.
+# Measured 2026-12-09 11:02-11:37: commit 12de1ef3 removed the Coder lane from
+# LLAMA_LANE_SPECS ("start it by hand only after stopping Qwen4"), and `model use 2`
+# therefore loaded Qwen4 on top of it -> `cudaMalloc failed` at 6.5 s, :18091 down.
+# The table is a DECLARATION; the cgroup of each resident server is the fact.
+# Driven through the shared injection seam (LLM_AUTOTUNE_VRAM_HOLDERS_FILE), so each
+# case asserts the property without a real unit, card or process.
+# ---------------------------------------------------------------------------
+
+@test "a resident CUDA lane the lane table does not name is stopped by the claim" {
+    rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    export LLAMA_LANE_SPECS="llama-cuda-qwen4-35b-a3b-chat.service|18091"
+    export LLAMA_CUDA_LANE_UNIT="llama-cuda-qwen4-35b-a3b-chat.service"
+    export LLAMA_LANE_KEEP_UNITS=""
+    export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$SANDBOX/holders"
+    # pid|unit|exe — the undeclared lane is serving :18087
+    printf '4242|llama-cuda-qwen3coder-30b-chat.service|llama-server\n' > "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE"
+
+    run __model_use_claim_cuda_card
+
+    [ "$status" -eq 0 ]
+    grep -qx 'llama-cuda-qwen3coder-30b-chat.service' "$STOP_LOG"
+}
+
+@test "a resident lane named in LLAMA_LANE_KEEP_UNITS is kept by the census, not stopped" {
+    rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    export LLAMA_LANE_SPECS="llama-cuda-qwen4-35b-a3b-chat.service|18091"
+    export LLAMA_CUDA_LANE_UNIT="llama-cuda-qwen4-35b-a3b-chat.service"
+    export LLAMA_LANE_KEEP_UNITS="llama-cuda-qwen3embedding-embed.service"
+    export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$SANDBOX/holders"
+    printf '4343|llama-cuda-qwen3embedding-embed.service|llama-server\n' > "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE"
+
+    run __model_use_claim_cuda_card
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"keeping llama-cuda-qwen3embedding-embed.service"* ]]
+    [ ! -s "$STOP_LOG" ]
+}
+
+@test "a resident lane that IS in the lane table is stopped once, not twice" {
+    rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    export LLAMA_LANE_SPECS="llama-cuda-qwen25-3b-measure.service|18089"
+    export LLAMA_CUDA_LANE_UNIT="llama-cuda-qwen25-3b-measure.service"
+    export LLAMA_LANE_KEEP_UNITS=""
+    export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$SANDBOX/holders"
+    printf '4444|llama-cuda-qwen25-3b-measure.service|llama-server\n' > "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE"
+
+    # is-active is stubbed to "ACTIVE", so the DECLARED-lane pass stops the unit; the
+    # census must then recognise it as already stopped and NOT stop it a second time.
+    run bash -c '
+        export HOME="$1" TAC_TEST_TMPDIR="$2" TAC_CACHE_DIR="$3"
+        export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$4" STOP_LOG="$5"
+        export LLAMA_LANE_SPECS="$6" LLAMA_CUDA_LANE_UNIT="$7" LLAMA_LANE_KEEP_UNITS=""
+        export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$8"
+        source "$9/env.sh"
+        __tac_info() { printf "INFO %s\n" "$*"; }
+        systemctl() {
+            if [[ "${1:-}" == "--user" && "${2:-}" == "is-active" ]]; then return 0; fi
+            if [[ "${1:-}" == "--user" && "${2:-}" == "stop" ]]; then
+                printf "%s\n" "${3:-}" >> "$STOP_LOG"; return 0
+            fi
+            return 1
+        }
+        export -f systemctl
+        __model_use_claim_cuda_card
+    ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$STOP_LOG" \
+        "$LLAMA_LANE_SPECS" "$LLAMA_CUDA_LANE_UNIT" "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE" "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    [ "$(grep -cx 'llama-cuda-qwen25-3b-measure.service' "$STOP_LOG")" = "1" ]
+}
