@@ -1205,7 +1205,6 @@ where it was last present.)
 │   ├── llama-gpu-clear.sh             # ExecStartPre: clear VRAM + kill crash orphans
 │   ├── gpu-busy.sh                    # Proves the CUDA card is executing work, not just named
 │   ├── gpu-passthrough-check.sh       # WSL2 CUDA passthrough verdict (context mint, two arms); resolves its probe through a symlink
-│   ├── gpu-watch-selfcheck.sh         # Is the GPU-passthrough watch automation running? Re-states a stuck fault hourly
 │   ├── llama-cuda-server              # CUDA lane launcher (which build serves the card)
 │   ├── llama-xe-server                # Xe lane launcher (fleet + embed)
 │   ├── llama-cpu-server               # CPU tier launcher
@@ -1331,8 +1330,6 @@ where it was last present.)
     ├── system/                        #   SYSTEM scope: copied to /etc/systemd/system (root)
     │   └── tac-loopback0.service      #     127.0.0.2/8 on lo, at boot
     ├── openclaw-refresh-keys.service  #   Re-bridge credentials into the manager env, once per boot
-    ├── gpu-watch-selfcheck.service    #   Is the GPU-passthrough Watch automation still firing?
-    ├── gpu-watch-selfcheck.timer      #   Runs that self-check hourly
     ├── llama-watchdog.service         #   Llama Server Health Watchdog
     ├── llama-watchdog.timer
     ├── llama-watchdog-guard.service   #   Re-arms the watchdog when nothing claims the GPU
@@ -1362,7 +1359,7 @@ sampler report only ports this host can serve.
 | `~/.local/bin/oc-update-enhanced.sh` | `scripts/oc-update-enhanced.sh` |
 | `~/.local/bin/import-windows-env.sh` | `tools/import-windows-env.sh` — the Windows env bridge `load-vault-env.sh` execs, probed by absolute path from that installed copy |
 | `~/.openclaw/workspace/scripts/oc-health-check.py` | `scripts/oc-health-check.py` — the "enhanced" checker `oc health` prefers; the probe reads that path specifically, so the file is linked there rather than left in the repo |
-| `~/.config/systemd/user/<unit>` | Every file in `systemd/`, plus **relative** legacy-name symlinks (`llama-server.service` → `llama-xe-minicpm5-1b-chat.service`, …). Relative on purpose: an absolute alias makes systemd load a second unit for the same service. `install.sh` links and `daemon-reload`s but **never enables** — enabling any unit stays an explicit act, and `openclaw-refresh-keys.service` / `gpu-watch-selfcheck.timer` each need one `systemctl --user enable` (`enable --now gpu-watch-selfcheck.timer` also starts the clock) |
+| `~/.config/systemd/user/<unit>` | Every file in `systemd/`, plus **relative** legacy-name symlinks (`llama-server.service` → `llama-xe-minicpm5-1b-chat.service`, …). Relative on purpose: an absolute alias makes systemd load a second unit for the same service. `install.sh` links and `daemon-reload`s but **never enables** — enabling any unit stays an explicit act, and `openclaw-refresh-keys.service` needs one `systemctl --user enable` |
 | `/etc/systemd/system/<unit>` | Every file in `systemd/system/` — **copied**, not symlinked, then enabled by `install.sh` (its only `sudo` step). Copied because a root-owned unit pointing into a user's home is a boot-time dependency on that home being mounted and readable. Currently `tac-loopback0.service`, which adds `127.0.0.2/8` to `lo` at boot |
 
 ---

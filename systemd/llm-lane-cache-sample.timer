@@ -1,6 +1,6 @@
 [Unit]
 Description=Hourly prompt-cache sample for the resident LLM lanes
-# Like gpu-watch-selfcheck.timer: no Requires=/Wants= on the service, so the
+# Like the (since-removed) gpu-watch-selfcheck.timer: no Requires=/Wants= on the service, so the
 # boot transaction is not held open by a oneshot.  The timer activates the
 # service through the implicit Unit= link on its own schedule.
 #
@@ -15,7 +15,7 @@ Description=Hourly prompt-cache sample for the resident LLM lanes
 # the same contention window every time.
 
 # WHY CALENDAR, NOT OnBootSec+OnUnitActiveSec.  The first version used the
-# gpu-watch-selfcheck shape, which is relative to the service's LAST activation.
+# (since-removed) gpu-watch-selfcheck shape, which is relative to the service's LAST activation.
 # Enabled after boot+5min had passed and before the service had ever run, it had
 # NO next elapse: `systemctl --user list-timers` printed NEXT `-`, so the hourly
 # series would never have started.  OnCalendar is absolute, so the schedule

@@ -52,7 +52,6 @@ unclassified	scripts/autotune-model.sh	151
 unclassified	scripts/load-vault-env.sh	9
 unclassified	bin/bench-timeout-runner.sh	9
 unclassified	bin/gpu-busy.sh	17
-unclassified	bin/gpu-watch-selfcheck.sh	1
 unclassified	bin/interview-benchmark.sh	1
 unclassified	bin/llama-gpu-clear.sh	8
 unclassified	bin/llama-watchdog.sh	37
