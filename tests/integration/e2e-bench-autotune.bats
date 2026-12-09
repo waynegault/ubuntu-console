@@ -9,6 +9,32 @@
 
 REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
 
+# NAME THE POPULATION THIS FILE CAN SEE, or refuse. REPO_ROOT is derived from where THIS file
+# lies, so a copy in a directory without the tree reports each case's absence as a failure of
+# its own: measured 2026-12-09, a session's attachment copy at
+# `tmp/<hash>/attachments/session-<uuid>/e2e-bench-autotune.bats` returned 29 reds at 12-16 ms
+# each — env.sh, scripts/autotune-model.sh and bin/heavy-job all absent there — while the same
+# bytes run from `tests/integration/` were 29/29 green. A run like that is indistinguishable
+# from a broken checkout. A failing setup_file reports ONE `setup_file failed` naming the cause
+# instead of one red per case, so nobody debugs 29 code defects that do not exist.
+setup_file() {
+    export REPO_ROOT
+    local missing=()
+    local member
+    for member in env.sh scripts/autotune-model.sh bin/heavy-job
+    do
+        [[ -e "$REPO_ROOT/$member" ]] || missing+=("$member")
+    done
+    if (( ${#missing[@]} > 0 ))
+    then
+        echo "cannot verify: this suite is running outside its repo" >&2
+        echo "  REPO_ROOT=$REPO_ROOT" >&2
+        echo "  absent: ${missing[*]}" >&2
+        echo "  run it from the checkout: bats tests/integration/e2e-bench-autotune.bats" >&2
+        return 1
+    fi
+}
+
 setup() {
     export TAC_TEST_TMPDIR="$(mktemp -d)/tac_bench_e2e"
     export HOME="$TAC_TEST_TMPDIR"
@@ -498,4 +524,30 @@ EOS
 
 @test "[G4] Regression: __tac_cleanup_stale_locks function exists" {
     declare -f __tac_cleanup_stale_locks >/dev/null
+}
+
+# ===== H) SUITE SELF-CHECK ===================================================
+
+@test "[H1] Guard: a copy outside its repo reports ONE cause, not one red per case" {
+    # The precondition in setup_file is only worth having if it fires, so build the 2026-12-09
+    # shape here: this file alone, in a directory with no tree beside it.  The failure this
+    # catches is a guard that is present but never reached — a copy that still reports one red
+    # per case, which is what made 29 absences read as 29 defects.
+    #
+    # The marker stops this case recursing into itself: with the guard REMOVED the copy gets
+    # past setup_file and would copy itself again for ever.
+    if [[ -n "${QWEN_SUITE_GUARD_PROBE:-}" ]]; then
+        skip "inside the guard probe"
+    fi
+
+    local isolated="$BATS_TEST_TMPDIR/isolated"
+    mkdir -p "$isolated/tests/integration"
+    cp "$BATS_TEST_FILENAME" "$isolated/tests/integration/"
+
+    run timeout 60 env QWEN_SUITE_GUARD_PROBE=1 \
+        bats "$isolated/tests/integration/e2e-bench-autotune.bats"
+    [ "$status" -ne 0 ]
+    grep -q 'cannot verify: this suite is running outside its repo' <<<"$output"
+    # ONE failing line: the setup_file, not one per case.
+    [ "$(grep -c '^not ok' <<<"$output")" -eq 1 ]
 }
