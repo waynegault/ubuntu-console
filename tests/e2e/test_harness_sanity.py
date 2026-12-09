@@ -211,7 +211,11 @@ def test_profile_spark_emulation(profile_spark: dict[str, Any]) -> None:
     assert os.environ["TAC_HOST_PROFILE_SHARED_MEMORY"] == "1"
     assert os.environ["LLAMA_GPU_LAYERS"] == "999"
     assert os.environ["LLAMA_THREAD_CAP"] == "0"
-    assert os.environ["LLM_SERVICE_PORT"] == "18087"
+    # The ASUS primary lane is Qwen4-35B on :18091 — `config/hosts.d/asus-n1n-rtx-spark.conf`
+    # declares `LLM_SERVICE_PORT:=18091` and `TAC_HOST_PRIMARY_LANE=llama-cuda-qwen4-35b-a3b-chat`,
+    # and tests/e2e/helpers/mock_hardware.py emulates that.  18087 was the retired
+    # qwen3coder-30b lane: 8eda6559 followed the move everywhere except this assertion.
+    assert os.environ["LLM_SERVICE_PORT"] == "18091"
 
     # Verify subprocess mocking for nvidia-smi
     res = subprocess.run(["nvidia-smi"], capture_output=True, text=True)

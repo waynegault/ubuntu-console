@@ -11,7 +11,7 @@ This repository runs in production across two distinct hardware boxes and must n
 1. **Asus ProArt P16 / RTX Spark N1X (`asus-n1n-rtx-spark`)**:
    - **Architecture**: `aarch64` (`10x Cortex-X925 + 10x Cortex-A725`, 20 logical CPUs), NVIDIA Blackwell GB10 / RTX Spark N1X (`sm_121a`, `LLAMA_CUDA_ARCH="121a-real"`, `LLAMA_CUDA_FA_QUANTS="all"`).
    - **Memory Model**: 128 GB unified LPDDR5X (`TAC_HOST_PROFILE_SHARED_MEMORY=1`). Sizes against the guest/pool with a `12288 MiB` host reserve (`LLAMA_FIT_KEEP_RESERVE_MB=12288`), full offload (`LLAMA_GPU_LAYERS=999`, `ngl_strategy="full_only"`), `parallel_slots=4`, `threads_base=10`, `thread_cap=0`.
-   - **Primary Serving Lane**: `llama-cuda-qwen3coder-30b-chat.service` on port `18087` (`LLM_SERVICE_PORT=18087`), protected embedding lane `llama-cuda-qwen3embedding-embed.service` on port `18080`.
+   - **Primary Serving Lane**: `llama-cuda-qwen4-35b-a3b-chat.service` on port `18091` (`LLM_SERVICE_PORT=18091`, `TAC_HOST_PRIMARY_LANE`), protected embedding lane `llama-cuda-qwen3embedding-embed.service` on port `18080`. (`llama-cuda-qwen3coder-30b-chat.service` at `18087` is the lane this replaced — see `config/hosts.d/asus-n1n-rtx-spark.conf`, the source of both facts.)
    - **WSL2 Unified Memory Quirks**: `nvidia-smi --query-compute-apps=pid` returns empty on unified memory; process discovery (`scripts/oc-restart-check.py`, `tools/box/prober.py`) must fall back to scanning `/proc/[0-9]*/exe` and `/proc/[0-9]*/cmdline` for `llama-server` (excluding `build-opencl`), and treat `/proc/1/comm` values `("systemd", "exe", "init")` as valid PID 1 supervisors.
 
 2. **Dell XPS 15 (`intel-xe-cuda`)**:
