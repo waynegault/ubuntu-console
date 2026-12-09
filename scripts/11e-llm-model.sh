@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 177
+# Module Version: 178
+#   v178 (2026-12-09): the capability eval runs INSIDE the row runner, and the served
+#     model's subshell no longer inherits the caller's stdout.  An eval after
+#     __bench_run_with_timeout returned found the endpoint already stopped by the
+#     runner's exit cleanup (measured 2026-12-09: a reparented orphan the runner
+#     TERM'd), so the eval crosses into the runner as exported definitions plus env
+#     vars and rebuilds the b_* row arrays from the registry.  Like v177's stdin
+#     keeper, the server subshell lives as long as the server, and its inherited fd1
+#     held `model bench`'s per-row capture open; both streams now go to /dev/null.
 #   v177 (2026-12-09): the stdin keeper's stdout goes to /dev/null.  The keeper lives up
 #     to an hour; an orphaned one inherited the caller's fd1, so `model bench`'s row
 #     capture sat in anon_pipe_read until the sleep expired (measured 2026-12-09).
@@ -3639,7 +3647,13 @@ function __model_use_launch_server() {
         # swallow-ok: stdin-fifo directory cleanup after the keeper exits
         rm -rf "$stdin_fifo_dir" 2>/dev/null || true
         exit "$server_rc"
-    ) 2>/dev/null &
+    # stdout goes to /dev/null with stderr: this subshell lives exactly as long as
+    # llama-server does, and its inherited fd1 would otherwise hold a caller's
+    # pipe (or command substitution) open until the server exits — measured
+    # 2026-12-09, `model bench`'s per-row capture wedged in anon_pipe_read for
+    # the whole server lifetime.  The subshell emits nothing on stdout: the
+    # server logs to LLM_LOG_FILE and every diagnostic here is >&2.
+    ) >/dev/null 2>&1 &
     model_shell_pid=$!
     disown
     # Save the model subshell PID so __model_stop can kill it.
@@ -5192,7 +5206,38 @@ function __bench_row_attempt() {
     local _clk_log="$bench_log_dir/.clock-${b_num[$_i]}.log"
     __BENCH_ROW_RC=0
     __bench_clock_start "$_clk_log"
-    __bench_run_with_timeout "$bench_model_timeout" __bench_run_single_model "${b_file[$_i]}" \
+    # The capability eval runs INSIDE the row runner (see __bench_run_single_model):
+    # the runner's exit cleanup stops the server it launched, so an eval after
+    # __bench_run_with_timeout returns would find the endpoint already gone —
+    # measured 2026-12-09, the server was a reparented orphan the runner TERM'd
+    # on exit.  The eval functions cross the process boundary as exported
+    # definitions; the frame locals they need cross as env vars, and the b_*
+    # row arrays are rebuilt inside the runner from the registry row.
+    local _row_timeout="$bench_model_timeout"
+    if __bench_eval_enabled
+    then
+        export __BENCH_EVAL_RUN_ID="${bench_run_id:-}"
+        export __BENCH_EVAL_LOG_DIR="${bench_log_dir:-}"
+        export __BENCH_EVAL_TSV="${_bench_eval_tsv:-}"
+        # swallow-ok: exporting function definitions into the runner shell; a
+        # failure leaves the eval stage off for the row, not the bench broken
+        declare -fx __bench_eval_row __bench_eval_perf __bench_eval_outcomes \
+            __bench_eval_contract __bench_eval_summary 2>/dev/null || true  # swallow-ok: best-effort export
+        # The eval phases self-bound, but the row runner must outlive all of
+        # them: budget = model timeout + perf + outcomes + contract probes.
+        local _evp="${LLM_BENCH_EVAL_PERF_TIMEOUT:-3600}" \
+              _evo="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-2400}" \
+              _evr="${LLM_BENCH_CONTRACT_REPEAT:-3}" \
+              _evt="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
+        [[ "$_evp" =~ ^[0-9]+$ ]] || _evp=3600
+        [[ "$_evo" =~ ^[0-9]+$ ]] || _evo=2400
+        [[ "$_evr" =~ ^[0-9]+$ ]] || _evr=3
+        [[ "$_evt" =~ ^[0-9]+$ ]] || _evt=300
+        _row_timeout=$(( bench_model_timeout + _evp + _evo + _evr * _evt * 2 + 600 ))
+    fi
+    __BENCH_ROW_RC=0
+    __BENCH_ROW_TIMEOUT="$_row_timeout"
+    __bench_run_with_timeout "$_row_timeout" __bench_run_single_model "${b_file[$_i]}" \
         || __BENCH_ROW_RC=$?
     __bench_clock_stop
     if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
@@ -5206,8 +5251,10 @@ function __bench_row_attempt() {
 function __bench_rc_reason() {
     local _rc="$1" _i="$2" _t
     case "$_rc" in
-        124) __tac_info "Bench" "[Timed out after ${bench_model_timeout}s for model #${b_num[$_i]}]" "$C_Error"
-             printf 'timed out after %ss\n' "$bench_model_timeout" ;;
+        124) __tac_info "Bench" \
+                 "[Timed out after ${__BENCH_ROW_TIMEOUT:-$bench_model_timeout}s for model #${b_num[$_i]}]" \
+                 "$C_Error"
+             printf 'timed out after %ss\n' "${__BENCH_ROW_TIMEOUT:-$bench_model_timeout}" ;;
         2)   _t=$(__llm_health_timeout "${b_size[$_i]}" "${b_gpu[$_i]}" "${b_name[$_i]}")
              __tac_info "Bench" "[Model did not reach healthy state in ${_t}s]" "$C_Error"
              printf 'never reached healthy in %ss\n' "$_t" ;;
@@ -5552,6 +5599,32 @@ PYEOF
         if ! burn
         then
             return 3
+        fi
+        # Capability eval while THIS server is up — deliberately inside the row
+        # runner: the runner's exit cleanup stops the server it launched, so an
+        # eval after __bench_run_with_timeout returns finds the endpoint already
+        # gone (measured 2026-12-09).  The b_* arrays and the frame locals the
+        # eval phases read are rebuilt here; they resolve through dynamic scope
+        # exactly as they did in the parent frame.  A failed eval never changes
+        # the row's verdict — every phase bounds itself and lands in notes.
+        if __bench_eval_enabled
+        then
+            local _erow
+            # swallow-ok: an unreadable registry row skips the eval; the bench row already stands
+            _erow=$(awk -F'|' -v n="$bench_num" '$1==n {print; exit}' "$LLM_REGISTRY" 2>/dev/null) || _erow=""
+            if [[ -n "$_erow" ]]
+            then
+                local _f_num _f_name _f_file _f_size _f_q _f_arch _f_gpu _f_ggufctx _f_ctx _f_rest
+                IFS='|' read -r _f_num _f_name _f_file _f_size _f_q _f_arch \
+                    _f_gpu _f_ggufctx _f_ctx _f_rest <<< "$_erow"
+                local -a b_num=("$_f_num") b_name=("$_f_name") b_file=("$_f_file") \
+                    b_ctx=("$_f_ctx") b_quant=("${_f_q%%/*}")
+                local bench_run_id="${__BENCH_EVAL_RUN_ID:-manual}"
+                local bench_log_dir="${__BENCH_EVAL_LOG_DIR:-${LLM_STATE_DIR:-/tmp}/evals}"
+                local _bench_eval_tsv="${__BENCH_EVAL_TSV:-}"
+                # swallow-ok: eval is best-effort by contract; each phase bounds itself
+                __bench_eval_row 0 || true
+            fi
         fi
         return 0
     }
@@ -5910,15 +5983,9 @@ PYEOF
         local _row_note="$bench_reason"
         [[ -n "$win_note" ]] && _row_note="${_row_note:+$_row_note; }$win_note"
         b_notes+=("$_row_note")
-        # Capability eval while THIS row's server is still up (the production
-        # launch __model_use made).  Gated on a real measured rate: FAIL/VOID
-        # rows have nothing trustworthy to rate, and the stage honours
-        # LLM_BENCH_EVAL=0 / --no-eval and its per-axis skip knobs.
-        if [[ "$tps" =~ ^[0-9]+([.][0-9]+)?([[:space:]]+tps)?$ ]]
-        then
-            # swallow-ok: eval is best-effort by contract; each phase bounds itself
-            __bench_eval_row "$i" || true
-        fi
+        # Capability eval ran INSIDE the row runner (see __bench_run_single_model)
+        # while the production server was guaranteed up; the runner's exit
+        # cleanup stops that server before control returns here.
         # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
         __model_stop 2>/dev/null
         printf "\nClearing VRAM\n"

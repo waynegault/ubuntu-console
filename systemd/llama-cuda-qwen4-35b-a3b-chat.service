@@ -1,0 +1,90 @@
+[Unit]
+# install-profile: asus-n1n-rtx-spark
+# CARD: CUDA0 (RTX Spark N1X, Blackwell sm_121a)   MODEL: Qwen4-35B-A3B (UD-Q8_K_XL, 35B MoE)   FUNCTION: serving
+# Port 18091: 18087 is the Qwen3-Coder-Next chat lane, 18080 the embedding lane,
+# 18089 the measurement lane, 18086/18083/18085/18084 are retired tiers.  18091 was
+# measured free on 2026-12-09 — no unit, bin/, scripts/ or test names it, and the only
+# listeners at the time were 18087 and 18789.
+Description=llama.cpp server — CUDA tier, Qwen4-35B-A3B, chat (port 18091)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=6
+
+[Service]
+# CARD DECLARATION (AUTOTUNE-CARD-ATTR-003): the card this lane runs on, asserted
+# by its launcher against the build it execs.  A unit name is not evidence of a card.
+Environment=LLAMA_GPU=cuda
+# No ExecStartPre GPU clear: bin/llama-gpu-clear.sh reaps any build-cuda* server, and
+# whether two CUDA servers may share this card is a decision for a human, not a silent
+# repair performed by whichever unit starts second.  See the CO-RESIDENCY note below.
+# The launcher shim defaults to build/bin (the retired Intel build); this box's CUDA
+# 13.4.3 build lives at build-cuda, so Environment names it for the shim.
+Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
+
+# ── PROVENANCE: where every number below comes from ──────────────────────────
+# The 2026-12-08 autotune of registry row 2 finished at 20:29:58Z with
+# "=== finished: 2/2 tuned (2 certified), 0 failed ===".  This unit serves that row's
+# certified configuration VERBATIM, so it carries no `lane-deviation:` lines: the row
+# and the ExecStart are the same numbers, which is the strongest form the declaration
+# can take — there is no difference to argue about.  Log:
+#   ~/models/.llm/autotune-logs/autotune-20261208-194502-rows-Qwen3-Coder-Next-…_to_qwen4-35b-a3b_….log
+# Certified there: 42.15 tps at ctx 1048576, prefill 1954.77 tok/s, TTFT 6282 ms
+# (single sample, 27.6 ms/token decode), spread 2.03%, drift 1.66%, load 2.37.
+# KV geometry is 21.73 MiB per 1k tokens, so 1,048,576 tokens of q8_0/q8_0 is
+# 17,659 MiB of KV beside 59,405 MiB of weights — 77,064 MiB total, sized against the
+# shared-memory pool (host MemAvailable minus LLAMA_FIT_KEEP_RESERVE_MB=12288), which
+# the run measured as 77,264 MiB.  That is why the carve figure (24,576 MiB) plays no
+# part in the sizing: on this box the GPU's memory IS the system pool.
+#
+# ── spec-decode: draft-mtp at n_max 2, and why not ngram ─────────────────────
+# The sweep tested ngram first: 2 blocks, ZERO accepted tokens each, and the economy
+# rule stopped it ("no block beat the no-spec baseline").  draft-mtp then measured
+# 40.55 / 38.92 / 36.55 tps at n_max 2/3/4, and the winner was re-confirmed in-window
+# at 42.15 tps against a no-spec 35.43 — a 5.0% margin is required and this cleared it.
+# Accept length 2.07, accept rate 0.53659.  Speculative decode is LOSSLESS: rejected
+# drafts preserve the target distribution, so this is not the lossy path.
+# --spec-draft-ngl 999 is not an optimisation but this host's rule: the draft is a
+# SECOND GGUF (the model's own nextn head, 2,006,805,984 B, published by Unsloth
+# beside the weights) and on a shared-memory host no part of it may run on the CPU
+# (scripts/11d-llm-gpu.sh:2093-2100).
+#
+# ── engram: on, and OFF is not an option on this box ─────────────────────────
+# -ot per_layer_token_embd=CPU moves the per-layer token embedding table off the
+# device.  The sweep could not even run the off-arm: it needs 59,405 MiB of weights
+# PLUS 22,785 MiB of KV at ctx 1048576 against a 69,176 MiB fresh pool — loading it
+# would spend a launch and a CUDA error to learn nothing, so the on-arm stands.
+# --lazy-mode on is part of the same mechanism: it reads the offloaded table on
+# demand instead of materialising it.  It requires mmap to be on, and row 2's
+# mmap_mode is `auto`, which resolves on for a file that fits the pool.
+#
+# ── CO-RESIDENCY (stated, not repaired) ─────────────────────────────────────
+# This lane and llama-cuda-qwen3coder-30b-chat (18087) cannot both be resident: this
+# one needs ~77 GiB of the shared pool and the Coder lane already holds its own ~18 GiB
+# of weights in it.  Starting this unit does not stop that one — two CUDA servers on
+# one card is a decision — but a host whose MemAvailable has already been consumed by
+# the Coder lane will fail this load instead of quietly swapping.  The swap is done by
+# hand, and the profile variables that name the box's gated lane and primary lane
+# (LLAMA_CUDA_LANE_UNIT, TAC_HOST_PRIMARY_LANE, LLM_SERVICE_PORT) still name the Coder
+# lane until a human moves them.
+#
+# --cache-ram 0: llama.cpp's 8192 MiB host prompt cache default is unbudgeted and
+# would be charged against the same pool the weights need.
+# --metrics (SWITCH-CONSOLE-METRICS-001): Prometheus counters on the SAME listener as
+# the model API.  --host 127.0.0.1 is the only bind, so /metrics is loopback-only.
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/qwen4-35b-a3b/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --alias qwen4-35b-a3b --port 18091 --host 127.0.0.1 --ctx-size 1048576 --batch-size 4096 --ubatch-size 1024 --threads 16 --parallel 1 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --jinja --metrics -ngl 999 --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-model %h/models/active/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-draft-backend-sampling --spec-draft-ngl 999 -ot per_layer_token_embd=CPU --lazy-mode on
+
+# A 59 GiB weight load plus a 17 GiB KV allocation is a long cold start: the autotune's
+# own launches needed the 660 s poll window and reported progress at 60 s intervals.
+Restart=always
+RestartSec=5
+TimeoutStartSec=900
+# MemoryHigh is the measured requirement rounded up (77,064 MiB of weights + KV, of which
+# the part WSL charges to the cgroup is the host-side one), so a normal start is not
+# punished; MemoryMax is the kill line above it, below the guest's MemTotal so the
+# kernel's OOM killer is not the first thing to notice.
+MemoryHigh=78G
+MemoryMax=84G
+
+[Install]
+WantedBy=default.target

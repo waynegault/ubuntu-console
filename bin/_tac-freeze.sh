@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-freeze ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-09): the file is executable.  tests/unit/12-gpu-exclusivity.bats holds
+#     the bit for every bin/* entry, and this fragment was added mode 100644; a sourced
+#     fragment needs no shebang, but the corpus rule is the executable bit.
 #   v3 (2026-12-09): ends on the `# end of file marker` the hygiene case reads, and keeps
 #     ONE version line — the v1 header became the changelog entry it always was.
 #     Behaviour is unchanged from v2.
