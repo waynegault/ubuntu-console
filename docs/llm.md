@@ -259,7 +259,7 @@ Edit `config/quant-guide.conf` directly to adjust ratings as hardware or advice 
 | Command | What It Does |
 |---|---|
 | `model scan [--dry-run]` | Scan `$LLAMA_MODEL_DIR` for GGUF files, read metadata, auto-calculate optimal gpu_layers/ctx/threads, rebuild registry, and auto-archive discouraged quants via `quant-guide.conf`. `--dry-run` prints the would-be diff (`+N new -M removed K kept`, with the added/removed files named) and writes nothing. A `*.gguf` whose mtime is inside `LLM_SCAN_WRITE_GUARD_SEC` (host-profile knob, 900 s on the Spark box, 0 = off) is skipped as a probably in-flight download — the skip is logged and the knob is named in the message. |
-| `model list` | Show the numbered model registry one line per model, with column widths taken from the rows: size, measured decode `TOK/S`, the stamped `VERDICT` (certified / indicative / untuned — a drift past 25 % is named in the verdict itself, e.g. `indicative (drift 59.2%)`), the certified `CTX` window beside `GGUF` (the file's own maximum estimate, always shown), `TUNED` (whether autotune has run), GPU `OFFLOAD` and quant, plus a legend that explains each column and what a verdict means. Active model marked with ▶. `--json`/`--plain`/`model info N` carry the full row (arch, backend, flash-attn, sampler, sample count/spread, quant `RATING`). |
+| `model list` | Show the numbered model registry one line per model, with column widths taken from the rows: size, measured decode `TOK/S`, the stamped `VERDICT` (certified / indicative / untuned — a drift past 25 % is named in the verdict itself, e.g. `indicative (drift 59.2%)`), the certified `CTX` window beside `GGUF` (the file's own maximum estimate, always shown), `TUNED` (whether autotune has run), `EVAL` (held-out correctness accuracy from the last bench capability eval, `-` when never evaluated), GPU `OFFLOAD` and quant, plus a legend that explains each column and what a verdict means. Active model marked with ▶. `--json`/`--plain`/`model info N` carry the full row (arch, backend, flash-attn, sampler, sample count/spread, quant `RATING`). |
 | `model use N` | Start model #N with `--n-gpu-layers` from the resolved GPU-layer count (`999` = full offload, `0` = CPU-only; MoE stores its total layer count; baseline `LLAMA_GPU_LAYERS=24`), clamped for large models on 4 GB VRAM by the quant rating, dynamic threads, `--flash-attn on`, `--jinja`, `--kv-offload`. Batch sizes come per row from the registry (values and fallbacks in the flag table above). Reports actual GPU offload count after boot. Uses shared adaptive health polling. |
 | `model stop` | `pkill` the llama-server process, remove state file |
 | `model status` | Show currently running model details. Supports `--json` and `--plain`. |
@@ -415,11 +415,14 @@ production server, while it is still up:
 | outcomes | `tools/llm_outcome_cases.py --run` | The 12 held-out right-answer cases across chat/legal/agentic/mix → correct / incorrect / abstain / invalid |
 | contract | `tools/llm_task_quality.py` | The same legal/agentic probes autotune certifies against (strict policy) |
 
-Artefacts persist under `~/.llm/evals/<run_id>/` (per-run detail),
-`~/.llm/evals/latest/` (latest per model), and `~/.llm/outcomes/` — the
-directory `tools/llm_selection_report.py --outcomes` already reads, so the
-existing selection report joins correctness with the registry's certified
-figures with no extra wiring. A per-run `~/.llm/evals/eval_<run_id>.tsv`
+Artefacts persist under `$LLM_STATE_DIR/evals/<run_id>/` (per-run detail),
+`$LLM_STATE_DIR/evals/latest/` (latest per model), and
+`$LLM_STATE_DIR/outcomes/` — the directory
+`tools/llm_selection_report.py --outcomes` already reads.  Point the report at
+the whole stage instead with `--evals $LLM_STATE_DIR/evals/latest`: it ingests
+all three artefact families and adds contract and perf columns to the table.
+`model list` shows the correctness accuracy as its `EVAL` column.
+A per-run `$LLM_STATE_DIR/evals/eval_<run_id>.tsv`
 summarises every row (accuracy, outcome counts, contract pass ratios, perf
 medians). Each phase has its own timeout and a skip knob; a failed phase is
 named in the TSV notes column and never aborts the sweep.

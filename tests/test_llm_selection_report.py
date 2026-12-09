@@ -24,6 +24,7 @@ from tools.llm_selection_report import (
     OUTCOME_COLUMNS,
     agreement,
     best_measured,
+    load_evals,
     load_outcomes,
     parse_registry,
     render_markdown,
@@ -246,3 +247,102 @@ def test_the_recommendation_check_admits_when_it_has_no_evidence(tmp_path):
     unknown = agreement("99", outcomes, rows)
     assert unknown["available"] is False
     assert "not in the registry" in unknown["reason"]
+
+
+def _bench_evals_dir(tmp_path):
+    """A `model bench` evals/latest directory: one model's three artefact types."""
+    directory = tmp_path / "evals"
+    directory.mkdir()
+    safe = "alpha.gguf"
+    _artefact(
+        directory / f"{safe}.outcomes.json",
+        safe,
+        [_result("chat", "correct"), _result("chat", "incorrect")],
+    )
+    (directory / f"{safe}.contract.json").write_text(
+        json.dumps(
+            {
+                "model": safe,
+                "policy": "strict",
+                "legal": {"workload": "legal", "policy": "strict", "probes": 3, "passed": 3, "failed": 0},
+                "agentic": {"workload": "agentic", "policy": "strict", "probes": 3, "passed": 2, "failed": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (directory / f"{safe}.perf.json").write_text(
+        json.dumps(
+            {
+                "manifest": {"model_id": safe},
+                "status": "complete",
+                "workloads": [
+                    {
+                        "id": "chat-reasoning",
+                        "summary": {
+                            "decode_tokens_per_second": {"median": 50.0},
+                            "ttft_ms": {"p90": 1200.0},
+                        },
+                    },
+                    {
+                        "id": "math-word",
+                        "summary": {
+                            "decode_tokens_per_second": {"median": 52.0},
+                            "ttft_ms": {"p90": 900.0},
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(directory)
+
+
+def test_load_evals_reads_all_three_bench_artefact_families(tmp_path):
+    outcomes, contracts, perfs, dims = load_evals(_bench_evals_dir(tmp_path))
+    assert set(outcomes) == {"alpha"}
+    assert set(contracts) == {"alpha"}
+    assert set(perfs) == {"alpha"}
+    assert contracts["alpha"]["workloads"]["legal"]["passed"] == 3
+    assert perfs["alpha"]["decode_median"] == 52.0  # upper-middle of the sorted medians
+    assert perfs["alpha"]["ttft_p90_max"] == 1200.0
+    assert all(d.present for d in dims)
+
+
+def test_load_evals_on_a_missing_path_reports_absent_not_crash(tmp_path):
+    outcomes, contracts, perfs, dims = load_evals(str(tmp_path / "nope"))
+    assert outcomes == {} and contracts == {} and perfs == {}
+    assert all(not d.present for d in dims)
+
+
+def test_render_markdown_adds_contract_and_perf_columns_only_when_present(tmp_path):
+    rows = parse_registry(_write_registry(tmp_path))
+    outcomes, contracts, perfs, dims = load_evals(_bench_evals_dir(tmp_path))
+    markdown = render_markdown(
+        rows,
+        outcomes,
+        {},
+        dims,
+        agreement("", outcomes, rows),
+        contracts=contracts,
+        perfs=perfs,
+    )
+    row = next(line for line in markdown.splitlines() if line.startswith("| 1 |"))
+    assert "contract" in markdown
+    assert "perf tps" in markdown
+    assert "legal 3/3" in row
+    assert "agentic 2/3" in row
+    assert "52.0" in row
+    # a row with no eval artefact still renders, with dashes
+    gamma = next(line for line in markdown.splitlines() if line.startswith("| 3 |"))
+    assert "no observation" in gamma
+
+
+def test_render_markdown_hides_eval_columns_when_no_evals_were_supplied(tmp_path):
+    rows = parse_registry(_write_registry(tmp_path))
+    outcomes, _ = load_outcomes(_artefact(tmp_path / "a.json", "Alpha Coder", [_result("chat", "correct")]))
+    markdown = render_markdown(
+        rows, outcomes, {}, [Dimension(source="correctness", detail="")], agreement("", {}, rows)
+    )
+    assert "contract" not in markdown.splitlines()[3]
+    assert "perf tps" not in markdown
