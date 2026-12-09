@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 182
+# Module Version: 183
+#   v183 (2026-12-09): wrap the v180 lane-stop notice past the 120-column bar —
+#     the §18.3 ratchet counts non-comment lines, and the one-line __tac_info
+#     call had pushed 8.1.8 to 289.  The continuation form matches the calls
+#     around it; no behaviour change.
 #   v182 (2026-12-09): bench hygiene around the eval hand-off.  __bench_rc_reason
 #     sent its operator-facing __tac_info lines to stdout, where the caller's
 #     capture filed them into bench_reason — bracketed noise in every notes
@@ -2649,7 +2653,9 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
                     && __tac_info "CUDA" "keeping $_cunit (always-on; it backs memory search)" "$C_Dim"
                 continue
             fi
-            __tac_info "CUDA" "stopping $_cunit (resident on the card but not in this box's lane table; one LLM per card)" "$C_Warning"
+            __tac_info "CUDA" \
+                "stopping $_cunit (resident on the card but not in this box's lane table; one LLM per card)" \
+                "$C_Warning"
             # swallow-ok: a best-effort stop; step 3's marker is the real gate and the post-load health check proves the card was cleared
             systemctl --user stop "$_cunit" 2>/dev/null || true
         done < <(_tac_vram_holder_identities)
