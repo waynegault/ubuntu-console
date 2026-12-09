@@ -184,14 +184,14 @@ def test_tier3_f8_f12_box_profile_health_check_port_adaptation(monkeypatch: pyte
     """Pair 2 (F8 x F12): Target Profiles x oc-health-check Port Adaptation.
 
     Verifies that oc-health-check adapts its inspected LLM service port
-    to the target profile (18087 on Asus Spark, 18081 on Dell XPS).
+    to the target profile (18091 on Asus Spark, 18081 on Dell XPS).
     """
     checker = load_script(REPO_ROOT / "scripts" / "oc-health-check.py", "oc_health_check_t3")
 
-    # 1. Asus RTX Spark: Port 18087
+    # 1. Asus RTX Spark: Port 18091
     monkeypatch.setenv("LLM_SERVICE_PORT", str(ASUS_SPARK_PROFILE["serving_policy"]["primary_port"]))
     report_asus = checker.build_report()
-    assert report_asus["ports"]["llm"] == 18087
+    assert report_asus["ports"]["llm"] == 18091
 
     # 2. Dell XPS: Port 18081
     monkeypatch.setenv("LLM_SERVICE_PORT", str(DELL_XPS_PROFILE["serving_policy"]["primary_port"]))

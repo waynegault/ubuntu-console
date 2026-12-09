@@ -39,13 +39,13 @@ ASUS_SPARK_PROFILE: dict[str, Any] = {
         "fit_target_mb": 1024,
         "cache_ram_mb": 0,
         "keep_reserve_mb": 12288,  # 12 GiB host reserve
-        "primary_port": 18087,
+        "primary_port": 18091,
         "gpu_layers": 999,
     },
     "lanes": [
         {
-            "unit_name": "llama-cuda-qwen3coder-30b-chat.service",
-            "port": 18087,
+            "unit_name": "llama-cuda-qwen4-35b-a3b-chat.service",
+            "port": 18091,
             "is_primary": True,
             "is_protected": False,
         },
@@ -62,9 +62,9 @@ ASUS_SPARK_PROFILE: dict[str, Any] = {
         "TAC_HOST_PROFILE_SHARED_MEMORY": "1",
         "LLAMA_GPU_LAYERS": "999",
         "LLAMA_THREAD_CAP": "0",
-        "LLM_SERVICE_PORT": "18087",
+        "LLM_SERVICE_PORT": "18091",
         "LLAMA_FIT_KEEP_RESERVE_MB": "12288",
-        "TAC_HOST_PRIMARY_LANE": "llama-cuda-qwen3coder-30b-chat.service",
+        "TAC_HOST_PRIMARY_LANE": "llama-cuda-qwen4-35b-a3b-chat.service",
         "LLM_HOST_PROFILE": "asus-n1n-rtx-spark",
     },
     "cpuinfo": (

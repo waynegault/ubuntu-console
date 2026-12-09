@@ -112,10 +112,10 @@ def test_tier4_w01_f7_f8_f9_f10_f11_f12_f13_asus_spark_serving_lifecycle(
 
     Workflow:
     1. Prober detects Asus RTX Spark hardware facts (Cortex-X925, 128GB unified memory).
-    2. Shell variables exported with full GPU offload (LLAMA_GPU_LAYERS=999, LLM_SERVICE_PORT=18087).
+    2. Shell variables exported with full GPU offload (LLAMA_GPU_LAYERS=999, LLM_SERVICE_PORT=18091).
     3. Quantization guide validates high-precision Q8_0 weights fit unified memory.
     4. Dynamic VRAM sizing in grpo-vram-probe calculates ample headroom (>80GB).
-    5. Mock serving on port 18087 validates health check pass cleanly.
+    5. Mock serving on port 18091 validates health check pass cleanly.
     """
     # 1. Emulate Asus Spark hardware
     with emulate_asus_spark(procfs=virtual_procfs, monkeypatch=monkeypatch) as profile:
@@ -131,7 +131,7 @@ def test_tier4_w01_f7_f8_f9_f10_f11_f12_f13_asus_spark_serving_lifecycle(
         env_lines = [f'export {k}="{v}"' for k, v in profile["env"].items()]
         exports = assert_clean_shell_export("\n".join(env_lines))
         assert exports["TAC_HOST_PROFILE_ID"] == "asus-n1n-rtx-spark"
-        assert exports["LLM_SERVICE_PORT"] == "18087"
+        assert exports["LLM_SERVICE_PORT"] == "18091"
         assert exports["LLAMA_GPU_LAYERS"] == "999"
 
         # 3. Dynamic VRAM sizing for 30B model with 128GB unified memory
@@ -153,9 +153,9 @@ def test_tier4_w01_f7_f8_f9_f10_f11_f12_f13_asus_spark_serving_lifecycle(
         server.start()
         try:
             checker = load_script(REPO_ROOT / "scripts" / "oc-health-check.py", "oc_health_check_w01")
-            # Verify default port resolution from Asus Spark box profile is 18087
+            # Verify default port resolution from Asus Spark box profile is 18091
             monkeypatch.delenv("LLM_SERVICE_PORT", raising=False)
-            assert checker._default_llm_service_port() == 18087
+            assert checker._default_llm_service_port() == 18091
             # Check live health against our hermetic mock server
             monkeypatch.setenv("LLM_SERVICE_PORT", str(server.port))
             report = checker.build_report()

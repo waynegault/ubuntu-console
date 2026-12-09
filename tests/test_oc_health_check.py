@@ -1131,7 +1131,7 @@ def test_the_exported_profile_id_resolves_this_boxs_port(monkeypatch: pytest.Mon
     for key in ("LLM_SERVICE_PORT", "TAC_HOST_PROFILE_ID", "LLM_HOST_PROFILE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("TAC_HOST_PROFILE", "asus-n1n-rtx-spark")
-    assert checker._default_llm_service_port() == 18087
+    assert checker._default_llm_service_port() == 18091
 
 
 def test_an_explicit_selector_still_wins(monkeypatch: pytest.MonkeyPatch) -> None:

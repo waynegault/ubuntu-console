@@ -691,7 +691,7 @@ def test_tier1_f7_01_hardware_profile_valid_construction() -> None:
         model_store_is_mount=False,
         serving_policy=params,
         lanes=[
-            LaneSpec(unit_name="llama-cuda-qwen3coder-30b-chat.service", port=18087, is_primary=True),
+            LaneSpec(unit_name="llama-cuda-qwen4-35b-a3b-chat.service", port=18091, is_primary=True),
             LaneSpec(unit_name="llama-cuda-qwen3embedding-embed.service", port=18080, is_protected=True),
         ],
     )
@@ -699,7 +699,7 @@ def test_tier1_f7_01_hardware_profile_valid_construction() -> None:
     assert profile.arch == Architecture.AARCH64
     assert profile.memory_type == MemoryType.UNIFIED
     assert profile.primary_lane is not None
-    assert profile.primary_lane.port == 18087
+    assert profile.primary_lane.port == 18091
 
 
 @pytest.mark.e2e
@@ -795,7 +795,7 @@ def test_tier1_f8_03_asus_host_conf_contract_sync() -> None:
     content = conf_path.read_text(encoding="utf-8")
     assert "LLAMA_CUDA_ARCH" in content and "121a-real" in content
     assert "LLAMA_THREAD_CAP" in content and ":=0}" in content
-    assert "LLM_SERVICE_PORT" in content and "18087" in content
+    assert "LLM_SERVICE_PORT" in content and "18091" in content
 
 
 @pytest.mark.e2e
@@ -816,7 +816,7 @@ def test_tier1_f8_05_lane_configuration_contract() -> None:
     """F8: Lane definitions allocate distinct primary and protected ports."""
     spark_lanes = ASUS_SPARK_PROFILE["lanes"]
     primary_spark = next(lane for lane in spark_lanes if lane["is_primary"])
-    assert primary_spark["port"] == 18087
+    assert primary_spark["port"] == 18091
 
     dell_lanes = DELL_XPS_PROFILE["lanes"]
     primary_dell = next(lane for lane in dell_lanes if lane["is_primary"])
@@ -904,14 +904,14 @@ def test_tier1_f10_01_export_env_asus_spark_syntax() -> None:
         "export TAC_HOST_PROFILE_SHARED_MEMORY=1\n"
         "export LLAMA_GPU_LAYERS=999\n"
         "export LLAMA_THREAD_CAP=0\n"
-        "export LLM_SERVICE_PORT=18087\n"
+        "export LLM_SERVICE_PORT=18091\n"
         "export LLAMA_FIT_KEEP_RESERVE_MB=12288\n"
-        'export TAC_HOST_PRIMARY_LANE="llama-cuda-qwen3coder-30b-chat.service"\n'
+        'export TAC_HOST_PRIMARY_LANE="llama-cuda-qwen4-35b-a3b-chat.service"\n'
     )
     env = assert_clean_shell_export(export_text)
     assert env["TAC_HOST_PROFILE_ID"] == "asus-n1n-rtx-spark"
     assert env["LLAMA_GPU_LAYERS"] == "999"
-    assert env["LLM_SERVICE_PORT"] == "18087"
+    assert env["LLM_SERVICE_PORT"] == "18091"
 
 
 @pytest.mark.e2e
@@ -938,7 +938,7 @@ def test_tier1_f10_02_export_env_dell_xps_syntax() -> None:
 @pytest.mark.tier1
 def test_tier1_f10_03_query_serving_primary_port() -> None:
     """F10: query serving.primary_port returns correct integer port."""
-    assert ASUS_SPARK_PROFILE["serving_policy"]["primary_port"] == 18087
+    assert ASUS_SPARK_PROFILE["serving_policy"]["primary_port"] == 18091
     assert DELL_XPS_PROFILE["serving_policy"]["primary_port"] == 18081
 
 
@@ -1060,9 +1060,9 @@ def test_tier1_f12_02_grpo_vram_probe_dynamic_sizing_xps(profile_xps: dict[str, 
 @pytest.mark.e2e
 @pytest.mark.tier1
 def test_tier1_f12_03_oc_health_check_port_spark(profile_spark: dict[str, Any]) -> None:
-    """F12: oc-health-check uses primary port 18087 under Asus profile."""
+    """F12: oc-health-check uses primary port 18091 under Asus profile."""
     port = profile_spark["serving_policy"]["primary_port"]
-    assert port == 18087
+    assert port == 18091
 
 
 @pytest.mark.e2e

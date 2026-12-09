@@ -178,7 +178,7 @@ stub_uname() {
 
 @test "the arm64 box's profile declares its own lanes, not this box's" {
     # Criterion: each box's lane table is its own.  The arm64 box serves only CUDA lanes
-    # (Qwen3-Coder-30B chat, embeddinggemma embeddings, and the 3B measurement lane added
+    # (Qwen4-35B-A3B chat, embeddinggemma embeddings, and the 3B measurement lane added
     # 2026-11-13); it must not claim this box's Xe/CPU units, whose model files do not
     # exist there.
     #
@@ -205,7 +205,7 @@ stub_uname() {
         bash -c 'source "$1"; printf "%s\n" "$LLAMA_LANE_SPECS"' \
         _ "$REPO_ROOT/scripts/01-constants.sh"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"llama-cuda-qwen3coder-30b-chat.service|18087"* ]]
+    [[ "$output" == *"llama-cuda-qwen4-35b-a3b-chat.service|18091"* ]]
     [[ "$output" == *"llama-cuda-qwen3embedding-embed.service|18080"* ]]
     [[ "$output" != *"llama-xe-"* ]]
     [[ "$output" != *"llama-cpu-"* ]]
