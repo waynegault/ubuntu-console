@@ -1,4 +1,4 @@
-"""Hermetic tests for the `model bench` capability-eval stage (11e v175)."""
+"""Hermetic tests for the `model bench` capability-eval stage (11e v175, opt-in since v179)."""
 
 from __future__ import annotations
 
