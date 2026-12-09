@@ -288,6 +288,11 @@ EOF
         export LLM_BENCH_PID_FILE="$8/bench.pid"
         export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
         export LLM_BENCH_COOLDOWN_SEC=0
+        # Capability eval off (opt-in since 11e v179): this case asserts clean-room
+        # entry/restore, and the eval stage would reach 127.0.0.1:$LLM_PORT with a
+        # 300 s per-request bound.  Bounded anyway in case a caller exports 1.
+        export LLM_BENCH_EVAL=0
+        export LLM_BENCH_EVAL_REQUEST_TIMEOUT=5
         # NOT exported before env.sh sources the host profile: tac_host_profile_apply
         # unsets LLM_AUTOTUNE_CENSUS and LLAMA_CUDA_LANE_UNIT and re-reads them from the
         # profile, so a value set here is discarded.  This case used to assert the embed
