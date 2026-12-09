@@ -137,7 +137,7 @@ ENVS
         local a
         for a in "$@"; do
             case "$a" in
-                http*) printf '%s' "${STUB_HEALTH:-200}"; return 0 ;;
+                http*) printf 'curl %s\n' "$a" >> "$ORDER"; printf '%s' "${STUB_HEALTH:-200}"; return 0 ;;
             esac
         done
         printf '000'
@@ -327,4 +327,77 @@ SL
     # form of either assertion below could never fail this case.
     [[ "$(grep -c 'llm-build' "$ORDER")" -eq 0 ]]
     grep -q 'PLAN: rebuild from' "$SANDBOX/state/rebuild.log"
+}
+
+@test "LANES and the health ports come from the host profile, not literals" {
+    # Catches the 2026-12-09 shape: the constants named llama-cuda-qwen3coder-30b-chat.service
+    # and :18087 after the ASUS primary lane had moved to Qwen4-35B on :18091 (12de1ef3).  The
+    # run then restarted a lane that no longer serves and health-checked a port nothing listens
+    # on — and reported OK, because the lane it did restart answered.
+    #
+    # The stub is a PROFILE, not an expectation: the assertions below are the conf vocabulary
+    # (TAC_HOST_PRIMARY_LANE, LLM_SERVICE_PORT, the `unit|port` table), so a change to how the
+    # script DERIVES them fails here rather than in the monthly unit on a live box.
+    mkdir -p "$SANDBOX/console/tools"
+    cat > "$SANDBOX/console/tools/host-profile.sh" <<'PROFILE'
+tac_host_profile_apply() {
+    TAC_HOST_PRIMARY_LANE="fixture-chat.service"
+    LLM_SERVICE_PORT="19999"
+    LLAMA_LANE_SPECS="fixture-chat.service|19999
+fixture-embed.service|19998
+fixture-measure.service|19997"
+}
+PROFILE
+    # A success restart is one whose MainPID MOVES.  The shared fake answers 4242 both times, so
+    # the script (rightly) calls that a dead lane and rolls back; this fake bumps the pid on
+    # restart, which is what lets the case reach the health wait at all.
+    cat > "$SANDBOX/bin/systemctl-pid-moves" <<'SP'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$ORDER"
+pidf="${ORDER}.pid"
+case "$*" in
+    *" restart "*) printf '2000\n' > "$pidf"; exit 0 ;;
+    *" show "*) cat "$pidf" 2>/dev/null || printf '1000\n'; exit 0 ;;
+    *) exit 0 ;;
+esac
+SP
+    chmod +x "$SANDBOX/bin/systemctl-pid-moves"
+    run env LLAMA_ROOT="$SANDBOX/llama" CONSOLE="$SANDBOX/console" STATE="$SANDBOX/state" \
+        TAC_HOST_PROFILE_LIB="$SANDBOX/console/tools/host-profile.sh" \
+        TAC_HOST_PRIMARY_LANE= LLM_SERVICE_PORT= LLAMA_LANE_SPECS= \
+        SYSTEMCTL="$SANDBOX/bin/systemctl-pid-moves" \
+        bash "$SUBJECT"
+    [[ "$status" -eq 0 ]]
+    local stop
+    # This fake logs `systemctl --user stop …`, so match the units, not the verb's position.
+    stop=$(grep -m1 'stop .*fixture-chat.service' "$ORDER")
+    [[ -n "$stop" ]]
+    [[ "$stop" == *fixture-embed.service* ]]
+    # The measure lane is in the same table and is NOT one this script may reload.
+    [[ "$stop" != *fixture-measure.service* ]]
+    [[ "$(grep -c 'qwen3coder' "$ORDER")" -eq 0 ]]
+    # ...and the health checks ask the profile's ports, not 18087/18080.
+    grep -q 'curl http://127.0.0.1:19999/health' "$ORDER"
+    grep -q 'curl http://127.0.0.1:19998/health' "$ORDER"
+}
+
+@test "no profile and no LANES refuses by name instead of running over an empty list" {
+    # An empty lane list still reaches the SUCCESS restart (nothing to restart) and the health
+    # wait answers from whatever was already up, which is the green-over-a-dead-lane shape this
+    # suite exists to prevent.  A missing profile file is the bare-checkout case.
+    #
+    # The three profile facts are CLEARED: an interactive shell exports them, so a case that
+    # inherits them tests this machine's lanes, not the derivation (measured 2026-11-18 on the
+    # port resolver, same shape).
+    run env LLAMA_ROOT="$SANDBOX/llama" CONSOLE="$SANDBOX/console" STATE="$SANDBOX/state" \
+        TAC_HOST_PROFILE_LIB="$SANDBOX/console/tools/nonexistent.sh" \
+        TAC_HOST_PRIMARY_LANE= LLM_SERVICE_PORT= LLAMA_LANE_SPECS= \
+        SYSTEMCTL="$SANDBOX/bin/systemctl" \
+        bash "$SUBJECT"
+    [[ "$status" -eq 2 ]]
+    [[ "$output" == *"no serving lane"* ]]
+    [[ "$output" == *"LANES is unset"* ]]
+    # It refused BEFORE touching anything: no systemctl call and no log line written.
+    [[ ! -s "$ORDER" ]]
+    [[ ! -f "$SANDBOX/state/rebuild.log" ]]
 }

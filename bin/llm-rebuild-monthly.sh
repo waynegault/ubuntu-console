@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
+# Module Version: 3
+#   v3 (2026-12-09): LANES and both health ports come from the HOST PROFILE, not literals.
+#     The constants named llama-cuda-qwen3coder-30b-chat.service and :18087 while the ASUS
+#     primary lane had become Qwen4-35B on :18091 (12de1ef3) — so on that box the monthly
+#     rebuild would have health-checked a port nothing listens on and restarted a lane that
+#     no longer serves, then reported OK underneath.  The chat lane is the conf's
+#     TAC_HOST_PRIMARY_LANE, its port LLM_SERVICE_PORT, and the embed lane the `*embed*`
+#     entry of LLAMA_LANE_SPECS (unit|port per line).  With no derivation and no LANES the
+#     script REFUSES by name instead of running over an empty lane list.  TAC_HOST_PROFILE_LIB
+#     is the seam the suite drives it through.
 # Module Version: 2
 #   v2 (2026-11-28): health_ok's two curls gained --connect-timeout 2 --max-time 5.
 #     A loopback endpoint that accepts but never answers used to hang this function,
@@ -20,6 +30,11 @@
 #       cross-script guard and tools/check-module-versions.sh read (cf. bin/gpu-busy.sh, which
 #       carries both).  Added, so the file is governed like every other bin/ script.
 # AI INSTRUCTION: increment Version below on every edit
+# Version: 1.0.4
+# 1.0.4 (2026-12-09): the lane names and health ports are read from the host profile (see
+#           Module v3).  This is the same defect as 1.0.3 one level up: a name that stopped
+#           being true was still written here, and the run reported OK over a lane it never
+#           reloaded.
 # Version: 1.0.3
 # 1.0.3 (2026-11-13): LANES named a unit that does not exist. It said
 #           `llama-cuda-embeddinggemma-embed.service`; the live unit is
@@ -78,12 +93,41 @@ export PATH
 : "${LLAMA_ROOT:=$HOME/llama.cpp}"
 : "${CONSOLE:=$HOME/github-wsl/ubuntu-console}"
 : "${STATE:=$HOME/.openclaw/state/llm-rebuild}"
-: "${LANES:=llama-cuda-qwen3coder-30b-chat.service llama-cuda-qwen3embedding-embed.service}"
+: "${TAC_HOST_PROFILE_LIB:=$CONSOLE/tools/host-profile.sh}"
+# LANES and the two health ports are HOST facts, not constants: config/hosts.d/<id>.conf
+# declares TAC_HOST_PRIMARY_LANE (the chat lane), LLM_SERVICE_PORT (its port) and
+# LLAMA_LANE_SPECS (one `unit|port` per lane).  Applying the profile here is what makes a
+# rebuild follow the box it runs on — with the old literals the ASUS run health-checked
+# :18087 and restarted the qwen3coder lane after the primary had moved to Qwen4-35B on
+# :18091, and reported OK over a lane it never reloaded.
+_primary_lane="${TAC_HOST_PRIMARY_LANE:-}"
+_chat_port="${LLM_SERVICE_PORT:-}"
+_embed_lane=""
+_embed_port=""
+if [[ -r "$TAC_HOST_PROFILE_LIB" ]]; then
+    # shellcheck source=/dev/null   # a runtime path: CONSOLE is wherever this box keeps the repo
+    source "$TAC_HOST_PROFILE_LIB"
+    # swallow-ok: an unrecognised box applies the generic profile and returns 0; the refusal below is the gate
+    tac_host_profile_apply >/dev/null 2>&1 || :
+    _primary_lane="${TAC_HOST_PRIMARY_LANE:-$_primary_lane}"
+    _chat_port="${LLM_SERVICE_PORT:-$_chat_port}"
+    # The protected encoder is the `*embed*` row of the same table.
+    while IFS='|' read -r _lane_unit _lane_port; do
+        [[ -n "$_lane_unit" ]] || continue
+        case "$_lane_unit" in
+            # A row that is not the encoder — the measure lane — is deliberately skipped: this
+            # script reloads only the primary lane and the always-on encoder, and the conf lists
+            # every lane on the box.
+            *embed*) _embed_lane="$_lane_unit"; _embed_port="$_lane_port" ;;
+        esac
+    done <<< "${LLAMA_LANE_SPECS:-}"
+fi
+: "${LANES:=${_primary_lane} ${_embed_lane}}"
 # Split ONCE, on IFS whitespace, so every later use can be quoted.  The unquoted form this
 # replaced also GLOBBED, so a unit name containing a wildcard would have expanded to filenames.
 read -ra _lane_units <<< "$LANES"
-: "${CHAT_PORT:=18087}"
-: "${EMBED_PORT:=18080}"
+: "${CHAT_PORT:=${_chat_port}}"
+: "${EMBED_PORT:=${_embed_port}}"
 : "${SYSTEMCTL:=systemctl}"
 LOG=$STATE/rebuild.log
 DRY_RUN=0
@@ -95,6 +139,16 @@ mkdir -p "$STATE" || exit 1
 say() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+# warn - one line to stderr.  The redirect sits on the loop's `done`, not on a printf:
+# §18.3 item 10.7 counts a hand-written `>&2` on an echo/printf, which is the shape
+# bin/14-wsl-extras.sh's __wsl_warn was written to avoid.
+warn() {
+    local _line
+    for _line in "$@"; do
+        printf '%s\n' "$_line"
+    done >&2
 }
 
 # restore - put the old tree back and restart the lanes. The only recovery path, so it runs on
@@ -142,6 +196,18 @@ health_ok() {
     e=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 5 "$_embed_health" 2>/dev/null)
     [[ "$c" = "200" ]] && [[ "$e" = "200" ]]
 }
+
+# ---- An EMPTY lane list is a refusal, not a quiet run: every later step (the existence check,
+# ---- the stop, the restart, health_ok) iterates it, so with none the script reaches the SUCCESS
+# ---- restart having done nothing and health_ok answers from whatever was already up.  That is
+# ---- the 1.0.3 shape — a name that stopped being true, a green run, a lane never reloaded —
+# ---- with the name dropped altogether.  Placed before the first `say` so nothing is written.
+if (( ${#_lane_units[@]} == 0 )); then
+    warn "no serving lane: $TAC_HOST_PROFILE_LIB declared none and LANES is unset"
+    # 2 = usage: the run could not be given a lane, which is a configuration error rather than
+    # a failed build (1) — the timer's operator reads the journal line and fixes LANES/profile.
+    exit 2
+fi
 
 say "=== monthly llama.cpp rebuild ==="
 
