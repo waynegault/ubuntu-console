@@ -32,6 +32,7 @@ Usage:
     python tools/llm_selection_report.py --json
     python tools/llm_selection_report.py --recommended 7 \
         --outcomes ~/.llm/outcomes/latest.json --out ~/.llm/selection.md
+    python tools/llm_selection_report.py --evals ~/.llm/evals/latest
 """
 
 from __future__ import annotations
@@ -169,6 +170,32 @@ def outcome_for(row: RegistryRow, outcomes: dict[str, dict[str, Any]]) -> dict[s
     return None
 
 
+def eval_for(row: RegistryRow, table: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Return this row's contract/perf entry, matched like `outcome_for`."""
+    for candidate in (row.key, row.file_key):
+        if candidate and candidate in table:
+            return table[candidate]
+    return None
+
+
+def _contract_cell(entry: dict[str, Any] | None) -> str:
+    """Compact `legal 3/3 · agentic 2/3` contract summary for the table."""
+    if not entry:
+        return "-"
+    parts = []
+    for name in sorted((entry.get("workloads") or {})):
+        verdict = entry["workloads"][name]
+        parts.append(f"{name} {verdict.get('passed')}/{verdict.get('probes')}")
+    return " · ".join(parts) if parts else "-"
+
+
+def _perf_cell(entry: dict[str, Any] | None) -> str:
+    """Median decode tps from the perf manifest, or `-` when unmeasured."""
+    if not entry or entry.get("decode_median") is None:
+        return "-"
+    return f"{entry['decode_median']:.1f}"
+
+
 def _outcome_files(path: str) -> list[str]:
     """Every outcomes artefact at `path`: a single file, or every *.json in a directory.
 
@@ -179,6 +206,35 @@ def _outcome_files(path: str) -> list[str]:
     if os.path.isdir(path):
         return sorted(os.path.join(path, name) for name in os.listdir(path) if name.endswith(".json"))
     return [path]
+
+
+def _outcome_entry(file_path: str) -> dict[str, Any] | None:
+    """Parse one `llm_outcome_cases --write` artefact into a joinable entry."""
+    with open(file_path, encoding="utf-8") as handle:
+        artefact = json.load(handle)
+    if not isinstance(artefact, dict):
+        return None
+    summary = artefact.get("summary") or {}
+    model = str(artefact.get("model") or "").strip()
+    results = artefact.get("results") or []
+    key = _norm_key(model)
+    if not key or not results:
+        return None
+    per_workload: dict[str, dict[str, int]] = {}
+    for result in results:
+        workload = str(result.get("workload") or "-")
+        bucket = per_workload.setdefault(workload, {name: 0 for name in OUTCOME_COLUMNS})
+        outcome = str(result.get("outcome") or "invalid")
+        bucket[outcome] = bucket.get(outcome, 0) + 1
+    return {
+        "model": model,
+        "accuracy": summary.get("accuracy"),
+        "by_workload": per_workload,
+        "cases_total": summary.get("cases", len(results)),
+        "limits": artefact.get("limits") or [],
+        "results": results,
+        "source": file_path,
+    }
 
 
 def load_outcomes(path: str) -> tuple[dict[str, dict[str, Any]], Dimension]:
@@ -194,32 +250,11 @@ def load_outcomes(path: str) -> tuple[dict[str, dict[str, Any]], Dimension]:
     outcomes: dict[str, dict[str, Any]] = {}
     scored = 0
     for file_path in _outcome_files(path):
-        with open(file_path, encoding="utf-8") as handle:
-            artefact = json.load(handle)
-        if not isinstance(artefact, dict):
+        entry = _outcome_entry(file_path)
+        if entry is None:
             continue
-        summary = artefact.get("summary") or {}
-        model = str(artefact.get("model") or "").strip()
-        results = artefact.get("results") or []
-        key = _norm_key(model)
-        if not key or not results:
-            continue
-        per_workload: dict[str, dict[str, int]] = {}
-        for result in results:
-            workload = str(result.get("workload") or "-")
-            bucket = per_workload.setdefault(workload, {name: 0 for name in OUTCOME_COLUMNS})
-            outcome = str(result.get("outcome") or "invalid")
-            bucket[outcome] = bucket.get(outcome, 0) + 1
-        outcomes[key] = {
-            "model": model,
-            "accuracy": summary.get("accuracy"),
-            "by_workload": per_workload,
-            "cases_total": summary.get("cases", len(results)),
-            "limits": artefact.get("limits") or [],
-            "results": results,
-            "source": file_path,
-        }
-        scored += len(results)
+        outcomes[_norm_key(entry["model"])] = entry
+        scored += len(entry["results"])
 
     dimension.present = bool(outcomes)
     dimension.models = [entry["model"] for entry in outcomes.values()]
@@ -229,6 +264,151 @@ def load_outcomes(path: str) -> tuple[dict[str, dict[str, Any]], Dimension]:
         names = ", ".join(dimension.models)
         dimension.detail = f"{scored} case(s) across {len(outcomes)} model(s): {names}"
     return outcomes, dimension
+
+
+def _eval_key(artefact: dict[str, Any]) -> str:
+    """Join key for a bench eval artefact: its recorded model id, normalised."""
+    manifest = artefact.get("manifest") or {}
+    model = artefact.get("model") or manifest.get("model_id") or ""
+    return _norm_key(str(model))
+
+
+def _load_contract_artefact(file_path: str) -> dict[str, Any] | None:
+    """One `*.contract.json` from a bench eval run -> per-workload pass ratios."""
+    with open(file_path, encoding="utf-8") as handle:
+        artefact = json.load(handle)
+    if not isinstance(artefact, dict):
+        return None
+    key = _eval_key(artefact)
+    if not key:
+        return None
+    workloads: dict[str, dict[str, Any]] = {}
+    for name, verdict in artefact.items():
+        if name in ("model", "policy") or not isinstance(verdict, dict):
+            continue
+        probes = verdict.get("probes")
+        passed = verdict.get("passed")
+        if isinstance(probes, int) and isinstance(passed, int):
+            workloads[name] = {
+                "passed": passed,
+                "probes": probes,
+                "failed": verdict.get("failed"),
+                "policy": verdict.get("policy") or artefact.get("policy"),
+            }
+    if not workloads:
+        return None
+    return {
+        "key": key,
+        "model": str(artefact.get("model") or ""),
+        "workloads": workloads,
+        "source": file_path,
+    }
+
+
+def _load_perf_artefact(file_path: str) -> dict[str, Any] | None:
+    """One `*.perf.json` llm_benchmark manifest -> median decode / p90 TTFT."""
+    with open(file_path, encoding="utf-8") as handle:
+        artefact = json.load(handle)
+    if not isinstance(artefact, dict):
+        return None
+    key = _eval_key(artefact)
+    manifest = artefact.get("manifest") or {}
+    model = manifest.get("model_id") or artefact.get("model") or ""
+    if not key or not model:
+        return None
+    decode: list[float] = []
+    ttft: list[float] = []
+    for workload in artefact.get("workloads") or []:
+        summary = workload.get("summary") or {}
+        rate = (summary.get("decode_tokens_per_second") or {}).get("median")
+        ttft_p90 = (summary.get("ttft_ms") or {}).get("p90")
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+            decode.append(float(rate))
+        if isinstance(ttft_p90, (int, float)) and not isinstance(ttft_p90, bool):
+            ttft.append(float(ttft_p90))
+    if not decode and not ttft:
+        return None
+    decode.sort()
+    return {
+        "key": key,
+        "model": str(model),
+        "decode_median": decode[len(decode) // 2] if decode else None,
+        "ttft_p90_max": max(ttft) if ttft else None,
+        "workloads": len(artefact.get("workloads") or []),
+        "status": artefact.get("status"),
+        "source": file_path,
+    }
+
+
+def load_evals(path: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[Dimension]]:
+    """Read a `model bench` eval artefact directory (evals/latest or a run dir).
+
+    Three artefact families share the directory, distinguished by suffix:
+    `*.outcomes.json` (correctness), `*.contract.json` (task contract, merged
+    per workload) and `*.perf.json` (llm_benchmark manifest).  Returns the
+    outcomes map in the same shape `load_outcomes` produces plus the contract
+    and perf maps, keyed by normalised model id.
+    """
+    outcomes: dict[str, dict[str, Any]] = {}
+    contracts: dict[str, dict[str, Any]] = {}
+    perfs: dict[str, dict[str, Any]] = {}
+    dims: list[Dimension] = []
+    if not path or not os.path.isdir(path):
+        detail = "not supplied (--evals)" if not path else f"not a directory: {path}"
+        for source in (
+            "correctness (evals/*.outcomes.json)",
+            "contract (evals/*.contract.json)",
+            "perf (evals/*.perf.json)",
+        ):
+            dims.append(Dimension(source=source, detail=detail))
+        return outcomes, contracts, perfs, dims
+
+    counts = {"outcomes": 0, "contract": 0, "perf": 0}
+    for name in sorted(os.listdir(path)):
+        file_path = os.path.join(path, name)
+        if not os.path.isfile(file_path):
+            continue
+        try:
+            if name.endswith(".outcomes.json"):
+                entry = _outcome_entry(file_path)
+                if entry is not None:
+                    outcomes[_norm_key(entry["model"])] = entry
+                    counts["outcomes"] += 1
+            elif name.endswith(".contract.json"):
+                entry = _load_contract_artefact(file_path)
+                if entry is not None:
+                    contracts[entry["key"]] = entry
+                    counts["contract"] += 1
+            elif name.endswith(".perf.json"):
+                entry = _load_perf_artefact(file_path)
+                if entry is not None:
+                    perfs[entry["key"]] = entry
+                    counts["perf"] += 1
+        except (OSError, json.JSONDecodeError):
+            continue
+
+    dims.append(
+        Dimension(
+            source="correctness (evals/*.outcomes.json)",
+            present=bool(outcomes),
+            detail=f"{counts['outcomes']} artefact(s), {len(outcomes)} model(s)",
+        )
+    )
+    dims.append(
+        Dimension(
+            source="contract (evals/*.contract.json)",
+            present=bool(contracts),
+            detail=f"{counts['contract']} artefact(s), {len(contracts)} model(s)",
+        )
+    )
+    dims.append(
+        Dimension(
+            source="perf (evals/*.perf.json)",
+            present=bool(perfs),
+            detail=f"{counts['perf']} artefact(s), {len(perfs)} model(s)",
+        )
+    )
+    return outcomes, contracts, perfs, dims
 
 
 def load_format(path: str) -> tuple[dict[str, Any], Dimension]:
@@ -349,6 +529,8 @@ def render_markdown(
     fmt: dict[str, Any],
     dims: list[Dimension],
     agreement_result: dict[str, Any],
+    contracts: dict[str, dict[str, Any]] | None = None,
+    perfs: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     lines: list[str] = []
     lines.append("# Model selection report")
@@ -368,9 +550,16 @@ def render_markdown(
             "than inheriting a neighbour's figure."
         )
     lines.append("")
+    have_contract = bool(contracts)
+    have_perf = bool(perfs)
     header = "| # | model | workload | tps | ttft ms | meas | correct | incorrect | abstain | invalid |"
+    if have_contract:
+        header += " contract |"
+    if have_perf:
+        header += " perf tps |"
+    header += "|"
     lines.append(header)
-    lines.append("|---|-------|----------|-----|---------|------|" + "---|" * 4)
+    lines.append("|---|-------|----------|-----|---------|------|" + "---|" * 4 + ("---|" if have_contract else "") + ("---|" if have_perf else ""))
     for row in rows:
         entry = outcome_for(row, outcomes)
         if entry:
@@ -382,9 +571,14 @@ def render_markdown(
         else:
             quality = "no observation | | | "
         tps = row.tps or "-"
-        lines.append(
+        line = (
             f"| {row.num} | {row.name} | {row.workload} | {tps} | {row.ttft_ms} | {row.meas_state} | {quality} |"
         )
+        if have_contract:
+            line += f" {_contract_cell(eval_for(row, contracts or {}))} |"
+        if have_perf:
+            line += f" {_perf_cell(eval_for(row, perfs or {}))} |"
+        lines.append(line)
     lines.append("")
     if fmt:
         lines.append(
@@ -441,6 +635,14 @@ def main() -> int:
     )
     parser.add_argument("--format", dest="format_path", help="JSON from tools/llm_task_quality.py --json")
     parser.add_argument(
+        "--evals",
+        help=(
+            "directory of `model bench` capability-eval artefacts "
+            "(~/.llm/evals/latest or a run dir): *.outcomes.json, "
+            "*.contract.json and *.perf.json are all ingested"
+        ),
+    )
+    parser.add_argument(
         "--recommended",
         default="",
         help="the model number (or artifact name) the recommender chose, for the agreement check",
@@ -454,9 +656,14 @@ def main() -> int:
         print(f"selection report: no registry rows read from {args.registry}", file=sys.stderr)
         return 1
     outcomes, outcomes_dim = load_outcomes(args.outcomes)
+    eval_outcomes, contracts, perfs, eval_dims = load_evals(args.evals)
+    outcomes.update(eval_outcomes)
     fmt, format_dim = load_format(args.format_path)
     agreement_result = agreement(args.recommended, outcomes, rows)
-    markdown = render_markdown(rows, outcomes, fmt, [outcomes_dim, format_dim], agreement_result)
+    dims = [outcomes_dim, format_dim, *eval_dims]
+    markdown = render_markdown(
+        rows, outcomes, fmt, dims, agreement_result, contracts=contracts, perfs=perfs
+    )
 
     if args.json:
         artefact = {
@@ -473,6 +680,8 @@ def main() -> int:
                     "meas_state": row.meas_state,
                     "certified": row.certified,
                     "outcomes": (outcome_for(row, outcomes) or {}).get("by_workload"),
+                    "contract": eval_for(row, contracts),
+                    "perf": eval_for(row, perfs),
                 }
                 for row in rows
             ],

@@ -267,7 +267,7 @@ Edit `config/quant-guide.conf` directly to adjust ratings as hardware or advice 
 | `model doctor` | Validate registry integrity, default model wiring, GPU visibility, watchdog state, and local ports |
 | `model recommend` | Rank scanned models for a 4 GB VRAM system using quant, size, architecture, and saved TPS |
 | `model info N` | Display full details for model #N including on-disk status and `quant_rating` |
-| `model bench` | Benchmark all on-disk models: if a model row has `autotuned=no`, `bench` runs autotune first (full legitimate parameter sweep for that model), then starts model, runs burn-in, and records TPS. Discouraged quants from `quant-guide.conf` are skipped for auto-autotune unless `LLM_ALLOW_AUTOTUNE_DISCOURAGED=1` is set. Once `autotuned=yes`, bench will not auto-retune that model unless the row is reset. Results persist to `~/.llm/bench_*.tsv` (under `$HOME`, beside the registry — NOT on `$LLAMA_DRIVE_ROOT`). The TSV's TPS is this run's raw measurement under whatever else shared the box; the registry's `tps` (col 18) is the autotune-certified figure — the two answer different questions and are not interchangeable. |
+| `model bench` | Benchmark all on-disk models: if a model row has `autotuned=no`, `bench` runs autotune first (full legitimate parameter sweep for that model), then starts model, runs burn-in, and records TPS. Each measured row then runs the capability-eval stage (perf profile, held-out correctness, task contract — see below). Discouraged quants from `quant-guide.conf` are skipped for auto-autotune unless `LLM_ALLOW_AUTOTUNE_DISCOURAGED=1` is set. Once `autotuned=yes`, bench will not auto-retune that model unless the row is reset. Results persist to `~/.llm/bench_*.tsv` and `~/.llm/evals/` (under `$HOME`, beside the registry — NOT on `$LLAMA_DRIVE_ROOT`). The TSV's TPS is this run's raw measurement under whatever else shared the box; the registry's `tps` (col 18) is the autotune-certified figure — the two answer different questions and are not interchangeable. |
 | `model autotune N [--workload chat&#124;legal&#124;agentic&#124;mix]` / `model autotune all` | Auto-tune runtime config for model #N (or every untuned model). Objective priority: **1) no OOM, 2) maximum context, 3) maximum TPS**. Saves the per-model profile for `model use` and `model bench`. Models whose GGUF cannot be loaded (unsupported architecture, corrupted file) are reported as **unsupported model** and autotune aborts early instead of grinding through all combos. |
 | `model bench-diff` / `model bench-compare` | Compare two benchmark TSV runs |
 | `model bench-history` | Summarise recent saved benchmark TSV runs |
@@ -402,6 +402,36 @@ one, runs the burn prompt, collects TPS, and writes a TSV file to
 `$HOME/.llm/bench_YYYYMMDD_HHMMSS.tsv` — beside the registry, not on the model
 drive — for historical comparison. Results are
 displayed in a box-drawn summary table.
+
+### Capability eval stage
+
+Speed alone cannot say what a model is *for*, so after the burn prompt each
+row that produced a measured rate also runs a capability eval against the same
+production server, while it is still up:
+
+| Axis | Tool | What it measures |
+|---|---|---|
+| perf | `tools/llm_benchmark.py run` | TTFT / decode / observed prompt-token percentiles over `config/bench/workloads.jsonl` (8 synthetic prompts) |
+| outcomes | `tools/llm_outcome_cases.py --run` | The 12 held-out right-answer cases across chat/legal/agentic/mix → correct / incorrect / abstain / invalid |
+| contract | `tools/llm_task_quality.py` | The same legal/agentic probes autotune certifies against (strict policy) |
+
+Artefacts persist under `~/.llm/evals/<run_id>/` (per-run detail),
+`~/.llm/evals/latest/` (latest per model), and `~/.llm/outcomes/` — the
+directory `tools/llm_selection_report.py --outcomes` already reads, so the
+existing selection report joins correctness with the registry's certified
+figures with no extra wiring. A per-run `~/.llm/evals/eval_<run_id>.tsv`
+summarises every row (accuracy, outcome counts, contract pass ratios, perf
+medians). Each phase has its own timeout and a skip knob; a failed phase is
+named in the TSV notes column and never aborts the sweep.
+
+Knobs: `LLM_BENCH_EVAL=0` or `model bench --no-eval` restores the speed-only
+bench; `LLM_BENCH_SKIP_PERF` / `LLM_BENCH_SKIP_OUTCOMES` /
+`LLM_BENCH_SKIP_CONTRACT` skip one axis;
+`LLM_BENCH_EVAL_REPETITIONS` (default 3), `LLM_BENCH_CONTRACT_REPEAT`
+(default 3), `LLM_BENCH_EVAL_REQUEST_TIMEOUT` (default 300s) and the per-phase
+`LLM_BENCH_EVAL_{PERF,OUTCOMES}_TIMEOUT` bounds tune the cost. Expect roughly
+15–40 extra minutes per model for the full stage — it is opt-out, not opt-in,
+because capability rating is the point of the sweep.
 
 ## Reproducible Performance Benchmark
 

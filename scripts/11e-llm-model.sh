@@ -1,7 +1,25 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 174
+# Module Version: 176
+#   v176 (2026-12-08): `model list` gains an EVAL column — the held-out correctness
+#     accuracy the last bench capability eval recorded for the row
+#     (evals/latest/<safe-file>.outcomes.json), '-' when never evaluated; --json
+#     carries the same figure as eval_accuracy (null when absent).  The column is
+#     measured like the rest: widths come from the rendered rows.
+#   v175 (2026-12-08): `model bench` gains the capability-eval stage.  A row that
+#     reaches a measured rate now also runs three axes against the production
+#     server __model_use launched — tools/llm_benchmark.py (TTFT/prefill/decode
+#     percentiles over config/bench/workloads.jsonl), tools/llm_outcome_cases.py
+#     --run (the 12 held-out right-answer cases), and tools/llm_task_quality.py
+#     on the same legal/agentic probes autotune certifies — because speed alone
+#     cannot say what a model is FOR.  Artefacts persist under
+#     $LLM_STATE_DIR/evals/<run>/ and evals/latest/, with the outcomes copy in
+#     $LLM_STATE_DIR/outcomes/ where tools/llm_selection_report.py already reads;
+#     a per-run evals TSV summarises every row.  Each phase has its own timeout
+#     and skip knob and never aborts the sweep; LLM_BENCH_EVAL=0 or
+#     `model bench --no-eval` restores the speed-only bench.  The registry
+#     schema is untouched — ratings live in artefacts, not columns.
 #   v174 (2026-12-08): `model list`'s legend puts each row marker on its own line under a
 #     blank separator.  One crowded line ("> loaded now    * default    model info N = the
 #     full row …") read as a sentence rather than as two legend entries, which is how a
@@ -1691,6 +1709,23 @@ function __model_list_ctx() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_list_eval_accuracy <registry-file> — the held-out correctness accuracy
+# the last `model bench` capability eval recorded for this row, as a 0..1
+# fraction on stdout (empty when the row was never evaluated).  Reads the same
+# artefact the bench writes: $LLM_STATE_DIR/evals/latest/<safe-file>.outcomes.json,
+# where <safe-file> is the registry file path with every non [A-Za-z0-9._-] byte
+# folded to '_' — the transform __bench_eval_row applies.
+# @returns 0 always; an absent/unreadable artefact prints nothing.
+# ---------------------------------------------------------------------------
+function __model_list_eval_accuracy() {
+    local _safe="${1//[^A-Za-z0-9._-]/_}"
+    local _p="${LLM_STATE_DIR:-$HOME/.llm}/evals/latest/${_safe}.outcomes.json"
+    [[ -f "$_p" ]] || return 0
+    # swallow-ok: an unreadable artefact shows no rating; the listing must not fail on it
+    jq -r '.summary.accuracy // empty' "$_p" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
 # __model_list
 # @description Display the numbered registry with active/default markers and drive usage.
 # @returns 0 on success, 1 if the registry does not exist.
@@ -1732,16 +1767,19 @@ function __model_list() {
             [[ "$num" == "#" || -z "$num" ]] && continue
             local quant_rating="unknown"
             quant_rating=$(__llm_quant_rating "$file")
+            local _eval_acc=""
+            _eval_acc=$(__model_list_eval_accuracy "$file")
+            [[ "$_eval_acc" =~ ^[0-9]+([.][0-9]+)?$ ]] || _eval_acc="null"
             local is_active="false"
             local is_default_json="false"
             [[ "${in_vram:-no}" == "yes" ]] && is_active="true"
             [[ "${is_default:-no}" == "yes" ]] && is_default_json="true"
             (( first )) || printf ',\n'
             printf '    {"num":%s,"name":"%s","file":"%s","size":"%s","quant_cache":"%s","arch":"%s",\
-"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s"}' \
+"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s}' \
                 "$num" "$(__llm_json_escape "$name")" "$(__llm_json_escape "$file")" "$size" "$(__llm_json_escape "$quant_cache")" \
                 "$(__llm_json_escape "$arch")" "$gpu_layers" "$(__llm_json_escape "${gguf_ctx:--}")" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
-                "$(__llm_json_escape "$backend")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")"
+                "$(__llm_json_escape "$backend")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")" "$_eval_acc"
             first=0
         done < "$LLM_REGISTRY"
         printf '\n  ],\n'
@@ -1779,8 +1817,8 @@ function __model_list() {
     # drops (arch, backend, flash-attn, sampler, sample count/spread, the P2 profile)
     # stays in --json, --plain and `model info N`.
     local -a _r_mark=() _r_num=() _r_name=() _r_size=() _r_tps=() _r_verd=()
-    local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_color=()
-    local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5
+    local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_eval=() _r_color=()
+    local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5 _w_eval=4
 
     # Fields this view reads, then the ones it binds for position only (underscored, so
     # SC2034 stays quiet and a reader can see which columns this table does not show).
@@ -1848,10 +1886,19 @@ function __model_list() {
         then
             _quant_disp="${quant_cache%%/*} · ${quant_cache#*/}"
         fi
+        # EVAL is the held-out correctness accuracy from the last bench capability
+        # eval (evals/latest/<file>.outcomes.json), '-' when the row was never
+        # evaluated — a missing rating must not read as a zero.
+        local _eval_raw _eval_disp="-"
+        _eval_raw=$(__model_list_eval_accuracy "$_file")
+        if [[ "$_eval_raw" =~ ^[0-9]+([.][0-9]+)?$ ]]
+        then
+            _eval_disp=$(awk -v a="$_eval_raw" 'BEGIN{printf "%d%%", a*100+0.5}')
+        fi
         _r_mark+=("$marker"); _r_num+=("$num"); _r_name+=("$name")
         _r_size+=("$size"); _r_tps+=("$_tps_disp"); _r_verd+=("$_verdict_disp")
         _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
-        _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp")
+        _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp"); _r_eval+=("$_eval_disp")
         _r_color+=("$color")
         (( ${#name} > _w_name )) && _w_name=${#name}
         (( ${#size} > _w_size )) && _w_size=${#size}
@@ -1862,24 +1909,25 @@ function __model_list() {
         (( ${#_tuned_disp} > _w_tuned )) && _w_tuned=${#_tuned_disp}
         (( ${#_offload_disp} > _w_off )) && _w_off=${#_offload_disp}
         (( ${#_quant_disp} > _w_quant )) && _w_quant=${#_quant_disp}
+        (( ${#_eval_disp} > _w_eval )) && _w_eval=${#_eval_disp}
     done < "$LLM_REGISTRY"
 
     local _col_spec _list_rule _rule_w _line
-    _col_spec="%s%2s  %-${_w_name}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
+    _col_spec="%s%2s  %-${_w_name}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
     _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
-        + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
+        + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
     printf -v _list_rule '%*s' "$_rule_w" ''
     _list_rule="${_list_rule// /${BOX_SL}}"
 
     printf '\n%s' "$C_Dim"
-    printf -v _line "$_col_spec" "  " "#" "MODEL" "SIZE" "TOK/S" "VERDICT" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
+    printf -v _line "$_col_spec" "  " "#" "MODEL" "SIZE" "TOK/S" "VERDICT" "EVAL" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
     printf '%s%s\n' "${_line%"${_line##*[! ]}"}" "$C_Reset"
     printf '%s%s%s\n' "$C_Dim" "$_list_rule" "$C_Reset"
     local _i _line
     for _i in "${!_r_num[@]}"
     do
         printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" \
-            "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_ctx[$_i]}" \
+            "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_eval[$_i]}" "${_r_ctx[$_i]}" \
             "${_r_gguf[$_i]}" "${_r_tuned[$_i]}" "${_r_off[$_i]}" "${_r_quant[$_i]}"
         printf '%s%s%s\n' "${_r_color[$_i]}" "${_line%"${_line##*[! ]}"}" "$C_Reset"
     done
@@ -1890,6 +1938,8 @@ function __model_list() {
         "VERDICT  whether that speed can be trusted: certified = it repeats on a quiet box;"
         "         indicative = a check failed, so treat it as a best effort (the failed check"
         "         is named, e.g. \"drift 59.2%\"); untuned = autotune has never run."
+        "EVAL     held-out correctness accuracy from the last bench capability eval;"
+        "         '-' means the row has never been evaluated."
         "CTX      the context window this row runs at; for a tuned row, the window autotune certified."
         "GGUF     the most context this file supports, estimated from its own metadata."
         "TUNED    yes = autotune has run for this row; no = never autotuned."
@@ -4731,6 +4781,32 @@ function __bench_heavy_lock_release() {
     fi
 }
 
+# __bench_eval_enabled — is the capability-eval stage on for this bench run?
+# LLM_BENCH_EVAL=0 (or `model bench --no-eval`) restores the speed-only bench.
+# Top-level (not inside __model_bench) because the evals-TSV init calls it before
+# the inner __bench_* helper definitions execute.
+function __bench_eval_enabled() {
+    case "${LLM_BENCH_EVAL:-1}" in
+        0|false|no|off) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# __bench_eval_python — the .venv interpreter the eval tools run under (AGENTS §2).
+function __bench_eval_python() {
+    if [[ -n "${TAC_PYTHON:-}" && -x "${TAC_PYTHON}" ]]
+    then
+        printf '%s\n' "$TAC_PYTHON"
+        return 0
+    fi
+    if declare -f _tac_python_path >/dev/null 2>&1
+    then
+        _tac_python_path "${TACTICAL_REPO_ROOT:-.}"
+        return 0
+    fi
+    printf 'python3\n'
+}
+
 # __model_bench — bench the selected registry rows one at a time, restoring traps after each.
 function __model_bench() {
     local -a bench_selectors=("$@")
@@ -4927,6 +5003,27 @@ function __model_bench() {
     local bench_log_dir="${TAC_CACHE_DIR:-/dev/shm}/llm-bench-logs/${bench_run_id}"
     mkdir -p "$bench_log_dir" 2>/dev/null
 
+    # The capability-eval stage's per-run summary.  Lives under LLM_STATE_DIR
+    # (~/.llm), NOT /dev/shm like bench_log_dir: ratings must survive a reboot.
+    local _bench_eval_tsv=""
+    if __bench_eval_enabled
+    then
+        _bench_eval_tsv="${LLM_STATE_DIR}/evals/eval_${bench_run_id}.tsv"
+        # swallow-ok: an unwritable evals dir downgrades to per-run artefacts only; the bench still runs
+        if ! mkdir -p "${LLM_STATE_DIR}/evals" 2>/dev/null
+        then
+            _bench_eval_tsv=""
+        fi
+    fi
+    if [[ -n "$_bench_eval_tsv" ]]
+    then
+        local _eval_hdr=$'#\tmodel\tfile\tacc\tcorrect\tincorrect\tabstain\tinvalid'
+        _eval_hdr+=$'\tcontract_legal\tcontract_agentic\tperf_decode_med\tttft_p90_ms'
+        _eval_hdr+=$'\tnotes'
+        # swallow-ok: an unwritable evals file downgrades to per-run artefacts only; the bench still runs
+        printf '%s\n' "$_eval_hdr" > "$_bench_eval_tsv" 2>/dev/null || _bench_eval_tsv=""
+    fi
+
     local _bench_watchdog_was_active=0
     # swallow-ok: the probe's failure IS the answer: an inactive timer has nothing to stop
     if systemctl --user is-active --quiet "$bench_watchdog_timer" 2>/dev/null
@@ -5001,6 +5098,7 @@ function __model_bench() {
     fi
 
     local -a b_num=() b_name=() b_file=() b_size=() b_arch=() b_gpu=() b_tps=() b_notes=()
+    local -a b_quant=() b_ctx=()
 
 # __bench_clock_start <log> — sample the SM clock and GPU utilisation while a row runs.
 #
@@ -5151,6 +5249,270 @@ function __bench_unclamp() {
     return 1
 }
 
+# __bench_eval_row <i> — capability eval for bench row <i> while its server is up.
+#
+# The bench proves a row LOADS and how fast it decodes; this proves what it can
+# DO.  Three measured axes run against the production server __model_use
+# launched, using the repo's own tools (no new harness):
+#   perf       tools/llm_benchmark.py       — TTFT/prefill/decode percentiles
+#                                            over config/bench/workloads.jsonl
+#   outcomes   tools/llm_outcome_cases.py   — the 12 held-out right-answer cases
+#   contract   tools/llm_task_quality.py    — the same legal/agentic probes
+#                                            autotune certifies against
+# Artefacts land in $LLM_STATE_DIR/evals/<run>/ (per-run detail), evals/latest/
+# (per-model latest), and $LLM_STATE_DIR/outcomes/ — the directory
+# tools/llm_selection_report.py already reads.  A per-run evals TSV summarises
+# every row.  Every phase is bounded by its own timeout and non-fatal: a failed
+# phase is named in the TSV notes column and never aborts the sweep.
+# The phases are separate functions (each well under the §18.3 100-line bar) and
+# share this frame's locals through dynamic scope — _eval_root, _run_dir, _safe,
+# _log, _py, _base, _url, _req_timeout, _served, _notes and the b_* row arrays —
+# the same convention the other __bench_* helpers above use.
+function __bench_eval_row() {
+    local _i="$1"
+    __bench_eval_enabled || return 0
+    local _num="${b_num[$_i]:-}" _name="${b_name[$_i]:-}" _file="${b_file[$_i]:-}"
+    [[ -n "$_file" ]] || return 0
+
+    local _eval_root="${LLM_STATE_DIR}/evals"
+    local _run_dir="$_eval_root/${bench_run_id:-manual}"
+    # swallow-ok: an unwritable artefact dir skips the stage; the bench row still stands
+    if ! mkdir -p "$_run_dir" "$_eval_root/latest" "${LLM_STATE_DIR}/outcomes" 2>/dev/null
+    then
+        __tac_info "Bench" "[eval artefact dir unavailable — capability eval skipped]" "$C_Warning"
+        return 0
+    fi
+    local _safe="${_file//[^A-Za-z0-9._-]/_}"
+    local _log="${bench_log_dir}/eval-${_num}.log"
+    local _py
+    _py="$(__bench_eval_python)"
+    local _base="http://127.0.0.1:${LLM_PORT}"
+    local _url="$_base/v1/chat/completions"
+    local _req_timeout="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
+    [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
+    local _notes=""
+
+    # The id the served endpoint reports is the identity the outcomes artefact
+    # records, and the one llm_selection_report.py joins on (basename-normalised
+    # there).  An unanswered probe falls back to the file name; the eval still runs.
+    local _models=""
+    # swallow-ok: an unanswered /v1/models falls back to the file name; the eval still runs
+    _models=$(curl -fsS --max-time 10 "$_base/v1/models" 2>/dev/null) || _models=""
+    local _served=""
+    _served=$(jq -r '.data[0].id // empty' <<< "$_models" 2>>"$_log") || _served=""
+    [[ -n "$_served" ]] || _served="${_file##*/}"
+
+    __bench_eval_perf "$_i"
+    __bench_eval_outcomes "$_i"
+    __bench_eval_contract "$_i"
+    __bench_eval_summary
+
+    (( ${#_notes} > 0 )) && __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+    return 0
+}
+
+# __bench_eval_perf <i> — phase 1: throughput profile through tools/llm_benchmark.py.
+# Non-fatal: a failed run is named in the notes and the sweep continues.
+function __bench_eval_perf() {
+    local _i="$1"
+    local _wl_file="${TACTICAL_REPO_ROOT}/config/bench/workloads.jsonl"
+    [[ "${LLM_BENCH_SKIP_PERF:-0}" != "1" && -f "$_wl_file" ]] || return 0
+    local _ctx="${b_ctx[$_i]:-}"
+    [[ "$_ctx" =~ ^[0-9]+$ && "$_ctx" -gt 0 ]] || _ctx=4096
+    local _rtv="${LLAMA_BUILD_VERSION:-unknown}"
+    [[ -n "$_rtv" && "$_rtv" != "unknown" ]] || _rtv="llama.cpp"
+    local _rbuild=""
+    # swallow-ok: an unreadable build identity records "unknown", a value the artefact accepts
+    _rbuild=$(__bench_build_identity 2>/dev/null | cut -f3) || _rbuild=""
+    [[ -n "$_rbuild" ]] || _rbuild="unknown"
+    local _perf_timeout="${LLM_BENCH_EVAL_PERF_TIMEOUT:-3600}"
+    [[ "$_perf_timeout" =~ ^[0-9]+$ ]] || _perf_timeout=3600
+    local _perf_json="$_run_dir/${_safe}.perf.json"
+    local _perf_rc=0
+    __bench_run_with_timeout "$_perf_timeout" \
+        env PYTHONPATH="$TACTICAL_REPO_ROOT" "$_py" \
+        "$TACTICAL_REPO_ROOT/tools/llm_benchmark.py" run \
+        --endpoint "$_base" \
+        --workloads "$_wl_file" \
+        --output "$_perf_json" --force \
+        --model-id "$_served" \
+        --model-file "$LLAMA_MODEL_DIR/${b_file[$_i]}" \
+        --quantization "${b_quant[$_i]:-unknown}" \
+        --runtime-version "$_rtv" \
+        --runtime-build "$_rbuild" \
+        --context-size "$_ctx" \
+        --gpu-index 0 \
+        --max-tokens "${LLM_BENCH_EVAL_MAX_TOKENS:-256}" \
+        --repetitions "${LLM_BENCH_EVAL_REPETITIONS:-3}" \
+        --warmups "${LLM_BENCH_EVAL_WARMUPS:-1}" \
+        --concurrency 1 \
+        --timeout "$_req_timeout" >>"$_log" 2>&1 || _perf_rc=$?
+    if [[ "$_perf_rc" -eq 0 && -f "$_perf_json" ]]
+    then
+        # swallow-ok: the per-run copy is the artefact of record; latest/ is a convenience
+        cp "$_perf_json" "$_eval_root/latest/${_safe}.perf.json" 2>/dev/null || true
+    else
+        _notes="${_notes:+$_notes; }perf failed (rc=${_perf_rc})"
+    fi
+    return 0
+}
+
+# __bench_eval_outcomes <i> — phase 2: held-out right-answer cases.
+function __bench_eval_outcomes() {
+    [[ "${LLM_BENCH_SKIP_OUTCOMES:-0}" != "1" ]] || return 0
+    local _out_json="$_run_dir/${_safe}.outcomes.json"
+    local _out_timeout="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-2400}"
+    [[ "$_out_timeout" =~ ^[0-9]+$ ]] || _out_timeout=2400
+    local _out_rc=0
+    __bench_run_with_timeout "$_out_timeout" \
+        env PYTHONPATH="$TACTICAL_REPO_ROOT" "$_py" \
+        "$TACTICAL_REPO_ROOT/tools/llm_outcome_cases.py" --run \
+        --base-url "$_base/v1" \
+        --model "$_served" \
+        --write "$_out_json" \
+        --json \
+        --timeout "$_req_timeout" >>"$_log" 2>&1 || _out_rc=$?
+    if [[ -f "$_out_json" ]]
+    then
+        # swallow-ok: the per-run artefact is the record; latest/ is a convenience copy
+        cp "$_out_json" "$_eval_root/latest/${_safe}.outcomes.json" 2>/dev/null || true
+        # swallow-ok: same — the outcomes/ copy feeds llm_selection_report.py when it lands
+        cp "$_out_json" "${LLM_STATE_DIR}/outcomes/${_safe}.json" 2>/dev/null || true
+    else
+        _notes="${_notes:+$_notes; }outcomes failed (rc=${_out_rc})"
+    fi
+    return 0
+}
+
+# __bench_eval_contract <i> — phase 3: llm_task_quality.py on the autotune probes.
+function __bench_eval_contract() {
+    [[ "${LLM_BENCH_SKIP_CONTRACT:-0}" != "1" ]] || return 0
+    # prompt-sets.sh is a standalone library, not an interactive module — load it
+    # on demand through the shared helper, same guard as __model_register_trained.
+    if ! type -t __prompt_set_revision >/dev/null
+    then
+        # swallow-ok: a missing prompt-sets degrades the contract phase to a note, not a failed bench
+        __tac_source_submodules "$TACTICAL_REPO_ROOT/scripts" "llm-model" prompt-sets || true
+    fi
+    local _repeat="${LLM_BENCH_CONTRACT_REPEAT:-3}"
+    [[ "$_repeat" =~ ^[0-9]+$ ]] || _repeat=3
+    (( _repeat < 1 )) && _repeat=1
+    local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:256,temperature:0}'
+    local _work _probe _payload _resp _resp_file _checker_out _got=0
+    local -a _con_files=()
+    for _work in legal agentic
+    do
+        case "$_work" in
+            legal)   _probe="${PROMPTS_LEGAL[1]:-}" ;;
+            agentic) _probe="${PROMPTS_AGENTIC[0]:-}" ;;
+        esac
+        [[ -n "$_probe" ]] || continue
+        _resp_file="$_run_dir/${_safe}.contract.${_work}.responses.jsonl"
+        # swallow-ok: an unwritable responses file skips this workload; _got stays 0 and the note says so
+        : > "$_resp_file" 2>/dev/null || continue
+        _got=0
+        local _rep
+        for (( _rep=0; _rep < _repeat; _rep++ ))
+        do
+            # swallow-ok: a payload that cannot be built skips this rep; _got reports the real count
+            _payload=$(jq -nc --arg p "$_probe" "$_payload_filter" 2>/dev/null) || _payload=""
+            [[ -n "$_payload" ]] || break
+            local -a _curl=(curl -fsS --max-time "$_req_timeout" -H "Content-Type: application/json")
+            _curl+=(-d "$_payload" "$_url")
+            # swallow-ok: a failed probe request is simply not counted; _got reports the real sample size
+            _resp=$("${_curl[@]}" 2>/dev/null) || _resp=""
+            [[ -n "$_resp" ]] || continue
+            # swallow-ok: an unwritable responses file loses this sample; _got still reports requests made
+            printf '%s\n' "$_resp" >> "$_resp_file" 2>/dev/null || true
+            _got=$(( _got + 1 ))
+        done
+        if (( _got > 0 ))
+        then
+            _checker_out="$_run_dir/${_safe}.contract.${_work}.json"
+            local -a _tk=("$_py" "$TACTICAL_REPO_ROOT/tools/llm_task_quality.py"
+                --workload "$_work" --repeat "$_got" --json)
+            # swallow-ok: the checker's exit status IS the verdict; --json output is the artefact either way
+            "${_tk[@]}" < "$_resp_file" > "$_checker_out" 2>>"$_log" || true
+            _con_files+=("$_checker_out")
+        else
+            _notes="${_notes:+$_notes; }contract-${_work}: no responses"
+        fi
+    done
+    if (( ${#_con_files[@]} == 0 ))
+    then
+        _notes="${_notes:+$_notes; }contract produced no verdicts"
+        return 0
+    fi
+    local _con_json="$_run_dir/${_safe}.contract.json"
+    "$_py" - "$_run_dir" "$_safe" "$_served" "${_con_files[@]}" <<'PYEOF' > "$_con_json" 2>>"$_log"
+import json, os, sys
+d, safe, model = sys.argv[1], sys.argv[2], sys.argv[3]
+out = {"model": model, "policy": "strict"}
+for path in sys.argv[4:]:
+    workload = os.path.basename(path).rsplit(".", 2)[-2]
+    try:
+        with open(path, encoding="utf-8") as handle:
+            out[workload] = json.load(handle)
+    except Exception as exc:  # a missing verdict file is data, not a crash
+        out[workload] = {"error": str(exc)}
+print(json.dumps(out))
+PYEOF
+    # swallow-ok: latest/ is a convenience copy; the per-run artefact is the record
+    cp "$_con_json" "$_eval_root/latest/${_safe}.contract.json" 2>/dev/null || true
+    return 0
+}
+
+# __bench_eval_summary — append one TSV row for the row just evaluated.
+function __bench_eval_summary() {
+    [[ -n "${_bench_eval_tsv:-}" ]] || return 0
+    local _eval_fields=""
+    # swallow-ok: the summariser is best-effort — a missing artefact yields dashes, stderr stays out
+    _eval_fields=$("$_py" - "$_run_dir" "$_safe" <<'PYEOF' 2>/dev/null
+import json, os, sys
+d, safe = sys.argv[1], sys.argv[2]
+def load(name):
+    try:
+        with open(os.path.join(d, name), encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return None
+out = load(f"{safe}.outcomes.json") or {}
+summ = out.get("summary") or {}
+counts = summ.get("counts") or {}
+acc = summ.get("accuracy")
+acc_s = f"{acc:.3f}" if isinstance(acc, (int, float)) else "-"
+con = load(f"{safe}.contract.json") or {}
+def cfield(workload):
+    v = con.get(workload) or {}
+    p, n = v.get("passed"), v.get("probes")
+    return f"{p}/{n}" if isinstance(p, int) and isinstance(n, int) and n else "-"
+perf = load(f"{safe}.perf.json") or {}
+dec, ttft = [], []
+for w in perf.get("workloads") or []:
+    s = w.get("summary") or {}
+    dv = (s.get("decode_tokens_per_second") or {}).get("median")
+    tv = (s.get("ttft_ms") or {}).get("p90")
+    if isinstance(dv, (int, float)):
+        dec.append(dv)
+    if isinstance(tv, (int, float)):
+        ttft.append(tv)
+dec_s = f"{sorted(dec)[len(dec) // 2]:.2f}" if dec else "-"
+ttft_s = f"{max(ttft):.0f}" if ttft else "-"
+print("\t".join([
+    acc_s, str(counts.get("correct", "-")), str(counts.get("incorrect", "-")),
+    str(counts.get("abstain", "-")), str(counts.get("invalid", "-")),
+    cfield("legal"), cfield("agentic"), dec_s, ttft_s,
+]))
+PYEOF
+)
+    [[ -n "$_eval_fields" ]] || _eval_fields=$'\t\t\t\t\t\t\t\t'
+    local _eval_line
+    printf -v _eval_line '%s\t%s\t%s\t%s\t%s' "$_num" "$_name" "$_file" "$_eval_fields" "$_notes"
+    # swallow-ok: the TSV is the run's summary; a failed append loses a line, not the artefacts
+    printf '%s\n' "$_eval_line" >> "$_bench_eval_tsv" 2>/dev/null || true
+    return 0
+}
+
     # NOTE: the __bench_* helpers below are deliberately global.  Bash has no
     # function-local functions, so defining them here registers them for the
     # whole shell; that is required because they are invoked from EXIT/INT/TERM
@@ -5218,6 +5580,10 @@ function __bench_unclamp() {
         b_size+=("$size")
         b_arch+=("${_arch:-}")
         b_gpu+=("${gpu_layers:-0}")
+        # The eval stage needs the weight quant and certified ctx for the
+        # llm_benchmark manifest; both are already bound by the positional read.
+        b_quant+=("${_quant_cache%%/*}")
+        b_ctx+=("${_ctx:-0}")
     done < "$LLM_REGISTRY"
 
     if (( ${#b_num[@]} == 0 ))
@@ -5537,6 +5903,15 @@ function __bench_unclamp() {
         local _row_note="$bench_reason"
         [[ -n "$win_note" ]] && _row_note="${_row_note:+$_row_note; }$win_note"
         b_notes+=("$_row_note")
+        # Capability eval while THIS row's server is still up (the production
+        # launch __model_use made).  Gated on a real measured rate: FAIL/VOID
+        # rows have nothing trustworthy to rate, and the stage honours
+        # LLM_BENCH_EVAL=0 / --no-eval and its per-axis skip knobs.
+        if [[ "$tps" =~ ^[0-9]+([.][0-9]+)?([[:space:]]+tps)?$ ]]
+        then
+            # swallow-ok: eval is best-effort by contract; each phase bounds itself
+            __bench_eval_row "$i" || true
+        fi
         # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
         __model_stop 2>/dev/null
         printf "\nClearing VRAM\n"
@@ -5603,6 +5978,13 @@ function __bench_unclamp() {
         _bench_save_rc=1
     fi
     __tac_info "Bench Logs" "$bench_log_dir" "$C_Dim"
+    if [[ -n "${_bench_eval_tsv:-}" && -f "$_bench_eval_tsv" ]]
+    then
+        __tac_info "Eval" "[$_bench_eval_tsv]" "$C_Dim"
+        local _eval_footer="artefacts: ${LLM_STATE_DIR}/evals/latest/"
+        _eval_footer+=" — report: tools/llm_selection_report.py --outcomes ${LLM_STATE_DIR}/outcomes"
+        __tac_info "Eval" "[$_eval_footer]" "$C_Dim"
+    fi
 
     # Rotate old bench log directories — keep only the last 5 runs.
     local _bench_log_base="${TAC_CACHE_DIR:-/dev/shm}/llm-bench-logs"
@@ -6925,10 +7307,28 @@ function model() {
             ;;
 
         bench)
+            # Capability-eval flags are consumed HERE, before selector matching:
+            # a "--no-eval" left in "$@" would be substring-matched against model
+            # names like any other selector text.
+            local -a _bench_eval_args=()
+            local _bench_eval_arg
+            for _bench_eval_arg in "$@"
+            do
+                case "$_bench_eval_arg" in
+                    --no-eval|--skip-eval) export LLM_BENCH_EVAL=0 ;;
+                    *) _bench_eval_args+=("$_bench_eval_arg") ;;
+                esac
+            done
+            if (( ${#_bench_eval_args[@]} > 0 ))
+            then
+                set -- "${_bench_eval_args[@]}"
+            else
+                set --
+            fi
             # Check subcommand: --check / check queries lock status without running.
             case "${1:-}" in
                 --help|-h|help)
-                    echo "Usage: model bench [MODEL ...]"
+                    echo "Usage: model bench [--no-eval] [MODEL ...]"
                     echo ""
                     echo "Selectors (OR semantics):"
                     echo "  - Number: exact model row match (e.g. 6 15)"
@@ -6938,8 +7338,13 @@ function model() {
                     echo "  model bench"
                     echo "  model bench 6 15"
                     echo "  model bench qwen phi"
+                    echo "  model bench --no-eval        (speed-only, skip capability eval)"
                     echo ""
                     echo "Environment knobs:"
+                    echo "  LLM_BENCH_EVAL               0 disables the capability-eval stage"
+                    echo "  LLM_BENCH_SKIP_PERF/OUTCOMES/CONTRACT   Skip one eval axis"
+                    echo "  LLM_BENCH_EVAL_REPETITIONS   Perf workload repetitions (default 3)"
+                    echo "  LLM_BENCH_CONTRACT_REPEAT    Contract probes per workload (default 3)"
                     echo "  LLM_BENCH_MODEL_TIMEOUT      Per-model timeout seconds"
                     echo "  LLM_BENCH_REQUEST_TIMEOUT    Burn request timeout seconds"
                     echo "  LLM_BENCH_BURN_TOKENS        Burn max_tokens (default 768)"
