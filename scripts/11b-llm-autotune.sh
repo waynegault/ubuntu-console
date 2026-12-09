@@ -1,14 +1,17 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 58
+# Module Version: 59
+#   v59 (2026-12-09): the v57/v56 history lines lose their own `# Module Version:` markers,
+#     so the module carries ONE anchored header.  The loader sums every anchored match, so
+#     three headers read this module as 171 rather than 58 — a miscount, not formatting —
+#     and tests/unit/11-module-versions.bats refuses the tree for it.
 #   v58 (2026-12-08): __llm_autotune_done_for_model read the backend from field 14,
 #     which is fit_target_mb — backend is field 15 (schema v7; profile_save's own
 #     writer says "$14 = fit; $15 = backend").  norm_backend("256") never matched a
 #     real backend, so the check answered "not done" for EVERY row and `model bench`
 #     re-ran a full autotune sweep on models already certified — measured live
 #     2026-12-08 on row 1, which entered a 262144-ctx probe despite autotuned=yes.
-# Module Version: 57
 #   v57 (2026-12-08): a complete split model is no longer refused as a short file.  Two
 #   faults made Qwen3-Coder-Next Q4_K_M (4 parts, byte-exact against the hub) refuse in
 #   pre-flight as loader_vintage after 74 s: the layout census skipped u16 values, so its
@@ -16,7 +19,6 @@
 #   split was refused even when every part sat beside part 1, although llama.cpp loads the
 #   set from part 1 by that naming convention.  The census now reads u16/u8 values, and
 #   __gguf_layout_verdict takes the file path and answers ok for a complete set.
-# Module Version: 56
 #   v56 (2026-12-08): the gguf_ctx insert-at-8 in profile_save and the snapshot
 #     remap now fires only on PRE-gguf_ctx rows (NF <= 49).  Keyed on NF < ncols,
 #     the engram column's arrival (header 51 wide) would have shifted every live

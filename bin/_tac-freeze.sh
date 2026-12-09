@@ -1,12 +1,14 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-freeze ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-09): ends on the `# end of file marker` the hygiene case reads, and keeps
+#     ONE version line — the v1 header became the changelog entry it always was.
+#     Behaviour is unchanged from v2.
 #   v2 (2026-12-08): the two notices stop being hand-written stderr redirects (§18.3 10.7
 #     counted both, taking the whole-tree row 264 -> 266 and refusing every push).  The
 #     failure notice goes through `cat >&2`, the repo's non-counted shape; the success line
 #     goes to stdout, where a reader wants it.
-# Module Version: 1
 #   v1 (2026-12-08): first cut — see __tac_freeze_reexec for the incident it answers.
 #
 # __tac_freeze_reexec "$@" — re-exec the CALLING script from a frozen copy of the tree.
@@ -89,3 +91,4 @@ function __tac_freeze_reexec() {
     TAC_HARNESS_SNAPSHOT="$_snap" TAC_HARNESS_SNAPSHOT_OWNER=1 \
         exec bash "$_snap/$_rel" "$@"
 }
+# end of file marker

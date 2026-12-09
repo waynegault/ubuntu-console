@@ -35,12 +35,18 @@ setup() {
 }
 
 @test "lane-certification: an undeclared value change turns it RED" {
-    # The gate's teeth, driven the way a careless edit would drive it: a COPY of the
-    # tracked chat lane with its threads changed and its declaration untouched.  The
-    # gate exposes `systemd/` as a module attribute, so the copy is loaded by name and
-    # CALLED — no pytest run, so the repo's own units are never mutated.
-    local unit="$COPIES/llama-cuda-qwen3coder-30b-chat.service"
-    sed -i 's/--threads 10 /--threads 7 /' "$unit"
+    # The gate's teeth, on a subject the FIXTURE owns.  The fixture lane is certified by
+    # the fixture row inside tests/test_lane_certification.py, so this case proves the
+    # rule on either box without reading a registry or mutating a tracked unit.  The
+    # careless edit changes a served thread count and leaves no declaration behind.
+    #
+    # It drives test_undeclared_deviations, the function that owns this property.  The
+    # tracked 30B lane used to carry per-field declarations; the 2026-12-08 autotune made
+    # it serve its row, so there is no declaration left to fall out of step and a copy of
+    # that lane no longer has teeth.
+    local unit="$COPIES/llama-cuda-fixture-chat.service"
+    cp "$REPO_ROOT/tests/fixtures/lane-certification/llama-cuda-fixture-chat.service" "$unit"
+    sed -i 's/--threads 6 /--threads 7 /' "$unit"
     run "$PY" - "$REPO_ROOT" "$unit" <<'PY'
 import importlib.util
 import sys
@@ -52,14 +58,15 @@ gate = importlib.util.module_from_spec(spec)
 sys.modules["tlc"] = gate
 spec.loader.exec_module(gate)
 try:
-    gate.test_declarations_match_what_is_served(unit)
+    gate.test_undeclared_deviations(unit)
 except AssertionError as exc:
     print(exc)
     raise SystemExit(0)
 raise SystemExit("the gate accepted an undeclared change")
 PY
     [ "$status" -eq 0 ]
-    [[ "$output" == *"declares threads=10 but serves 7"* ]]
+    [[ "$output" == *"deviates from its certified row"* ]]
+    [[ "$output" == *"'threads': ('6', '7')"* ]]
 }
 
 @test "lane-certification: every declaration names a field the lane SERVES" {
@@ -95,14 +102,15 @@ PY
     # `grep -o` exits 1 when it matches nothing, and this suite runs with `set -e`-like
     # semantics through bats: pipefail is off but the command substitution would read
     # empty.  A lane with no --ctx-size is its own failure, named.
-    # The EFFECTIVE value is on the ExecStart line; the file's prose quotes 262144 three
-    # times above it (the history and the declaration both name the certified value), so
-    # scanning the whole file reads the old number.
+    # The EFFECTIVE value is on the ExecStart line, not in the prose above it (the history
+    # and the declaration also quote a window), so scan the line the unit actually runs.
+    # The VALUE is certified by the pytest gate's undeclared-deviation check; pinning a
+    # literal here made this case red when the 2026-12-08 autotune moved the lane from
+    # 131072 to 262144, so this case pins only the agreement it names.
     local tracked live unit_line
     unit_line=$(grep '^ExecStart=' "$REPO_ROOT/systemd/llama-cuda-qwen3coder-30b-chat.service" | tail -1)
     tracked=$(printf '%s\n' "$unit_line" | grep -o -- '--ctx-size [0-9]*' | awk '{print $2}')
     [ -n "$tracked" ] || { echo "the tracked chat lane passes no --ctx-size"; return 1; }
-    [ "$tracked" = "131072" ]
     if command -v systemctl >/dev/null 2>&1
     then
         live=$(systemctl --user cat llama-cuda-qwen3coder-30b-chat.service 2>/dev/null \

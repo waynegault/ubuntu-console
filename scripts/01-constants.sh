@@ -2,12 +2,15 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 69
+# Module Version: 70
+#   v70 (2026-12-09): the v68 history line loses its own `# Module Version:` marker, so
+#     the module carries ONE anchored header.  The loader sums every anchored match, so
+#     two headers read this module as 137 rather than 69 — a miscount, not formatting —
+#     and tests/unit/11-module-versions.bats refuses the tree for it.
 #   v69 (2026-12-08): under BATS, LLM_SCAN_WRITE_GUARD_SEC is forced to 0 beside the
 #     LLM_STATE_DIR chokepoint — fixture *.gguf files are born with a fresh mtime, so
 #     the host profile's in-flight window would skip the whole fixture store.  A suite
 #     exercising the guard assigns the var after sourcing and still wins.
-# Module Version: 68
 #   v68 (2026-12-08): __resolve_vscode_bin prefers the CLI of the editor that launched the
 #     shell.  Positron is a VS Code fork with its own remote CLI named `positron`, but it
 #     reports TERM_PROGRAM=vscode, so the old resolver — a hardcoded

@@ -53,6 +53,11 @@ setup() {
     # suite narrows PATH to a stub bin, so the real profile must not be read here: state
     # the fact in the sandbox, exactly as a profile would.
     export TAC_HOST_BASELINE_MODEL="$BASELINE_MODEL"
+    # TAC_SWEEP_PRIMARY is EXPORTED by a box's host profile (asus-n1n-rtx-spark.conf), so
+    # an interactive shell hands it to BATS.  Left inherited, the default-path cases below
+    # assert the box's provider id instead of the repo default they exist to pin; the case
+    # that proves the override sets it explicitly.
+    unset TAC_SWEEP_PRIMARY
     mkdir -p "$TMP/bin"
     cat > "$OPENCLAW_CONFIG" <<'JSON'
 {"agents":{"defaults":{"model":{"primary":"cuda-qwen3coder-30b/qwen3-coder-30b-gpu","fallbacks":["cheaper-inference/deepseek-v4.1-flash-1017"]}}}}
