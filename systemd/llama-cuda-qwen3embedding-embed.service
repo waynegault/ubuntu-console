@@ -1,6 +1,6 @@
 [Unit]
 # install-profile: asus-n1n-rtx-spark
-# CARD: CUDA0 (RTX Spark N1X, Blackwell sm_121a)   MODEL: Qwen3-Embedding-0.6B (Q8_0)   FUNCTION: embeddings
+# CARD: CUDA0 (RTX Spark N1X, Blackwell sm_121a)   MODEL: harrier-oss-v1-0.6b (Q8_0)   FUNCTION: embeddings
 # The UNIT NAME carries the model, because a name that says `embeddinggemma` while the lane loads
 # Qwen3-Embedding is the one artifact a reader trusts first and verifies last — measured 2026-11-05,
 # Wayne read the filename and asked whether the Qwen swap had ever happened.  Renamed from
@@ -19,17 +19,34 @@
 # inside this unit's own memory ceiling (28 blocks x 8 KV heads x 128 key/value, ~112 KiB/token
 # at f16 → ~0.9 GiB of KV plus 610 MB of weights, against MemoryMax=4G).
 #
-# --pooling last, not mean: Qwen3-Embedding is trained for LAST-token pooling (the GGUF's
-# pooling_type is 3). Serving it with mean pooling yields vectors the model never intended.
+# --pooling last, not mean: harrier-oss-v1-0.6b is trained for LAST-token pooling (the GGUF's
+# pooling_type is 3, same as every Qwen3-Embedding-class model). Serving it with mean pooling
+# yields vectors the model never intended.
 #
-# The memory index identity is a hash of (provider, model, providerKey), so the alias change
-# below deliberately invalidates every stored vector and forces one re-embed of the index. That
-# is the honest cost of a different vector space (1024 dims here, 768 before) — old vectors
-# cannot be mixed with new ones.
+# The memory index identity is a hash of (provider, model, providerKey), so an alias change
+# invalidates every stored vector and forces one re-embed of the index. The 2026-11-05 swap
+# (EmbeddingGemma → Qwen3-Embedding) DID pay that cost at 768 → 1024 dims.
 #
-# Port 18080 is the port `memory.search.remote.baseUrl` in ~/.openclaw/openclaw.json has
-# always pointed at.
-Description=llama.cpp server — CUDA tier, Qwen3-Embedding-0.6B, embeddings (port 18080)
+# SWAPPED 2026-12-09 (Wayne's order): Qwen3-Embedding-0.6B → microsoft/harrier-oss-v1-0.6b.
+# The dimension is UNCHANGED at 1024, so no re-index is forced by shape. The vector space is
+# still a different one, so re-embedding remains the honest cost if the index identity hashes
+# the model name — verify before claiming "no re-index".
+#
+# harrier-oss-v1-0.6b is the same ARCHITECTURE as Qwen3-Embedding-0.6B by design (Qwen3Model,
+# 28 blocks, 1024 dims, 16/8 heads, head_dim 128, rope 1e6, 32768 ctx, pooling_type 3), which is
+# why the GGUF metadata matches the old model exactly — that match is expected and is NOT
+# evidence of a mislabelled file.
+#
+# Chosen on measured evidence, not vendor cards: mteb/results parquet, 4782 identical
+# (task, subset) pairs at split=test/is_public. harrier mean 0.793 vs qwen3 0.685, mean delta
+# +0.108, 4308 wins / 454 losses / 20 ties. Retrieval +0.060 (n=551) and STS +0.060 (n=97) —
+# the two that drive memory search — both improve. The vendor cards were NOT comparable:
+# Qwen3's 64.33 is Multilingual v1, harrier's 69.0 is Multilingual v2.
+#
+# Port 18080 is the port the gateway's memory.search.remote points at (~/.openclaw/openclaw.json
+# carries the authored value; the gateway logged ECONNREFUSED 127.0.0.1:18080 every tick while
+# this lane was down from 2026-12-07 13:45).
+Description=llama.cpp server — CUDA tier, harrier-oss-v1-0.6b, embeddings (port 18080)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=600
@@ -40,9 +57,9 @@ StartLimitBurst=6
 # by its launcher against the build it execs.  A unit name is not evidence of a card.
 Environment=LLAMA_GPU=cuda
 # --embeddings restricts the server to the embedding use case.  --pooling last is NOT optional:
-# Qwen3-Embedding is trained for LAST-token pooling (the GGUF's pooling_type is 3), so the mean
-# default would emit vectors the model never intended.  Naming it also keeps the vector space
-# identical if the file is ever swapped for a re-quant of the same model.
+# harrier-oss-v1-0.6b is trained for LAST-token pooling (the GGUF's pooling_type is 3), so the
+# mean default would emit vectors the model never intended.  Naming it also keeps the vector
+# space identical if the file is ever swapped for a re-quant of the same model.
 #
 # --batch-size 8192 --ubatch-size 8192 --parallel 1 (measured 2026-11-01, carried over unchanged):
 #   ubatch 512  -> HTTP 500 "input (559 tokens) is too large... (current batch size: 512)"
@@ -64,7 +81,7 @@ Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
 # REF: "The Hidden Cost of LLM Routing: Why Switching Models Costs More"
 # (Nhu Hoang, TDS 2026-10-20) — https://towardsdatascience.com/the-hidden-cost-of-llm-routing-why-switching-models-costs-more/
 # CARD: SWITCH-CONSOLE-METRICS-001
-ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/Qwen3-Embedding-0.6B-Q8_0.gguf --alias qwen3-embedding-0.6b --port 18080 --host 127.0.0.1 --ctx-size 8192 --batch-size 8192 --ubatch-size 8192 --threads 8 --parallel 1 --cache-ram 0 --embeddings --pooling last --metrics -ngl 99
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/harrier-oss-v1-0.6b-Q8_0.gguf --alias harrier-oss-v1-0.6b --port 18080 --host 127.0.0.1 --ctx-size 8192 --batch-size 8192 --ubatch-size 8192 --threads 8 --parallel 1 --cache-ram 0 --embeddings --pooling last --metrics -ngl 99
 # 610 MB of weights plus ~0.9 GiB of KV at 8192; the memory ceiling here is about bounding a
 # bug, not about capacity.
 Restart=always
