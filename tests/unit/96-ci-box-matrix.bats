@@ -111,15 +111,22 @@ profile() {
     [ "$output" = "ARM64" ]
 }
 
-@test "the repo's own literary matrix is gone: both per-box jobs consume the derived output" {
+@test "every job consumes the derived matrix; only the producer is bare-label" {
     local ci="$REPO_ROOT/.github/workflows/ci.yml"
     # The producer exists and publishes `boxes`.
     grep -q '^  boxes:$' "$ci"
     grep -q 'boxes: ${{ steps.derive.outputs.boxes }}' "$ci"
     grep -q 'tools/ci-boxes.sh --json' "$ci"
-    # Both consumers take the matrix from it and depend on it.
-    [ "$(grep -c 'box: ${{ fromJSON(needs.boxes.outputs.boxes) }}' "$ci")" -eq 2 ]
-    [ "$(grep -c '^    needs: boxes$' "$ci")" -eq 2 ]
+    # Every consumer takes the matrix from it and depends on it: `behavioral` and
+    # `python-unit` plus the five gates that used to take whichever box was free.
+    [ "$(grep -c 'box: ${{ fromJSON(needs.boxes.outputs.boxes) }}' "$ci")" -eq 7 ]
+    [ "$(grep -c '^    needs: boxes$' "$ci")" -eq 7 ]
+    # The ONE bare-label job is the producer; any other is a job that can land on the
+    # wrong box, which is the defect this case exists to catch.
+    [ "$(grep -c 'runs-on: \[self-hosted, wsl-console\]' "$ci")" -eq 1 ]
+    # A push supersedes its run, so a stale per-box job cannot hold the runner.
+    grep -q '^concurrency:$' "$ci"
+    grep -q 'cancel-in-progress: true' "$ci"
     # The literal must not come back.
     run grep -n 'box: \[ARM64, X64\]' "$ci"
     [ "$status" -ne 0 ]

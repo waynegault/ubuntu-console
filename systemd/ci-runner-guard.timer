@@ -1,5 +1,5 @@
 [Unit]
-# install-profile: intel-xe-cuda
+# install-profile: any
 # Ships with the guard service it wakes (see ci-runner-guard.service's header).
 Description=Run the CI runner guard every 10 minutes
 

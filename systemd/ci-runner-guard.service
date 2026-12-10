@@ -1,8 +1,9 @@
 [Unit]
-# install-profile: intel-xe-cuda
+# install-profile: any
 # Ships with the clean-room that stops these units (bin/_tac-bin-lib.sh,
-# _tac_cleanroom_enter) and with the guard that starts them back.
-Description=CI runner guard (start back actions.runner.* units a killed sweep left down)
+# _tac_cleanroom_enter) and with the guard that starts them back.  BOTH boxes carry it:
+# this box runs its runner as a USER unit, so it needs the same supervision.
+Description=CI runner guard (start back runner units a killed sweep left down)
 Documentation=file:%h/github-wsl/ubuntu-console/bin/ci-runner-guard.sh
 
 [Service]

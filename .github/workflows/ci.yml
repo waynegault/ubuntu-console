@@ -21,6 +21,14 @@ permissions:
   contents: read   # actions/checkout
   actions: read    # the CI verdict gate's actions/runs query
 
+# A push SUPERSEDES its run.  Without this, a queued per-box job from an older run holds
+# the only runner that serves that box, and the tip's job sits behind it (measured
+# 2026-12-09: the ARM64 runner executed an older run's Behavioral BATS while the tip's
+# job read `queued`).  Cancelling the superseded run frees the runner for the tip.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON.  `pytest.ini` puts `. scripts tools
 # nas/butler/scripts` on sys.path for the TEST process, but a subprocess it starts inherits
 # only the ENVIRONMENT, not sys.path — and on this box that gap was invisible because
@@ -52,6 +60,9 @@ jobs:
   # Adding or retiring a box is now a config edit, not a workflow edit.
   boxes:
     name: CI box matrix
+    # The ONE bare-label job.  It DERIVES the matrix, so it cannot consume one; it must run
+    # on whichever box takes it.  tools/ci-boxes.sh reads config/hosts.d, so the output is
+    # the same on either box.
     runs-on: [self-hosted, wsl-console]
     timeout-minutes: 5
     outputs:
@@ -72,7 +83,15 @@ jobs:
 
   lint:
     name: Lint & Static Analysis
-    runs-on: [self-hosted, wsl-console]
+    needs: boxes
+    runs-on:
+      - self-hosted
+      - wsl-console
+      - ${{ matrix.box }}
+    strategy:
+      fail-fast: false
+      matrix:
+        box: ${{ fromJSON(needs.boxes.outputs.boxes) }}
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -149,7 +168,15 @@ jobs:
 
   test:
     name: Fast Test Suite
-    runs-on: [self-hosted, wsl-console]
+    needs: boxes
+    runs-on:
+      - self-hosted
+      - wsl-console
+      - ${{ matrix.box }}
+    strategy:
+      fail-fast: false
+      matrix:
+        box: ${{ fromJSON(needs.boxes.outputs.boxes) }}
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -231,7 +258,15 @@ jobs:
 
   docs-sync:
     name: Docs Sync Check
-    runs-on: [self-hosted, wsl-console]
+    needs: boxes
+    runs-on:
+      - self-hosted
+      - wsl-console
+      - ${{ matrix.box }}
+    strategy:
+      fail-fast: false
+      matrix:
+        box: ${{ fromJSON(needs.boxes.outputs.boxes) }}
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -250,8 +285,8 @@ jobs:
     # reported `box=XPS15-9520 arch=x86_64 profile=intel-xe-cuda`, so an ASUS-lane
     # expectation ran against the Intel profile's empty census and case 85 failed there.
     # The job therefore states its box: ARM64 is the box that SERVES, X64 is the second
-    # box the repo supports.  Only the per-box jobs get the matrix — running the
-    # architecture-neutral gates twice would double the wall clock on a serial runner.
+    # box the repo supports.  EVERY job consumes this matrix (2026-12-09) so no job can
+    # land on the wrong box; with one arm enabled each still runs once.
     # A BLOCK sequence, not [a, b, ${{ … }}]: an expression inside a flow sequence is a
     # YAML parse error ("expected ',' or ']', but got '{'"), measured on this edit.
     needs: boxes
@@ -469,7 +504,15 @@ jobs:
 
   module-count:
     name: Module Integrity
-    runs-on: [self-hosted, wsl-console]
+    needs: boxes
+    runs-on:
+      - self-hosted
+      - wsl-console
+      - ${{ matrix.box }}
+    strategy:
+      fail-fast: false
+      matrix:
+        box: ${{ fromJSON(needs.boxes.outputs.boxes) }}
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -553,7 +596,15 @@ jobs:
 
   python:
     name: Python Lint & Tests
-    runs-on: [self-hosted, wsl-console]
+    needs: boxes
+    runs-on:
+      - self-hosted
+      - wsl-console
+      - ${{ matrix.box }}
+    strategy:
+      fail-fast: false
+      matrix:
+        box: ${{ fromJSON(needs.boxes.outputs.boxes) }}
     timeout-minutes: 20
     steps:
       - name: Checkout

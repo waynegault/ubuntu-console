@@ -3,6 +3,11 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.25 (2026-12-09, a runner drop-in knows which box it serves): a declared USER runner
+#   drop-in (`github-actions-runner*.service`) is installed only where that unit exists,
+#   exactly as the `system/` runner destinations already were.  This box runs its runner as
+#   a user unit, so systemd/runner-cpu-isolation.conf declares both sets and the installer
+#   writes the one the installing box actually has.
 # v1.24 (2026-12-09, the commit hook's Python gates get installed): tools/hooks/pre-commit
 #   runs `.venv/bin/pre-commit run` over the staged .py set, but nothing installed the
 #   runner — a fresh venv made the hook print "pre-commit not found — Python gates
@@ -105,7 +110,7 @@
 #   systemd/* linking loop (it ran before it, so on a FIRST install the target
 #   units did not exist yet and every alias was skipped), and a skipped alias now
 #   names its missing target on stderr instead of passing silently.
-VERSION="1.24"
+VERSION="1.25"
 # The pre-commit RUNNER, not a hook: .pre-commit-config.yaml pins the hook repos (ruff
 # v0.15.20, pre-commit-hooks v5.0.0) and this pins the binary that executes them.
 # precommit_install below puts it in the repo venv; the version matters because a
@@ -740,10 +745,11 @@ do
         if [[ "$_target" == system/* ]]
         then
             _unit_declared="${_target#system/}"
-            # A CI runner registration lives on ONE box — the X64 runners are on the Dell, and
-            # this aarch64 box's ARM64 registrations are all offline — so a runner drop-in is
-            # installed only where its unit is. Everything else declared here is created by its
-            # own script, which may run after this installer; skipping those would be a guess.
+            # A CI runner registration lives on ONE box — the X64 runners are SYSTEM units
+            # on the Dell, and this aarch64 box's ARM64 runner is a USER unit — so a runner
+            # drop-in is installed only where its unit is. Everything else declared here is
+            # created by its own script, which may run after this installer; skipping those
+            # would be a guess.
             if [[ "$_unit_declared" == actions.runner.* ]] \
                 && ! _unit_installed "$_unit_declared"
             then
@@ -752,6 +758,16 @@ do
             fi
             _dropin_sys+=("${_target#system/}|$_name|$_src")
         else
+            # The USER-scope half of the same rule: this box's runner units are
+            # `github-actions-runner*.service`, so install their drop-ins only where the
+            # unit exists.  A non-runner user destination (openclaw-node, autotune-resume,
+            # …) is created by its own script after this installer and is still written.
+            if [[ "$_target" == github-actions-runner*.service ]] \
+                && [[ ! -e "$HOME/.config/systemd/user/$_target" ]]
+            then
+                echo "  $_target - user unit not on this box (drop-in $_name skipped)"
+                continue
+            fi
             _dropin_user+=("$_target|$_name|$_src")
         fi
     done < <(sed -n 's/^# install-dropin:[[:space:]]*//p' "$f")

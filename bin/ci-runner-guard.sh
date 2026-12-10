@@ -44,7 +44,11 @@
 # and never touches a production unit.  See --selftest-* options at the foot of the file.
 #
 # AI INSTRUCTION: Increment Module Version on any change.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-09): the USER scope recognises this box's hand-installed unit names too,
+#     `github-actions-runner*.service` beside GitHub's `actions.runner.*`; a runner under
+#     either name is one this guard owes a restart.  The unit list is de-duplicated so
+#     two globs naming one unit cannot take two strikes in one tick.
 #   v4 (2026-12-08): BOTH SCOPES.  This guard enumerated `--user` only, while
 #     systemd/runner-cpu-isolation.conf declares its drop-ins for SYSTEM units
 #     (`system/actions.runner.*` -> /etc/systemd/system/<unit>.d), so a runner installed the way
@@ -58,7 +62,7 @@
 #   v2 (2026-11-25): the stderr sink is warn() with the format on the left and `1>&2`,
 #     so the file's single log site does not register as an ad-hoc §18.3 10.7 site and the
 #     ratchet does not have to absorb a hand-written one for a brand-new tool.
-# Module Version: 1
+#   v1: the guard's first cut — user-scope enumeration and the strike counter.
 
 set -uo pipefail
 
@@ -111,14 +115,22 @@ warn() {
 # can live in either (v4) and a scope this guard cannot see is a runner it would leave down.
 _enabled_runner_units() {
     local scope
+    # `sort -u`: one unit must take ONE strike per tick.  Two globs can name the same
+    # unit (a stub, or a symlinked unit), and a duplicate would take two strikes here
+    # and start what the threshold still held.
     for scope in user system; do
         if [[ "$scope" == user ]]; then
+            # Two naming conventions answer here: GitHub's own `actions.runner.*`, and this
+            # box's hand-installed `github-actions-runner*.service`.  Both are runners this
+            # guard owes a restart.
             # swallow-ok: no runner units in that scope is an answer (empty list), not an error
             "$SYSTEMCTL" --user list-unit-files 'actions.runner.*' --no-legend 2>/dev/null
+            # swallow-ok: as above, for the hand-installed user runner names
+            "$SYSTEMCTL" --user list-unit-files 'github-actions-runner*.service' --no-legend 2>/dev/null
         else
             # swallow-ok: as above, for the SYSTEM manager
             "$SYSTEMCTL" list-unit-files 'actions.runner.*' --no-legend 2>/dev/null
-        fi | awk -v s="$scope" '$2 == "enabled" {print s"\t"$1}'
+        fi | awk -v s="$scope" '$2 == "enabled" {print s"\t"$1}' | sort -u
     done
 }
 

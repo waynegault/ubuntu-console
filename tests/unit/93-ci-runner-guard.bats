@@ -23,6 +23,7 @@
 #   9. a SYSTEM-scope runner that is down           -> STARTED, through sudo (v4)
 #  10. an ACTIVE system runner                      -> never touched (status read in its scope)
 #  11. a SYSTEM start refused by sudo               -> exit 1, and the command is named
+#  12. a USER runner under this box's own name      -> STARTED (v5)
 #
 # FALSIFICATION: case 2 is the one that matters.  Replace `_alive` with `false` and
 # case 2 goes red: the guard would fight a sweep that is correctly holding the box.
@@ -57,6 +58,7 @@ case "${1:-}" in
   list-unit-files)
       if [[ "$scope" == user ]]; then
           printf "actions.runner.test.unit.service enabled\n"
+          [[ -n "${GH_UNIT:-}" ]] && printf "%s enabled\n" "$GH_UNIT"
       elif [[ -n "${SYS_UNIT:-}" ]]; then
           printf "%s enabled\n" "$SYS_UNIT"
       fi
@@ -97,7 +99,7 @@ EOS
     export CI_RUNNER_GUARD_LOG_GLOBS="$SANDBOX/logs"
     export CI_RUNNER_GUARD_PAUSE="$SANDBOX/absent.pause"
     export CI_RUNNER_GUARD_STRIKES=1
-    unset ACTIVE ACTIVE_SYS START_FAILS START_FAILS_SYS SYS_UNIT
+    unset ACTIVE ACTIVE_SYS START_FAILS START_FAILS_SYS SYS_UNIT GH_UNIT
 }
 
 # _record <pid> <ts> — write a hold-request line the way the clean-room journals it.
@@ -184,6 +186,16 @@ _record() {
     run bash "$GUARD"
     [ "$status" -eq 1 ]
     [[ "$output" == *"sudo -n systemctl start actions.runner.agent.box.service"* ]]
+}
+
+@test "a down USER runner named github-actions-runner* is restarted" {
+    # This box installs its runner BY HAND as github-actions-runner-ubuntu-console.service,
+    # not GitHub's actions.runner.* shape.  Enumerating only the latter left that runner
+    # down, and the ARM64 CI arm queued forever (measured 2026-12-09).
+    export GH_UNIT="github-actions-runner-ubuntu-console.service"
+    run bash "$GUARD"
+    [ "$status" -eq 0 ]
+    grep -q "user start github-actions-runner-ubuntu-console.service" "$SYS_LOG"
 }
 
 @test "a start that FAILS exits 1" {
