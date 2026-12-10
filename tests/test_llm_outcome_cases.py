@@ -11,6 +11,7 @@ because pooling them is the aggregation error that makes a fast, wrong model win
 """
 
 import json
+import sys
 
 import pytest
 
@@ -221,3 +222,87 @@ def test_one_recorded_response_is_json_when_it_parses_and_text_otherwise() -> No
     assert parse('{"choices": []}') == {"choices": []}
     assert parse("not json") == "not json"
     assert parse('{"unterminated"') == '{"unterminated"'
+
+
+def test_summarise_reports_flaky_cases_and_per_case_consistency() -> None:
+    results = [
+        score_response(_case("chat-arithmetic"), _envelope("ANSWER: 6")),
+        score_response(_case("chat-arithmetic"), _envelope("ANSWER: 9")),  # flipped!
+        score_response(_case("chat-order"), _envelope("ANSWER: 3,9,14")),
+        score_response(_case("chat-order"), _envelope("ANSWER: 3,9,14")),
+    ]
+    summary = summarise(results)
+    assert summary["cases"] == 4
+    assert summary["unique_cases"] == 2
+    assert summary["accuracy"] == pytest.approx(0.75)
+    assert summary["flaky_cases"] == ["chat-arithmetic"]
+    assert summary["by_case"]["chat-arithmetic"]["consistent"] is False
+    assert summary["by_case"]["chat-arithmetic"]["samples"] == 2
+    assert summary["by_case"]["chat-arithmetic"]["counts"][OUTCOME_CORRECT] == 1
+    assert summary["by_case"]["chat-arithmetic"]["counts"][OUTCOME_INCORRECT] == 1
+    assert summary["by_case"]["chat-order"]["consistent"] is True
+    assert summary["by_case"]["chat-order"]["counts"][OUTCOME_CORRECT] == 2
+
+
+def test_run_repeat_samples_each_case_and_records_sample_index(monkeypatch, tmp_path) -> None:
+    calls: list[str] = []
+
+    def fake_resolve(base_url: str, explicit: str | None, timeout: float) -> tuple[str, bool]:
+        return "stub.gguf", True
+
+    def fake_post(base_url: str, model: str, prompt: str, timeout: float) -> dict[str, object]:
+        calls.append(prompt)
+        if "tank holds 12 litres" in prompt and sum("tank holds 12 litres" in c for c in calls) == 2:
+            return _envelope("ANSWER: 99")
+        if "tank holds 12 litres" in prompt:
+            return _envelope("ANSWER: 6")
+        if "ALPHA" in prompt:
+            return _envelope("ANSWER: ALPHA")
+        return _envelope("ANSWER: 3,9,14")
+
+    monkeypatch.setattr(llm_outcome_cases, "_resolve_model", fake_resolve)
+    monkeypatch.setattr(llm_outcome_cases, "_post_chat", fake_post)
+    out_path = tmp_path / "outcomes.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "llm_outcome_cases.py",
+            "--run",
+            "--workload",
+            "chat",
+            "--repeat",
+            "2",
+            "--json",
+            "--write",
+            str(out_path),
+        ],
+    )
+    rc = llm_outcome_cases.main()
+    assert rc == 1  # 5 of 6 samples correct
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["repeat"] == 2
+    assert payload["summary"]["cases"] == 6
+    assert payload["summary"]["unique_cases"] == 3
+    assert payload["summary"]["flaky_cases"] == ["chat-arithmetic"]
+    assert all(r["sample"] in {1, 2} for r in payload["results"])
+    assert len(calls) == 6
+
+
+def test_repeat_rejects_invalid_values_and_responses_mode(monkeypatch, tmp_path, capsys) -> None:
+    # The message is asserted, not only the exit code: argparse also exits 2 for
+    # an unknown option, so a code-only check would pass on a tool with no
+    # --repeat at all.
+    monkeypatch.setattr(sys, "argv", ["llm_outcome_cases.py", "--run", "--repeat", "0"])
+    with pytest.raises(SystemExit) as excinfo:
+        llm_outcome_cases.main()
+    assert excinfo.value.code == 2
+    assert "--repeat must be >= 1" in capsys.readouterr().err
+
+    log = tmp_path / "resp.jsonl"
+    log.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["llm_outcome_cases.py", "--responses", str(log), "--repeat", "2"])
+    with pytest.raises(SystemExit) as excinfo2:
+        llm_outcome_cases.main()
+    assert excinfo2.value.code == 2
+    assert "--repeat only applies to --run mode" in capsys.readouterr().err

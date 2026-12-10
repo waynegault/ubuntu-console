@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 187
+# Module Version: 188
+#   v188 (2026-12-10): wire LLM_BENCH_OUTCOMES_REPEAT into the eval stage.
+#     __bench_eval_outcomes forwards `--repeat N` to tools/llm_outcome_cases.py
+#     and scales both the per-phase and outer row timeouts by N; `model info N`
+#     surfaces `flaky_cases` count when repeated generations flip an outcome.
 #   v187 (2026-12-10): capability rating becomes a first-class bench output.
 #     (1) __bench_eval_enabled flips to ON by default — owner decision
 #     2026-12-10; the v179 opt-in's stray-listener risk is covered by a new
@@ -4692,19 +4696,21 @@ function __model_info() {
         local _ev_filter _ev_row
         _ev_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
         _ev_filter+='(.summary.counts.incorrect // "-"), (.summary.counts.abstain // "-"), '
-        _ev_filter+='(.summary.counts.invalid // "-"), (.summary.cases // "-")] | @tsv'
+        _ev_filter+='(.summary.counts.invalid // "-"), (.summary.cases // "-"), '
+        _ev_filter+='((.summary.flaky_cases // []) | length)] | @tsv'
         # swallow-ok: an unreadable outcomes artefact omits the eval_accuracy line in model info
         _ev_row=$(jq -r "$_ev_filter" "$_eval_out" 2>/dev/null) || _ev_row=""
         if [[ -n "$_ev_row" ]]
         then
-            local _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases
-            IFS=$'\t' read -r _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases <<< "$_ev_row"
+            local _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky
+            IFS=$'\t' read -r _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky <<< "$_ev_row"
             if [[ "$_ev_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
             then
                 local _ev_pct _ev_detail
                 _ev_pct=$(awk -v a="$_ev_acc" 'BEGIN{printf "%d%%", a*100+0.5}')
                 _ev_detail="${_ev_ok:-?} ok · ${_ev_wrong:-?} wrong"
                 _ev_detail+=" · ${_ev_abs:-?} abstain · ${_ev_inv:-?} invalid / ${_ev_cases:-?}"
+                [[ "$_ev_flaky" =~ ^[0-9]+$ ]] && (( _ev_flaky > 0 )) && _ev_detail+=" · ${_ev_flaky} flaky"
                 __tac_info "eval_accuracy" "${_ev_pct} (${_ev_detail})" "$C_Text"
             fi
         fi
@@ -5603,12 +5609,14 @@ function __bench_row_attempt() {
             2>/dev/null || true  # swallow-ok: best-effort export
         # The eval phases self-bound, but the row runner must outlive all of
         # them: budget = model timeout + perf + outcomes + contract probes.
+        local _evor="${LLM_BENCH_OUTCOMES_REPEAT:-1}"
+        [[ "$_evor" =~ ^[0-9]+$ ]] && (( _evor >= 1 )) || _evor=1
         local _evp="${LLM_BENCH_EVAL_PERF_TIMEOUT:-3600}" \
-              _evo="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-2400}" \
+              _evo="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-$(( 2400 * _evor ))}" \
               _evr="${LLM_BENCH_CONTRACT_REPEAT:-3}" \
               _evt="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
         [[ "$_evp" =~ ^[0-9]+$ ]] || _evp=3600
-        [[ "$_evo" =~ ^[0-9]+$ ]] || _evo=2400
+        [[ "$_evo" =~ ^[0-9]+$ ]] || _evo=$(( 2400 * _evor ))
         [[ "$_evr" =~ ^[0-9]+$ ]] || _evr=3
         [[ "$_evt" =~ ^[0-9]+$ ]] || _evt=300
         _row_timeout=$(( bench_model_timeout + _evp + _evo + _evr * _evt * 2 + 600 ))
@@ -5826,14 +5834,17 @@ function __bench_eval_perf() {
 function __bench_eval_outcomes() {
     [[ "${LLM_BENCH_SKIP_OUTCOMES:-0}" != "1" ]] || return 0
     local _out_json="$_run_dir/${_safe}.outcomes.json"
-    local _out_timeout="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-2400}"
-    [[ "$_out_timeout" =~ ^[0-9]+$ ]] || _out_timeout=2400
+    local _out_repeat="${LLM_BENCH_OUTCOMES_REPEAT:-1}"
+    [[ "$_out_repeat" =~ ^[0-9]+$ ]] && (( _out_repeat >= 1 )) || _out_repeat=1
+    local _out_timeout="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-$(( 2400 * _out_repeat ))}"
+    [[ "$_out_timeout" =~ ^[0-9]+$ ]] || _out_timeout=$(( 2400 * _out_repeat ))
     local _out_rc=0
     __bench_run_with_timeout "$_out_timeout" \
         env PYTHONPATH="$TACTICAL_REPO_ROOT" "$_py" \
         "$TACTICAL_REPO_ROOT/tools/llm_outcome_cases.py" --run \
         --base-url "$_base/v1" \
         --model "$_served" \
+        --repeat "$_out_repeat" \
         --write "$_out_json" \
         --json \
         --timeout "$_req_timeout" >>"$_log" 2>&1 || _out_rc=$?
@@ -7865,6 +7876,7 @@ function model() {
                     echo "Rate capability at each row's recorded config (no autotune, no burn)."
                     echo "Equivalent to: model bench --eval-only [MODEL ...]"
                     echo "Artefacts write to \$LLM_STATE_DIR/evals/ and \$LLM_STATE_DIR/outcomes/."
+                    echo "Knobs: LLM_BENCH_OUTCOMES_REPEAT (default 1), LLM_BENCH_CONTRACT_REPEAT (default 3)."
                     echo "View results with: model list | model info N | model report"
                     return 0
                     ;;
@@ -7917,6 +7929,7 @@ function model() {
                     echo "  LLM_BENCH_EVAL_ONLY          1 = eval-only mode (same as --eval-only)"
                     echo "  LLM_BENCH_SKIP_PERF/OUTCOMES/CONTRACT   Skip one eval axis"
                     echo "  LLM_BENCH_EVAL_REPETITIONS   Perf workload repetitions (default 3)"
+                    echo "  LLM_BENCH_OUTCOMES_REPEAT    Outcome samples per case (default 1)"
                     echo "  LLM_BENCH_CONTRACT_REPEAT    Contract probes per workload (default 3)"
                     echo "  LLM_BENCH_MODEL_TIMEOUT      Per-model timeout seconds"
                     echo "  LLM_BENCH_REQUEST_TIMEOUT    Burn request timeout seconds"

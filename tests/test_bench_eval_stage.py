@@ -378,3 +378,45 @@ def test_model_info_formats_eval_axes_cleanly_and_independently(tmp_path: Path) 
     assert "eval_accuracy=" not in row2
     assert "eval_contract=legal 2/3 · agentic 3/3 (strict)" in row2
     assert "eval_perf=decode med 18.0 tps · ttft p90 max 1500.0 ms · 1 workloads" in row2
+
+
+def test_bench_eval_outcomes_wires_repeat_knob() -> None:
+    """__bench_eval_outcomes reads LLM_BENCH_OUTCOMES_REPEAT and passes --repeat."""
+    res = _run(
+        _source()
+        + "declare -f __model_bench | grep -q 'LLM_BENCH_OUTCOMES_REPEAT'; echo KNOB=$?\n"
+        + "declare -f __model_bench | grep -q -- '--repeat'; echo FLAG=$?\n"
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.split() == ["KNOB=0", "FLAG=0"]
+
+
+def test_model_info_surfaces_flaky_cases_count(tmp_path: Path) -> None:
+    """__model_info appends flaky count when summary.flaky_cases is non-empty."""
+    latest = tmp_path / "state" / "evals" / "latest"
+    latest.mkdir(parents=True)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "alpha.gguf").write_text("stub", encoding="utf-8")
+    (latest / "alpha.gguf.outcomes.json").write_text(
+        '{"model": "alpha.gguf", "summary": {"accuracy": 0.75, "cases": 4, '
+        '"counts": {"correct": 3, "incorrect": 1, "abstain": 0, "invalid": 0}, '
+        '"flaky_cases": ["chat-arithmetic", "mix-unit"]}}\n',
+        encoding="utf-8",
+    )
+    row_alpha = (
+        "1|Alpha|alpha.gguf|2.0G|Q4/q8_0/q8_0|qwen|999|32768|16384|10|1024|256|1|256|llama_server|"
+        "auto|on|40.0|yes|no|no||||||||||||||||||||||||||||||||"
+    )
+    script = (
+        _source()
+        + f'LLM_STATE_DIR="{tmp_path}/state"\n'
+        + f'LLAMA_MODEL_DIR="{models_dir}"\n'
+        + '__tac_info() { printf "%s=%s\\n" "$1" "$2"; }\n'
+        + '__llm_quant_rating() { printf "recommended"; }\n'
+        + f'__llm_registry_entry_by_num() {{ printf "%s\\n" "{row_alpha}"; }}\n'
+        + "__model_info 1\n"
+    )
+    res = _run(script)
+    assert res.returncode == 0, res.stderr
+    assert "eval_accuracy=75% (3 ok · 1 wrong · 0 abstain · 0 invalid / 4 · 2 flaky)" in res.stdout

@@ -450,8 +450,10 @@ defaulting to this box's `$LLM_STATE_DIR`.  `model info N` renders
 
 `LLM_BENCH_SKIP_PERF` / `LLM_BENCH_SKIP_OUTCOMES` /
 `LLM_BENCH_SKIP_CONTRACT` skip one axis;
-`LLM_BENCH_EVAL_REPETITIONS` (default 3), `LLM_BENCH_CONTRACT_REPEAT`
-(default 3), `LLM_BENCH_EVAL_REQUEST_TIMEOUT` (default 300s) and the per-phase
+`LLM_BENCH_EVAL_REPETITIONS` (default 3), `LLM_BENCH_OUTCOMES_REPEAT` (default 1;
+forwards `--repeat N` to `tools/llm_outcome_cases.py` and scales the outcome
+timeout to measure generation variance), `LLM_BENCH_CONTRACT_REPEAT` (default 3),
+`LLM_BENCH_EVAL_REQUEST_TIMEOUT` (default 300s) and the per-phase
 `LLM_BENCH_EVAL_{PERF,OUTCOMES}_TIMEOUT` bounds tune the cost. Expect roughly
 15–40 extra minutes per model for the full stage.
 

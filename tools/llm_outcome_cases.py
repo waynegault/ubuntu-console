@@ -346,6 +346,7 @@ class CaseResult:
     contract_code: str = ""
     policy: str = ""
     abstain_expected: bool = False
+    sample: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -359,6 +360,8 @@ class CaseResult:
             "observed": self.observed,
             "abstain_expected": self.abstain_expected,
         }
+        if self.sample is not None:
+            out["sample"] = self.sample
         if self.contract_code:
             out["contract_code"] = self.contract_code
             out["policy"] = self.policy
@@ -649,6 +652,7 @@ def summarise(results: list[CaseResult]) -> dict[str, Any]:
     counts = {outcome: 0 for outcome in OUTCOMES}
     code_counts: dict[str, int] = {}
     by_workload: dict[str, dict[str, Any]] = {}
+    by_case_groups: dict[str, list[CaseResult]] = {}
     for result in results:
         counts[result.outcome] = counts.get(result.outcome, 0) + 1
         if result.outcome != OUTCOME_CORRECT:
@@ -656,15 +660,32 @@ def summarise(results: list[CaseResult]) -> dict[str, Any]:
         bucket = by_workload.setdefault(result.workload, {"cases": 0, **{outcome: 0 for outcome in OUTCOMES}})
         bucket["cases"] += 1
         bucket[result.outcome] += 1
+        by_case_groups.setdefault(result.case_id, []).append(result)
+    flaky_cases = sorted(cid for cid, grp in by_case_groups.items() if len({r.outcome for r in grp}) > 1)
     total = len(results)
-    return {
+    out: dict[str, Any] = {
         "cases": total,
+        "unique_cases": len(by_case_groups),
         "counts": counts,
         "code_counts": dict(sorted(code_counts.items())),
         "by_workload": by_workload,
         "accuracy": (counts[OUTCOME_CORRECT] / total) if total else None,
         "abstained": counts[OUTCOME_ABSTAIN],
+        "flaky_cases": flaky_cases,
     }
+    if any(len(grp) > 1 for grp in by_case_groups.values()):
+        by_case: dict[str, dict[str, Any]] = {}
+        for cid, grp in by_case_groups.items():
+            case_counts = {outcome: 0 for outcome in OUTCOMES}
+            for item in grp:
+                case_counts[item.outcome] = case_counts.get(item.outcome, 0) + 1
+            by_case[cid] = {
+                "samples": len(grp),
+                "counts": case_counts,
+                "consistent": len({r.outcome for r in grp}) == 1,
+            }
+        out["by_case"] = by_case
+    return out
 
 
 def _response_from_stdin(raw: str) -> Any:
@@ -788,7 +809,18 @@ def main() -> int:
         choices=sorted({case.workload for case in CASES}),
         help="restrict scoring to one workload",
     )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="samples per case in --run mode (default: 1; >1 measures variance across repeated generations)",
+    )
     args = parser.parse_args()
+
+    if args.repeat < 1:
+        parser.error("--repeat must be >= 1")
+    if args.responses and args.repeat != 1:
+        parser.error("--repeat only applies to --run mode")
 
     selected = [case for case in CASES if not args.workload or case.workload == args.workload]
 
@@ -825,34 +857,45 @@ def main() -> int:
             results.append(score_response(resolved, response))
     else:
         for case in selected:
-            try:
-                response = _post_chat(args.base_url, model, case.prompt, args.timeout)
-            except _llm.LLMClientError as exc:
-                results.append(
-                    CaseResult(
-                        case_id=case.id,
-                        workload=case.workload,
-                        outcome=OUTCOME_INVALID,
-                        code="no-response",
-                        detail=f"request failed: {exc}",
-                        expected=case.expect,
-                        abstain_expected=case.abstain,
+            for sample_idx in range(1, args.repeat + 1):
+                try:
+                    response = _post_chat(args.base_url, model, case.prompt, args.timeout)
+                except _llm.LLMClientError as exc:
+                    results.append(
+                        CaseResult(
+                            case_id=case.id,
+                            workload=case.workload,
+                            outcome=OUTCOME_INVALID,
+                            code="no-response",
+                            detail=f"request failed: {exc}",
+                            expected=case.expect,
+                            abstain_expected=case.abstain,
+                            sample=sample_idx if args.repeat > 1 else None,
+                        )
                     )
-                )
-                continue
-            results.append(score_response(case, response))
+                    continue
+                scored = score_response(case, response)
+                if args.repeat > 1:
+                    scored.sample = sample_idx
+                results.append(scored)
 
     summary = summarise(results)
+    case_limit = (
+        f"13 held-out cases x {args.repeat} repeats; smoke-sized correctness signal, not a benchmark"
+        if args.repeat > 1
+        else "13 held-out cases; smoke-sized correctness signal, not a benchmark"
+    )
     artefact = {
         "tool": "llm_outcome_cases",
         "model": model,
         "model_pinned": model_pinned,
         "base_url": args.base_url if args.run else "",
         "cases_file": args.responses or "",
+        "repeat": args.repeat,
         "summary": summary,
         "results": [result.as_dict() for result in results],
         "limits": [
-            "13 held-out cases; smoke-sized correctness signal, not a benchmark",
+            case_limit,
             "abstention detection is lexical (short marker list), not a judge",
             "no factual or legal-correctness claim beyond these closed questions",
         ],
@@ -886,6 +929,12 @@ def main() -> int:
         if summary["code_counts"]:
             breakdown = ", ".join(f"{code}={count}" for code, count in summary["code_counts"].items())
             print(f"  non-correct codes: {breakdown}")
+        if args.repeat > 1 or summary["flaky_cases"]:
+            if summary["flaky_cases"]:
+                flaky_list = ", ".join(summary["flaky_cases"])
+                print(f"  flaky cases (outcome flipped across repeats): {flaky_list}")
+            else:
+                print(f"  consistency: all {summary['unique_cases']} case(s) consistent across {args.repeat} repeats")
         for result in results:
             if result.outcome != OUTCOME_CORRECT:
                 print(f"    {result.case_id}: [{result.outcome}/{result.code}] {result.detail}")
