@@ -1,6 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 192
+#   v192 (2026-12-10): the bench QUEUE stops after LLM_BENCH_MAX_CONSECUTIVE_FAILURES
+#     (default 2) consecutive autotune failures and returns non-zero, instead of filing the
+#     same failure for every remaining row.  Measured 2026-12-10 12:33-12:47: rows 2-18 of
+#     an 18-row bench each failed with the identical VRAM-baseline refusal for 15 minutes;
+#     a refusal is rc 1, so the existing rc-3 halt never fired.  The row was never
+#     measured, so the cause is the box, not the model — Wayne's 2026-09-10 rule.
 # Module Version: 191
 #   v191 (2026-12-10): the store's FULL PATH sits on the header's own row, above the columns.
 #     Every row is recorded relative to it (18 of 18 on this box), so a per-row PATH column
@@ -5506,6 +5513,15 @@ function __model_bench() {
     local _bench_prev_file=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _bench_prev_file=$(< "$ACTIVE_LLM_FILE")
     local _bench_clamped=0
+    # A QUEUE THAT FAILS THE SAME WAY MUST NOT KEEP GOING (Wayne, 2026-09-10: "after 2
+    # consecutive failures, stop and try to fix").  Measured 2026-12-10 12:33-12:47: an
+    # 18-row bench measured row 1 and then filed the SAME autotune failure for rows 2-18
+    # over 15 minutes, because a VRAM-baseline refusal is rc 1 (skip this row) and never
+    # reached the rc-3 halt above.  The counter is CONSECUTIVE, so two unrelated bad rows
+    # still let the queue continue; 0 disables the guard.
+    local _bench_fail_streak=0 _bench_max_streak="${LLM_BENCH_MAX_CONSECUTIVE_FAILURES:-2}"
+    local _bench_halted=0
+    [[ "$_bench_max_streak" =~ ^[0-9]+$ ]] || _bench_max_streak=2
     local bench_backend=""
     bench_backend=$(__llm_backend_normalize "${LLM_SERVER_BACKEND:-native}")
     local bench_autotune_mode="unified"
@@ -6341,11 +6357,31 @@ PYEOF
                         fi
                         break
                     fi
+                    _bench_fail_streak=$(( _bench_fail_streak + 1 ))
+                    # The lib is sourced at 841 (line 841) for this whole module, so the
+                    # predicate is not optional: a guard that silently disappears when a
+                    # helper is missing is how a queue grinds a run to nothing.
+                    if _tac_streak_reached "$_bench_fail_streak" "$_bench_max_streak"
+                    then
+                        # The ROW was never measured, so the cause cannot be this model's
+                        # numbers: it is the box or the harness.  Repeating it costs a full
+                        # row's turnaround and teaches nothing.
+                        __tac_info "Bench" \
+                            "[Halting the queue: ${_bench_fail_streak} consecutive autotune failures" \
+                            "— the cause is the box, not one row (last: ${_autotune_why})]" \
+                            "$C_Error"
+                        __tac_info "Bench" \
+                            "[Fix the cause, then resume; LLM_BENCH_MAX_CONSECUTIVE_FAILURES=0 disables this guard]" \
+                            "$C_Dim"
+                        _bench_halted=1
+                        break
+                    fi
                     sleep 2
                     continue
                 fi
                 unset LLM_AUTOTUNE_RESTORE_PREV
                 unset LLM_AUTOTUNE_SKIP_LOCK
+                _bench_fail_streak=0
                 # Restore safe overrides that were lifted before autotune.
                 if (( _bench_safe_overrides == 1 ))
                 then
@@ -6624,8 +6660,17 @@ PYEOF
     fi
     __bench_heavy_lock_release
     __bench_restore_traps
+    if (( _bench_halted ))
+    then
+        # An early halt is a failed run, not a completed one: the exit code must say so
+        # (a queue that stops itself and returns 0 is the success-message-without-a-write
+        # shape).  Rows after the halt were never attempted.
+        __tac_info "Bench" \
+            "[HALTED by the consecutive-failure guard after $(( _bench_fail_streak ))" \
+            "autotune failures — ${#b_num[@]} rows were planned, ${#b_tps[@]} attempted]" "$C_Error"
+    fi
     __tac_footer
-    if (( _bench_clamped ))
+    if (( _bench_clamped || _bench_halted ))
     then
         return 1
     fi

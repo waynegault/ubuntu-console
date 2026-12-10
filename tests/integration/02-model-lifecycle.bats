@@ -253,6 +253,28 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
     [[ "$fn_src" == *"LLM_AUTOTUNE_RESTORE_PREV=0"* ]]
 }
 
+@test "integration: __model_bench halts the queue on consecutive autotune failures" {
+    # WIRING, not behaviour: the decision itself is tested against the pure predicate in
+    # tests/unit/23 (`_tac_streak_reached`).  What this pins is that the bench's failure
+    # path counts a consecutive failure, honours the bound, breaks the queue and returns
+    # NON-ZERO — the shape that was missing on 2026-12-10, when rows 2-18 of an 18-row
+    # bench each re-failed the same VRAM-baseline refusal for 15 minutes because a
+    # refusal is rc 1 and only rc 3 halted.
+    local fn_src
+    fn_src=$(declare -f __model_bench 2>/dev/null)
+
+    # Single-quoted patterns: `$(( ))` inside a double-quoted pattern is ARITHMETIC
+    # EXPANSION, so the first cut asserted the literal "=1" and failed.
+    [[ "$fn_src" == *'_bench_fail_streak=$(( _bench_fail_streak + 1 ))'* ]]
+    [[ "$fn_src" == *'_tac_streak_reached "$_bench_fail_streak" "$_bench_max_streak"'* ]]
+    [[ "$fn_src" == *"LLM_BENCH_MAX_CONSECUTIVE_FAILURES"* ]]
+    [[ "$fn_src" == *"_bench_halted=1"* ]]
+    [[ "$fn_src" == *"_bench_clamped || _bench_halted"* ]]
+    # The success path must clear the streak, or a console bench of 18 rows halts at the
+    # second failure no matter how many rows in between were measured.
+    [[ "$fn_src" == *"_bench_fail_streak=0"* ]]
+}
+
 @test "integration: __model_bench cleanup captures original exit status" {
     local fn_src
     fn_src=$(declare -f __model_bench 2>/dev/null)

@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 195
+#   v195 (2026-12-10): an EXCLUSIVE baseline gap that no CUDA process owns is reported as
+#     post-boot dxgkrnl drift and the row proceeds, instead of being filed as another
+#     process's contention.  The verdict itself moves to bin/_tac-bin-lib.sh v51; this is
+#     the call site that says what the figure is and what returns the card.  Measured
+#     2026-12-10 12:33-12:47: an 18-row bench measured row 1, then refused rows 2-18 for
+#     15 minutes over 1431 MiB that nothing held (row 1 spent 27 of 60 CUDA cycles).
 # Module Version: 194
 #   v194 (2026-12-08): two measurement-reporting defects of the "value read, then
 #     silently not used" shape.  (1) The thread probe could only offer counts ABOVE the
@@ -1207,6 +1214,20 @@ if (( _vram_rc != 0 )); then
     # DEF-024: the card is held by someone else.  That is resource exhaustion from THIS
     _preflight_refuse resource_exhausted 1 \
         "VRAM baseline not cleared — ${BASELINE_GAP} MiB still held by another process (${_BASELINE_REASON})"
+fi
+
+# A GAP NO PROCESS OWNS IS DRIFT, AND IT IS SAID OUT LOUD (2026-12-10).
+# The shared verdict passes this arm when the card is discrete and no CUDA process is
+# resident; the run then measures against the free figure it actually has.  Measured that
+# day on the XPS15-9520: the alternative was 15 minutes of per-row refusals over 1431 MiB
+# that nothing held.  The drift arm above/below still ends the boot's measuring past
+# LLM_AUTOTUNE_MAX_DRIFT_MIB, so this is not an open-ended allowance.
+if (( _vram_rc == 0 )) && [[ "$(sed -n 's/^reason=//p' <<< "$_VRAM_VERDICT" | head -1)" == "post-boot-drift" ]]
+then
+    warn "baseline: ${BASELINE_GAP} MiB held with no CUDA process attributable" \
+         "— post-boot dxgkrnl drift, not a contender; sizing against ${FREE_VRAM} MiB free"
+    warn "baseline: 'wsl --shutdown' returns the card; past ${LLM_AUTOTUNE_MAX_DRIFT_MIB} MiB" \
+         "of drift this run halts (adapter_degraded) instead of measuring."
 fi
 
 # __autotune_census_banner <tenant_count> <tenants> — what the census actually PROVED.

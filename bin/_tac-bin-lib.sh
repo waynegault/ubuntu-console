@@ -16,6 +16,17 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 51
+#   v51 (2026-12-10): the exclusive VRAM-baseline verdict charges a gap to a PROCESS only
+#     when one can be NAMED (`_tac_cuda_contenders`: CUDA llama builds by exe, unioned with
+#     compute-apps).  Measured 2026-12-10 12:33-12:47 on the XPS15-9520: `model bench`
+#     measured row 1, then refused rows 2-18 for 15 minutes with a 1431 MiB gap and an
+#     EMPTY "Held by:" list — that gap was the run's own post-boot dxgkrnl drift (row 1
+#     spent 27 of 60 CUDA cycles), so no process held the card and the run should have
+#     sized against the free figure it had.  An unattributed gap now passes as
+#     reason=post-boot-drift (with drift_mib=); a named holder still refuses.  A
+#     shared-memory box keeps the byte bound (its total is one boot's carve of the pool),
+#     and the census arm is untouched.
 # Module Version: 50
 #   v50 (2026-12-10): `_tac_cleanroom_runners_in_flight` is the ONE reader of "is CI busy".
 #     autotune-rows' pre-flight wait counted `Runner.Worker` processes while the clean-room
@@ -1096,10 +1107,70 @@ _tac_unsupervised_cuda_pids() {
     done < <(_tac_vram_holder_identities)
 }
 
+# _tac_streak_reached <consecutive_failures> <max> — has a repeating failure earned a halt?
+#
+# PURE, so a test drives every answer without running a bench.  Wayne's rule (2026-09-10):
+# after two consecutive failures, stop and fix the cause instead of grinding the remaining
+# cases.  A max of 0 disables the guard, and a non-numeric streak never halts.
+_tac_streak_reached() {
+    local _n="${1:-0}" _max="${2:-2}"
+    [[ "$_n" =~ ^[0-9]+$ ]] || return 1
+    [[ "$_max" =~ ^[0-9]+$ ]] || _max=2
+    (( _max > 0 && _n >= _max ))
+}
+
+# _tac_cuda_contenders — every process that may hold the CUDA card, as `pid|unit|exe`.
+#
+# INJECTION SEAM: the same LLM_AUTOTUNE_VRAM_HOLDERS_FILE as _tac_vram_holder_identities,
+# and when it is set it is the WHOLE answer — a case must not have to ask the box whether a
+# real lane happens to be serving.
+#
+# _tac_vram_holder_identities names CUDA llama.cpp servers BY EXE.  That is the right
+# identity for the census, but a non-llama CUDA process (a node embedding worker) holds the
+# card without matching that name, so compute-apps is unioned in.  It is a UNION, never a
+# replacement: on this box the list answers rc=0 with NO rows while 32,351 MiB is in use
+# (measured 2026-11-08), so the exe scan is the primary source and not a fallback.
+# @stdout one `pid|unit|exe` per line; empty when nothing is resident.
+_tac_cuda_contenders() {
+    local _f="${LLM_AUTOTUNE_VRAM_HOLDERS_FILE:-}"
+    if [[ -n "$_f" && -r "$_f" ]]
+    then
+        _tac_vram_holder_identities
+        return 0
+    fi
+    local _pid _cg _unit _exe _capps=""
+
+    # A lost compute-apps list removes nothing: the exe scan above already names every CUDA
+    # llama build, and this list answers rc=0 with NO rows on this box (measured 2026-11-08).
+    # swallow-ok: unreadable compute-apps loses nothing the exe scan did not already name
+    if ! _capps="$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" 2>/dev/null \
+            --query-compute-apps=pid --format=csv,noheader,nounits)"
+    then
+        _capps=""
+    fi
+    # THE UNION IS DEDUPED AS A WHOLE: one resident llama-server appears in BOTH sources,
+    # and a holder list that names one pid twice reads as a defect to the next operator.
+    {
+        _tac_vram_holder_identities
+        while IFS= read -r _pid
+        do
+            _pid="${_pid//[[:space:]]/}"
+            [[ "$_pid" =~ ^[0-9]+$ ]] || continue
+            # swallow-ok: a pid that exits mid-scan leaves no cgroup; the empty unit reads as unlisted
+            _cg="$(ps -o cgroup= -p "$_pid" 2>/dev/null)" || _cg=""
+            _unit="$(_tac_cgroup_unit "$_cg")"
+            # swallow-ok: the same exit leaves no exe; the empty basename is reported as unknown
+            _exe="$(readlink -f "/proc/$_pid/exe" 2>/dev/null)" || _exe=""
+            _exe="${_exe% (deleted)}"
+            printf '%s|%s|%s\n' "$_pid" "$_unit" "${_exe##*/}"
+        done <<< "$_capps"
+    } | awk '!seen[$0]++'
+}
+
 # _tac_vram_baseline_verdict <free_mib> <total_mib> — may a measurement start?
 #
 # @stdout key=value: mode=, verdict=pass|refuse, reason=, held_mib=, held_cap_mib=,
-#         tenants=, tenant_count=, unlisted=
+#         tenants=, tenant_count=, unlisted=[, drift_mib=]
 # @returns 0 pass, 1 refusal, 2 census misconfigured (a census with no bound is not a gate)
 _tac_vram_baseline_verdict() {
     local _free="${1:-}" _total="${2:-}"
@@ -1122,13 +1193,41 @@ _tac_vram_baseline_verdict() {
     if [[ -z "$_census" ]]
     then
         printf 'mode=exclusive\nheld_mib=%s\nheld_cap_mib=%s\n' "$_gap" "$_gap_max"
-        if (( _gap > _gap_max ))
+        if (( _gap <= _gap_max ))
         then
-            printf 'verdict=refuse\nreason=gap-exceeds-bound\n'
-            return 1
+            printf 'verdict=pass\n'
+            return 0
         fi
-        printf 'verdict=pass\n'
-        return 0
+        # BYTES ALONE CANNOT TELL A CONTENDER FROM A DEGRADED ADAPTER (2026-12-10).
+        #
+        # Measured 12:33-12:47 on the XPS15-9520: an 18-row `model bench` measured row 1,
+        # then refused rows 2-18 for 15 minutes with `gap 1431 > 800`, printing "Held by:"
+        # over an EMPTY list — no CUDA llama-server existed.  The card's own lane pre-flight
+        # read 1292 MiB used at 13:08 with "no stale CUDA llama-server processes", and the
+        # boot had started at 3965 MiB free: this is post-boot dxgkrnl drift (the leak
+        # CUDA_CYCLE_BUDGET and `wsl --shutdown` exist for), accumulated by the run's OWN
+        # 27 CUDA cycles.  Filing it as another process's contention cost every remaining
+        # row, and it starved the designed exit-3 halt (the drift arm below 1536 MiB keeps
+        # such a boot measurable; past it, autotune-model.sh already refuses adapter_degraded).
+        #
+        # So the gap is charged to a process only when a process can be NAMED.  With one
+        # resident the verdict is unchanged.  With none, the reading is drift: pass, and say
+        # so, so the caller sizes against the free figure it actually has.
+        #
+        # A SHARED-memory box keeps the byte bound: there the "total" is one boot's carve of
+        # the system pool, so an unattributed gap is not evidence of a driver leak and must
+        # not be waved through (the ASUS declares a census, which never reaches this arm).
+        if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" != "1" ]]
+        then
+            _holders="$(_tac_cuda_contenders)"
+            if [[ -z "$_holders" ]]
+            then
+                printf 'verdict=pass\nreason=post-boot-drift\ndrift_mib=%s\n' "$_gap"
+                return 0
+            fi
+        fi
+        printf 'verdict=refuse\nreason=gap-exceeds-bound\n'
+        return 1
     fi
     if ! [[ "$_cap" =~ ^[0-9]+$ ]] || (( _cap <= 0 ))
     then
@@ -1231,7 +1330,15 @@ _tac_gpu_wait_baseline() {
         case "$_rc" in
             0)
                 printf '%s\n' "$_verdict"
-                log "gpu-wait: baseline cleared after ${_waited}s"
+                # A PASS IS NOT ALWAYS A CLEARED CARD, and saying so would be the
+                # success-message-without-the-fact: on a discrete box an unattributed
+                # gap passes as post-boot drift (see _tac_vram_baseline_verdict).
+                if [[ "$_verdict" == *"reason=post-boot-drift"* ]]; then
+                    log "gpu-wait: no CUDA holder after ${_waited}s — ${_free} MiB free" \
+                        "is the card MINUS post-boot drift"
+                else
+                    log "gpu-wait: baseline cleared after ${_waited}s"
+                fi
                 return 0
                 ;;
             2)

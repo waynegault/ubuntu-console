@@ -151,14 +151,76 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
     [[ "$output" == *"reason=census-unbounded"* ]]
 }
 
-@test "exclusive: with no census the byte bound is unchanged" {
-    # The control: a box that declares no tenant keeps the old behaviour exactly.
-    run env -u LLM_AUTOTUNE_CENSUS LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
-        bash -c 'source "$1"; _tac_vram_baseline_verdict 81120 81920; echo "---"; _tac_vram_baseline_verdict 81119 81920' _ "$BINLIB"
-    [ "$status" -eq 1 ]
+@test "exclusive: within the tolerance the verdict is unchanged" {
+    # The bound itself: 800 MiB of hold is tolerated on a box that declares no tenant.
+    : > "$BATS_TEST_TMPDIR/holders"
+    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 81120 81920' _ "$BINLIB"
+    [ "$status" -eq 0 ]
     [[ "$output" == *"mode=exclusive"* ]]
     [[ "$output" == *"held_mib=800"* ]]
+    [[ "$output" == *"verdict=pass"* ]]
+    # No drift reason: nothing exceeded the bound, so there is nothing to explain.
+    [[ "$output" != *"post-boot-drift"* ]]
+}
+
+@test "exclusive: a gap no process owns passes as post-boot drift" {
+    # THE MEASURED CASE (2026-12-10 12:33-12:47, XPS15-9520).  Row 1 of an 18-row bench
+    # measured and spent 27 of the boot's 60 CUDA cycles; the next row read 2665 MiB free
+    # of 4096 (gap 1431) with NO CUDA llama-server resident — the run's own dxgkrnl drift.
+    # The old byte-only verdict refused it as "another process", so rows 2-18 each burned a
+    # row's turnaround and nothing was measured.  Criterion: the gap belongs to a PROCESS
+    # only when one can be named; with none, the row sizes against the free it actually has.
+    : > "$BATS_TEST_TMPDIR/holders"
+    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 2665 4096' _ "$BINLIB"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"verdict=pass"* ]]
+    [[ "$output" == *"reason=post-boot-drift"* ]]
+    [[ "$output" == *"drift_mib=1431"* ]]
+}
+
+@test "exclusive: a NAMED holder still refuses, at the same 1431 MiB gap" {
+    # The other half of the same measurement: the attribution must not become a bypass.
+    # Same free/total, one resident CUDA server -> the byte refusal stands.
+    printf '4242|llama-cuda-llama32-3b-chat.service|llama-server\n' > "$BATS_TEST_TMPDIR/holders"
+    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 2665 4096' _ "$BINLIB"
+    [ "$status" -eq 1 ]
     [[ "$output" == *"reason=gap-exceeds-bound"* ]]
+}
+
+@test "exclusive: a shared-memory box keeps the byte bound" {
+    # Two-box control.  On the arm64 box the card's "total" is ONE BOOT's carve of a shared
+    # pool, so an unattributed gap there is not evidence of a driver leak and must never be
+    # waved through.  That box declares a census, which never reaches this arm; this pins
+    # the exclusive arm itself so a census-less shared box cannot inherit the discrete rule.
+    : > "$BATS_TEST_TMPDIR/holders"
+    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        TAC_HOST_PROFILE_SHARED_MEMORY=1 \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 77826 81920' _ "$BINLIB"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"reason=gap-exceeds-bound"* ]]
+}
+
+@test "a repeated failure earns a halt at the configured bound, and only then" {
+    # Wayne's 2026-09-10 rule: after 2 consecutive failures stop and fix the cause.  The
+    # measured case (2026-12-10) is the counter-example this predicate must catch: an
+    # 18-row bench repeated the SAME autotune refusal for rows 2-18.  Every arm is driven
+    # here because the bench's own loop is too heavy to run for arithmetic.
+    run bash -c 'source "$1"
+        _tac_streak_reached 1 2 && echo one; :
+        _tac_streak_reached 2 2 && echo two
+        _tac_streak_reached 3 2 && echo three
+        _tac_streak_reached 2 0 && echo disabled
+        _tac_streak_reached x 2 && echo garbage
+        _tac_streak_reached 5 5 && echo five' _ "$BINLIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'two\nthree\nfive' ]
 }
 
 @test "tombstone: a listed row is retired, and comments/blank lines are ignored" {
