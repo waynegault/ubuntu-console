@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 6
+#   v6 (2026-12-10): pass the clean-room's rc 7 (a CI job IN FLIGHT, _tac-bin-lib.sh v49)
+#     through as this wrapper's exit status instead of mapping it onto 5.
 # Module Version: 5
 #   v5 (2026-12-03): honour the clean-room's refusal (rc=5, another tenant owns the GPU) and
 #     exit 5 before the baseline instead of measuring beside it.  Same contract as
@@ -346,7 +349,14 @@ _cleanroom_rc=0
 _tac_cleanroom_enter "$REPO" "$UNIT" "$LOG" || _cleanroom_rc=$?
 if (( _cleanroom_rc != 0 )); then
     # 5 = the GPU is another tenant's.  The enter records NO stop on a refusal, so the EXIT
-    # trap's restore is a no-op and the fleet model was never switched.
+    # trap's restore is a no-op and the fleet model was never switched.  v49 adds 7: a CI job
+    # IN FLIGHT, left running, which nothing was measured beside — passed through as 7.
+    if (( _cleanroom_rc == 7 )); then
+        echo "bench-spec-ab: REFUSING — a CI job is IN FLIGHT on this box (rc=7); a row beside" \
+            "it would be CONTENDED; nothing was measured" | tee -a "$LOG"
+        # 7 = CI in flight: this wrapper's own status, so the caller can tell it from 5
+        exit 7
+    fi
     echo "bench-spec-ab: REFUSING — the clean-room refused (rc=${_cleanroom_rc}); nothing was measured" \
         | tee -a "$LOG"
     exit 5   # 5 = another tenant owns the card: the enter records no stop on a refusal

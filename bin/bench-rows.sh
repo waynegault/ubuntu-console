@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-10): the clean-room's new rc 7 (a CI job IN FLIGHT) passes through as the
+#     wrapper's own exit status.  It was mapped onto 5 — "another tenant owns the card" — which
+#     would have told the operator the wrong thing about why nothing was measured.
 #   v17 (2026-12-08): freeze the harness before the sweep — see bin/_tac-freeze.sh.  A
 #     peer lane's in-place edit mid-run shifts bash's byte offsets (measured
 #     2026-12-08); the snapshot makes the whole run immune for its duration.
@@ -194,9 +197,18 @@ _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
 if (( _cleanroom_rc != 0 )); then
     # 5 = the GPU is another tenant's.  The enter records NO stop on a refusal, so the EXIT
     # trap's restore is a no-op; this backstop covers a lock taken after the pre-flight.
-    echo "bench-rows: REFUSING — the clean-room refused (rc=${_cleanroom_rc}); nothing was measured" \
-        | tee -a "$LOG"
-    exit 5   # 5 = another tenant owns the card (the enter records no stop on a refusal)
+    # 7 = a CI runner has a job IN FLIGHT (v49): left running, nothing measured, and the exit
+    # status stays 7 so the caller can tell "wait for CI" from "someone else owns the card".
+    _bench_rows_abort_rc=5
+    (( _cleanroom_rc == 7 )) && _bench_rows_abort_rc=7
+    if (( _cleanroom_rc == 7 )); then
+        echo "bench-rows: REFUSING — a CI job is IN FLIGHT on this box (rc=7); a row beside it" \
+            "would be CONTENDED.  Nothing was measured; re-run when CI is idle." | tee -a "$LOG"
+    else
+        echo "bench-rows: REFUSING — the clean-room refused (rc=${_cleanroom_rc}); nothing was measured" \
+            | tee -a "$LOG"
+    fi
+    exit "$_bench_rows_abort_rc"
 fi
 
 # Require a TRUSTWORTHY baseline before launching the bench — through the SHARED

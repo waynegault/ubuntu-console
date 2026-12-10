@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 185
+# Module Version: 186
+#   v186 (2026-12-10): the bench names a CI-in-flight refusal instead of calling it "the
+#     clean-room refused".  The clean-room now returns 7 when a runner has a job IN FLIGHT
+#     (_tac-bin-lib.sh v49) — the count that printed "0 runner" over a running 105-file suite
+#     at 00:57, 2026-12-10.  rc 7 says wait for CI; every other refusal keeps its message.
 #   v185 (2026-12-10): __bench_row_attempt's out-params reach the caller again.
 #     v157 extracted the row attempt and left the caller with
 #     `_clk_note=$(__bench_row_attempt "$i")` — a command substitution, i.e. a
@@ -5205,8 +5209,18 @@ function __model_bench() {
             || _bench_cleanroom_rc=$?
         if (( _bench_cleanroom_rc != 0 ))
         then
-            __tac_info "Error" \
-                "[the clean-room refused (rc=${_bench_cleanroom_rc}) — NOT benchmarking]" "$C_Error"
+            # rc 7 is its own sentence (v186): a CI job IN FLIGHT was left running and nothing
+            # was measured, which is not "the clean-room refused" and is not the operator's
+            # fault to fix — it clears when the job finishes.
+            if (( _bench_cleanroom_rc == 7 ))
+            then
+                __tac_info "Error" \
+                    "[a CI job is IN FLIGHT on this box — NOT benchmarking: a measured row" \
+                    "beside it would be CONTENDED; re-run when CI is idle]" "$C_Error"
+            else
+                __tac_info "Error" \
+                    "[the clean-room refused (rc=${_bench_cleanroom_rc}) — NOT benchmarking]" "$C_Error"
+            fi
             __bench_cleanup
             return 1
         fi

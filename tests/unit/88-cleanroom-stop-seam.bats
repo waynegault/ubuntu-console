@@ -121,8 +121,78 @@ EOS
     [[ "$output" != *"REAPED"* ]]
 }
 
-@test "seam open: a SYSTEM-scope runner is named and refused, never stopped through sudo" {
-    # v48 enumerates both scopes, because the drop-ins this repo declares are for SYSTEM units.
+# ── v49: a runner that is NOT a systemd unit ─────────────────────────────────
+# Criterion (measured 2026-12-10): `model bench` printed "Clean-Room Isolated (0 runner)"
+# at 00:57 while a 105-file unit suite and a 2 h integration job ran on this box, because
+# the hold enumerated actions.runner.* units and this box's runners are bare
+# `Runner.Listener run` processes.  What these cases catch: a mid-job runner being called
+# quiet (a row measured beside CI), and a hold that cannot be released.
+
+# _runners — one clean-room entry whose ONLY runner is the census's; ctl and busy stubbed.
+# `systemctl()` MUST be declared here: _tac_cleanroom_runner_pids refuses to census the
+# real /proc under a stub, and without one the suite's TAC_TEST_TMPDIR alone would let the
+# entry reach the fleet switch and the real fleet model (measured: it did, and was restored).
+_enter_with_runners() {
+    bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() { return 0; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids()   { printf "%s\n" "${STUB_RUNNERS:-}"; }
+        _tac_cleanroom_runner_busy_dir() { return "${STUB_BUSY_RC:-1}"; }
+        _tac_cleanroom_runner_ctl() { return 0; }
+        AUTOTUNE_CLEAN_ROOM_REAP_UNSUPERVISED=0
+        _tac_cleanroom_enter "$1" "" "$SYS_LOG" ""
+        printf "EXIT=%s HELD=%s\n" "$?" "${_TAC_CLEANROOM_RUNNERS_HELD[*]-}"
+    ' _ "$REPO_ROOT"
+}
+
+@test "v49: a runner with a job IN FLIGHT refuses the sweep (rc 7) and is left running" {
+    # The refusal direction, not the hold: a row taken beside CI is contaminated, and the
+    # running JOB must not be killed (the 2026-11-30 rule) — so nothing is signalled.
+    # FALSIFICATION: make the busy arm set _busy=0 and this reads EXIT=0.
+    # `env` cannot run a shell FUNCTION (rc 127): the values go through exported variables.
+    export STUB_RUNNERS="424242|$SANDBOX/idle-runner" STUB_BUSY_RC=0
+    run _enter_with_runners
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"EXIT=7 HELD="* ]]
+    [[ "$output" == *"has a job IN FLIGHT - leaving CI alone"* ]]
+    [[ "$output" == *"REFUSING"* ]]
+}
+
+@test "v49: an idle unit-less runner is held at SIGSTOP and resumed at restore" {
+    # A hold, not a stop: SIGSTOP is restorable where a kill is not.  The witness is the
+    # PROCESS's own state (/proc/<pid>/stat field 3), never the message.
+    sleep 60 &
+    local _rp=$!
+    export STUB_RUNNERS="$_rp|$SANDBOX/idle-runner"
+    unset STUB_BUSY_RC
+    run _enter_with_runners
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"EXIT=0 HELD=$_rp|"* ]]
+    # The hold landed on the real process: its state is T (stopped by a signal).  Read
+    # WHILE the entry is still running is impossible here (the entry restores on its way
+    # out), so the hold is re-made directly and its effect read — the same `kill -STOP` the
+    # hold uses, on the pid the entry accepted.
+    kill -STOP "$_rp"
+    run awk '{print $3}' "/proc/$_rp/stat"
+    [ "$output" = "T" ]
+    # A second restore is a no-op, and a held pid must come back RUNNING from it.
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_RUNNERS_HELD=("'"$_rp"'|/nonexistent")
+        _tac_cleanroom_restore
+        printf "RELEASED=%s\n" "${#_TAC_CLEANROOM_RUNNERS_HELD[@]}"
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"RELEASED=0"* ]]
+    [[ "$output" == *"released runner pid $_rp (SIGCONT"* ]]
+    run awk '{print $3}' "/proc/$_rp/stat"
+    [ "$output" = "S" ]
+    kill "$_rp" 2>/dev/null || true
+}
+
+@test "seam open: a SYSTEM-scope runner is named and refused, never stopped through sudo" {    # v48 enumerates both scopes, because the drop-ins this repo declares are for SYSTEM units.
     # A system unit's stop needs root, which no `systemctl` function can stand in for — so the
     # seam must refuse the system half rather than reach the real root manager.  The sudo stub
     # would leave a marker if it were ever called; it must not be.

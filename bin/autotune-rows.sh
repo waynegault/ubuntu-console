@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 39
+# Module Version: 42
+#   v42 (2026-12-10): the usage arm's `exit 2` carries its meaning, so §18.3 item 9.7 does not
+#     rise.  A one-line `case` arm has no line above it to hold the explaining comment the item
+#     asks for, so the comment goes on the arm itself.  No behaviour change.
+#   v41 (2026-12-10): the version gate reads the FIRST header, which a misplaced v40 entry
+#     had left at 39.  No behaviour change beyond v40.
 #   v39 (2026-12-08): freeze the harness before the batch — see bin/_tac-freeze.sh.  A
 #     peer lane's in-place edit mid-run shifts bash's byte offsets and the corruption
 #     was filed against the MODEL (measured 2026-12-08); the snapshot makes the whole
@@ -19,6 +24,11 @@
 #     terminal, because a tty-less box never starts the loop.  fd 3, which carries the rows,
 #     is opened by the function itself and is untouched.  (A v34-era repair of this line was
 #     reverted on Wayne's order; this one carries the reason beside it.)
+# Module Version: 40
+#   v40 (2026-12-10): a CI job IN FLIGHT (clean-room rc 7, v49) is waited for once and the
+#     clean-room re-entered; if CI is still busy the batch aborts with 7 rather than 5.
+#     The pre-flight's Worker-log probe can read stale a second before a job starts — a job
+#     that started at 00:48 was invisible to it while the bench measured beside it.
 # Module Version: 35
 #   v35 (2026-12-04): the --all-but-done selector reads autotuned at 19 and meas_state
 #     at 45 (gguf_ctx 8 was inserted left of ctx).
@@ -310,7 +320,7 @@ case "${1:-}" in
         ' "$REGISTRY" | sort)
         DERIVED=1
         ;;
-    '')             warn "usage: $(basename "$0") <row|file>... | --all-but-done | --all"; exit 2 ;;
+    '')             warn "usage: $(basename "$0") <row|file>... | --all-but-done | --all"; exit 2 ;;  # 2 = usage
     *)              ROWS=("$@") ;;
 esac
 # The TOMBSTONE (shared with the resume loop): a retired row is NOT owed, and a
@@ -542,6 +552,265 @@ if (( _cleanroom_rc != 0 )); then
         | tee -a "$LOG"
     _tac_suspend_release "$SUSPEND"
     rc=5
+fi
+
+# Skipped when the clean-room refused above: the baseline would judge a card another tenant
+# owns, and the batch would halt at its own per-row gate after the same tear-down this
+# pre-flight exists to prevent.
+if (( _cleanroom_rc == 0 )); then
+
+# Require a TRUSTWORTHY baseline before launching the batch — through the SHARED
+# verdict (bin/_tac-bin-lib.sh), never a hand-rolled free-VRAM threshold.  The byte
+# bound this replaces could not express this box: the guard deliberately spares the
+# embedding lane, whose 4094 MiB (driver included) exceeds the 3500 MiB threshold, so
+# every batch aborted before its first row (measured 2026-11-05 15:10:18 and again
+# 2026-11-04 13:23).  The census mode names the tenants that may be resident and
+# caps the whole-card hold; with no census configured it is the exclusive bound it
+# always was.  An unreadable card still fails CLOSED.
+_baseline_rc=0
+_baseline_out="$(_tac_gpu_wait_baseline 90 2)" || _baseline_rc=$?
+printf '%s\n' "$_baseline_out" | tee -a "$LOG"
+if (( _baseline_rc != 0 )); then
+    _baseline_reason=$(sed -n 's/^reason=//p' <<< "$_baseline_out" | head -1)
+    if (( _baseline_rc == 2 )); then
+        echo "=== ABORT: LLM_AUTOTUNE_CENSUS is set but LLM_AUTOTUNE_CENSUS_MAX_MIB is not" \
+             "a positive integer — a census with no bound is not a gate" | tee -a "$LOG"
+    else
+        echo "=== ABORT: the VRAM baseline is not clear (${_baseline_reason:-unknown})" \
+             "— NOT launching the batch" | tee -a "$LOG"
+    fi
+    exit 1
+fi
+echo "=== card at start: $(_tac_gpu_used_mib) MiB used" | tee -a "$LOG"
+
+# LIVE OUTPUT, not log-only (v27).  This line used `>> "$LOG" 2>&1`, so the terminal showed
+# nothing at all from here until the batch ended — measured 2026-11-17: after "baseline
+# cleared" the operator saw a frozen screen for 30-50 minutes across three rows and
+# reasonably asked whether it was stuck.  Every other line in this wrapper tees; this one
+# did not.  `tee -a` keeps the log identical (the append-across-runs behaviour the log NAME
+# is built for) while showing the row headers, probes and winners as they happen.
+#
+# _heartbeat — one line a minute on the CONTROLLING TERMINAL while the batch runs.
+# It is the answer to a measured complaint: after "baseline cleared" the screen was frozen
+# for 30-50 minutes across three rows, and the run looked stuck.  It writes to fd 3, never
+# to stdout, so the log keeps its verdict and gains no noise.
+# A run with no controlling terminal must simply have no heartbeat: `exec 3<>/dev/tty`
+# FAILS without one, and a `2>/dev/null` on `done` cannot swallow that because the redirect
+# is evaluated before the command runs (measured 2026-11-17: the loop died with
+# "/dev/tty: No such device or address" and rc=1 under a no-tty run).  The guard is here,
+# INSIDE the function, so the definition stays top-level and the comment-above rule holds.
+_heartbeat() {
+    # swallow-ok: no controlling terminal (cron, CI) is the "no heartbeat" answer, not a failure
+    exec 3<>/dev/tty 2>/dev/null || return 0
+    local _start _now _ledger _pid _phase _pfile
+    _pfile="${LLM_AUTOTUNE_PHASE_FILE:-/tmp/at-phase-$$}"
+    _start=$(date +%s)
+    while :; do
+        sleep 60
+        _now=$(date +%s)
+        # swallow-ok: no row in flight yet is an empty pid, which the message simply omits
+        _pid=$(pgrep -f 'scripts/autotune-model\.sh' | head -1)
+        # swallow-ok: an absent ledger before the first probe reads as 0, its true value
+        _ledger=$(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)
+        _phase=""
+        # swallow-ok: an absent phase breadcrumb simply omits the phase label from the heartbeat
+        [[ -r "$_pfile" ]] && { IFS= read -r _phase < "$_pfile" 2>/dev/null || _phase=""; }
+        printf '    … still running: %dm%02ds elapsed, ledger %s%s%s\n' \
+            "$(( (${_now} - ${_start}) / 60 ))" "$(( (${_now} - ${_start}) % 60 ))" \
+            "${_ledger}" "${_phase:+, $_phase}" "${_pid:+ (autotune-model pid $_pid)}" >&3
+    done
+}
+# The heartbeat's own streams go to /dev/null; its rows still reach the terminal through
+# fd 3, which it opens itself.  Without this the `sleep 60` child inherits fd 1, the EXIT
+# handler's `kill` reaps only the subshell, and the orphan holds the CALLER's pipe open —
+# measured 2026-12-04: a capturing caller (`subprocess.run(capture_output=True)` in
+# tests/test_bench_autotune_safety.py) read a 20 s TimeoutExpired that named nothing, and
+# only on a box WITH a controlling terminal, because a tty-less box runs no loop at all.
+_heartbeat >/dev/null 2>&1 &
+_HEARTBEAT_PID=$!
+# The heartbeat must never outlive the batch, however the batch ends.  It CANNOT have its own
+# `trap ... EXIT`: that REPLACES the release trap installed above rather than chaining to it,
+# so the suspend hold and the clean-room restore would both be silently dropped and the CUDA
+# card would stay marked held with every census tenant stopped (measured 2026-11-17; `bash -n`
+# is clean and no case saw it).  There is exactly ONE EXIT handler in this file and it owns
+# both — see `tests/unit/68-autotune-rows-quiet-gate.bats`, which asserts the count AND that
+# the release functions actually run.
+
+bash "$REPO/scripts/run-autotune-batch.sh" "${ROWS[@]}" 2>&1 | tee -a "$LOG"
+rc=${PIPESTATUS[0]}
+# swallow-ok: a heartbeat already gone is the state sought, and the EXIT trap stops it again
+kill "$_HEARTBEAT_PID" 2>/dev/null || :
+fi   # end: the clean-room was entered (a refusal skips the baseline and the batch)
+fi   # end: _autotune_preflight_ok (a pre-flight refusal skips the batch, not the arm)
+
+{
+    case "$rc" in
+        4) echo "=== batch exited 4 (cycle budget spent — one boot's measuring is done)" ;;
+        5) echo "=== batch exited 5 (the GPU belongs to another TENANT — not ours to take," \
+                "and a restart will not fix it; re-run when the holder exits)" ;;
+        3) echo "=== batch exited 3 (row halted with cycle budget UNSPENT —" \
+                "inspect halt reason above before rebooting)" ;;
+        129|130|137|143)
+            # A KILLED run says so.  Without this, a run stopped by an operator (or by the
+            # OOM killer) ended on a bare "batch exited N" or, when the WRAPPER itself was
+            # signalled, left no verdict line at all — measured 2026-11-03, when `pkill -TERM`
+            # ended a row and the log's last line was a probe result.  The distinction that
+            # matters: killed is neither "measured" (exit 0) nor "budget spent" (4).
+            echo "=== batch KILLED by signal $((rc - 128)) — not a verdict on the rows" ;;
+        *) echo "=== batch exited $rc at $(date -Iseconds)" ;;
+    esac
+    # swallow-ok: the boot-scoped ledger again — an absent file reports zero cycles, which is its true value
+    echo "=== ledger after: $(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)"
+    echo "=== log: $LOG"
+} | tee -a "$LOG"
+
+# ── A SPENT LEDGER RESTARTS THE BOX (v26, 2026-11-17) ─────────────────────
+# The ledger is boot-scoped, so "this boot's measuring is done" has exactly one
+# remedy: the next boot.  Until now nothing did it.  The restart lived only in
+# autotune-resume.service, which arms after a halt it can SEE — and a direct
+# `model autotune 8 9 11` never tells it, so the box sat at 63/60 and refused three
+# runs tonight (20:46, 00:55, and the 13:21 batch) having measured nothing.
+#
+# It reuses the method this repo already owns rather than a bare `wsl --shutdown`,
+# which deadlocks when run inside the distro (bin/wsl-restart.sh's own header).
+# THREE gates, and each refuses rather than guesses:
+#   * AUTOTUNE_AUTO_RESTART=0 opts out (an operator watching a row run);
+#   * a CI job on this box refuses — the restart would kill it, and a killed run is
+#     not a cancelled one (the same bound autotune-resume's arm_restart uses);
+#   * the tool must be executable.
+# The EXIT trap releases the suspend hold and restores the clean-room BEFORE the arm,
+# because a restart is a reboot: it ends this process, so the box must be handed back
+# first or the lanes would come up under a stale hold.
+if (( rc == 4 )); then
+    _auto_restart_def=1
+    if [[ -z "${AUTOTUNE_AUTO_RESTART+x}" && -t 0 && -t 1 ]]; then
+        _auto_restart_def=0
+    fi
+    if [[ -z "${AUTOTUNE_AUTO_RESTART+x}" && "$_auto_restart_def" == "0" ]]; then
+        echo "=== restart NOT armed: interactive terminal" \
+             "(pass AUTOTUNE_AUTO_RESTART=1 to auto-restart)" | tee -a "$LOG"
+    elif [[ "${AUTOTUNE_AUTO_RESTART:-$_auto_restart_def}" != "1" ]]; then
+        echo "=== restart NOT armed: AUTOTUNE_AUTO_RESTART=0 (spent ledger; restart by hand)" | tee -a "$LOG"
+    # -x is the right test for an absolute path; `command -v` only finds things on PATH,
+    # and this is a full path by default — requiring BOTH failed the arm even when the
+    # tool was present (measured 2026-11-17: "restart FAILED to arm" with wsl-restart.sh
+    # executable at the default path).
+    elif [[ ! -x "$RESTART_TOOL" ]]; then
+        echo "=== restart NOT armed: $RESTART_TOOL is not executable — restart WSL by hand" | tee -a "$LOG"
+    elif _ci=$(pgrep -cf '[R]unner.Worker') && [[ "${_ci:-0}" =~ ^[0-9]+$ ]] && (( _ci > 0 )); then
+        echo "=== restart NOT armed: ${_ci} CI job(s) executing on this box — a restart would kill them" | tee -a "$LOG"
+        echo "    re-arm by hand when the queue is empty:" | tee -a "$LOG"
+        echo "      $RESTART_TOOL --restart --delay ${AUTOTUNE_RESTART_DELAY:-3}" | tee -a "$LOG"
+    else
+        # swallow-ok: a failed release must not block the reboot; the EXIT trap releases again
+        _tac_suspend_release "$SUSPEND" 2>/dev/null || true
+        _tac_cleanroom_restore
+        echo "=== spent ledger: arming a WSL restart (the next boot resumes the remainder)" | tee -a "$LOG"
+        if "$RESTART_TOOL" --restart --delay "${AUTOTUNE_RESTART_DELAY:-3}" >> "$LOG" 2>&1; then
+            echo "=== restart ARMED via $RESTART_TOOL" | tee -a "$LOG"
+        else
+            echo "=== restart FAILED to arm (see log) — restart WSL by hand" | tee -a "$LOG"
+        fi
+    fi
+fi
+exit "$rc"
+
+# end of file
+
+
+# _autotune_wait_ci_idle — wait briefly for in-flight CI jobs before clean-room tear-down.
+_autotune_wait_ci_idle() {
+    local max_w="${AUTOTUNE_CI_WAIT_SECONDS:-}"
+    if [[ -z "$max_w" ]]; then
+        if [[ -n "${TAC_TEST_TMPDIR:-}" || -n "${BATS_TEST_TMPDIR:-}" \
+              || -n "${PYTEST_CURRENT_TEST:-}" || -n "${GITHUB_ACTIONS:-}" \
+              || "${TAC_CONTENDED:-0}" == "1" || "${FORCE_LIVE_FLEET:-0}" == "1" ]]; then
+            max_w=0
+        else
+            max_w=300
+        fi
+    fi
+    [[ "$max_w" =~ ^[0-9]+$ ]] || max_w=0
+    local poll_s="${AUTOTUNE_CI_POLL_SECONDS:-15}"
+    [[ "$poll_s" =~ ^[0-9]+$ ]] || poll_s=15
+    local ci=0 waited=0 step=0
+    # swallow-ok: pgrep exit 1 means no CI workers running, which is the quiet state
+    ci=$(pgrep -fc '[R]unner\.Worker' 2>/dev/null) || ci=0
+    (( ci > 0 )) || return 0
+    if (( max_w > 0 )); then
+        echo "=== PRE-FLIGHT: ${ci} CI runner worker(s) active — waiting up to ${max_w}s for CI" \
+             "to finish so rows can certify (set AUTOTUNE_CI_WAIT_SECONDS=0 to skip)" | tee -a "$LOG"
+        while (( ci > 0 && waited < max_w )); do
+            step=$poll_s
+            (( step > max_w - waited )) && step=$(( max_w - waited ))
+            (( step > 0 )) && sleep "$step"
+            waited=$(( waited + (step > 0 ? step : 1) ))
+            # swallow-ok: pgrep exit 1 means no CI workers running, which is the quiet state
+            ci=$(pgrep -fc '[R]unner\.Worker' 2>/dev/null) || ci=0
+        done
+        if (( ci == 0 )); then
+            echo "=== PRE-FLIGHT: CI runner idle after ${waited}s — proceeding with clean-room" | tee -a "$LOG"
+            return 0
+        fi
+    fi
+    echo "=== WARN: ${ci} CI runner worker(s) still active — measurements will be stamped INDICATIVE" \
+         "(re-run when CI is idle for certified results)" | tee -a "$LOG"
+    return 0
+}
+
+if [[ "${_autotune_preflight_ok:-0}" == "1" ]]; then
+
+# ── Clean-room tenants (shared in bin/_tac-bin-lib.sh) ─────────────────────
+# Every declared tenant, watchdog, CI runner, and unsupervised CUDA server is stopped
+# for the sweep and restored on exit, however it ends.  AUTOTUNE_CLEAN_ROOM=0 opts out.
+AUTOTUNE_CLEAN_ROOM="${AUTOTUNE_CLEAN_ROOM:-1}"
+export LLM_AUTOTUNE_PHASE_FILE="${LLM_AUTOTUNE_PHASE_FILE:-/tmp/at-phase-$$}"
+# The ONE EXIT handler in this file.  Everything that must happen however the script ends goes
+# here, chained through _autotune_exit_prologue — never as a second `trap ... EXIT` further
+# down, which would replace this one (see the heartbeat below, measured 2026-11-17).
+_autotune_exit_prologue() {
+    _tac_suspend_release "$SUSPEND"
+    _tac_cleanroom_restore
+    rm -f "${LLM_AUTOTUNE_PHASE_FILE:-}"
+    # swallow-ok: no heartbeat yet on the exits above its start, and one already gone is the state sought
+    [[ -z "${_HEARTBEAT_PID:-}" ]] || kill "$_HEARTBEAT_PID" 2>/dev/null
+}
+trap '_autotune_exit_prologue' EXIT
+# ...and when the WRAPPER is the thing signalled, the case block below never runs at all
+# (measured 2026-11-03: `pkill -TERM` on this script left the log ending on a probe result,
+# with no verdict).  Say it, then exit through the EXIT trap so the hold is still released.
+trap '{ echo "=== WRAPPER KILLED by a signal — the rows were NOT measured to a verdict" \
+            | tee -a "$LOG"
+        exit 130; }' TERM INT
+_autotune_wait_ci_idle
+_cleanroom_rc=0
+_tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
+# v49: rc 7 = a CI runner has a job IN FLIGHT.  The enter left it running and released what
+# it had held, which is the same standing this batch was in before it started — so the state
+# is restored, and the batch waits once for CI to drain and RE-ENTERS, the thing the
+# pre-flight above would have done had the job's Worker log not been stale at that moment.
+if (( _cleanroom_rc == 7 )) && [[ -z "${_autotune_barred_ci:-}" ]]; then
+    _autotune_barred_ci=1
+    _autotune_wait_ci_idle
+    _cleanroom_rc=0
+    _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
+fi
+if (( _cleanroom_rc != 0 )); then
+    # The clean-room refused (5 = the GPU is another tenant's, 7 = CI still in flight): it
+    # records NO stop and does not switch the fleet on a refusal, so the EXIT trap's restore
+    # is a no-op.  The lock can also be taken between the pre-flight above and here, which is
+    # why this backstop exists.  rc 7 has its own sentence: "wait for CI" is not "someone
+    # else owns the card", and the exit status carries which one it was.
+    if (( _cleanroom_rc == 7 )); then
+        echo "=== ABORT: a CI job is IN FLIGHT on this box (rc=7) — NOT launching the batch;" \
+             "a row beside it would be CONTENDED" | tee -a "$LOG"
+    else
+        echo "=== ABORT: the clean-room refused (rc=${_cleanroom_rc}) — NOT launching the batch" \
+            | tee -a "$LOG"
+        _cleanroom_rc=5
+    fi
+    _tac_suspend_release "$SUSPEND"
+    rc="$_cleanroom_rc"
 fi
 
 # Skipped when the clean-room refused above: the baseline would judge a card another tenant

@@ -16,7 +16,32 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 48
+# Module Version: 49
+#   v49 (2026-12-10): a CI runner that is NOT a systemd unit is counted, and when it is
+#     mid-job the clean-room REFUSES rather than reporting "0 runner" over a busy box.
+#     The hold enumerated actions.runner.* units only, and this box runs neither runner
+#     that way: `Runner.Listener run` under a supervisor, no unit in either scope.  So
+#     `model bench` printed "Clean-Room Isolated (0 tenant, 0 runner, 0 watchdog held)" at
+#     00:57 while a 105-file unit suite (since 00:48) and a 2 h+ integration job were both
+#     running, the bench's 45 G row loaded beside them, and at 01:19-01:23 a CI job on THIS
+#     box started llama.cpp's own server tests and a second llama-server on the shared card
+#     dropped the bench's load to ~1 MiB/s.  Two failures, two answers:
+#       * a mid-job runner is a REFUSAL.  The 2026-11-30 rule (never kill CI) gives a stop
+#         the safe direction of "leave it"; it gives a measurement the opposite one — a
+#         row taken beside CI is contaminated (8-15x, measured 2026-11-04), so there is no
+#         honest reading to take.  The running job is left to finish (bounded by its own
+#         run) and nothing is measured.
+#       * an IDLE runner is named and held at SIGSTOP — restorable (SIGCONT, idempotent,
+#         journalled and listed in the restore) where a kill is not, so this needs no
+#         busier type and no workflow-suspension API.
+#     A runner process is identified by its EXE, never argv (argv is forgeable; the same
+#     rule _tac_cuda_server_pids uses): the listener's own binary, .../bin/Runner.Listener.
+#     A job's `Runner.Worker spawnclient <n> <n>` execs Runner.Worker, a different binary,
+#     so one runner can never be counted twice (busy and idle).  A $3 == "run" argv test
+#     was tried and is wrong here: this box's cmdline carries only `Runner.Listener run`
+#     (measured 2026-12-10), so $3 is empty and the filter matched nothing.
+#       * systemctl stub:        no census (a stub must not ask the real /proc), and a pid
+#                                reaches the hold only through the test's own census
 #   v48 (2026-12-08): the runner hold sees BOTH systemd scopes.  It enumerated
 #     `systemctl --user` only, while systemd/runner-cpu-isolation.conf declares its drop-in
 #     destinations as `system/actions.runner.*` — i.e. it prepares SYSTEM units, whose
@@ -1519,6 +1544,8 @@ _tac_adapter_health_check() {
 _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
 _TAC_CLEANROOM_TENANTS_STOPPED=()
 _TAC_CLEANROOM_RUNNERS_STOPPED=()
+_TAC_CLEANROOM_RUNNERS_HELD=()
+_TAC_CLEANROOM_RUNNERS_BUSY=()
 _TAC_CLEANROOM_FLEET_SWITCHED=0
 _TAC_CLEANROOM_ENTERED=0
 _TAC_CLEANROOM_REPO=""
@@ -1543,6 +1570,28 @@ _tac_cleanroom_warn() {
             printf '%s\n' "$*" >> "$_TAC_CLEANROOM_LOG"
         fi
     } >&2
+}
+
+# _tac_cleanroom_runner_refusal — run the runner hold (and its census report) once an entry
+# has passed the foreign-tenant and fleet steps, and refuse with 7 when CI is in flight.
+# ONE function, two call sites (v49): a box whose stops are refused by the test seam still
+# needs the CENSUS, while a measuring box needs both the census and the held pids.  Sharing
+# this keeps the enter function inside the §18.3 10.4 length bound and the refusal
+# identical on both paths.
+_tac_cleanroom_runner_refusal() {
+    local _runner_rc=0
+    _tac_cleanroom_hold_runners || _runner_rc=$?
+    _tac_cleanroom_runner_report
+    (( _runner_rc == 7 )) || return 0
+    # A BUSY RUNNER REFUSES THE SWEEP (v49).  Its job is left running (never killed, the
+    # 2026-11-30 rule) and nothing is measured: a row taken beside CI is contaminated, so
+    # "leave it" is the wrong direction for a measurement.
+    _tac_cleanroom_warn \
+        "=== clean-room: REFUSING — a CI runner has a job IN FLIGHT; a row taken beside it" \
+        "is CONTENDED (measured 8-15x).  Nothing will be measured; re-run when CI is idle."
+    _TAC_CLEANROOM_ENTERED=0
+    _tac_cleanroom_restore
+    return 7   # 7 = CI in flight; runners held so far released, nothing measured
 }
 
 # _tac_cleanroom_reap_unsupervised — TERM/KILL CUDA llama-server processes with no unit.
@@ -1752,12 +1801,68 @@ _tac_cleanroom_runner_units() {
     done
 }
 
-# _tac_cleanroom_hold_runners — stand every CI runner down for the sweep, journaling the
-# request that brings it back.  Its own function since v48: the two-scope version pushed
-# _tac_cleanroom_enter past the 100-line counter (§18.3 10.4), and the hold is a unit of work
-# that reads better on its own.
+# _tac_cleanroom_runner_pids — CI runner listeners on the box as "<pid>|<dir>", unit or not.
+#
+# WHY A PROCESS CENSUS (v49).  _tac_cleanroom_runner_units enumerates systemd units, and
+# this box runs neither of its runners that way: `Runner.Listener run` under a supervisor,
+# with no actions.runner.* unit in either scope.  So the hold saw nothing and the bench
+# printed "0 runner" over a box running a 105-file unit suite and a 2 h integration job.
+#
+# EXE ONLY — the same rule as _tac_cuda_server_pids: a process can rename its argv, it
+# cannot rename what it exec'd.  The EXE separates the listener from a job's worker, which
+# execs .../bin/Runner.Worker, so one runner is never counted twice (busy and idle).  An
+# argv test on $3 == run was tried first and is WRONG here: this box's cmdline carries only
+# `Runner.Listener run` (measured 2026-12-10), so $3 is empty and the filter matched nothing.
+# <dir> is the runner's own root (the parent of bin/), which is where its _diag/Worker_*.log
+# lives.
+#
+# A systemctl FUNCTION is a test's stub (tests/unit/88-cleanroom-stop-seam.bats): the
+# census yields nothing rather than reading the real /proc under a stub.
+_tac_cleanroom_runner_pids() {
+    declare -F systemctl >/dev/null && return 0
+    local _d _exe
+    for _d in /proc/[0-9]*
+    do
+        # swallow-ok: a process that exits mid-scan has no exe link; it cannot be a live runner
+        _exe="$(readlink -f "$_d/exe" 2>/dev/null)" || continue
+        [[ "${_exe##*/}" == "Runner.Listener" ]] || continue
+        printf '%s|%s\n' "${_d#/proc/}" "$(
+            # swallow-ok: an unreadable cwd reports the runner's exe path instead of its root
+            cd "$(dirname "$_exe")/.." 2>/dev/null && pwd || printf '%s' "$_exe"
+        )"
+    done
+}
+
+# _tac_cleanroom_runner_busy_dir <runner-dir> — is a GitHub Actions job running there now?
+# The unit-scoped _tac_cleanroom_runner_busy reads its answer from `systemctl show`; a
+# runner with no unit has only its own working directory, and the evidence is the same:
+# a Worker_<ts>-utc.log written inside the last two minutes (the reasoning and the bias are
+# in _tac_cleanroom_runner_busy's header — a contended reading is a cost, a killed CI run
+# is a false red on main).
+_tac_cleanroom_runner_busy_dir() {
+    local _dir="$1" _work
+    [[ -n "$_dir" && -d "$_dir/_diag" ]] || return 1
+    # swallow-ok: an unreadable _diag yields nothing, so the runner is NOT reported busy
+    if ! _work="$(find "$_dir/_diag" -name 'Worker_*-utc.log' -mmin -2 2>/dev/null | head -1)"; then
+        _work=""
+    fi
+    [[ -n "$_work" ]]
+}
+
+# _tac_cleanroom_hold_runners [restart] — stand every CI runner down for the sweep, journaling
+# the request that brings it back.  Its own function since v48: the two-scope version pushed
+# _tac_cleanroom_enter past the 100-line counter (§18.3 10.4).
+#
+# THREE OUTCOMES FOR ONE RUNNER, AND ONLY ONE OF THEM IS A HOLD:
+#   * a unit that is up -> stopped (restartable through systemd) and journalled;
+#   * an idle runner with NO unit (v49) -> held at SIGSTOP, released at restore by SIGCONT;
+#   * a runner with a job IN FLIGHT (v49) -> named busy, left alone, and the sweep REFUSES
+#     (rc 7).  A stop's safe direction is "leave it"; a measurement's is the opposite, and
+#     this box's bench at 00:57-01:23 measured beside a CI job that then started a second
+#     llama-server on the shared card.  There is no override: the job ends, the box frees.
+# Returns 0 to proceed and 7 when a busy runner makes the box unusable for measurement.
 _tac_cleanroom_hold_runners() {
-    local _runner_units="" _rscope="" _r=""
+    local _runner_units="" _rscope="" _r="" _pid _dir _busy=0
     _runner_units=$(_tac_cleanroom_runner_units)
     while IFS='|' read -r _rscope _r; do
         [[ -n "$_r" ]] || continue
@@ -1775,8 +1880,10 @@ _tac_cleanroom_hold_runners() {
         # A job in flight is not a free unit -- see _tac_cleanroom_runner_busy above, which
         # owns the whole finding (v40).
         if _tac_cleanroom_runner_busy "$_r" "$_rscope"; then
+            _TAC_CLEANROOM_RUNNERS_BUSY+=("unit|$_r")
             _tac_cleanroom_msg \
-                "clean-room: NOT holding $_r - a job is IN FLIGHT; killing it would mark CI red"
+                "clean-room: runner $_r has a job IN FLIGHT - leaving CI alone"
+            _busy=1
             continue
         fi
         # Journal the REQUEST to start it back before taking it down (v38).  A hard
@@ -1800,6 +1907,62 @@ _tac_cleanroom_hold_runners() {
             _tac_cleanroom_msg "clean-room: could NOT hold runner $_r - CI may contend"
         fi
     done <<< "$_runner_units"
+
+    # The runners that are NOT units (v49).  A SYSTEMD unit's process is left to the loop
+    # above: systemd owns its lifecycle, so SIGSTOP on it would fight the manager.
+    while IFS='|' read -r _pid _dir
+    do
+        [[ "${_pid:-}" =~ ^[0-9]+$ ]] || continue
+        [[ -n "${_TAC_CLEANROOM_RUNNERS_STOPPED[*]-}" ]] && \
+            [[ " ${_TAC_CLEANROOM_RUNNERS_STOPPED[*]} " == *"|$_dir"* ]] && continue
+        if _tac_cleanroom_runner_busy_dir "$_dir"; then
+            _TAC_CLEANROOM_RUNNERS_BUSY+=("process|$_pid|$_dir")
+            _tac_cleanroom_msg \
+                "clean-room: runner pid $_pid ($_dir) has a job IN FLIGHT - leaving CI alone"
+            _busy=1
+            continue
+        fi
+        # THE SEAM IS THE `systemctl` STUB, not TAC_TEST_TMPDIR (v49).  Every BATS case sets
+        # TAC_TEST_TMPDIR, so gating the hold on it would leave the hold itself untestable —
+        # the same hole v28 closed for the stops.  Under a stub the census already yields
+        # nothing (see _tac_cleanroom_runner_pids), so nothing can be signalled by accident;
+        # the test's own overridden census is the only way a pid reaches here, which is the
+        # property wanted: a pid is held only when BOTH the census and the hold agree on it.
+        # SIGSTOP is restorable where a kill is not, so no journal request is needed; the
+        # pair is the held-list entry and _tac_cleanroom_restore's SIGCONT.
+        # swallow-ok: a pid that exited between the census and here is already not competing
+        if kill -STOP "$_pid" 2>/dev/null; then
+            _TAC_CLEANROOM_RUNNERS_HELD+=("$_pid|$_dir")
+            _tac_cleanroom_msg \
+                "clean-room: held runner pid $_pid (SIGSTOP, no unit; resumes at restore)"
+        else
+            _tac_cleanroom_msg \
+                "clean-room: could NOT hold runner pid $_pid - CI may contend"
+        fi
+    done < <(_tac_cleanroom_runner_pids)
+
+    (( _busy == 0 )) || return 7   # 7 = a busy runner makes the box unusable for measurement
+    return 0
+}
+
+# _tac_cleanroom_runner_report — one line naming EVERY runner the census found and what
+# happened to it.  "0 runner" over a running job was the false all-clear (v49); a count
+# whose terms are never printed cannot be checked by the operator reading it.
+_tac_cleanroom_runner_report() {
+    local _n_stopped=${#_TAC_CLEANROOM_RUNNERS_STOPPED[@]}
+    local _n_held=${#_TAC_CLEANROOM_RUNNERS_HELD[@]}
+    local _n_busy=${#_TAC_CLEANROOM_RUNNERS_BUSY[@]} _b
+    if (( _n_stopped + _n_held + _n_busy == 0 )); then
+        _tac_cleanroom_msg "clean-room: runners: none running (units and processes both surveyed)"
+        return 0
+    fi
+    _tac_cleanroom_msg \
+        "clean-room: runners: ${_n_stopped} stopped, ${_n_held} held (SIGSTOP), ${_n_busy} busy"
+    for _b in "${_TAC_CLEANROOM_RUNNERS_BUSY[@]:-}"
+    do
+        [[ -n "$_b" ]] || continue
+        _tac_cleanroom_msg "clean-room:   BUSY ${_b#*|}"
+    done
 }
 
 # _tac_cleanroom_runner_busy <unit> — is a GitHub Actions job running in this runner right now?
@@ -1865,11 +2028,13 @@ _tac_cleanroom_foreign_tenant() {
 }
 
 # _tac_cleanroom_enter [lane] — take the box exclusive for a measurement sweep.  Stops the
-# clean-room set (watchdogs, census tenants, CI runner holds, unsupervised CUDA servers, the
-# lane), records every stop for restore(), and journals each hold so a killed sweep is
-# recoverable by bin/ci-runner-guard.sh.  Returns 0 on entry, 1 when the box could not be
-# cleared, and 5 when the GPU belongs to another tenant — in which case NOTHING is stopped
-# or switched, because a run that cannot measure must not stand the fleet down for nothing.
+# clean-room set (watchdogs, census tenants, CI runner holds — units AND unit-less processes,
+# v49 — unsupervised CUDA servers, the lane), records every stop for restore(), and journals
+# each hold so a killed sweep is recoverable by bin/ci-runner-guard.sh.  Returns 0 on entry, 1
+# when the box could not be cleared, 5 when the GPU belongs to another tenant — in which case
+# NOTHING is stopped or switched, because a run that cannot measure must not stand the fleet
+# down for nothing — and 7 when a CI runner has a job IN FLIGHT (v49): the job is left to
+# finish, the runners held so far are released, and nothing is measured.
 _tac_cleanroom_enter() {
     local _default_repo
     _default_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -1886,6 +2051,8 @@ _tac_cleanroom_enter() {
     _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
     _TAC_CLEANROOM_TENANTS_STOPPED=()
     _TAC_CLEANROOM_RUNNERS_STOPPED=()
+    _TAC_CLEANROOM_RUNNERS_HELD=()
+    _TAC_CLEANROOM_RUNNERS_BUSY=()
     _TAC_CLEANROOM_FLEET_SWITCHED=0
 
     # THE CARD MUST BE OURS BEFORE ANYTHING IS STOOD DOWN (v42): the baseline judges bytes,
@@ -1903,6 +2070,17 @@ _tac_cleanroom_enter() {
     # Predicate and safety argument: _tac_cleanroom_stops_allowed above.
     local _stops_allowed=0
     _tac_cleanroom_stops_allowed && _stops_allowed=1
+
+    # A RUNNER CENSUS NEEDS NO STOP (v49).  The runner hold sits inside the stops_allowed gate
+    # below only because every stop does; reading /proc and REPORTING is not a stop, and
+    # leaving it out there would make a box with a job in flight read "not surveyed" — the
+    # same false all-clear, one reason over.  A busy runner returns 7 like any other entry.
+    if (( _stops_allowed == 0 )) && declare -F systemctl >/dev/null \
+        && [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]]
+    then
+        # propagates 0 (proceed) or 7 (CI in flight), the same codes the measuring path returns
+        _tac_cleanroom_runner_refusal || return $?
+    fi
 
     if (( _stops_allowed == 0 )); then
         _tac_cleanroom_msg \
@@ -1935,7 +2113,8 @@ _tac_cleanroom_enter() {
             fi
         done
         # Codes, not words (v38): the file-state column is OFFSET from `first` and
-        _tac_cleanroom_hold_runners
+        # 7 = CI in flight, propagated exactly as the census-only path above returns it
+        _tac_cleanroom_runner_refusal || return $?
         # The reap is NOT covered by the seam: a stop is restorable and recorded in the
         # stopped-list, a kill is neither, and no systemctl stub can cover a `kill`.
         if [[ "${AUTOTUNE_CLEAN_ROOM_REAP_UNSUPERVISED:-1}" == "1" ]]; then
@@ -2006,6 +2185,22 @@ _tac_cleanroom_restore() {
         fi
     done
     _TAC_CLEANROOM_RUNNERS_STOPPED=()
+    # The SIGSTOP holds (v49) go back FIRST: a frozen listener is not in any stopped-list
+    # systemd can restart, and SIGCONT on a pid that has since exited is harmless.
+    local _hp _hdir
+    for _hp in "${_TAC_CLEANROOM_RUNNERS_HELD[@]:-}"; do
+        [[ -n "$_hp" ]] || continue
+        _hdir="${_hp#*|}"
+        # swallow-ok: a pid that exited while held is already not competing; the warning below reports a live one
+        if kill -CONT "${_hp%%|*}" 2>/dev/null; then
+            _tac_cleanroom_msg "clean-room: released runner pid ${_hp%%|*} (SIGCONT, $_hdir)"
+        else
+            _tac_cleanroom_warn \
+                "clean-room: runner pid ${_hp%%|*} ($_hdir) is gone - nothing to resume"
+        fi
+    done
+    _TAC_CLEANROOM_RUNNERS_HELD=()
+    _TAC_CLEANROOM_RUNNERS_BUSY=()
     if (( ${_TAC_CLEANROOM_FLEET_SWITCHED:-0} == 1 )); then
         _TAC_CLEANROOM_FLEET_SWITCHED=0
         local _fleet_script="${_TAC_CLEANROOM_REPO:-}/bin/fleet-model.sh"
