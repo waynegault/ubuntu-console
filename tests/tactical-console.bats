@@ -1951,8 +1951,19 @@ EOF
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "model: model scan fails gracefully when no model directory" {
-    # scan looks for LLAMA_MODEL_DIR which may not exist in test env
+    # scan looks for LLAMA_MODEL_DIR which may not exist in test env.  Pin it: the live store
+    # DOES hold a .git (the store is a git-tracked model tree), so an inherited LLAMA_MODEL_DIR
+    # made the scan borrow that repo's creds and exit 0 (measured 2026-12-10), and the case
+    # then described a directory it had never emptied.  HOME goes with it, or the scan walks
+    # the real ~/.llm and finds the registry there instead.
+    local _nomodels="$BATS_TEST_TMPDIR/no-models"
+    # `model` is a shell FUNCTION: neither `env … model` nor `bash -c … model` can reach it
+    # (env execs a binary; a child bash does not inherit the function).  So the case pins the
+    # three variables in THIS shell and restores them afterwards.
+    local _saved_model_dir="${LLAMA_MODEL_DIR-}" _saved_registry="${LLM_REGISTRY-}" _saved_home="${HOME-}"
+    export LLAMA_MODEL_DIR="$_nomodels" LLM_REGISTRY="$_nomodels/models.conf" HOME="$BATS_TEST_TMPDIR/fake-home"
     run model scan
+    export LLAMA_MODEL_DIR="$_saved_model_dir" LLM_REGISTRY="$_saved_registry" HOME="$_saved_home"
     # Expected to fail with exit 1 when no models found
     [[ "$status" -eq 1 ]]
 }

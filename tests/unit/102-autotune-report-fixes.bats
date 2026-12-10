@@ -167,11 +167,15 @@ EOF
 
 @test "fmtf: a fractional prefill is truncated and comma-formatted, never restated" {
     # CATCHES "prefill 1300.3889065749224 tok/s" — llama.cpp's JSON rate printed verbatim.
+    # The separators are part of that contract: fmtf is defined with `printf "%'d"` and every
+    # prefill in the report passes through it, so a 4-figure rate prints 1,504.  This case
+    # asserted "1504" and had been red since that definition landed; the requirement the
+    # report serves is comma-formatted, so the expectation follows the requirement.
     { _fn fmtf; echo 'printf "A=%s B=%s C=%s\n" "$(fmtf 1504.5357246183094)" "$(fmtf 0)" "$(fmtf n/a)"'; } \
         > "$SANDBOX/fmtf.sh"
     run bash "$SANDBOX/fmtf.sh"
     [ "$status" -eq 0 ]
-    [ "$output" = "A=1504 B=0 C=n/a" ]
+    [ "$output" = "A=1,504 B=0 C=n/a" ]
 }
 
 @test "warm-up: a window that expires is reported as a note, not as a measured verdict" {

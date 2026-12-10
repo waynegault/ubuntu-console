@@ -355,7 +355,13 @@ FEED
 }
 
 @test "prompt badge: a tree without a .venv shows no venv badge (the control)" {
-    local plain="$BATS_TEST_TMPDIR/plain" feed="$BATS_TEST_TMPDIR/no-venv.feed"
+    # The tree must be a path with no ancestor .venv, and $BATS_TEST_TMPDIR is NOT one on this
+    # box: __tac_project_venv_label walks up to 8 ancestors, and ~/.venv exists, so a tree under
+    # ~/.cache/bats-test-runner found it on the fourth hop and the control read BADGE (measured
+    # 2026-12-10, reproducible in a clean worktree).  /tmp is not an ancestor of anything we
+    # create, so this root sees no .venv above it.
+    local plain="/tmp/tac-venv-control-$$/plain" feed="$BATS_TEST_TMPDIR/no-venv.feed"
+    rm -rf "/tmp/tac-venv-control-$$"
     mkdir -p "$plain/deep"
     cat > "$feed" <<FEED
 cd "$plain/deep"
@@ -363,6 +369,7 @@ printf 'VENVBADGE=%s\n' "\$([[ "\$PS1" == *"(.venv)"* ]] && echo BADGE || echo N
 FEED
 
     run __drive_prompt "$feed"
+    rm -rf "/tmp/tac-venv-control-$$"
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"VENVBADGE=NONE"* ]] \
