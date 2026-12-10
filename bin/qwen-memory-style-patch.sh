@@ -75,7 +75,20 @@
 # patcher is re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 10
+# Module Version: 11
+#   v11 (2026-12-10): clause (10) -- a topic already split into a FAMILY is extended in the child
+#   that owns it, never re-created whole.  WHY: measured in ~/.qwen, a note split along its own
+#   section boundaries into an index plus three children (22,982 B -> 1,884 B) was re-created
+#   WHOLE about two minutes later, after the split had been committed.  Two mechanisms produced it
+#   and only one is the extractor's to fix: (a) the pre-split body still sat in the extraction
+#   window, so the note was re-derived from history -- repaired on the state side by resyncing
+#   extract-cursor.json; (b) nothing in this payload said a split note is a POINTER, so re-deriving
+#   it whole was a correct reading of the rules the extractor had.  A family split is the one case
+#   where several files legitimately replace one, so the clause names it -- otherwise the next pass
+#   undoes the split and the over-cap note returns.  Countable check, like clause (9): if you are
+#   about to write a note whose body lists a family, or that covers material a sibling already
+#   holds, emit nothing and say which child you would extend.  ACTIVATION: per-daemon; --check
+#   reading applied is not evidence the writer has read it -- a window reload is owed.
 #   v10 (2026-12-01): clause (9) TIGHTENED, because the v9 wording was measured to fail.  v9 said
 #   "keep every section and add yours beside them", and a pass driven by the live clause text at a
 #   real 24-section note returned 18 sections -- six dropped, none added -- so the clause was
@@ -165,7 +178,7 @@ EXTRACTOR_NAME="You are now acting as the managed memory extraction subagent"
 # payload still contains reads every copy as "applied" and silently skips the upgrade —
 # measured 2026-11-09 landing clause (6), where the v4/v5 probe "NEVER begin a wrapped line"
 # is still inside v6, so all three copies reported ok and the new clause never arrived.
-RULE_NEWEST_CLAUSE="If the count went DOWN, your "
+RULE_NEWEST_CLAUSE="A topic SPLIT INTO A FAMILY is extended in the CHILD"
 
 check_only=0
 [[ "${1:-}" == "--check" ]] && check_only=1
@@ -293,12 +306,57 @@ rule_text = (
     "that is over budget is REPORTED to the owner, never folded. Deleting or merging one "
     "section loses measured cases the store holds: on 2026-11-27 a rewrite cut 23 sections to "
     "3, and on 2026-12-01 a measured rewrite under a 'make it fit' instruction cut 24 to 18 "
-    "with the clause present and obeyed in neither."
+    "with the clause present and obeyed in neither. "
+    "(10) A topic SPLIT INTO A FAMILY is extended in the CHILD that owns it, never re-created "
+    "whole. When a note's own sections have been moved out into sibling notes (its body lists "
+    "them, or its name says it is the family index), that note is a POINTER: new material "
+    "belongs in the child whose subject it is, and the index gains at most one line. Re-emitting "
+    "the parent at its former size undoes a split the owner made on purpose, and the over-cap "
+    "note returns. Before you write, check whether the note you are about to create already "
+    "exists as a family: if it does, or if the material belongs to a sibling, write nothing and "
+    "name the child you would extend."
 )
 rule_literal = '"' + rule_text + '"'
 
+# v10 (clause 9 tightened) is now SUPERSEDED by v11, which appends clause (10). It MUST be listed
+# below, or a live copy carrying v10 is neither "applied" (the probe names v11's family sentence)
+# nor recognised as old -- so clause (10) would never arrive. Same trap as v6 on 2026-11-09.
+V10_RULE_TEXT = (
+    "- OUTPUT STYLE: read this before writing and re-check it before you finish. This store "
+    "lints every note it holds, so: (1) EMPHASIS uses underscores ONLY, _like this_. The "
+    "asterisk must NEVER delimit emphasis -- re-read every span you emit and convert "
+    "*like this* to _like this_. STRONG text keeps its asterisks (**bold**); never convert "
+    "those to underscores. (2) A blank line before and after every list and heading. (3) The "
+    "single H1 repeats the frontmatter name value. (4) Every code block is fenced with a "
+    "language tag, never indented. (5) NEVER begin a wrapped line with +, -, * or #, and never "
+    "begin one with a number followed by a full stop: markdown reads a line-initial marker as a "
+    "list or heading, so keep a formula or a code span on ONE line even when it is long. "
+    "(6) The file ENDS with "
+
+    "EXACTLY ONE newline: no missing final newline (the linter reports MD047) and no blank "
+
+    "line after the last paragraph. "
+    "(7) NEVER adds a line to MEMORY.md: that index is BUILT from these notes, so a pointer "
+    "you write is removed by the next render. To surface a note in the index, give the note "
+    "the frontmatter `index: core`; without it the note is stored but not listed. "
+    "(8) The frontmatter `name` is the INDEX LABEL and shares the 150-character line with its "
+    "own link, so keep it under 60 characters and let it state the one fact the note records. "
+    "A name too long for its line cannot be rendered: the entry overruns the cap and the note "
+    "is refused at push time. Shorten the name, never the note. "
+    "(9) NEVER compacts a note you rewrote. Before you write, COUNT the lines beginning '## ' "
+    "in the note you read; after you write, count them again. If the count went DOWN, your "
+    "output is REFUSED: do not emit it, do not shorten to fit. Emit only the sections you have "
+    "new material for, keeping every existing section byte-for-byte, or emit nothing and say "
+    "the note is too long. Length is NOT your goal and there is no size to reach here; a note "
+    "that is over budget is REPORTED to the owner, never folded. Deleting or merging one "
+    "section loses measured cases the store holds: on 2026-11-27 a rewrite cut 23 sections to "
+    "3, and on 2026-12-01 a measured rewrite under a 'make it fit' instruction cut 24 to 18 "
+    "with the clause present and obeyed in neither."
+)
+v10_literal = '"' + V10_RULE_TEXT + '"'
+
 # v9 (clause 9, the compacting rule) is now SUPERSEDED by v10, which tightens the same clause.
-# It MUST be listed below, or a copy carrying v9 is neither "applied" (the probe names v10's
+# It MUST be listed below, or a copy carrying v9 is neither "applied" (the probe names v11's
 # sentence) nor recognised as old -- so the tightened clause would never arrive. That is the same
 # trap recorded for v6 on 2026-11-09, and it bit v8 on 2026-11-27.
 V9_RULE_TEXT = (
@@ -425,7 +483,17 @@ V7_RULE_TEXT = (
     "the frontmatter `index: core`; without it the note is stored but not listed."
 )
 v7_literal = '"' + V7_RULE_TEXT + '"'
-SUPERSEDED = (v9_literal, v8_literal, v7_literal, v6_literal, v5_literal, v3_literal, v2_literal, v1_literal)
+SUPERSEDED = (
+    v10_literal,
+    v9_literal,
+    v8_literal,
+    v7_literal,
+    v6_literal,
+    v5_literal,
+    v3_literal,
+    v2_literal,
+    v1_literal,
+)
 
 MIN_ANCHOR = '"Memory file format reference:",...MEMORY_FRONTMATTER_EXAMPLE]'
 SPACED_ANCHOR = '"Memory file format reference:",\n  ...MEMORY_FRONTMATTER_EXAMPLE\n]'
@@ -486,7 +554,7 @@ if src.index(marker) > src.index(MIN_ANCHOR if min_hits == 1 else SPACED_ANCHOR)
     raise SystemExit("refusing to patch: the rule landed after the format reference, not before it")
 
 p.write_text(src, encoding="utf-8")
-print("  upgraded extractor-style (superseded payload -> v10)" if upgraded else "  patched  extractor-style")
+print("  upgraded extractor-style (superseded payload -> v11)" if upgraded else "  patched  extractor-style")
 PY
     then
         echo "  MISMATCH $name — an anchor did not match; the chunk is UNCHANGED (backup kept)" >&2
