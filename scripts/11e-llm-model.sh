@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 188
+# Module Version: 189
+#   v189 (2026-12-10): `model list` states the ACTIVE DIRECTORY once, above the table.
+#     A row's file is recorded by name only — its identity is the path relative to the
+#     store — so the directory the names live in was absent from the list entirely.
+#     Printed from $LLAMA_MODEL_DIR, so it follows the store rather than hardcoding
+#     /mnt/m/active; `model info N` still prints one model's full file path.
 #   v188 (2026-12-10): wire LLM_BENCH_OUTCOMES_REPEAT into the eval stage.
 #     __bench_eval_outcomes forwards `--repeat N` to tools/llm_outcome_cases.py
 #     and scales both the per-phase and outer row timeouts by N; `model info N`
@@ -2135,6 +2140,11 @@ function __model_list() {
         + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
     printf -v _list_rule '%*s' "$_rule_w" ''
     _list_rule="${_list_rule// /${BOX_SL}}"
+
+    # The registry records a row's file by NAME only (its identity is the path relative to
+    # the store), so the directory is stated once, above the table, rather than repeating a
+    # constant under every row.  `model info N` still prints the full file path for one model.
+    printf '\n%s  active directory: %s%s\n' "$C_Dim" "$LLAMA_MODEL_DIR" "$C_Reset"
 
     printf '\n%s' "$C_Dim"
     printf -v _line "$_col_spec" "  " "#" "MODEL" "SIZE" "TOK/S" "VERDICT" "EVAL" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
