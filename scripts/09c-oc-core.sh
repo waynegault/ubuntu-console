@@ -1,7 +1,27 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 80
+# Module Version: 81
+#   v81 (2026-12-10): two defects from the 02:26 purge run, both measured on this box.
+#   (1) A GATEWAY HANDOVER WAS FILED AS AN AGENT REFUSAL.  A clean-room run flipped
+#   `agents.defaults.model.primary` at 02:29:26 (`/tmp/llm-harness-snap.nxIAiR`, recorded in the
+#   store's config-audit journal), which hot-reloads and then RESTARTS the gateway; hal's and
+#   jarvis's in-flight `memory.sessionBackfill.apply.owner` calls answered `STATE_OWNER_CHANGED`
+#   ("Gateway state owner or requester changed; rerun against the current owner") 3.7 s and 2.8 s
+#   in, while eight earlier chunks returned ok in 3.5-8 s.  `__oc_purge_backfill_chunk` read any
+#   non-zero as a plain refusal, so two agents lost their reset and the banner read "4 FAILED".
+#   It now returns 5 for that body, and `__oc_purge_backfill_chunk_retrying` waits for the
+#   gateway to answer health and asks again for the SAME chunk (OC_PURGE_HANDOVER_RETRIES,
+#   default 2; the wait is OC_PURGE_HANDOVER_WAIT_S, default 180), naming the handover instead of
+#   "NOTHING durable changed" when the retries are spent.
+#   (2) THE MEMORY GATE READ A STALE WORKSPACE.  `workspace-<id>` is the pre-migration layout;
+#   every agent's live tree is `~/.openclaw/workspace/<Agent>`, declared per agent in
+#   `openclaw.json` (`agents.entries.<id>.workspace`) and holding MEMORY.md/DREAMS.md, while
+#   `workspace-<id>` holds neither.  Measured in the same run: kai and sarah were refused as
+#   "NO WORKSPACE" although their declared trees exist, the DREAMS.md witness could never fire
+#   for anyone, and a promote written to the live tree could only ever count as "nothing
+#   qualified".  `__oc_purge_agent_workspace` now answers the declared path (legacy
+#   `workspace-<id>` only when the config declares none), and both witnesses read through it.
 #   v80 (2026-12-04): make consecutive `oc purge` runs idempotent, split Phase 1 counts, and clear
 #   kept cron JOB history offline.  Measured after v79: Purge 1 emptied all 4 mains (364 pending
 #   inputs, 7,151 aux rows), yet Purge 2 still flushed, opened an offline window, deleted 8
@@ -1128,7 +1148,7 @@ function __oc_purge_backfill_parse() {
 # a bigger number.  The cap is OC_PURGE_BACKFILL_S (default 900, PER CALL) and the day window is
 # OC_PURGE_BACKFILL_DAYS (default 7, passed as `--limit-days`), so a large history drains in
 # chunks that each get their own budget instead of one call that can only ever time out.
-# Returns 0 on a success body, 4 on a timeout, 1 on any other failure.
+# Returns 0 on a success body, 4 on a timeout, 5 on a gateway handover, 1 on any other failure.
 function __oc_purge_backfill_chunk() {
     local _agent="${1:?__oc_purge_backfill_chunk needs an agent id}"
     local _cap="${OC_PURGE_BACKFILL_S:-900}"
@@ -1150,12 +1170,70 @@ function __oc_purge_backfill_chunk() {
     fi
     if (( _rc != 0 ))
     then
+        # A HANDOVER IS NOT A REFUSAL (v81).  A reload of `agents.defaults.model.primary`
+        # restarts the Gateway, and the mutation guard then answers "Gateway state owner or
+        # requester changed; rerun against the current owner." for a call that was in flight.
+        # Nothing was decided about this agent's history, so the caller waits and asks again;
+        # reported as a refusal it withdrew a reset for a race the CLI itself says to re-run.
+        if printf '%s' "$_bf" | grep -qE 'STATE_OWNER_CHANGED|state owner or requester changed'
+        then
+            return 5   # 5 = handover; the caller waits for the gateway and retries this chunk
+        fi
         __tac_info "Memory" "[$_agent: session-backfill FAILED - refusing its RESET]" "$C_Error"
         __oc_purge_stderr "$_bf"
         return 1
     fi
     __oc_purge_backfill_parse "$_agent" "$_bf" || return 1
     return 0
+}
+
+# __oc_purge_backfill_chunk_retrying — ask for one chunk, waiting out a gateway handover.
+#
+# WHY (v81).  A reload of `agents.defaults.model.primary` restarts the Gateway, and a call that
+# was in flight answers STATE_OWNER_CHANGED -- the chunk did no work and staged nothing, so it
+# is asked again once the gateway answers health.  The retry is the SAME chunk: it does not
+# consume the chunk budget, and it is bounded (OC_PURGE_HANDOVER_RETRIES, default 2) so a
+# gateway that never settles ends the agent's phase instead of hanging it.
+#
+# Returns the chunk's own verdict (0 success, 4 budget, 1 refusal); 5 never escapes, because a
+# handover that outlives the retries is reported here, in the words that name its cause.
+function __oc_purge_backfill_chunk_retrying() {
+    local _agent="${1:?__oc_purge_backfill_chunk_retrying needs an agent id}"
+    local _retries="${OC_PURGE_HANDOVER_RETRIES:-2}"
+    local _wait_s="${OC_PURGE_HANDOVER_WAIT_S:-180}"
+    [[ "$_retries" =~ ^[0-9]+$ ]] || _retries=2
+    [[ "$_wait_s" =~ ^[0-9]+$ ]] || _wait_s=180
+    (( _wait_s < 1 )) && _wait_s=1
+    local _handovers=0 _rc=0
+    while :
+    do
+        _rc=0
+        __oc_purge_backfill_chunk "$_agent" || _rc=$?
+        (( _rc == 5 )) || break
+        if (( _handovers >= _retries ))
+        then
+            break
+        fi
+        _handovers=$(( _handovers + 1 ))
+        __tac_info "Memory" \
+            "[$_agent: gateway handover (a config reload restarted it) - retry $_handovers/$_retries]" \
+            "$C_Warning"
+        if ! __oc_purge_wait_rpc "$_wait_s" 1
+        then
+            __tac_info "Memory" \
+                "[$_agent: the gateway did not answer within ${_wait_s}s after a handover - refusing its RESET]" \
+                "$C_Error"
+            return 1
+        fi
+    done
+    if (( _rc == 5 ))
+    then
+        __tac_info "Memory" \
+            "[$_agent: $_handovers retry(ies) did not survive gateway handover(s) - refusing its RESET]" \
+            "$C_Error"
+        return 1
+    fi
+    return "$_rc"
 }
 
 # __oc_purge_memory_backfill_origin_rows — how many backfill provenance rows the store holds.
@@ -1202,9 +1280,43 @@ function __oc_purge_memory_staging_note() {
 }
 
 # __oc_purge_memory_flush — verify ONE agent's online flush, or refuse its reset.
+# __oc_purge_agent_workspace — the tree an agent's own memory files live in.
+#
+# WHY (v81).  This was `$HOME/.openclaw/workspace-<id>`, the pre-migration layout.  Every live
+# agent's tree is `~/.openclaw/workspace/<Agent>`, declared per agent in `openclaw.json`
+# (`agents.entries.<id>.workspace`) and carrying MEMORY.md and DREAMS.md; the `workspace-<id>`
+# directories are leftovers that hold neither.  Measured 2026-12-10: kai and sarah were refused
+# as "NO WORKSPACE" while their declared trees existed, and for the rest the DREAMS.md witness
+# could never fire.
+#
+# The DECLARED path wins even when it is absent, so the refusal names the tree the agent
+# actually uses; the legacy path answers only when the config declares nothing for that agent
+# (an install older than the per-agent `workspace` entry).
+function __oc_purge_agent_workspace() {
+    local _id="${1:?__oc_purge_agent_workspace needs an agent id}"
+    local _cfg="${OPENCLAW_CONFIG_PATH:-$HOME/.openclaw/openclaw.json}"
+    local _ws=""
+    if [[ -f "$_cfg" ]]
+    then
+        # `env.<name>`, not a jq variable: the program stays single-quoted, so the agent id is
+        # DATA (never spliced into the program) and shellcheck's SC2016 has nothing to report.
+        local _jq_prog='.agents.entries[env.OPENCLAW_PURGE_WS_AGENT].workspace // empty'
+        # swallow-ok: an unreadable config answers empty, and the legacy path below decides
+        _ws=$(timeout -k 10 30 env OPENCLAW_PURGE_WS_AGENT="$_id" jq -r "$_jq_prog" "$_cfg" 2>/dev/null) || _ws=""
+    fi
+    if [[ -n "$_ws" ]]
+    then
+        printf '%s\n' "$_ws"
+        return 0
+    fi
+    printf '%s\n' "$HOME/.openclaw/workspace-$_id"
+}
+
+# __oc_purge_memory_flush — verify ONE agent's online flush, or refuse its reset.
 function __oc_purge_memory_flush() {
     local _agent="${1:?__oc_purge_memory_flush needs an agent id}"
-    local _ws="$HOME/.openclaw/workspace-$_agent"
+    local _ws=""
+    _ws=$(__oc_purge_agent_workspace "$_agent")
     local _db="$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite"
     if [[ ! -d "$_ws" ]]
     then
@@ -1242,7 +1354,7 @@ function __oc_purge_memory_flush() {
     do
         _chunks=$(( _chunks + 1 ))
         local _brc=0
-        __oc_purge_backfill_chunk "$_agent" || _brc=$?
+        __oc_purge_backfill_chunk_retrying "$_agent" || _brc=$?
         if (( _brc == 4 ))
         then
             # A BUDGET IS NOT PROOF EITHER: the days this chunk did not reach would be destroyed
@@ -2447,7 +2559,7 @@ function __oc_purge_memory_promote_all() {
         OC_PURGE_PROMOTE_FAILED=""
         for _ag in "${_agents[@]}"
         do
-            _mem="$HOME/.openclaw/workspace-$_ag/MEMORY.md"
+            _mem="$(__oc_purge_agent_workspace "$_ag")/MEMORY.md"
             _sha_before=""
             [[ -f "$_mem" ]] && _sha_before=$(sha256sum "$_mem" | cut -d' ' -f1)
             _prc=0

@@ -2681,3 +2681,128 @@ SQL
     [ "$(sort "$_log" | tr '\n' ' ')" = "aris del " ]
     [ "${#_OC_FLUSH_OK[@]}" -eq 2 ]
 }
+
+# ---------------------------------------------------------------------------
+# 2026-12-10: the 02:26 purge run, measured against its own report.  Two agents lost
+# their reset to a Gateway handover, and the memory gate was reading a workspace the
+# agents do not use.
+# ---------------------------------------------------------------------------
+
+@test "flush: a gateway handover mid-chunk is RETRIED, not filed as a refusal" {
+    # Measured 2026-12-10 02:29:26: a clean-room flip of agents.defaults.model.primary
+    # restarted the Gateway between two chunks, and the in-flight call answered "Gateway state
+    # owner or requester changed; rerun against the current owner." after 3.7 s, while eight
+    # earlier chunks returned ok in 3.5-8 s.  What this case would catch: STATE_OWNER_CHANGED
+    # folded into the refusal arm, which withdraws one agent's reset for a race the CLI itself
+    # says to re-run (one call, rc 1) instead of waiting for health and asking again.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { :; }
+    stub_timeout
+    local _calls="$TAC_TEST_TMPDIR/handover.calls"
+    : > "$_calls"
+    openclaw() {
+        if [[ "$*" == *"gateway call health"* ]]
+        then
+            printf '%s\n' '{"ok":true}'
+            return 0
+        fi
+        local _n
+        _n=$(wc -l < "$_calls")
+        printf 'call\n' >> "$_calls"
+        if (( _n == 0 ))
+        then
+            printf '%s\n' '{"ok":false,"error":{"type":"cli_error","message":"Gateway state owner or requester changed; rerun against the current owner."}}'
+            return 1
+        fi
+        printf '%s\n' '{"agentId":"hal","workspaceDir":"/w","applied":true,"days":[],"candidateCount":0,"stagedEntries":0}'
+        return 0
+    }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 2 ]
+    [ "$(wc -l < "$_calls")" -eq 2 ]
+}
+
+@test "flush: a handover that never clears is NAMED as a handover, never 'NOTHING durable changed'" {
+    # The retry must be bounded and the verdict must name its cause: the wording the pre-fix run
+    # printed ("NOTHING durable changed") is a claim about the agent's history, and nothing was
+    # decided about it.  What this case would catch: an unbounded retry, and a handover reported
+    # as a staging failure.
+    export HOME="$TAC_TEST_TMPDIR"
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _log="$TAC_TEST_TMPDIR/handover.log"
+    : > "$_log"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    stub_timeout
+    export OC_PURGE_HANDOVER_RETRIES=2
+    local _calls="$TAC_TEST_TMPDIR/handover.exhausted"
+    : > "$_calls"
+    openclaw() {
+        if [[ "$*" == *"gateway call health"* ]]
+        then
+            printf '%s\n' '{"ok":true}'
+            return 0
+        fi
+        printf 'call\n' >> "$_calls"
+        printf '%s\n' '{"ok":false,"error":{"type":"cli_error","message":"Gateway state owner or requester changed; rerun against the current owner."}}'
+        return 1
+    }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 1 ]
+    [ "$(wc -l < "$_calls")" -eq 3 ]          # the first ask plus two retries
+    grep -q 'handover' "$_log"
+    ! grep -q 'NOTHING durable changed' "$_log"
+}
+
+@test "workspace: the gate reads the agent's DECLARED tree, not workspace-<id>" {
+    # Measured 2026-12-10: every agent's MEMORY.md/DREAMS.md lives in
+    # ~/.openclaw/workspace/<Agent>, declared per agent in openclaw.json, while workspace-<id>
+    # holds neither.  The legacy mirror EXISTS here on purpose, so the case cannot pass by the
+    # declared tree being the only candidate, and the store holds one backfill provenance row so
+    # the "0 staged" note does not decide before the witness is asked.  What this case would
+    # catch: the DREAMS.md witness reading the mirror, where no write can ever be seen and a
+    # flush that did durable work is refused as "NOTHING durable changed".
+    export HOME="$TAC_TEST_TMPDIR"
+    unset OPENCLAW_CONFIG_PATH
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal" "$TAC_TEST_TMPDIR/live/Hal"
+    printf 'old\n' > "$TAC_TEST_TMPDIR/live/Hal/DREAMS.md"
+    sqlite3 "$HOME/.openclaw/agents/hal/agent/openclaw-agent.sqlite" \
+        "create table memory_entry_origins(entry_key text);" \
+        "insert into memory_entry_origins values('memory:session-backfill:1');"
+    printf '%s\n' "{\"agents\":{\"entries\":{\"hal\":{\"workspace\":\"$TAC_TEST_TMPDIR/live/Hal\"}}}}" \
+        > "$HOME/.openclaw/openclaw.json"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    __tac_info() { :; }
+    stub_timeout
+    openclaw() {
+        printf 'new\n' >> "$TAC_TEST_TMPDIR/live/Hal/DREAMS.md"
+        printf '%s\n' '{"agentId":"hal","workspaceDir":"/w","applied":true,"days":[],"candidateCount":2,"stagedEntries":0}'
+        return 0
+    }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 0 ]
+}
+
+@test "workspace: a DECLARED tree that is missing refuses, and names that tree" {
+    # The legacy mirror exists, so a silent fallback would license a reset against a tree the
+    # agent does not read.  What this case would catch: answering workspace-<id> when the config
+    # names another tree, and a refusal that names a path the operator cannot act on.
+    export HOME="$TAC_TEST_TMPDIR"
+    unset OPENCLAW_CONFIG_PATH
+    mkdir -p "$HOME/.openclaw/agents/hal/agent" "$HOME/.openclaw/workspace-hal"
+    printf '%s\n' "{\"agents\":{\"entries\":{\"hal\":{\"workspace\":\"$TAC_TEST_TMPDIR/live/Gone\"}}}}" \
+        > "$HOME/.openclaw/openclaw.json"
+    OC_AGENTS="$HOME/.openclaw/agents"
+    source "$REPO_ROOT/scripts/09c-oc-core.sh"
+    local _log="$TAC_TEST_TMPDIR/workspace.log"
+    : > "$_log"
+    __tac_info() { printf '%s %s\n' "$1" "$2" >> "$_log"; }
+    run __oc_purge_memory_flush hal
+    [ "$status" -eq 1 ]
+    grep -q "NO WORKSPACE at $TAC_TEST_TMPDIR/live/Gone" "$_log"
+}
