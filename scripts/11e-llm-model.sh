@@ -1,7 +1,20 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 184
+# Module Version: 185
+#   v185 (2026-12-10): __bench_row_attempt's out-params reach the caller again.
+#     v157 extracted the row attempt and left the caller with
+#     `_clk_note=$(__bench_row_attempt "$i")` — a command substitution, i.e. a
+#     SUBSHELL — so the function's own `__BENCH_ROW_RC` was assigned inside the
+#     subshell and thrown away.  The caller then read an empty string, and
+#     __bench_rc_reason '' falls to its `*)` arm: every row printed "[Model run
+#     failed for model #N (rc=)]" and was filed with the note "run failed (rc=)".
+#     Measured 2026-12-10 00:57 in bench_20261210_010616.tsv — both rows had
+#     measured (43.2 and 35.9 tps) and both read as failures.
+#     __bench_clock_note now sets __BENCH_CLK_NOTE instead of echoing, the attempt
+#     sets both globals, and the caller invokes it as a plain statement.  An empty
+#     rc can no longer render as a blank either: it prints (rc=unknown), so a lost
+#     code is visible instead of reading as a code that was never set.
 #   v184 (2026-12-09): the eval stage skips its perf phase on a clamped card.
 #     The row's VOID verdict only exists after the runner exits, so eval inside
 #     __bench_run_single_model could not see it; the still-running clock
@@ -5265,15 +5278,19 @@ function __bench_clock_level() {
     printf '%s\n' "${_pct[$((${#_pct[@]} / 2))]}"
 }
 
-# __bench_clock_note <log> — the row's clock verdict, or empty when the card is sane.
+# __bench_clock_note <log> — set __BENCH_CLK_NOTE to the row's clock verdict (empty = sane).
 #
 # A CLAMPED CARD IS NOT A MEASUREMENT (Wayne, 2026-12-02: "there is absolutely no point running
 # bench when the pc is clamped ... i'd prefer" lifting it).  The level comes from the samples
 # taken while THIS row ran, because an idle card reads 2431 of 3003 MHz even while the clamp
 # holds 663-871 under load -- an idle probe cannot see the defect.  Below the floor the function
-# prints the note the row carries and tries to lift the clamp; the caller stops the run.
+# sets the note the row carries and tries to lift the clamp; the caller stops the run.
+#
+# OUT-PARAM, NOT STDOUT (v185).  This used to echo the note, so the caller captured it with
+# $(...) — and that subshell discarded __bench_row_attempt's __BENCH_ROW_RC with it.
 function __bench_clock_note() {
     local _log="$1" _pct _floor
+    __BENCH_CLK_NOTE=""
     _pct=$(__bench_clock_level "$_log")
     _floor="${LLM_BENCH_CLOCK_FLOOR_PCT:-60}"
     [[ "$_floor" =~ ^[0-9]+$ ]] || _floor=60
@@ -5291,16 +5308,22 @@ function __bench_clock_note() {
             "$C_Warning"
         __tac_info "Bench" "[the clamp is the host's power state - it lifts on the Windows side]" "$C_Warning"
     fi
-    printf 'VOID: card clamped at %s%% of max clock\n' "$_pct"
+    __BENCH_CLK_NOTE="VOID: card clamped at ${_pct}% of max clock"
 }
 
 # __bench_row_attempt <i> — one run of row <i> plus that attempt's clock verdict.
-# Sets __BENCH_ROW_RC and echoes the clock note (empty when the card is sane).  Extracted so the
-# clamp wait can re-run a row without duplicating the launch, the sampler and the cleanup.
+# SETS TWO GLOBALS: __BENCH_ROW_RC (the runner's rc; 0 means the row ran) and
+# __BENCH_CLK_NOTE (the clock verdict; empty when the card is sane).  Extracted so the clamp
+# wait can re-run a row without duplicating the launch, the sampler and the cleanup.
+#
+# CALL IT AS A PLAIN STATEMENT — never in $(...).  It used to echo the note, so the caller
+# captured it with a command substitution; that is a subshell, and __BENCH_ROW_RC was assigned
+# inside it and thrown away (see v185: every measured row was filed "run failed (rc=)").
 function __bench_row_attempt() {
     local _i="$1"
     local _clk_log="$bench_log_dir/.clock-${b_num[$_i]}.log"
     __BENCH_ROW_RC=0
+    __BENCH_CLK_NOTE=""
     __bench_clock_start "$_clk_log"
     # The capability eval runs INSIDE the row runner (see __bench_run_single_model):
     # the runner's exit cleanup stops the server it launched, so an eval after
@@ -5367,8 +5390,10 @@ function __bench_rc_reason() {
         3)   __tac_info "Bench" "[Burn failed for model #${b_num[$_i]}]" "$C_Error" >&2
              printf 'burn failed\n' ;;
         0)   : ;;
-        *)   __tac_info "Bench" "[Model run failed for model #${b_num[$_i]} (rc=${_rc})]" "$C_Error" >&2
-             printf 'run failed (rc=%s)\n' "$_rc" ;;
+        # An EMPTY rc is not a code that was lost quietly: it names itself, because
+        # "(rc=)" in a row note reads as a code that was never set (v185).
+        *)   __tac_info "Bench" "[Model run failed for model #${b_num[$_i]} (rc=${_rc:-unknown})]" "$C_Error" >&2
+             printf 'run failed (rc=%s)\n' "${_rc:-unknown}" ;;
     esac
 }
 
@@ -6062,8 +6087,13 @@ PYEOF
         local _wait_deadline=$(( SECONDS + _wait_budget ))
         while :
         do
-            _clk_note=$(__bench_row_attempt "$i")
+            # A PLAIN CALL, not $(...): the attempt sets __BENCH_ROW_RC and
+            # __BENCH_CLK_NOTE in THIS shell.  A command substitution would run it in a
+            # subshell and return neither, which filed every measured row as
+            # "run failed (rc=)" (v185).
+            __bench_row_attempt "$i"
             _attempt_rc=$__BENCH_ROW_RC
+            _clk_note=$__BENCH_CLK_NOTE
             bench_reason=$(__bench_rc_reason "$_attempt_rc" "$i")
             [[ -n "$_clk_note" ]] || break
             if (( _wait_budget == 0 )) || (( SECONDS >= _wait_deadline ))
