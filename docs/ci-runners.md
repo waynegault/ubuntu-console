@@ -5,7 +5,7 @@ registered for `waynegault/ubuntu-console`, one per box:
 
 | Runner | Host | Labels | Service |
 |---|---|---|---|
-| `wsl-console-x64` | Dell XPS 15 (`x86_64`) | `self-hosted,Linux,X64,wsl-console` | on that box |
+| `wsl-console-x64` | **Dell XPS15-9520** (`x86_64`) | `self-hosted,Linux,X64,wsl-console` | on that box |
 | `wsl-console-arm64` | ASUS ProArt P16 (`aarch64`) | `self-hosted,Linux,wsl-console,ARM64` | `github-actions-runner-ubuntu-console.service` (user) |
 
 The `boxes` job derives the arm matrix from `config/hosts.d` via `tools/ci-boxes.sh`
