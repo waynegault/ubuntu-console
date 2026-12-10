@@ -339,6 +339,12 @@ EOF
             return 0
         }
         __bench_run_with_timeout() { shift; "$@"; }
+        # v51 asks "is CI busy" as a PURE READ before the first stop.  A test must not let
+        # the live CI state on this machine decide the case, so both arms of that census are
+        # stubbed: the process arm below, and the unit-less census here (the unit census is
+        # the systemctl stub above, which keeps the runner-stop assertion meaningful).
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_pids() { :; }
         __model_use() { return 0; }
         burn() {
             printf "BURN_MARKER\n" >> "$SYS_LOG"
