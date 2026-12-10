@@ -364,3 +364,60 @@ STUB
     # ...and the slot is consumed, so a later run cannot restore a stale primary.
     [ ! -e "$TAC_STATE_DIR/fleet-model.saved" ]
 }
+
+@test "restore: it puts back what was STOPPED even when the entry flag has been cleared" {
+    # Measured 2026-12-10 18:18-18:24, `model autotune 3`: the entry switched the fleet to the
+    # hosted model and stopped the chat lane, the runner hold then found runner 454 mid-job,
+    # and the refusal did `_TAC_CLEANROOM_ENTERED=0` immediately BEFORE calling restore — whose
+    # only guard was that flag.  So the restore was a no-op, the box kept the switch and the
+    # stopped lane, and its own comment claimed "runners held so far released".
+    # What this case would catch: a restore that trusts one flag over the record of what it did.
+    export TAC_CLEANROOM_TEST_STOPS=1
+    export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/systemctl.log"
+    mkdir -p "$SANDBOX/stub"
+    cat > "$SANDBOX/stub/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub/systemctl"
+    export PATH="$SANDBOX/stub:/usr/bin:/bin"
+    : > "$SYSTEMCTL_LOG"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _TAC_CLEANROOM_ENTERED=0                      # what the refusal did
+        _TAC_CLEANROOM_FLEET_SWITCHED=0
+        _TAC_CLEANROOM_TENANTS_STOPPED=("llama-cuda-qwen4-35b-a3b-chat.service")
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    grep -q -- "--user start llama-cuda-qwen4-35b-a3b-chat.service" "$SYSTEMCTL_LOG"
+}
+
+@test "restore: nothing done means systemd is never called" {
+    # The other half of the same contract: widening the guard must not make an untouched box
+    # start lanes it never stopped.
+    export TAC_CLEANROOM_TEST_STOPS=1
+    export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/systemctl.log"
+    mkdir -p "$SANDBOX/stub"
+    cat > "$SANDBOX/stub/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub/systemctl"
+    export PATH="$SANDBOX/stub:/usr/bin:/bin"
+    : > "$SYSTEMCTL_LOG"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _TAC_CLEANROOM_ENTERED=0
+        _TAC_CLEANROOM_FLEET_SWITCHED=0
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    [ ! -s "$SYSTEMCTL_LOG" ]
+}

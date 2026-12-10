@@ -16,7 +16,18 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 54
+# Module Version: 55
+#   v55 (2026-12-10): the runner refusal no longer DISARMS the restore it then asks for.  It
+#     cleared `_TAC_CLEANROOM_ENTERED` and called `_tac_cleanroom_restore`, whose guard is
+#     `ENTERED == 1`, so the restore was a no-op while its own comment said "runners held so
+#     far released".  Measured 18:18-18:24 in `model autotune 3`
+#     (autotune-20261210-181818-rows-3_to_3.log): the entry switched the fleet primary to the
+#     hosted model and stopped the chat lane, the hold then found runner 454 mid-job and
+#     refused with 7, and the box kept BOTH — fleet on the paid lane with its slot intact, the
+#     chat lane down, and no restore line anywhere — until `fleet-model.sh reconcile` was run
+#     by hand.  `restore` now decides from the RECORD (a switch, a stopped watchdog/tenant/
+#     runner, a held runner) rather than from that one flag, and the refusal no longer clears
+#     it first.
 #   v54 (2026-12-10): the clean-room's fleet restore falls back to the REAL checkout when the
 #     run's frozen snapshot no longer has a fleet-model.sh — and says so.  Measured the same
 #     day: a finished `autotune-rows.sh 3` left the fleet on the sweep model with its slot
@@ -1770,9 +1781,15 @@ _tac_cleanroom_runner_refusal() {
     _tac_cleanroom_warn \
         "=== clean-room: REFUSING — a CI runner has a job IN FLIGHT; a row taken beside it" \
         "is CONTENDED (measured 8-15x).  Nothing will be measured; re-run when CI is idle."
-    _TAC_CLEANROOM_ENTERED=0
-    _tac_cleanroom_restore
-    return 7   # 7 = CI in flight; runners held so far released, nothing measured
+    # DO NOT CLEAR THE FLAG BEFORE ASKING FOR THE RESTORE (v55).  `_tac_cleanroom_restore`
+    # gates on `_TAC_CLEANROOM_ENTERED == 1`, so zeroing it here first turned this restore into
+    # a NO-OP while the comment claimed "runners held so far released": measured 2026-12-10
+    # 18:18-18:24 in `model autotune 3` (autotune-20261210-181818-rows-3_to_3.log), the entry
+    # had already switched the fleet to the hosted model and stopped the chat lane, then the
+    # hold found a busy runner, refused with 7, and the box kept BOTH — the fleet stayed on the
+    # paid lane with its slot intact and the lane stayed down until it was cleared by hand.
+    _tac_cleanroom_restore   # restores what this entry stood down, and consumes the flag itself
+    return 7   # 7 = CI in flight; whatever this entry stood down has now been put back
 }
 
 # _tac_cleanroom_reap_unsupervised — TERM/KILL CUDA llama-server processes with no unit.
@@ -2378,7 +2395,19 @@ _tac_cleanroom_enter() {
 
 # _tac_cleanroom_restore — idempotently restore watchdogs, tenants, runners, and fleet model.
 _tac_cleanroom_restore() {
-    (( ${_TAC_CLEANROOM_ENTERED:-0} == 1 )) || return 0
+    # RESTORE WHAT WAS DONE, NOT WHAT ONE FLAG SAYS SHOULD HAVE BEEN (v55).  The flag alone
+    # was the whole guard, so any path that cleared it first made this function a no-op while
+    # everything it owed was still owed — which is exactly what the runner refusal did (see
+    # its header).  A recorded stop, a held runner, or a fleet switch each owe a restore on
+    # their own, so the question is asked of the RECORD.
+    local _owed=0
+    if (( ${_TAC_CLEANROOM_ENTERED:-0} == 1 )); then _owed=1; fi
+    if (( ${_TAC_CLEANROOM_FLEET_SWITCHED:-0} == 1 )); then _owed=1; fi
+    if (( ${#_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]} > 0 )); then _owed=1; fi
+    if (( ${#_TAC_CLEANROOM_TENANTS_STOPPED[@]} > 0 )); then _owed=1; fi
+    if (( ${#_TAC_CLEANROOM_RUNNERS_STOPPED[@]} > 0 )); then _owed=1; fi
+    if (( ${#_TAC_CLEANROOM_RUNNERS_HELD[@]} > 0 )); then _owed=1; fi
+    (( _owed == 1 )) || return 0
     _TAC_CLEANROOM_ENTERED=0
     local _w _t _r _rscope _runit
     for _w in "${_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]:-}"; do
