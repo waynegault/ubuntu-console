@@ -36,7 +36,7 @@ SCOPE (say what the number does not cover):
     from the evidence" is classed `abstain`; one that signals the same thing in
     wording not in `_ABSTAIN_MARKERS` is classed `invalid`.  The marker list is
     short on purpose — it is a detector, not a judge.
-  * Twelve cases across four workloads is a SMOKE-SIZED correctness signal, not
+  * Thirteen cases across four workloads is a SMOKE-SIZED correctness signal, not
     a benchmark.  It is enough to catch a model that is fast and confidently
     wrong, and it is not enough to rank two good models apart.  `--cases` prints
     the full set so the size is never a surprise.
@@ -852,7 +852,7 @@ def main() -> int:
         "summary": summary,
         "results": [result.as_dict() for result in results],
         "limits": [
-            "12 held-out cases; smoke-sized correctness signal, not a benchmark",
+            "13 held-out cases; smoke-sized correctness signal, not a benchmark",
             "abstention detection is lexical (short marker list), not a judge",
             "no factual or legal-correctness claim beyond these closed questions",
         ],

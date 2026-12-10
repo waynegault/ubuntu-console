@@ -266,11 +266,13 @@ Edit `config/quant-guide.conf` directly to adjust ratings as hardware or advice 
 | `model lanes` | Per-lane health with the prompt-cache hit rate (cached/total prompt tokens) and the window it covers. Reads each lane's `:PORT/metrics` endpoint; a lane whose endpoint is absent or unreadable prints `not-measured`, never 0. |
 | `model doctor` | Validate registry integrity, default model wiring, GPU visibility, watchdog state, and local ports |
 | `model recommend` | Rank scanned models for a 4 GB VRAM system using quant, size, architecture, and saved TPS |
-| `model info N` | Display full details for model #N including on-disk status and `quant_rating` |
-| `model bench` | Benchmark all on-disk models: if a model row has `autotuned=no`, `bench` runs autotune first (full legitimate parameter sweep for that model), then starts model, runs burn-in, and records TPS. With `--eval`, each measured row also runs the capability-eval stage (perf profile, held-out correctness, task contract — see below); a plain `model bench` stays speed-only. Discouraged quants from `quant-guide.conf` are skipped for auto-autotune unless `LLM_ALLOW_AUTOTUNE_DISCOURAGED=1` is set. Once `autotuned=yes`, bench will not auto-retune that model unless the row is reset. Results persist to `~/.llm/bench_*.tsv` and `~/.llm/evals/` (under `$HOME`, beside the registry — NOT on `$LLAMA_DRIVE_ROOT`). The TSV's TPS is this run's raw measurement under whatever else shared the box; the registry's `tps` (col 18) is the autotune-certified figure — the two answer different questions and are not interchangeable. |
+| `model info N` | Display full details for model #N including on-disk status, `quant_rating`, and independent `eval_accuracy` / `eval_contract` / `eval_perf` lines |
+| `model eval [MODEL...]` | Rate capability at each row's recorded config (alias for `model bench --eval-only`): skips auto-autotune and burn, runs perf/outcomes/contract, writes `$LLM_STATE_DIR/evals/` and `$LLM_STATE_DIR/outcomes/` |
+| `model bench` | Benchmark all on-disk models: if a model row has `autotuned=no`, `bench` runs autotune first (full legitimate parameter sweep for that model), then starts model, runs burn-in, and records TPS. Each measured row also runs the capability-eval stage by default (perf profile, held-out correctness, task contract — see below); `--no-eval` restores speed-only and `--eval-only` rates capability without the autotune/burn. Discouraged quants from `quant-guide.conf` are skipped for auto-autotune unless `LLM_ALLOW_AUTOTUNE_DISCOURAGED=1` is set. Once `autotuned=yes`, bench will not auto-retune that model unless the row is reset. Results persist to `~/.llm/bench_*.tsv` and `~/.llm/evals/` (under `$HOME`, beside the registry — NOT on `$LLAMA_DRIVE_ROOT`). The TSV's TPS is this run's raw measurement under whatever else shared the box; the registry's `tps` (col 18) is the autotune-certified figure — the two answer different questions and are not interchangeable. |
 | `model autotune N [--workload chat&#124;legal&#124;agentic&#124;mix]` / `model autotune all` | Auto-tune runtime config for model #N (or every untuned model). Objective priority: **1) no OOM, 2) maximum context, 3) maximum TPS**. Saves the per-model profile for `model use` and `model bench`. Models whose GGUF cannot be loaded (unsupported architecture, corrupted file) are reported as **unsupported model** and autotune aborts early instead of grinding through all combos. |
 | `model bench-diff` / `model bench-compare` | Compare two benchmark TSV runs |
 | `model bench-history` | Summarise recent saved benchmark TSV runs |
+| `model report [--json] [--recommended N]` | Fleet capability scorecard; wraps `tools/llm_selection_report.py` |
 | `model delete N` | Permanently delete model #N from disk and deregister. Supports `--dry-run`. |
 | `model archive N` | Move model #N to `/mnt/m/archive/` and deregister. Supports `--dry-run`. |
 | `model download` | Download GGUF models from Hugging Face Hub (`repo:file` format). Checks `quant-guide.conf` and warns on discouraged quants. Validates disk space before downloading. |
@@ -412,7 +414,7 @@ production server, while it is still up:
 | Axis | Tool | What it measures |
 |---|---|---|
 | perf | `tools/llm_benchmark.py run` | TTFT / decode / observed prompt-token percentiles over `config/bench/workloads.jsonl` (8 synthetic prompts) |
-| outcomes | `tools/llm_outcome_cases.py --run` | The 12 held-out right-answer cases across chat/legal/agentic/mix → correct / incorrect / abstain / invalid |
+| outcomes | `tools/llm_outcome_cases.py --run` | The 13 held-out right-answer cases across chat/legal/agentic/mix → correct / incorrect / abstain / invalid |
 | contract | `tools/llm_task_quality.py` | The same legal/agentic probes autotune certifies against (strict policy) |
 
 Artefacts persist under `$LLM_STATE_DIR/evals/<run_id>/` (per-run detail),
@@ -421,16 +423,31 @@ Artefacts persist under `$LLM_STATE_DIR/evals/<run_id>/` (per-run detail),
 `tools/llm_selection_report.py --outcomes` already reads.  Point the report at
 the whole stage instead with `--evals $LLM_STATE_DIR/evals/latest`: it ingests
 all three artefact families and adds contract and perf columns to the table.
-`model list` shows the correctness accuracy as its `EVAL` column.
+`model list` shows the compact multi-axis summary in its `EVAL` column
+(`<pct>% <ok>/<cases>[ <inv>inv][ <abs>abs] · c<pass>/<probes>`).
 A per-run `$LLM_STATE_DIR/evals/eval_<run_id>.tsv`
 summarises every row (accuracy, outcome counts, contract pass ratios, perf
 medians). Each phase has its own timeout and a skip knob; a failed phase is
 named in the TSV notes column and never aborts the sweep.
 
-The stage is **opt-in**: `model bench --eval` (or `LLM_BENCH_EVAL=1`) runs it, and
-a plain `model bench` stays speed-only, because the stage talks to whatever answers
-`127.0.0.1:$LLM_PORT` and its per-request bound is 300 s — a stray server on that
-port would be scored as if it were this row's model.
+The stage is **on by default** (v187): every `model bench` row that reaches a
+measured rate also runs the eval, because the stage runs *inside* the row
+runner against the server `__model_use` just launched — and a served-model
+identity guard names a mismatched endpoint (one that positively reports a
+different `.gguf`) and skips the row rather than scoring it.  `model bench
+--no-eval` (or `LLM_BENCH_EVAL=0`) restores the speed-only bench;
+`model eval` (alias for `model bench --eval-only`) rates capability *without* the
+burn or the auto-autotune pass — the cheap path for scoring models at their
+recorded config.
+
+`model report` prints the fleet scorecard: the same join
+`tools/llm_selection_report.py` performs (registry certified figures +
+correctness + contract + perf on one page), with `--evals`/`--outcomes`
+defaulting to this box's `$LLM_STATE_DIR`.  `model info N` renders
+`eval_accuracy`, `eval_contract`, and `eval_perf` independently for one row
+(so a partial eval still surfaces whichever axes ran), and `model list`'s
+`EVAL` column summarises correctness and contract side-by-side.
+
 `LLM_BENCH_SKIP_PERF` / `LLM_BENCH_SKIP_OUTCOMES` /
 `LLM_BENCH_SKIP_CONTRACT` skip one axis;
 `LLM_BENCH_EVAL_REPETITIONS` (default 3), `LLM_BENCH_CONTRACT_REPEAT`

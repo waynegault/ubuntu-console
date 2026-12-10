@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Any
@@ -69,6 +70,12 @@ def _norm_key(text: str) -> str:
     return base[:-5] if base.endswith(".gguf") else base
 
 
+def _safe_file_key(text: str) -> str:
+    """Normalise a model path/file using the bash safe-file transform."""
+    folded = re.sub(r"[^A-Za-z0-9._-]", "_", text.strip()).casefold()
+    return folded[:-5] if folded.endswith(".gguf") else folded
+
+
 @dataclass
 class RegistryRow:
     """One model's certified figures, as the registry recorded them."""
@@ -92,6 +99,11 @@ class RegistryRow:
         """Join key from the artifact FILENAME, which is what a server reports."""
         return _norm_key(self.file) if self.file.strip() else ""
 
+    @property
+    def safe_file_key(self) -> str:
+        """Join key from the registry file path with non-[A-Za-z0-9._-] folded to '_'."""
+        return _safe_file_key(self.file) if self.file.strip() else ""
+
     def matches(self, key: str) -> bool:
         """True when `key` names this model by display name OR by artifact filename.
 
@@ -100,7 +112,7 @@ class RegistryRow:
         to.  Matching only one of them would silently drop a measured model from the
         report, which reads exactly like "no observation".
         """
-        return key in {self.key, self.file_key} - {""}
+        return key in {self.key, self.file_key, self.safe_file_key} - {""}
 
     @property
     def certified(self) -> bool:
@@ -161,21 +173,28 @@ def parse_registry(path: str) -> list[RegistryRow]:
     return rows
 
 
-def outcome_for(row: RegistryRow, outcomes: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
-    """Return this row's outcome entry, matched on display name or filename."""
-    if row.key in outcomes:
-        return outcomes[row.key]
-    if row.file_key and row.file_key in outcomes:
-        return outcomes[row.file_key]
+def _lookup_entry(row: RegistryRow, table: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Match a row against an artefact map by id, basename, or safe-file stem."""
+    for candidate in (row.key, row.file_key, row.safe_file_key):
+        if candidate and candidate in table:
+            return table[candidate]
+    wanted = {k for k in (row.safe_file_key, row.file_key) if k}
+    if wanted:
+        for entry in table.values():
+            stem_key = str(entry.get("file_stem_key") or "")
+            if stem_key and stem_key in wanted:
+                return entry
     return None
+
+
+def outcome_for(row: RegistryRow, outcomes: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Return this row's outcome entry, matched on display name, filename, or stem."""
+    return _lookup_entry(row, outcomes)
 
 
 def eval_for(row: RegistryRow, table: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     """Return this row's contract/perf entry, matched like `outcome_for`."""
-    for candidate in (row.key, row.file_key):
-        if candidate and candidate in table:
-            return table[candidate]
-    return None
+    return _lookup_entry(row, table)
 
 
 def _contract_cell(entry: dict[str, Any] | None) -> str:
@@ -372,17 +391,32 @@ def load_evals(path: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any
             if name.endswith(".outcomes.json"):
                 entry = _outcome_entry(file_path)
                 if entry is not None:
-                    outcomes[_norm_key(entry["model"])] = entry
+                    stem_key = _safe_file_key(name[: -len(".outcomes.json")])
+                    entry["file_stem_key"] = stem_key
+                    store_key = _norm_key(entry["model"])
+                    if store_key in outcomes and outcomes[store_key].get("file_stem_key") != stem_key and stem_key:
+                        store_key = stem_key
+                    outcomes[store_key] = entry
                     counts["outcomes"] += 1
             elif name.endswith(".contract.json"):
                 entry = _load_contract_artefact(file_path)
                 if entry is not None:
-                    contracts[entry["key"]] = entry
+                    stem_key = _safe_file_key(name[: -len(".contract.json")])
+                    entry["file_stem_key"] = stem_key
+                    store_key = entry["key"]
+                    if store_key in contracts and contracts[store_key].get("file_stem_key") != stem_key and stem_key:
+                        store_key = stem_key
+                    contracts[store_key] = entry
                     counts["contract"] += 1
             elif name.endswith(".perf.json"):
                 entry = _load_perf_artefact(file_path)
                 if entry is not None:
-                    perfs[entry["key"]] = entry
+                    stem_key = _safe_file_key(name[: -len(".perf.json")])
+                    entry["file_stem_key"] = stem_key
+                    store_key = entry["key"]
+                    if store_key in perfs and perfs[store_key].get("file_stem_key") != stem_key and stem_key:
+                        store_key = stem_key
+                    perfs[store_key] = entry
                     counts["perf"] += 1
         except (OSError, json.JSONDecodeError):
             continue
@@ -455,7 +489,7 @@ def best_measured(
     candidates: list[tuple[tuple[int, int, int, float], str, dict[str, int]]] = []
     tps_by_key: dict[str, float] = {}
     for row in rows:
-        for candidate in (row.key, row.file_key):
+        for candidate in (row.key, row.file_key, row.safe_file_key):
             if candidate:
                 tps_by_key[candidate] = row.tps_number or 0.0
     for key, entry in outcomes.items():
@@ -472,11 +506,15 @@ def best_measured(
                     counts[name] += bucket[name]
         if not any(counts.values()):
             continue
+        stem_key = str(entry.get("file_stem_key") or "")
+        tps_val = tps_by_key.get(key)
+        if tps_val is None and stem_key:
+            tps_val = tps_by_key.get(stem_key, 0.0)
         rank = (
             -counts["correct"],
             counts["invalid"],
             counts["incorrect"],
-            -tps_by_key.get(key, 0.0),
+            -(tps_val or 0.0),
         )
         candidates.append((rank, str(entry.get("model") or key), counts))
     if not candidates:
@@ -512,6 +550,10 @@ def agreement(
     if best is None:
         return {"available": False, "reason": "no scored cases for this workload"}
     best_name, best_counts = best
+    match_entry = outcome_for(match, outcomes)
+    agreed = match.matches(_norm_key(best_name)) or (
+        match_entry is not None and str(match_entry.get("model") or "") == best_name
+    )
     return {
         "available": True,
         "recommended": match.name,
@@ -519,7 +561,7 @@ def agreement(
         "workload": match.workload,
         "best_measured": best_name,
         "best_counts": best_counts,
-        "agree": match.matches(_norm_key(best_name)),
+        "agree": agreed,
     }
 
 
@@ -557,9 +599,13 @@ def render_markdown(
         header += " contract |"
     if have_perf:
         header += " perf tps |"
-    header += "|"
     lines.append(header)
-    lines.append("|---|-------|----------|-----|---------|------|" + "---|" * 4 + ("---|" if have_contract else "") + ("---|" if have_perf else ""))
+    lines.append(
+        "|---|-------|----------|-----|---------|------|"
+        + "---|" * 4
+        + ("---|" if have_contract else "")
+        + ("---|" if have_perf else "")
+    )
     for row in rows:
         entry = outcome_for(row, outcomes)
         if entry:
@@ -571,9 +617,7 @@ def render_markdown(
         else:
             quality = "no observation | | | "
         tps = row.tps or "-"
-        line = (
-            f"| {row.num} | {row.name} | {row.workload} | {tps} | {row.ttft_ms} | {row.meas_state} | {quality} |"
-        )
+        line = f"| {row.num} | {row.name} | {row.workload} | {tps} | {row.ttft_ms} | {row.meas_state} | {quality} |"
         if have_contract:
             line += f" {_contract_cell(eval_for(row, contracts or {}))} |"
         if have_perf:
@@ -661,9 +705,7 @@ def main() -> int:
     fmt, format_dim = load_format(args.format_path)
     agreement_result = agreement(args.recommended, outcomes, rows)
     dims = [outcomes_dim, format_dim, *eval_dims]
-    markdown = render_markdown(
-        rows, outcomes, fmt, dims, agreement_result, contracts=contracts, perfs=perfs
-    )
+    markdown = render_markdown(rows, outcomes, fmt, dims, agreement_result, contracts=contracts, perfs=perfs)
 
     if args.json:
         artefact = {
@@ -679,6 +721,7 @@ def main() -> int:
                     "workload": row.workload,
                     "meas_state": row.meas_state,
                     "certified": row.certified,
+                    "eval_accuracy": (outcome_for(row, outcomes) or {}).get("accuracy"),
                     "outcomes": (outcome_for(row, outcomes) or {}).get("by_workload"),
                     "contract": eval_for(row, contracts),
                     "perf": eval_for(row, perfs),

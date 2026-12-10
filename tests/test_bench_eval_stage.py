@@ -1,4 +1,4 @@
-"""Hermetic tests for the `model bench` capability-eval stage (11e v175, opt-in since v179)."""
+"""Hermetic tests for the `model bench` capability-eval stage (11e v175; default-on since v187)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def _run(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     run_env = os.environ.copy()
     run_env.pop("LLM_BENCH_EVAL", None)
+    run_env.pop("LLM_BENCH_EVAL_ONLY", None)
     if env is not None:
         run_env.update(env)
     return subprocess.run(
@@ -66,8 +67,8 @@ def test_bench_no_eval_alone_sends_no_selectors() -> None:
 def test_bench_eval_flag_is_consumed_not_matched_as_selector() -> None:
     """`model bench --eval 5` must reach __model_bench as `5`, stage on.
 
-    Criterion: owner decision 2026-12-09 — the stage is opt-in, and `--eval`
-    is the per-run opt-in.
+    Criterion: owner decision 2026-12-10 — the stage is on by default (v187);
+    --eval remains as an explicit no-op for readability.
     """
     res = _run(
         _source()
@@ -80,14 +81,15 @@ def test_bench_eval_flag_is_consumed_not_matched_as_selector() -> None:
     assert "EVAL=1" in res.stdout
 
 
-def test_bench_eval_enabled_is_opt_in() -> None:
-    """__bench_eval_enabled: OFF unless LLM_BENCH_EVAL asks for it.
+def test_bench_eval_enabled_is_on_by_default() -> None:
+    """__bench_eval_enabled: ON unless LLM_BENCH_EVAL asks for off.
 
-    Criterion: owner decision 2026-12-09 — a routine bench must be deterministic
-    and must not depend on whatever answers 127.0.0.1:$LLM_PORT, so unset is off
-    and only an explicit on-value enables the stage.
+    Criterion: owner decision 2026-12-10 — the capability eval is the point of
+    a bench run, so unset means enabled; only an explicit off-value disables
+    it, and the served-model guard in __bench_eval_row covers the stray-
+    listener case the v179 opt-in was protecting against.
     """
-    cases = (("", "1"), ("0", "1"), ("false", "1"), ("off", "1"), ("1", "0"), ("true", "0"), ("yes", "0"), ("on", "0"))
+    cases = (("", "0"), ("0", "1"), ("false", "1"), ("off", "1"), ("1", "0"), ("true", "0"), ("yes", "0"), ("on", "0"))
     for value, expected in cases:
         res = _run(
             _source() + "__bench_eval_enabled; printf 'RC=%s\\n' \"$?\"\n",
@@ -95,6 +97,32 @@ def test_bench_eval_enabled_is_opt_in() -> None:
         )
         assert res.returncode == 0, res.stderr
         assert f"RC={expected}" in res.stdout, (value, res.stdout)
+
+
+def test_bench_eval_only_flag_sets_both_knobs_and_passes_selectors() -> None:
+    """`model bench --eval-only 6` reaches __model_bench as `6` with eval forced on."""
+    res = _run(
+        _source()
+        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
+        + "model bench --eval-only 6\n"
+        + 'printf "EVAL=%s ONLY=%s\\n" "${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "ARGS:6" in res.stdout
+    assert "EVAL=1 ONLY=1" in res.stdout
+
+
+def test_bench_no_eval_after_eval_only_clears_eval_only() -> None:
+    """Last flag wins: --eval-only then --no-eval leaves a plain speed-only bench."""
+    res = _run(
+        _source()
+        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
+        + "model bench --eval-only --no-eval 6\n"
+        + 'printf "EVAL=%s ONLY=%s\\n" "${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "ARGS:6" in res.stdout
+    assert "EVAL=0 ONLY=<unset>" in res.stdout
 
 
 def test_bench_eval_row_defined_inside_model_bench() -> None:
@@ -124,3 +152,229 @@ def test_bench_eval_skips_perf_on_clamped_card() -> None:
     )
     assert res.returncode == 0, res.stderr
     assert res.stdout.split() == ["SKIP=0", "EXPORTED=0"]
+
+
+def test_bench_eval_row_names_a_mismatched_served_model() -> None:
+    """v187: with the stage on by default, a foreign listener is named, not scored.
+
+    The v179 opt-in existed because the stage curled whatever answered
+    127.0.0.1:$LLM_PORT; the identity guard is what makes default-on safe, so
+    its presence is the property under test.
+    """
+    res = _run(
+        _source()
+        + "declare -f __model_bench | grep -q 'served-model mismatch'; echo GUARD=$?\n"
+        + "declare -f __model_bench | grep -q 'v1/models'; echo PROBE=$?\n"
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.split() == ["GUARD=0", "PROBE=0"]
+
+
+def test_bench_eval_only_skips_autotune_burn_and_speed_tsv() -> None:
+    """--eval-only rates capability at the recorded config: no autotune trigger,
+    no burn, and no speed TSV ("EVAL" marks the row instead of a bogus rate)."""
+    res = _run(
+        _source()
+        + "declare -f __model_bench | grep -q "
+        + "'_bench_eval_only == 0.*__llm_autotune_done_for_model'; echo AUTOTUNE=$?\n"
+        + "declare -f __model_bench | grep -q '_row_eval_only == 0.*burn'; echo BURN=$?\n"
+        + "declare -f __model_bench | grep -q 'tps=\"EVAL\"'; echo MARKER=$?\n"
+        # The speed-TSV write sits under a second `_bench_eval_only == 0` guard
+        # (autotune and TSV; the burn skip and the "EVAL" tps marker use the
+        # == 1 polarity, and the guard and `bench_file=` are on separate lines
+        # so a single-line grep cannot see the pairing).
+        + "declare -f __model_bench | grep -c '_bench_eval_only == 0'\n"
+    )
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.split()
+    assert lines[:3] == ["AUTOTUNE=0", "BURN=0", "MARKER=0"]
+    assert lines[3] == "2"
+
+
+def test_model_report_dispatches_to_selection_report() -> None:
+    """`model report` is the fleet scorecard wrapper around llm_selection_report.py."""
+    res = _run(
+        _source()
+        + "declare -f model | grep -q '__model_report'; echo DISPATCH=$?\n"
+        + "declare -f __model_report | grep -q 'llm_selection_report.py'; echo WRAP=$?\n"
+        + "declare -f __model_report | grep -q -- '--evals'; echo EVALS=$?\n"
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.split() == ["DISPATCH=0", "WRAP=0", "EVALS=0"]
+
+
+def test_model_eval_outcomes_path_finds_renamed_file_by_recorded_id(tmp_path: Path) -> None:
+    """A rescan rename orphans the <safe-file> artefact name; the locator falls
+    back to the model id the artefact itself recorded."""
+    latest = tmp_path / "state" / "evals" / "latest"
+    latest.mkdir(parents=True)
+    (latest / "old_layout_model.gguf.outcomes.json").write_text(
+        '{"model": "/models/qwen3/NewLayout.gguf", "summary": {"accuracy": 0.5}}\n',
+        encoding="utf-8",
+    )
+    res = _run(
+        _source()
+        + f'LLM_STATE_DIR="{tmp_path}/state"\n'
+        + 'p=$(__model_eval_outcomes_path "elsewhere/NewLayout.gguf")\n'
+        + 'printf "PATH=%s\\n" "${p##*/}"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "PATH=old_layout_model.gguf.outcomes.json" in res.stdout
+
+
+def test_model_eval_outcomes_path_ignores_a_different_models_artefact(tmp_path: Path) -> None:
+    """The fallback must not borrow another model's rating."""
+    latest = tmp_path / "state" / "evals" / "latest"
+    latest.mkdir(parents=True)
+    (latest / "other.gguf.outcomes.json").write_text(
+        '{"model": "/models/phi/Other.gguf", "summary": {"accuracy": 0.9}}\n',
+        encoding="utf-8",
+    )
+    res = _run(
+        _source()
+        + f'LLM_STATE_DIR="{tmp_path}/state"\n'
+        + 'p=$(__model_eval_outcomes_path "qwen/NewLayout.gguf")\n'
+        + 'printf "PATH=[%s]\\n" "$p"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "PATH=[]" in res.stdout
+
+
+def test_model_eval_dispatches_to_bench_eval_only() -> None:
+    """`model eval 6` routes to `model bench --eval-only 6`, and `--help` exits 0."""
+    res = _run(
+        _source()
+        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
+        + "model eval 6\n"
+        + 'printf "EVAL=%s ONLY=%s\\n" "${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"\n'
+        + "model eval --help\n"
+    )
+    assert res.returncode == 0, res.stderr
+    assert "ARGS:6" in res.stdout
+    assert "EVAL=1 ONLY=1" in res.stdout
+    assert "Usage: model eval [MODEL ...]" in res.stdout
+
+
+def test_model_eval_artefact_path_resolves_contract_and_perf_independently(tmp_path: Path) -> None:
+    """__model_eval_artefact_path resolves contract (.model) and perf (.manifest.model_id) under renames."""
+    latest = tmp_path / "state" / "evals" / "latest"
+    latest.mkdir(parents=True)
+    (latest / "old_dir_alpha.gguf.contract.json").write_text(
+        '{"model": "/models/NewDir/alpha.gguf", "legal": {"passed": 3, "probes": 3}}\n',
+        encoding="utf-8",
+    )
+    (latest / "old_dir_alpha.gguf.perf.json").write_text(
+        '{"manifest": {"model_id": "ALPHA.GGUF"}, "workloads": []}\n',
+        encoding="utf-8",
+    )
+    res = _run(
+        _source()
+        + f'LLM_STATE_DIR="{tmp_path}/state"\n'
+        + 'c=$(__model_eval_artefact_path "sub/Alpha.gguf" contract)\n'
+        + 'p=$(__model_eval_artefact_path "sub/Alpha.gguf" perf)\n'
+        + 'printf "CON=%s\\nPERF=%s\\n" "${c##*/}" "${p##*/}"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "CON=old_dir_alpha.gguf.contract.json" in res.stdout
+    assert "PERF=old_dir_alpha.gguf.perf.json" in res.stdout
+
+
+def test_model_list_eval_cell_formats_multi_axis_summary(tmp_path: Path) -> None:
+    """__model_list_eval_cell surfaces accuracy, ok/cases, inv/abs flags, and contract ratio."""
+    latest = tmp_path / "state" / "evals" / "latest"
+    latest.mkdir(parents=True)
+    (latest / "m1.gguf.outcomes.json").write_text(
+        '{"model": "m1.gguf", "summary": {"accuracy": 0.769, "cases": 13, '
+        '"counts": {"correct": 10, "incorrect": 3, "abstain": 0, "invalid": 0}}}\n',
+        encoding="utf-8",
+    )
+    (latest / "m2.gguf.outcomes.json").write_text(
+        '{"model": "m2.gguf", "summary": {"accuracy": 0.692, "cases": 13, '
+        '"counts": {"correct": 9, "incorrect": 2, "abstain": 1, "invalid": 1}}}\n',
+        encoding="utf-8",
+    )
+    (latest / "m2.gguf.contract.json").write_text(
+        '{"model": "m2.gguf", "policy": "strict", '
+        '"legal": {"passed": 3, "probes": 3}, "agentic": {"passed": 2, "probes": 3}}\n',
+        encoding="utf-8",
+    )
+    (latest / "m3.gguf.contract.json").write_text(
+        '{"model": "m3.gguf", "policy": "strict", '
+        '"legal": {"passed": 3, "probes": 3}, "agentic": {"passed": 2, "probes": 3}}\n',
+        encoding="utf-8",
+    )
+    res = _run(
+        _source()
+        + f'LLM_STATE_DIR="{tmp_path}/state"\n'
+        + 'printf "M1=[%s]\\n" "$(__model_list_eval_cell m1.gguf)"\n'
+        + 'printf "M2=[%s]\\n" "$(__model_list_eval_cell m2.gguf)"\n'
+        + 'printf "M3=[%s]\\n" "$(__model_list_eval_cell m3.gguf)"\n'
+        + 'printf "M4=[%s]\\n" "$(__model_list_eval_cell missing.gguf)"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "M1=[77% 10/13]" in res.stdout
+    assert "M2=[69% 9/13 1inv 1abs · c5/6]" in res.stdout
+    assert "M3=[c5/6]" in res.stdout
+    assert "M4=[-]" in res.stdout
+
+
+def test_model_info_formats_eval_axes_cleanly_and_independently(tmp_path: Path) -> None:
+    """__model_info prints readable eval_accuracy (no raw tabs) and surfaces contract/perf without outcomes."""
+    latest = tmp_path / "state" / "evals" / "latest"
+    latest.mkdir(parents=True)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "alpha.gguf").write_text("stub", encoding="utf-8")
+    (latest / "alpha.gguf.outcomes.json").write_text(
+        '{"model": "alpha.gguf", "summary": {"accuracy": 0.769, "cases": 13, '
+        '"counts": {"correct": 10, "incorrect": 2, "abstain": 1, "invalid": 0}}}\n',
+        encoding="utf-8",
+    )
+    (latest / "alpha.gguf.contract.json").write_text(
+        '{"model": "alpha.gguf", "policy": "strict", '
+        '"legal": {"passed": 3, "probes": 3}, "agentic": {"passed": 2, "probes": 3}}\n',
+        encoding="utf-8",
+    )
+    (latest / "alpha.gguf.perf.json").write_text(
+        '{"manifest": {"model_id": "alpha.gguf"}, "workloads": ['
+        '{"summary": {"decode_tokens_per_second": {"median": 42.5}, "ttft_ms": {"p90": 950.0}}}]}\n',
+        encoding="utf-8",
+    )
+    (latest / "beta.gguf.contract.json").write_text(
+        '{"model": "beta.gguf", "policy": "strict", '
+        '"legal": {"passed": 2, "probes": 3}, "agentic": {"passed": 3, "probes": 3}}\n',
+        encoding="utf-8",
+    )
+    (latest / "beta.gguf.perf.json").write_text(
+        '{"manifest": {"model_id": "beta.gguf"}, "workloads": ['
+        '{"summary": {"decode_tokens_per_second": {"median": 18.0}, "ttft_ms": {"p90": 1500.0}}}]}\n',
+        encoding="utf-8",
+    )
+    row_alpha = (
+        "1|Alpha|alpha.gguf|2.0G|Q4/q8_0/q8_0|qwen|999|32768|16384|10|1024|256|1|256|llama_server|"
+        "auto|on|40.0|yes|no|no||||||||||||||||||||||||||||||||"
+    )
+    row_beta = (
+        "2|Beta|beta.gguf|2.0G|Q4/q8_0/q8_0|qwen|999|32768|16384|10|1024|256|1|256|llama_server|"
+        "auto|on|20.0|yes|no|no||||||||||||||||||||||||||||||||"
+    )
+    script = (
+        _source()
+        + f'LLM_STATE_DIR="{tmp_path}/state"\n'
+        + f'LLAMA_MODEL_DIR="{models_dir}"\n'
+        + '__tac_info() { printf "%s=%s\\n" "$1" "$2"; }\n'
+        + '__llm_quant_rating() { printf "recommended"; }\n'
+        + f'__llm_registry_entry_by_num() {{ if [[ "$1" == "1" ]]; then printf "%s\\n" "{row_alpha}"; '
+        + f'elif [[ "$1" == "2" ]]; then printf "%s\\n" "{row_beta}"; fi; }}\n'
+        + "echo ---ROW1---\n__model_info 1\necho ---ROW2---\n__model_info 2\n"
+    )
+    res = _run(script)
+    assert res.returncode == 0, res.stderr
+    row1, row2 = res.stdout.split("---ROW2---")
+    assert "\t" not in row1
+    assert "eval_accuracy=77% (10 ok · 2 wrong · 1 abstain · 0 invalid / 13)" in row1
+    assert "eval_contract=legal 3/3 · agentic 2/3 (strict)" in row1
+    assert "eval_perf=decode med 42.5 tps · ttft p90 max 950.0 ms · 1 workloads" in row1
+    assert "eval_accuracy=" not in row2
+    assert "eval_contract=legal 2/3 · agentic 3/3 (strict)" in row2
+    assert "eval_perf=decode med 18.0 tps · ttft p90 max 1500.0 ms · 1 workloads" in row2

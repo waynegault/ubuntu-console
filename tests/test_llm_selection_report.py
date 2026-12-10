@@ -22,13 +22,15 @@ import json
 
 from tools.llm_selection_report import (
     OUTCOME_COLUMNS,
+    Dimension,
     agreement,
     best_measured,
+    eval_for,
     load_evals,
     load_outcomes,
+    outcome_for,
     parse_registry,
     render_markdown,
-    Dimension,
 )
 
 _REGISTRY = "\n".join(
@@ -346,3 +348,87 @@ def test_render_markdown_hides_eval_columns_when_no_evals_were_supplied(tmp_path
     )
     assert "contract" not in markdown.splitlines()[3]
     assert "perf tps" not in markdown
+
+
+def test_render_markdown_header_has_single_trailing_pipe(tmp_path):
+    rows = parse_registry(_write_registry(tmp_path))
+    outcomes, contracts, perfs, dims = load_evals(_bench_evals_dir(tmp_path))
+    md_plain = render_markdown(
+        rows, outcomes, {}, [Dimension(source="correctness", detail="")], agreement("", {}, rows)
+    )
+    md_eval = render_markdown(rows, outcomes, {}, dims, agreement("", outcomes, rows), contracts=contracts, perfs=perfs)
+    for md in (md_plain, md_eval):
+        header = next(line for line in md.splitlines() if line.startswith("| # |"))
+        assert header.endswith(" |")
+        assert not header.endswith("||")
+
+
+def test_load_evals_joins_alias_server_id_by_artefact_filename_without_duplicating(tmp_path):
+    """Server reporting an alias id ('local-alias') still joins to `sub/alpha.gguf` via stem."""
+    reg_path = tmp_path / "models.conf"
+    reg_path.write_text(
+        "\n".join(
+            [
+                "#|name|file|size_gb|tps|workload|ttft_ms|meas_state",
+                "1|Alpha Coder|sub/alpha.gguf|2.3G|Q4|chat|999|32768|24064|6|512|128|1|256|native|auto|on|"
+                "41.5|yes|no|no|137.3|21504|1024|256|12.6|851.0|ngram||4|||0|"
+                "chat|1200|8192|4|700|1.1|256|1.0|3|0.1|0.0|certified",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = parse_registry(str(reg_path))
+    eval_dir = tmp_path / "evals"
+    eval_dir.mkdir()
+    safe = "sub_alpha.gguf"
+    _artefact(eval_dir / f"{safe}.outcomes.json", "local-alias", [_result("chat", "correct")])
+    (eval_dir / f"{safe}.contract.json").write_text(
+        json.dumps({"model": "local-alias", "policy": "strict", "legal": {"probes": 3, "passed": 3, "failed": 0}}),
+        encoding="utf-8",
+    )
+    (eval_dir / f"{safe}.perf.json").write_text(
+        json.dumps(
+            {
+                "manifest": {"model_id": "local-alias"},
+                "status": "complete",
+                "workloads": [{"summary": {"decode_tokens_per_second": {"median": 48.0}, "ttft_ms": {"p90": 800.0}}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    outcomes, contracts, perfs, dims = load_evals(str(eval_dir))
+    assert len(outcomes) == 1
+    assert len(contracts) == 1
+    assert len(perfs) == 1
+    assert outcome_for(rows[0], outcomes) is not None
+    assert eval_for(rows[0], contracts) is not None
+    assert eval_for(rows[0], perfs) is not None
+    md = render_markdown(rows, outcomes, {}, dims, agreement("1", outcomes, rows), contracts=contracts, perfs=perfs)
+    row_line = next(line for line in md.splitlines() if line.startswith("| 1 |"))
+    assert "no observation" not in row_line
+    assert "legal 3/3" in row_line
+    assert "48.0" in row_line
+
+
+def test_load_evals_joins_renamed_artefact_by_recorded_model_id(tmp_path):
+    """An artefact renamed by a rescan still joins via its recorded model id."""
+    reg_path = tmp_path / "models.conf"
+    reg_path.write_text(
+        "\n".join(
+            [
+                "#|name|file|size_gb",
+                "1|Alpha Coder|new_dir/alpha.gguf|2.3G|Q4|phi3|999|32768|24064|6|512|128|1|256|native|auto|on|"
+                "41.5|yes|no|no|137.3|21504|1024|256|12.6|851.0|ngram||4|||0|"
+                "chat|1200|8192|4|700|1.1|256|1.0|3|0.1|0.0|certified",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = parse_registry(str(reg_path))
+    eval_dir = tmp_path / "evals"
+    eval_dir.mkdir()
+    _artefact(eval_dir / "old_dir_alpha.gguf.outcomes.json", "/models/alpha.gguf", [_result("chat", "correct")])
+    outcomes, _, _, _ = load_evals(str(eval_dir))
+    assert outcome_for(rows[0], outcomes) is not None

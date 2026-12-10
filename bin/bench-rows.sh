@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-12-10): NOTE, no code change — `model bench` now runs the
+#     capability-eval stage BY DEFAULT (11e v187), so a validation sweep through
+#     this wrapper pays the eval cost per row unless the caller exports
+#     LLM_BENCH_EVAL=0 (or passes --no-eval where the callee accepts it).  The
+#     env knob passes through tac-exec unchanged.
 #   v18 (2026-12-10): the clean-room's new rc 7 (a CI job IN FLIGHT) passes through as the
 #     wrapper's own exit status.  It was mapped onto 5 — "another tenant owns the card" — which
 #     would have told the operator the wrong thing about why nothing was measured.
@@ -53,7 +58,8 @@
 #
 # bench-rows.sh — re-measure registry rows at their RECORDED settings (validation).
 #
-# Usage: bench-rows.sh <row> [<row> ...]      # e.g. bench-rows.sh 4 6 8
+# Usage: bench-rows.sh [--eval-only|--no-eval] <row> [<row> ...]
+#        e.g. bench-rows.sh 4 6 8 | bench-rows.sh --eval-only 4 6 8
 #
 # WHAT THIS PROVES, AND WHAT IT DOES NOT
 #   It proves the recorded ctx/batch still LOADS and still performs comparably — the
@@ -126,7 +132,7 @@ LOGDIR="${LLM_STATE_DIR:-$HOME/.llm}/autotune-logs"
 mkdir -p "$LOGDIR"
 
 if (( $# == 0 )); then
-    echo "usage: $(basename "$0") <row> [<row> ...]" >&2
+    echo "usage: $(basename "$0") [--eval-only|--no-eval] <row> [<row> ...]" >&2
     exit 2
 fi
 
@@ -143,8 +149,11 @@ printf '%s\n' "$@" > "$BENCH_RESUME_PLAN" 2>/dev/null || true
 # validation overflowed NAME_MAX and `tee` refused the path before a single bench ran —
 # measured 2026-09-17: bench exited 1 with "File name too long" at line 68.  Row NUMBERS hid
 # this, because ~20 of them fit comfortably.  Same convention as autotune-rows.sh.
-_bench_first="$1"
+_bench_first="${1#"${1%%[!-]*}"}"
 _bench_last="${!#}"
+_bench_last="${_bench_last#"${_bench_last%%[!-]*}"}"
+[[ -n "$_bench_first" ]] || _bench_first="all"
+[[ -n "$_bench_last" ]] || _bench_last="all"
 if (( $# == 1 )); then
     LOG="$LOGDIR/bench-$(date +%Y%m%d-%H%M%S)-rows-${_bench_first}.log"
 else

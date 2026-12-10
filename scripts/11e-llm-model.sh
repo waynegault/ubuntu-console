@@ -1,7 +1,27 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 186
+# Module Version: 187
+#   v187 (2026-12-10): capability rating becomes a first-class bench output.
+#     (1) __bench_eval_enabled flips to ON by default — owner decision
+#     2026-12-10; the v179 opt-in's stray-listener risk is covered by a new
+#     served-model identity guard in __bench_eval_row: the endpoint's reported
+#     id must name this row's .gguf (or be unidentifiable, e.g. an alias) or
+#     the row's eval is skipped with a named note.  --no-eval/LLM_BENCH_EVAL=0
+#     restores speed-only.
+#     (2) `model eval [MODEL...]` and `model bench --eval-only`
+#     (LLM_BENCH_EVAL_ONLY=1): rate capability at the row's RECORDED config —
+#     the auto-autotune block and the burn are skipped, no speed TSV is written
+#     ("EVAL" marks the row), and a clamped card is a note rather than a retry
+#     since correctness is clock-independent.
+#     (3) `model report` — fleet scorecard via tools/llm_selection_report.py
+#     over this box's evals/latest + outcomes; `model info N` shows
+#     eval_accuracy/eval_contract/eval_perf independently (no raw tabs);
+#     `model list` EVAL column shows multi-axis summary (accuracy + ok/cases +
+#     inv/abs flags + contract ratio).  (4) __model_eval_artefact_path locates
+#     outcomes, contract, and perf artefacts by exact name first, then by the
+#     artefact's recorded model id (case-insensitive basename/stem), so a
+#     rescan rename no longer orphans a rating.
 #   v186 (2026-12-10): the bench names a CI-in-flight refusal instead of calling it "the
 #     clean-room refused".  The clean-room now returns 7 when a runner has a job IN FLIGHT
 #     (_tac-bin-lib.sh v49) — the count that printed "0 runner" over a running 105-file suite
@@ -1779,20 +1799,146 @@ function __model_list_ctx() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_eval_artefact_path <registry-file> <kind> — path to a row's latest
+# capability-eval artefact (`outcomes`, `contract`, or `perf`), or nothing on
+# stdout.  Tries the exact per-file name first; if a rescan renamed or
+# re-pathed the file, scans evals/latest/*.<kind>.json for a matching recorded
+# model id (case-insensitive basename or .gguf-stripped stem).
+# @returns 0 always; prints the artefact path when one is found.
+# ---------------------------------------------------------------------------
+function __model_eval_artefact_path() {
+    local _file="${1:-}" _kind="${2:-outcomes}"
+    [[ -n "$_file" ]] || return 0
+    local _dir="${LLM_STATE_DIR:-$HOME/.llm}/evals/latest"
+    local _safe="${_file//[^A-Za-z0-9._-]/_}"
+    local _p="${_dir}/${_safe}.${_kind}.json"
+    if [[ -f "$_p" ]]
+    then
+        printf '%s\n' "$_p"
+        return 0
+    fi
+    local _want="${_file##*/}"
+    local _want_lc="${_want,,}"
+    local _want_stem_lc="${_want_lc%.gguf}"
+    local _jq_field='.model // empty'
+    [[ "$_kind" == "perf" ]] && _jq_field='.manifest.model_id // .model // empty'
+    local _cand _mid _mid_base _mid_lc _mid_stem_lc
+    for _cand in "$_dir"/*."$_kind".json
+    do
+        [[ -f "$_cand" ]] || continue
+        if [[ "$_kind" == "perf" ]]
+        then
+            # swallow-ok: an unreadable perf artefact cannot vouch for an identity
+            _mid=$(jq -r "$_jq_field" "$_cand" 2>/dev/null) || continue
+        else
+            # swallow-ok: an unreadable artefact cannot vouch for an identity
+            _mid=$(jq -r "$_jq_field" "$_cand" 2>/dev/null) || continue
+        fi
+        _mid_base="${_mid##*/}"
+        _mid_lc="${_mid_base,,}"
+        _mid_stem_lc="${_mid_lc%.gguf}"
+        if [[ -n "$_mid_lc" && ( "$_mid_lc" == "$_want_lc" || "$_mid_stem_lc" == "$_want_stem_lc" ) ]]
+        then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# __model_eval_outcomes_path <registry-file> — path to the row's latest
+# outcomes artefact, or nothing on stdout.
+# @returns 0 always; prints the artefact path when one is found.
+# ---------------------------------------------------------------------------
+function __model_eval_outcomes_path() {
+    __model_eval_artefact_path "${1:-}" outcomes
+}
+
+# ---------------------------------------------------------------------------
 # __model_list_eval_accuracy <registry-file> — the held-out correctness accuracy
 # the last `model bench` capability eval recorded for this row, as a 0..1
-# fraction on stdout (empty when the row was never evaluated).  Reads the same
-# artefact the bench writes: $LLM_STATE_DIR/evals/latest/<safe-file>.outcomes.json,
-# where <safe-file> is the registry file path with every non [A-Za-z0-9._-] byte
-# folded to '_' — the transform __bench_eval_row applies.
+# fraction on stdout (empty when the row was never evaluated).
 # @returns 0 always; an absent/unreadable artefact prints nothing.
 # ---------------------------------------------------------------------------
 function __model_list_eval_accuracy() {
-    local _safe="${1//[^A-Za-z0-9._-]/_}"
-    local _p="${LLM_STATE_DIR:-$HOME/.llm}/evals/latest/${_safe}.outcomes.json"
-    [[ -f "$_p" ]] || return 0
+    local _p
+    _p=$(__model_eval_artefact_path "$1" outcomes)
+    [[ -n "$_p" && -f "$_p" ]] || return 0
     # swallow-ok: an unreadable artefact shows no rating; the listing must not fail on it
     jq -r '.summary.accuracy // empty' "$_p" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# __model_list_eval_cell <registry-file> — compact multi-axis capability cell
+# for `model list` (`<pct>% <ok>/<cases>[ <inv>inv][ <abs>abs] · c<pass>/<n>`),
+# or `-` when neither outcomes nor contract artefacts exist.
+# @returns 0 always.
+# ---------------------------------------------------------------------------
+function __model_list_eval_cell() {
+    local _file="${1:-}" _out_p="" _con_p="" _out_s="" _con_s=""
+    _out_p=$(__model_eval_artefact_path "$_file" outcomes)
+    _con_p=$(__model_eval_artefact_path "$_file" contract)
+    if [[ -n "$_out_p" && -f "$_out_p" ]]
+    then
+        local _out_filter _out_row
+        _out_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
+        _out_filter+='(.summary.counts.abstain // 0), (.summary.counts.invalid // 0), '
+        _out_filter+='(.summary.cases // "-")] | @tsv'
+        # swallow-ok: an unreadable outcomes artefact omits outcome rating in model list
+        _out_row=$(jq -r "$_out_filter" "$_out_p" 2>/dev/null) || _out_row=""
+        if [[ -n "$_out_row" ]]
+        then
+            local _acc _ok _abs _inv _cases
+            IFS=$'\t' read -r _acc _ok _abs _inv _cases <<< "$_out_row"
+            if [[ "$_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
+            then
+                local _pct
+                _pct=$(awk -v a="$_acc" 'BEGIN{printf "%d%%", a*100+0.5}')
+                if [[ "$_ok" =~ ^[0-9]+$ && "$_cases" =~ ^[0-9]+$ ]]
+                then
+                    _out_s="${_pct} ${_ok}/${_cases}"
+                else
+                    _out_s="$_pct"
+                fi
+                [[ "$_inv" =~ ^[0-9]+$ ]] && (( _inv > 0 )) && _out_s+=" ${_inv}inv"
+                [[ "$_abs" =~ ^[0-9]+$ ]] && (( _abs > 0 )) && _out_s+=" ${_abs}abs"
+            fi
+        fi
+    fi
+    if [[ -n "$_con_p" && -f "$_con_p" ]]
+    then
+        local _con_filter _con_row
+        _con_filter='[to_entries[] | select(.key != "model" and .key != "policy"'
+        _con_filter+=' and (.value | type == "object")'
+        _con_filter+=' and (.value.passed | type == "number")'
+        _con_filter+=' and (.value.probes | type == "number")) | .value]'
+        _con_filter+=' | if length > 0 then [([.[].passed] | add), ([.[].probes] | add)] | @tsv'
+        _con_filter+=' else empty end'
+        # swallow-ok: an unreadable contract artefact omits contract ratio in model list
+        _con_row=$(jq -r "$_con_filter" "$_con_p" 2>/dev/null) || _con_row=""
+        if [[ -n "$_con_row" ]]
+        then
+            local _cp _cn
+            IFS=$'\t' read -r _cp _cn <<< "$_con_row"
+            if [[ "$_cp" =~ ^[0-9]+$ && "$_cn" =~ ^[0-9]+$ ]] && (( _cn > 0 ))
+            then
+                _con_s="c${_cp}/${_cn}"
+            fi
+        fi
+    fi
+    if [[ -n "$_out_s" && -n "$_con_s" ]]
+    then
+        printf '%s · %s\n' "$_out_s" "$_con_s"
+    elif [[ -n "$_out_s" ]]
+    then
+        printf '%s\n' "$_out_s"
+    elif [[ -n "$_con_s" ]]
+    then
+        printf '%s\n' "$_con_s"
+    else
+        printf '%s\n' "-"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1956,15 +2102,12 @@ function __model_list() {
         then
             _quant_disp="${quant_cache%%/*} · ${quant_cache#*/}"
         fi
-        # EVAL is the held-out correctness accuracy from the last bench capability
-        # eval (evals/latest/<file>.outcomes.json), '-' when the row was never
-        # evaluated — a missing rating must not read as a zero.
-        local _eval_raw _eval_disp="-"
-        _eval_raw=$(__model_list_eval_accuracy "$_file")
-        if [[ "$_eval_raw" =~ ^[0-9]+([.][0-9]+)?$ ]]
-        then
-            _eval_disp=$(awk -v a="$_eval_raw" 'BEGIN{printf "%d%%", a*100+0.5}')
-        fi
+        # EVAL is a compact multi-axis capability cell (outcomes accuracy + ok/cases
+        # + inv/abs flags, and contract pass ratio), '-' when never evaluated —
+        # a missing rating must not read as a zero.
+        local _eval_disp
+        _eval_disp=$(__model_list_eval_cell "$_file")
+        [[ -n "$_eval_disp" ]] || _eval_disp="-"
         _r_mark+=("$marker"); _r_num+=("$num"); _r_name+=("$name")
         _r_size+=("$size"); _r_tps+=("$_tps_disp"); _r_verd+=("$_verdict_disp")
         _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
@@ -2008,8 +2151,9 @@ function __model_list() {
         "VERDICT  whether that speed can be trusted: certified = it repeats on a quiet box;"
         "         indicative = a check failed, so treat it as a best effort (the failed check"
         "         is named, e.g. \"drift 59.2%\"); untuned = autotune has never run."
-        "EVAL     held-out correctness accuracy from the last bench capability eval;"
-        "         '-' means the row has never been evaluated."
+        "EVAL     multi-axis eval cell: held-out accuracy ok/cases (with inv/abs flags"
+        "         when >0) and contract ratio c pass/probes; '-' = never evaluated."
+        "         'model info N' breaks out perf; 'model report' is the fleet view."
         "CTX      the context window this row runs at; for a tuned row, the window autotune certified."
         "GGUF     the most context this file supports, estimated from its own metadata."
         "TUNED    yes = autotune has run for this row; no = never autotuned."
@@ -2050,7 +2194,29 @@ function __model_list() {
 
     printf '\n%s  model use N  |  model stop  ' "$C_Dim"
     printf '|  model info N  |  model default N  '
-    printf '|  model scan  |  model bench  |  model autotune N%s\n' "$C_Reset"
+    printf '|  model scan  |  model eval  |  model bench  |  model report  |  model autotune N%s\n' "$C_Reset"
+}
+
+# ---------------------------------------------------------------------------
+# __model_report — the fleet capability scorecard.  Joins the registry's
+# certified figures to the bench capability-eval artefacts (correctness,
+# contract, perf) through tools/llm_selection_report.py — the same join `model
+# list`'s EVAL column and `model info N`'s eval block read piecemeal.  Every
+# argument passes through, so --json / --recommended N / --out PATH behave
+# exactly as the tool documents; the evals and outcomes dirs default to this
+# box's LLM_STATE_DIR.
+# @returns the report tool's exit status.
+# ---------------------------------------------------------------------------
+function __model_report() {
+    local _py _repo
+    _py="$(__bench_eval_python)"
+    _repo="${TACTICAL_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    env PYTHONPATH="$_repo" "$_py" "$_repo/tools/llm_selection_report.py" \
+        --evals "${_state}/evals/latest" \
+        --outcomes "${_state}/outcomes" \
+        --registry "$LLM_REGISTRY" \
+        "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -4514,6 +4680,71 @@ function __model_info() {
             "[${meas_n} samples, spread ${meas_spread:-?}%, load ${meas_load:-?} when this figure was taken]" \
             "$C_Dim"
     fi
+    # Capability eval (v187): the last bench/eval rating for this row, broken
+    # into its three independent axes — correctness, contract pass ratios, perf.
+    # `model report` carries the same join across every row.
+    local _eval_out="" _eval_con="" _eval_perf=""
+    _eval_out=$(__model_eval_artefact_path "$file" outcomes)
+    _eval_con=$(__model_eval_artefact_path "$file" contract)
+    _eval_perf=$(__model_eval_artefact_path "$file" perf)
+    if [[ -n "$_eval_out" && -f "$_eval_out" ]]
+    then
+        local _ev_filter _ev_row
+        _ev_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
+        _ev_filter+='(.summary.counts.incorrect // "-"), (.summary.counts.abstain // "-"), '
+        _ev_filter+='(.summary.counts.invalid // "-"), (.summary.cases // "-")] | @tsv'
+        # swallow-ok: an unreadable outcomes artefact omits the eval_accuracy line in model info
+        _ev_row=$(jq -r "$_ev_filter" "$_eval_out" 2>/dev/null) || _ev_row=""
+        if [[ -n "$_ev_row" ]]
+        then
+            local _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases
+            IFS=$'\t' read -r _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases <<< "$_ev_row"
+            if [[ "$_ev_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
+            then
+                local _ev_pct _ev_detail
+                _ev_pct=$(awk -v a="$_ev_acc" 'BEGIN{printf "%d%%", a*100+0.5}')
+                _ev_detail="${_ev_ok:-?} ok · ${_ev_wrong:-?} wrong"
+                _ev_detail+=" · ${_ev_abs:-?} abstain · ${_ev_inv:-?} invalid / ${_ev_cases:-?}"
+                __tac_info "eval_accuracy" "${_ev_pct} (${_ev_detail})" "$C_Text"
+            fi
+        fi
+    fi
+    if [[ -n "$_eval_con" && -f "$_eval_con" ]]
+    then
+        local _ev_con _ev_l _ev_a _ev_pol
+        local _ev_contract_filter='[(.legal.passed // "-" | tostring) + "/" + (.legal.probes // "-" | tostring),
+            (.agentic.passed // "-" | tostring) + "/" + (.agentic.probes // "-" | tostring),
+            (.policy // "strict")] | @tsv'
+        # swallow-ok: an unreadable contract artefact omits the eval_contract line in model info
+        _ev_con=$(jq -r "$_ev_contract_filter" "$_eval_con" 2>/dev/null) || _ev_con=""
+        if [[ -n "$_ev_con" ]]
+        then
+            IFS=$'\t' read -r _ev_l _ev_a _ev_pol <<< "$_ev_con"
+            __tac_info "eval_contract" "legal ${_ev_l:-?} · agentic ${_ev_a:-?} (${_ev_pol:-strict})" "$C_Text"
+        fi
+    fi
+    if [[ -n "$_eval_perf" && -f "$_eval_perf" ]]
+    then
+        local _ev_perf_fields
+        local _ev_perf_filter='[([.workloads[]?.summary.decode_tokens_per_second.median | select(. != null)]
+            | sort | .[length/2] // "-"),
+            ([.workloads[]?.summary.ttft_ms.p90 | select(. != null)]
+            | if length > 0 then max else "-" end),
+            (.workloads | length)] | @tsv'
+        # swallow-ok: an unreadable perf artefact omits the eval_perf line in model info
+        _ev_perf_fields=$(jq -r "$_ev_perf_filter" "$_eval_perf" 2>/dev/null) || _ev_perf_fields=""
+        if [[ -n "$_ev_perf_fields" ]]
+        then
+            local _ev_dec _ev_ttft _ev_nwl
+            IFS=$'\t' read -r _ev_dec _ev_ttft _ev_nwl <<< "$_ev_perf_fields"
+            if [[ "$_ev_dec" != "-" || "$_ev_ttft" != "-" ]]
+            then
+                __tac_info "eval_perf" \
+                    "decode med ${_ev_dec:-?} tps · ttft p90 max ${_ev_ttft:-?} ms · ${_ev_nwl:-?} workloads" \
+                    "$C_Text"
+            fi
+        fi
+    fi
     if [[ -f "$LLAMA_MODEL_DIR/$file" ]]
     then
         __tac_info "On Disk" "[FOUND]" "$C_Success"
@@ -4910,14 +5141,18 @@ function __bench_heavy_lock_release() {
 }
 
 # __bench_eval_enabled — is the capability-eval stage on for this bench run?
-# OPT-IN (v179): LLM_BENCH_EVAL=1 or `model bench --eval` turns it on; unset is OFF,
-# because a bench must not depend on whatever answers 127.0.0.1:$LLM_PORT.
+# DEFAULT ON (v187): a bench row's rating is the point of the run.  The v179
+# opt-in existed because the stage curled whatever answered
+# 127.0.0.1:$LLM_PORT; __bench_eval_row's served-model identity guard now names
+# a mismatched endpoint and skips instead of scoring it, which is the check the
+# opt-in was protecting.  LLM_BENCH_EVAL=0 / `model bench --no-eval` restores
+# the speed-only bench, and --eval-only runs the stage without the burn.
 # Top-level (not inside __model_bench) because the evals-TSV init calls it before
 # the inner __bench_* helper definitions execute.
 function __bench_eval_enabled() {
-    case "${LLM_BENCH_EVAL:-0}" in
-        1|true|yes|on) return 0 ;;
-        *) return 1 ;;
+    case "${LLM_BENCH_EVAL:-1}" in
+        0|false|no|off) return 1 ;;
+        *) return 0 ;;
     esac
 }
 
@@ -4939,6 +5174,15 @@ function __bench_eval_python() {
 # __model_bench — bench the selected registry rows one at a time, restoring traps after each.
 function __model_bench() {
     local -a bench_selectors=("$@")
+    # --eval-only / LLM_BENCH_EVAL_ONLY (v187): rate capability at each row's
+    # RECORDED config — no auto-autotune, no burn, no speed TSV.  The eval
+    # stage is forced on: an eval-only run that measured nothing would be a
+    # no-op, and correctness barely depends on the serving config, so an
+    # uncertified row can be rated where a speed figure could not.
+    local _bench_eval_only=0
+    case "${LLM_BENCH_EVAL_ONLY:-0}" in
+        1|true|yes|on) _bench_eval_only=1; export LLM_BENCH_EVAL=1 ;;
+    esac
     if [[ ! -f "$LLM_REGISTRY" ]]
     then
         __tac_info "Registry" "[Not found - run 'model scan']" "$C_Error"
@@ -5455,7 +5699,7 @@ function __bench_unclamp() {
 # launched, using the repo's own tools (no new harness):
 #   perf       tools/llm_benchmark.py       — TTFT/prefill/decode percentiles
 #                                            over config/bench/workloads.jsonl
-#   outcomes   tools/llm_outcome_cases.py   — the 12 held-out right-answer cases
+#   outcomes   tools/llm_outcome_cases.py   — the 13 held-out right-answer cases
 #   contract   tools/llm_task_quality.py    — the same legal/agentic probes
 #                                            autotune certifies against
 # Artefacts land in $LLM_STATE_DIR/evals/<run>/ (per-run detail), evals/latest/
@@ -5505,6 +5749,23 @@ function __bench_eval_row() {
     local _served=""
     _served=$(jq -r '.data[0].id // empty' <<< "$_models" 2>>"$_log") || _served=""
     [[ -n "$_served" ]] || _served="${_file##*/}"
+
+    # IDENTITY GUARD (v187): the eval scores whatever answers
+    # 127.0.0.1:$LLM_PORT, and the stage is on by default now — so a stale or
+    # foreign listener must be NAMED, not scored.  The served id names this
+    # row's file when it is the GGUF path/basename the launcher passed; an
+    # empty /v1/models already fell back to the file name above, which always
+    # matches.  The skip fires only when the endpoint POSITIVELY reports a
+    # different .gguf — an alias-style id ("llama3", a display name) cannot
+    # prove a mismatch and must not lock the stage out.
+    local _served_base="${_served##*/}" _file_base="${_file##*/}"
+    if [[ "$_served_base" == *.gguf && "$_served_base" != "$_file_base" \
+        && "$_served" != *"$_file_base"* ]]
+    then
+        _notes="${_notes:+$_notes; }served-model mismatch ('${_served}' vs '${_file##*/}') — eval skipped"
+        __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+        return 0
+    fi
 
     __bench_eval_perf "$_i"
     __bench_eval_outcomes "$_i"
@@ -5580,7 +5841,7 @@ function __bench_eval_outcomes() {
     then
         # swallow-ok: the per-run artefact is the record; latest/ is a convenience copy
         cp "$_out_json" "$_eval_root/latest/${_safe}.outcomes.json" 2>/dev/null || true
-        # swallow-ok: same — the outcomes/ copy feeds llm_selection_report.py when it lands
+        # swallow-ok: the outcomes/ copy feeds llm_selection_report.py; the per-run artefact is already saved
         cp "$_out_json" "${LLM_STATE_DIR}/outcomes/${_safe}.json" 2>/dev/null || true
     else
         _notes="${_notes:+$_notes; }outcomes failed (rc=${_out_rc})"
@@ -5746,7 +6007,14 @@ PYEOF
         then
             return 2
         fi
-        if ! burn
+        # --eval-only (v187): __model_use already waited for /health, and the
+        # row's result is the capability eval — the burn is a TPS measurement
+        # this mode deliberately does not take.
+        local _row_eval_only=0
+        case "${LLM_BENCH_EVAL_ONLY:-0}" in
+            1|true|yes|on) _row_eval_only=1 ;;
+        esac
+        if (( _row_eval_only == 0 )) && ! burn
         then
             return 3
         fi
@@ -5945,7 +6213,10 @@ PYEOF
         # Auto-autotune only if this model/backend has never been autotuned.  Keyed by FILE
         # (b_file[$i]): the row number is resolved from it inside, so a rescan during a
         # bench run cannot make this read another model's status.
-        if ! __llm_autotune_done_for_model "${b_file[$i]}" "$bench_backend"
+        # --eval-only skips this entirely: capability does not need a certified
+        # speed config, and an untuned row launches at its recorded ctx (the
+        # AUTOTUNE-002 refusal still applies when the row carries none).
+        if (( _bench_eval_only == 0 )) && ! __llm_autotune_done_for_model "${b_file[$i]}" "$bench_backend"
         then
             if [[ "$_bench_quant_rating" == "discouraged" && "${LLM_ALLOW_AUTOTUNE_DISCOURAGED:-0}" != "1" ]]
             then
@@ -6110,6 +6381,16 @@ PYEOF
             _clk_note=$__BENCH_CLK_NOTE
             bench_reason=$(__bench_rc_reason "$_attempt_rc" "$i")
             [[ -n "$_clk_note" ]] || break
+            if (( _bench_eval_only == 1 ))
+            then
+                # eval-only: the capability eval already ran inside the attempt
+                # and its correctness axes do not need the clock — the runner
+                # itself skipped only the perf profile on the same sampler log.
+                # Re-running would repeat 15-40 min of probes for a TPS this
+                # mode never records, so the clamp is a note, not a retry.
+                [[ "$_attempt_rc" == "0" ]] && bench_reason="${_clk_note#VOID: }"
+                break
+            fi
             if (( _wait_budget == 0 )) || (( SECONDS >= _wait_deadline ))
             then
                 bench_reason="$_clk_note"
@@ -6138,15 +6419,23 @@ PYEOF
             fi
         fi
         local tps="FAIL"
-        [[ -f "$LLM_TPS_CACHE" ]] && tps=$(< "$LLM_TPS_CACHE")
-        # The cache stores "57.5 tps" WITH the unit, so the rate test must accept it or every
-        # successful row gains a false "no rate recorded" note (caught 2026-12-02 on row 7,
-        # which had just read 57.5 tps).
-        if [[ ! "$tps" =~ ^[0-9]+(\.[0-9]+)?(\ tps)?$ ]] && [[ -z "$bench_reason" ]]
+        if (( _bench_eval_only == 1 ))
         then
-            # Prefer the placement refusal when that is what stopped the row: it names the
-            # numbers that did not fit, which "exited 0" cannot.
-            bench_reason="${__BENCH_LAST_REASON:-no rate recorded (exited 0)}"
+            # eval-only: no burn ran, so there is no rate to read — the row's
+            # result IS the eval artefact set, and "EVAL" keeps the speed
+            # column honest instead of filing a bogus FAIL.
+            [[ "$_attempt_rc" == "0" ]] && tps="EVAL"
+        else
+            [[ -f "$LLM_TPS_CACHE" ]] && tps=$(< "$LLM_TPS_CACHE")
+            # The cache stores "57.5 tps" WITH the unit, so the rate test must accept it or every
+            # successful row gains a false "no rate recorded" note (caught 2026-12-02 on row 7,
+            # which had just read 57.5 tps).
+            if [[ ! "$tps" =~ ^[0-9]+(\.[0-9]+)?(\ tps)?$ ]] && [[ -z "$bench_reason" ]]
+            then
+                # Prefer the placement refusal when that is what stopped the row: it names the
+                # numbers that did not fit, which "exited 0" cannot.
+                bench_reason="${__BENCH_LAST_REASON:-no rate recorded (exited 0)}"
+            fi
         fi
         if (( _bench_clamped ))
         then
@@ -6203,6 +6492,11 @@ PYEOF
     done
 
     local bench_file _bench_tmp _bench_save_rc=0
+    # eval-only writes no speed TSV: "EVAL" is not a rate, and bench-diff /
+    # bench-trend parse this file numerically.  The eval_*.tsv below is the
+    # record for this mode.
+    if (( _bench_eval_only == 0 ))
+    then
     bench_file="$LLM_STATE_DIR/bench_$(date +%Y%m%d_%H%M%S).tsv"
     _bench_tmp="${bench_file}.tmp.$$"
     # Build identity is read ONCE for the file, not per row: every row in one run came from
@@ -6226,12 +6520,13 @@ PYEOF
         __tac_info "Error" "[Failed to save benchmark TSV: $bench_file]" "$C_Error"
         _bench_save_rc=1
     fi
+    fi
     __tac_info "Bench Logs" "$bench_log_dir" "$C_Dim"
     if [[ -n "${_bench_eval_tsv:-}" && -f "$_bench_eval_tsv" ]]
     then
         __tac_info "Eval" "[$_bench_eval_tsv]" "$C_Dim"
         local _eval_footer="artefacts: ${LLM_STATE_DIR}/evals/latest/"
-        _eval_footer+=" — report: tools/llm_selection_report.py --outcomes ${LLM_STATE_DIR}/outcomes"
+        _eval_footer+=" — scorecard: model report"
         __tac_info "Eval" "[$_eval_footer]" "$C_Dim"
     fi
 
@@ -7423,8 +7718,8 @@ function __model_register_trained() {
 # @returns 0 always.
 # ---------------------------------------------------------------------------
 function __model_usage() {
-    echo "Usage: model {scan|list|default|use|stop|status|doctor|recommend|info|bench|autotune|bench-diff|\
-bench-compare|bench-latest|bench-history|delete|archive|download|register-trained}"
+    echo "Usage: model {scan|list|default|use|stop|status|doctor|recommend|info|eval|bench|report|autotune|\
+bench-diff|bench-compare|bench-latest|bench-history|delete|archive|download|register-trained}"
     echo "  scan       - Scan $LLAMA_MODEL_DIR, read GGUF metadata, auto-calculate params"
     echo "  list       - Show numbered model registry (${PLAY_MARK} = active, * = default)"
     echo "  default [N] - Show current default LLM, or set it to model #N"
@@ -7435,7 +7730,10 @@ bench-compare|bench-latest|bench-history|delete|archive|download|register-traine
     echo "  doctor     - Validate registry/default/GPU/watchdog/ports"
     echo "  recommend  - Rank scanned models for a 4GB VRAM system"
     echo "  info N     - Detailed info for model #N"
+    echo "  eval [MODEL...] - Rate capability at recorded config (alias for bench --eval-only)"
     echo "  bench [MODEL...] - Benchmark all on-disk models or a selected subset"
+    echo "             --eval-only rates capability without autotune/burn; --no-eval is speed-only"
+    echo "  report     - Fleet capability scorecard (throughput + correctness + contract + perf)"
     echo "  bench check - Check if a bench run is active (lock status)"
     echo "  bench --help - Show bench-specific usage and selector examples"
     echo "  autotune N [--backend native|python] [--ctx-size N] [--trials N]"
@@ -7555,17 +7853,40 @@ function model() {
             __model_info "${1:-}"
             ;;
 
+        report)
+            __model_report "$@"
+            ;;
+
+        eval)
+            case "${1:-}" in
+                --help|-h|help)
+                    echo "Usage: model eval [MODEL ...]"
+                    echo ""
+                    echo "Rate capability at each row's recorded config (no autotune, no burn)."
+                    echo "Equivalent to: model bench --eval-only [MODEL ...]"
+                    echo "Artefacts write to \$LLM_STATE_DIR/evals/ and \$LLM_STATE_DIR/outcomes/."
+                    echo "View results with: model list | model info N | model report"
+                    return 0
+                    ;;
+                *)
+                    model bench --eval-only "$@"
+                    ;;
+            esac
+            ;;
+
         bench)
             # Capability-eval flags are consumed HERE, before selector matching:
             # a "--eval" left in "$@" would be substring-matched against model
-            # names like any other selector text.  The stage is opt-in (v179).
+            # names like any other selector text.  The stage is on by default
+            # (v187); --eval-only rates capability without the burn or autotune.
             local -a _bench_eval_args=()
             local _bench_eval_arg
             for _bench_eval_arg in "$@"
             do
                 case "$_bench_eval_arg" in
                     --eval|--with-eval) export LLM_BENCH_EVAL=1 ;;
-                    --no-eval|--skip-eval) export LLM_BENCH_EVAL=0 ;;
+                    --eval-only|--rate-only) export LLM_BENCH_EVAL=1 LLM_BENCH_EVAL_ONLY=1 ;;
+                    --no-eval|--skip-eval) export LLM_BENCH_EVAL=0; unset LLM_BENCH_EVAL_ONLY ;;
                     *) _bench_eval_args+=("$_bench_eval_arg") ;;
                 esac
             done
@@ -7578,7 +7899,7 @@ function model() {
             # Check subcommand: --check / check queries lock status without running.
             case "${1:-}" in
                 --help|-h|help)
-                    echo "Usage: model bench [--eval|--no-eval] [MODEL ...]"
+                    echo "Usage: model bench [--eval|--no-eval|--eval-only] [MODEL ...]"
                     echo ""
                     echo "Selectors (OR semantics):"
                     echo "  - Number: exact model row match (e.g. 6 15)"
@@ -7588,11 +7909,12 @@ function model() {
                     echo "  model bench"
                     echo "  model bench 6 15"
                     echo "  model bench qwen phi"
-                    echo "  model bench --eval 6         (also rate what the model can do)"
-                    echo "  model bench --no-eval        (speed-only; this is the default)"
+                    echo "  model bench --eval-only 6    (rate capability only: no autotune, no burn)"
+                    echo "  model bench --no-eval        (speed-only; eval is ON by default)"
                     echo ""
                     echo "Environment knobs:"
-                    echo "  LLM_BENCH_EVAL               1 enables the capability-eval stage (default: off)"
+                    echo "  LLM_BENCH_EVAL               0 disables the capability-eval stage (default: on)"
+                    echo "  LLM_BENCH_EVAL_ONLY          1 = eval-only mode (same as --eval-only)"
                     echo "  LLM_BENCH_SKIP_PERF/OUTCOMES/CONTRACT   Skip one eval axis"
                     echo "  LLM_BENCH_EVAL_REPETITIONS   Perf workload repetitions (default 3)"
                     echo "  LLM_BENCH_CONTRACT_REPEAT    Contract probes per workload (default 3)"
