@@ -23,6 +23,17 @@ This repository runs in production across two distinct hardware boxes and must n
    - Python tools resolve hardware profiles, VRAM headroom, and serving parameters through `tools.box` (`tools/box/models.py`, `tools/box/profiles.py`, `tools/box/prober.py`, `tools/box/cli.py`).
    - Shell scripts resolve host profiles through `tools/host-profile.sh` and `config/hosts.d/*.conf` (or `.venv/bin/python3 -m tools.box`).
 
+4. **Dependencies install the host's own build** (Wayne, 2026-12-10):
+   - Whatever mechanism the repo declares dependencies through is the only one — `pyproject.toml` here — and every one of them must resolve the **x86_64 build on the Dell** and the **aarch64 build on this box**, never a single architecture baked in.
+   - Bins and tools are pinned per architecture already: `tools/arch.sh` is the one host reading, and each installer maps its own upstream spelling (`linux.x86_64`/`linux.aarch64`, `linux_x64`/`linux_arm64`). A new installer resolves the asset from `tac_host_arch` and pins both checksums; an unsupported host is refused by name, never mapped onto a neighbouring asset.
+   - No `requirements.txt` beside `pyproject.toml` unless one is removed: two lists drift, and the second is the one that goes stale.
+   - The `.venv` stays gitignored and is built per box. After a rebuild, prove the interpreter and a wheel-backed import on that box rather than assuming; "it installed" on one box is not evidence for the other.
+
+5. **Each box tends only its own registrations and state**:
+   - The runner/CI registration for **x86_64 belongs to the Dell XPS15-9520** and for **aarch64 to the ProArt**; this repo's two boxes are `intel-xe-cuda` (x86_64) and `asus-n1n-rtx-spark` (aarch64).
+   - A session diagnoses, reports and acts on the registrations of the box it is running on — the one whose `ARCHITECTURE` it just read — and not on the other box's. A job queued for the other box's labels is that box's to serve.
+   - Before installing, registering, restarting or re-pointing a runner, establish which box this is (`tools/arch.sh`) and which repo the registration serves.
+
 ---
 
 ## 2. Strict `.venv` Python Execution & Import Hygiene
