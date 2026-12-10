@@ -140,3 +140,93 @@ hold_with_live_pid() {
     run bash "$SRC" start
     [ "$status" -eq 64 ]
 }
+
+# ── bin/llama-lane-retry.sh — the retry systemd cannot express ───────────────
+# WHY (measured 2026-12-10): the primary lane is ENABLED at boot, but a start whose
+# ExecCondition refuses is SKIPPED, and a skipped start is never restarted by Restart=.
+# A boot with another tenant on the card therefore left the primary lane down all day
+# while the fleet default pointed at it.  The retry must ask the SAME arbiter (so it can
+# never pre-empt a tenant) and defer to a heavy job (so it cannot start a lane beside a
+# measurement).  Every case below pins one of those two gates, and the "no start" cases
+# assert the stub's argv log is empty of `start` — the observable, not the exit code.
+
+# _retry_systemctl_stub <active|inactive> — a systemctl whose is-active answers as told.
+_retry_systemctl_stub() {
+    local _state="$1" _dir="$BATS_TEST_TMPDIR/retry-stub"
+    mkdir -p "$_dir"
+    printf '%s\n' "$_state" > "$_dir/state"
+    cat > "$_dir/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+if [[ "${1:-}" == "--user" && "${2:-}" == "is-active" ]]
+then
+    [[ "$(cat "$(dirname "$0")/state")" == "active" ]] && exit 0
+    exit 3
+fi
+exit 0
+STUB
+    chmod +x "$_dir/systemctl"
+    export PATH="$_dir:$PATH"
+}
+
+@test "retry: a serving lane is left alone — is-active only, never start" {
+    # What this case would catch: a retry that starts a lane it has not looked at, i.e.
+    # a second controller for the card on a healthy box.
+    _retry_systemctl_stub active
+    export TAC_HOST_PRIMARY_LANE="$IN_SCOPE"
+    run bash "$REPO_ROOT/bin/llama-lane-retry.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ACTIVE"* ]]
+    ! grep -q '^--user start' "$SYSTEMCTL_LOG" 2>/dev/null
+}
+
+@test "retry: a heavy job holds the card, so the retry defers and starts nothing" {
+    # What this case would catch: a retry that takes the card during a bench or a
+    # clean-room — the contention the clean-room's own guard exists to prevent.
+    _retry_systemctl_stub inactive
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: BUSY (holder pid=42, a bench)\\n"\n' \
+        > "$BATS_TEST_TMPDIR/heavy-job"
+    chmod +x "$BATS_TEST_TMPDIR/heavy-job"
+    export TAC_HEAVY_JOB_BIN="$BATS_TEST_TMPDIR/heavy-job"
+    export TAC_HOST_PRIMARY_LANE="$IN_SCOPE"
+    run bash "$REPO_ROOT/bin/llama-lane-retry.sh"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"DEFERRED"* ]]
+    ! grep -q '^--user start' "$SYSTEMCTL_LOG" 2>/dev/null
+}
+
+@test "retry: a live tenant in the arbiter REFUSES the retry, before systemd is asked" {
+    # The arbiter is the one lane decision (this suite's subject).  A retry that ignored
+    # it would be the second controller the card was born to remove.
+    _retry_systemctl_stub inactive
+    hold_with_live_pid
+    export TAC_HOST_PRIMARY_LANE="$IN_SCOPE"
+    run bash "$REPO_ROOT/bin/llama-lane-retry.sh"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"REFUSED"* ]]
+    ! grep -q '^--user start' "$SYSTEMCTL_LOG" 2>/dev/null
+}
+
+@test "retry: a free card starts the lane the box declares" {
+    # The whole point: a boot that skipped the start is recovered by a later tick, and
+    # the unit that gets started is the DECLARED one, never a literal in the script.
+    _retry_systemctl_stub inactive
+    export TAC_HEAVY_JOB_BIN="$BATS_TEST_TMPDIR/no-such-heavy-job"
+    export TAC_HOST_PRIMARY_LANE="$IN_SCOPE"
+    run bash "$REPO_ROOT/bin/llama-lane-retry.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STARTED"* ]]
+    grep -q -- "--user start $IN_SCOPE" "$SYSTEMCTL_LOG"
+}
+
+@test "retry: with no unit declared and none given, it REFUSES rather than guessing" {
+    # Two boxes, two lanes: a default here would start one box's unit on the other.
+    _retry_systemctl_stub inactive
+    unset TAC_HOST_PRIMARY_LANE
+    # LLM_HOST_PROFILE is pinned away from this box, so the applier declares no lane.
+    export LLM_HOST_PROFILE="no-such-profile"
+    run bash "$REPO_ROOT/bin/llama-lane-retry.sh"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"REFUSED"* ]]
+    ! grep -q '^--user start' "$SYSTEMCTL_LOG" 2>/dev/null
+}

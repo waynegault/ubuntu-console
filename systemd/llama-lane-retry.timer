@@ -1,0 +1,20 @@
+[Unit]
+# install-profile: any
+# Ships with llama-lane-retry.service (see its header and bin/llama-lane-retry.sh).
+#
+# WHY A TIMER AND NOT Restart=.  The lane's start transaction is skipped, not failed,
+# when its ExecCondition refuses, and systemd does not restart a skipped start.  A tick
+# that re-asks the arbiter is the only mechanism that can come back to it later — and it
+# cannot pre-empt a tenant, because the arbiter and the heavy-job check both run first.
+Description=Retry this box's primary serving lane every 5 minutes while it is down
+
+[Timer]
+# First attempt after the boot has settled, then every 5 minutes.  Each tick costs one
+# `systemctl is-active` when the lane is already serving, so a healthy box pays nothing.
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

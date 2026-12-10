@@ -3,6 +3,11 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.27 (2026-12-10, the lane retry is armed at install): a start whose ExecCondition
+#   refuses is SKIPPED by systemd, and Restart= never fires for a skipped start — so a boot
+#   that lost the card to another CUDA lane left this box's primary lane down while the
+#   fleet default pointed at it.  install.sh now enables llama-lane-retry.timer, which asks
+#   the same arbiter every 5 minutes (and defers while a heavy job holds the card).
 # v1.26 (2026-12-10, the fleet reconcile is armed at install): linking a unit starts
 #   nothing, and a lane left merely `linked` is not started at boot.  Measured three times in
 #   one day on asus-n1n-rtx-spark: a reboot came up with `agents.defaults.model.primary` on
@@ -907,6 +912,22 @@ then
         else
             warn "  WARNING: could not enable fleet-model-reconcile.service" \
                  "           a reboot will leave a lost switch for a human to clear"
+        fi
+    fi
+
+    # ARM the lane retry (v1.27).  A start whose ExecCondition refuses is SKIPPED, and
+    # systemd never retries a skipped start, so a boot that lost the card left this box's
+    # primary lane down while the fleet default pointed at it.  The timer asks again every
+    # 5 minutes, gated by the same arbiter and by the heavy-job check, and costs one
+    # `systemctl is-active` per tick while the lane serves.
+    if [[ -e "$HOME/.config/systemd/user/llama-lane-retry.timer" ]]
+    then
+        if systemctl --user enable --now llama-lane-retry.timer >/dev/null 2>&1
+        then
+            echo "  llama-lane-retry.timer - enabled (5-minute lane retry while it is down)"
+        else
+            warn "  WARNING: could not enable llama-lane-retry.timer" \
+                 "           a boot that loses the card will leave the lane down"
         fi
     fi
 fi
