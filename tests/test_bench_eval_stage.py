@@ -280,35 +280,36 @@ def test_model_eval_artefact_path_resolves_contract_and_perf_independently(tmp_p
 
 
 def test_model_list_states_the_active_directory_from_the_store(tmp_path: Path) -> None:
-    """`model list` shows each row's FULL file path, joined from the store it is told.
+    """`model list` puts the store's full path on the header row, not in the table.
 
     A registry row records its file by NAME only (its identity is the path relative to the
-    store), and the row's MODEL name is the GGUF's own general.name — so two copies of the
-    same weights print identically and only a path tells them apart.  The expectation is
-    the requirement: the path is the STORE joined to the recorded name, so a hardcoded
-    /mnt/m/active would pass on this box's default and fail wherever a box points elsewhere.
+    store), so the directory was absent from the listing entirely.  It is stated once, above
+    the columns, and the expectation is the requirement: the line shows the STORE it was
+    told, so a hardcoded /mnt/m/active would pass on this box's default and fail wherever a
+    box points elsewhere.  Per row is NOT the shape — 18 of 18 rows share one directory, so
+    a PATH column repeats the same value down the table.
     """
     registry = tmp_path / "models.conf"
     registry.write_text(
-        "#|name|file|size_gb\n1|Fixture Model|fixture.gguf|1.0G\n2|Fixture Model|sub/fixture-copy.gguf|1.0G\n",
+        "#|name|file|size_gb\n1|Fixture Model|fixture.gguf|1.0G\n2|Second Model|other.gguf|1.0G\n",
         encoding="utf-8",
     )
     store = tmp_path / "elsewhere" / "active"
     res = _run(_source() + f'LLM_REGISTRY="{registry}"\nLLAMA_MODEL_DIR="{store}"\n' + "__model_list\n")
     assert res.returncode == 0, res.stderr
-    # The header names the column, and each row carries store + recorded name.
-    assert "PATH" in res.stdout
-    assert f"{store}/fixture.gguf" in res.stdout
-    # ...which is what tells the two same-named rows apart, including a nested one.
-    assert f"{store}/sub/fixture-copy.gguf" in res.stdout
-    assert res.stdout.count("Fixture Model") == 2
-    # A store given with a trailing slash is not double-joined.
-    res_slash = _run(_source() + f'LLM_REGISTRY="{registry}"\nLLAMA_MODEL_DIR="{store}/"\n' + "__model_list\n")
-    assert res_slash.returncode == 0, res_slash.stderr
-    assert f"{store}/fixture.gguf" in res_slash.stdout
-    assert f"{store}//fixture.gguf" not in res_slash.stdout
+    lines = res.stdout.splitlines()
+    # The store stands alone on its own line, ABOVE the column header.
+    header_idx = next(i for i, ln in enumerate(lines) if "MODEL" in ln and "TOK/S" in ln)
+    store_idx = next(i for i, ln in enumerate(lines) if store.as_posix() in ln)
+    assert store_idx < header_idx, res.stdout
+    assert lines[store_idx].strip() == store.as_posix(), lines[store_idx]
+    # ...once.  No row repeats a file path: neither the store nor a bare name appears below.
+    below = "\n".join(lines[header_idx:])
+    assert store.as_posix() not in below
+    assert "fixture.gguf" not in below
+    assert "PATH" not in lines[header_idx]
     # The machine-readable modes keep their own shape: --json carries the registry's own
-    # relative "file", not the joined path.
+    # relative "file" and no store path.
     res_json = _run(_source() + f'LLM_REGISTRY="{registry}"\nLLAMA_MODEL_DIR="{store}"\n' + "__model_list --json\n")
     assert res_json.returncode == 0, res_json.stderr
     assert '"models"' in res_json.stdout

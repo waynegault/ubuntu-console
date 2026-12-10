@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 190
+# Module Version: 191
+#   v191 (2026-12-10): the store's FULL PATH sits on the header's own row, above the columns.
+#     Every row is recorded relative to it (18 of 18 on this box), so a per-row PATH column
+#     repeated the same directory down the whole table.  Printed from $LLAMA_MODEL_DIR, never
+#     hardcoded; `model info N` still gives one row's full file.  (v190, same day, added that
+#     column; v189 put the path in a separate line — both superseded here.)
 #   v190 (2026-12-10): `model list` gains a PATH column carrying each row's FULL file path.
 #     The registry records a row's file relative to the store (that path is its identity),
 #     and the row's NAME is the GGUF's own general.name, so two copies of the same weights
@@ -2050,13 +2055,11 @@ function __model_list() {
     # stays in --json, --plain and `model info N`.
     local -a _r_mark=() _r_num=() _r_name=() _r_size=() _r_tps=() _r_verd=()
     local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_eval=() _r_color=()
-    local -a _r_path=()
     local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5 _w_eval=4
-    local _w_path=4
 
     # Fields this view reads, then the ones it binds for position only (underscored, so
     # SC2034 stays quiet and a reader can see which columns this table does not show).
-    # `file` is read, not skipped: it is the store-relative path the PATH column prints.
+    # `file` is read, not skipped: it is the store-relative name the header's path resolves.
     local num name file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
     while IFS='|' read -r num name file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
     do
@@ -2132,11 +2135,6 @@ function __model_list() {
         _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
         _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp"); _r_eval+=("$_eval_disp")
         _r_color+=("$color")
-        # PATH is the row's file, which the registry records relative to the store, so the
-        # full path is the store joined to it.  Shown because a row's NAME is the GGUF's own
-        # general.name and its row identity is the path: two copies of the same weights print
-        # the same name under different paths, and only the path tells them apart.
-        _r_path+=("${LLAMA_MODEL_DIR%/}/${file}")
         (( ${#name} > _w_name )) && _w_name=${#name}
         (( ${#size} > _w_size )) && _w_size=${#size}
         (( ${#_tps_disp} > _w_tps )) && _w_tps=${#_tps_disp}
@@ -2147,20 +2145,22 @@ function __model_list() {
         (( ${#_offload_disp} > _w_off )) && _w_off=${#_offload_disp}
         (( ${#_quant_disp} > _w_quant )) && _w_quant=${#_quant_disp}
         (( ${#_eval_disp} > _w_eval )) && _w_eval=${#_eval_disp}
-        (( ${#file} > _w_path )) && _w_path=${#file}
     done < "$LLM_REGISTRY"
 
     local _col_spec _list_rule _rule_w _line
-    _col_spec="%s%2s  %-${_w_name}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s  %-${_w_path}s"
+    _col_spec="%s%2s  %-${_w_name}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
     _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
-        + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant \
-        + 2 + _w_path ))
+        + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
     printf -v _list_rule '%*s' "$_rule_w" ''
     _list_rule="${_list_rule// /${BOX_SL}}"
 
-    printf '\n%s' "$C_Dim"
-    printf -v _line "$_col_spec" "  " "#" "MODEL" "SIZE" "TOK/S" "VERDICT" "EVAL" "CTX" "GGUF" \
-        "TUNED" "GPU" "QUANT" "PATH"
+    # The store's full path, once, on the header's own row.  Every row is recorded relative
+    # to it (18 of 18 on this box), so a PATH column repeated the same directory down the
+    # table; the row's own file is `model info N`, and a row living outside the store would
+    # be the one case this header cannot show.
+    printf '\n%s  %s%s\n' "$C_Dim" "$LLAMA_MODEL_DIR" "$C_Reset"
+    printf '%s' "$C_Dim"
+    printf -v _line "$_col_spec" "  " "#" "MODEL" "SIZE" "TOK/S" "VERDICT" "EVAL" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
     printf '%s%s\n' "${_line%"${_line##*[! ]}"}" "$C_Reset"
     printf '%s%s%s\n' "$C_Dim" "$_list_rule" "$C_Reset"
     local _i _line
@@ -2168,7 +2168,7 @@ function __model_list() {
     do
         printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" \
             "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_eval[$_i]}" "${_r_ctx[$_i]}" \
-            "${_r_gguf[$_i]}" "${_r_tuned[$_i]}" "${_r_off[$_i]}" "${_r_quant[$_i]}" "${_r_path[$_i]}"
+            "${_r_gguf[$_i]}" "${_r_tuned[$_i]}" "${_r_off[$_i]}" "${_r_quant[$_i]}"
         printf '%s%s%s\n' "${_r_color[$_i]}" "${_line%"${_line##*[! ]}"}" "$C_Reset"
     done
 
@@ -2186,8 +2186,6 @@ function __model_list() {
         "TUNED    yes = autotune has run for this row; no = never autotuned."
         "GPU      \"all\" = every layer runs on the card; a number = the rest runs on the CPU."
         "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
-        "PATH     the file behind the row: the store directory joined to the name the registry"
-        "         records.  Two rows sharing a MODEL name are told apart here, and by nothing else."
         ""
         "> loaded now"
         "*  default"
