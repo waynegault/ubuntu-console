@@ -2,7 +2,12 @@
 # llama-lane-retry.sh [unit] — start this box's primary lane once the card is free.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-10): the §18.3 debt the whole-tree lint found on the first commit's push.
+#     The one-arm `case` for -h/--help became an `if` (4.2.4: nothing to default), each
+#     refusal's `exit 2` carries its reason (9.7), and the hand-written `printf >&2` sites
+#     route through one `warn()` helper (10.7 — its own definition is the +1 re-baselined
+#     by hand in tools/ratchet-baseline.tsv).  No behaviour changed; 92-lane-arbiter 12/12.
 #   v1 (2026-12-10): first cut.  The primary lane is ENABLED at boot, but a start whose
 #     ExecCondition (the arbiter) refuses is SKIPPED, and systemd never retries a skipped
 #     start — so a boot that lost the card left the lane down all day while the fleet
@@ -31,13 +36,20 @@
 #       SuccessExitStatus names it.
 set -uo pipefail
 
-case "${1:-}" in
-    -h|--help)
-        printf 'usage: llama-lane-retry.sh [unit]\n'
-        printf '       with no unit, this box'"'"'s TAC_HOST_PRIMARY_LANE from the host profile\n'
-        exit 0
-        ;;
-esac
+# warn <message> — the ONE stderr path, so a refusal is visible even when the caller
+# redirects stdout (`llama-lane-retry.sh > /dev/null`), and §18.3 10.7 counts the redirect
+# here instead of at every call site.
+warn() { printf 'llama-lane-retry: %s\n' "$*" >&2; }
+
+# Only --help is an option; every other argv is a unit.  An `if` rather than a `case`: a
+# one-arm case with no `*)` default reads as an unhandled invitation (§18.3 4.2.4), and
+# there is nothing to default.
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]
+then
+    printf 'usage: llama-lane-retry.sh [unit]\n'
+    printf '       with no unit, this box'"'"'s TAC_HOST_PRIMARY_LANE from the host profile\n'
+    exit 0
+fi
 
 _ROOT="$(cd "$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)"
 
@@ -57,8 +69,8 @@ then
 fi
 if [[ -z "$_unit" ]]
 then
-    printf 'llama-lane-retry: REFUSED — no unit named, and this box declares no TAC_HOST_PRIMARY_LANE\n' >&2
-    exit 2
+    warn "REFUSED — no unit named, and this box declares no TAC_HOST_PRIMARY_LANE"
+    exit 2   # 2 = refused; nothing was changed
 fi
 
 # Already serving: nothing is owed, and nothing is written.
@@ -74,7 +86,7 @@ _heavy="${TAC_HEAVY_JOB_BIN:-$_ROOT/bin/heavy-job}"
 if _status="$("$_heavy" --status 2>&1)" && [[ "$_status" == *BUSY* ]]
 then
     printf 'llama-lane-retry: DEFERRED — a heavy job holds the card (%s)\n' "${_status#heavy-job: }"
-    exit 2
+    exit 2   # 2 = deferred; nothing was changed, and the next tick asks again
 fi
 
 # THE one lane decision.  A refusal changes nothing: no systemd call is made at all.
@@ -82,7 +94,7 @@ _arb="$_ROOT/bin/llama-lane-arbiter.sh"
 if ! _verdict="$("$_arb" check "$_unit" 2>&1)"
 then
     printf 'llama-lane-retry: REFUSED by the arbiter — %s\n' "$_verdict"
-    exit 2
+    exit 2   # 2 = refused by the lane arbiter; nothing was changed
 fi
 
 if systemctl --user start "$_unit"
@@ -91,6 +103,6 @@ then
     exit 0
 fi
 
-printf 'llama-lane-retry: FAILED to start %s\n' "$_unit" >&2
+warn "FAILED to start $_unit"
 exit 1
 # end of file

@@ -1,6 +1,16 @@
 # docs/inspection.md §18.3 count ratchet — see tools/count-ratchet.sh
 # id<TAB>count.  A count may FALL freely; raising one is a deliberate act.
 #
+# 2026-12-10: 10.7 263 -> 264 — CORPUS GROWTH, not drift.  bin/llama-lane-retry.sh is a
+# new tool writing to stderr on four paths (no declared lane, a deferred heavy job, the
+# arbiter's refusal, a failed start); its five hand-written redirects were routed through
+# one warn() helper at the source, so the +1 is that helper's OWN definition line — the
+# irreducible site this counter's header documents (the bin/git-commit and bin/llm-pull
+# precedents).  Measured with the counter after the change, not `--update`: its first cut
+# read +3 (4.2.4 +1 from a one-arm `case`, 9.7 +3 with no comments on the refusal codes,
+# 10.7 +2); the case became an `if` (nothing to default), every non-0/1 code carries a
+# reason, and 10.7 is the helper's own line.
+#
 # 2026-11-12 (latest): 10.7 252 -> 253 — CORPUS GROWTH, not drift.  bin/git-commit is a
 # new shell tool (the wrapper that owns git's -F/-- ordering).  Every refusal goes through
 # one warn() helper, so the +1 is that helper's OWN definition line — the irreducible site
@@ -280,5 +290,5 @@
 9.5	119
 9.7	82
 10.4	43
-10.7	263
+10.7	264
 10.8	0
