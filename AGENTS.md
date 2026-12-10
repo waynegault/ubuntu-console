@@ -6,7 +6,7 @@ These workspace rules govern all AI agent contributions across `/home/wayne/gith
 
 ## 1. Box-Awareness & Hardware Profile Optimization
 
-This repository runs in production across two distinct hardware boxes and must never hardcode one machine's assumptions into shared code:
+This repository runs in production across two distinct hardware boxes and must never hardcode one machine's assumptions into shared code. The full two-box standard — the box table, dependency builds, per-box state and the verification rule — is `docs/box-sensitive-code.md`; a change correct on one box is not evidence for the other.
 
 1. **Asus ProArt P16 / RTX Spark N1X (`asus-n1n-rtx-spark`)**:
    - **Architecture**: `aarch64` (`10x Cortex-X925 + 10x Cortex-A725`, 20 logical CPUs), NVIDIA Blackwell GB10 / RTX Spark N1X (`sm_121a`, `LLAMA_CUDA_ARCH="121a-real"`, `LLAMA_CUDA_FA_QUANTS="all"`).
@@ -34,6 +34,10 @@ This repository runs in production across two distinct hardware boxes and must n
    - The runner/CI registration for **x86_64 belongs to the Dell XPS15-9520** and for **aarch64 to the ASUS ProArt P16**; this repo's two boxes are `intel-xe-cuda` (x86_64) and `asus-n1n-rtx-spark` (aarch64).
    - A session diagnoses, reports and acts on the registrations of the box it is running on — the one whose `ARCHITECTURE` it just read — and not on the other box's. A job queued for the other box's labels is that box's to serve.
    - Before installing, registering, restarting or re-pointing a runner, establish which box this is (`tools/arch.sh`) and which repo the registration serves.
+   - The same confinement applies to state: this box's services, timers and lanes are yours to inspect; the other box's are not.
+
+6. **State which box a change was verified on**:
+   - A hand-back that says "verified" names the box; a change verified on one box and not the other is reported exactly that way, never as "works".
 
 ---
 

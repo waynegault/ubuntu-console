@@ -1,0 +1,61 @@
+# We must design Box-Sensitive Code
+
+This repository should be able to be run on **either of two machines**. Both are in use, and a
+session may be on either. `AGENTS.md` §1 summarizes this standard; this file is its full text.
+
+*Establish which box you are on before you act* — `uname -m` decides it, and `hostname`
+corroborates. Which box a session runs on changes between sessions; never infer it from the repo you
+have open.
+
+## The two boxes
+
+| | **Dell XPS15-9520** | **ASUS ProArt P16** |
+|---|---|---|
+| Architecture | `x86_64` | `aarch64` |
+| CPU | Intel Core i9-12900HK, 14 cores (6 P + 8 E), 20 logical | 20 logical (10× Cortex-X925 + 10× Cortex-A725) |
+| System RAM | **64 GB** | **128 GB unified LPDDR5X** |
+| GPU | Intel Iris Xe iGPU **+** RTX 3050 Ti, 4 GB discrete CUDA VRAM | NVIDIA RTX Spark N1X (Blackwell, `sm_121a`), memory shared with the system pool |
+| Hostname | `XPS15-9520` | `ProArtH7607` |
+| Repo host profile | `intel-xe-cuda` (ubuntu-console), `xps15` (investigator) | `asus-n1n-rtx-spark` (ubuntu-console), `proart-p16` (investigator) |
+
+## 1. No single-box literal in shared code
+
+Architecture flags, ports, unit names, build directories, model/state roots, thread caps, VRAM
+ceilings, RAM sizes and path layouts come from **that repo's own host profile or box config**.
+Where the repo has none, resolve at runtime rather than pasting a value.
+
+A literal correct on the box it was written on is **silently** wrong on the other. The failure is
+quiet — a port nobody serves, a tree that is not there, a size against a card that box does not
+have — not a crash. Correctness on one box is not evidence of correctness on the other.
+
+## 2. Dependencies must install the host's own build
+
+- **One dependency mechanism per repo** — `pyproject.toml`, `package.json`, whatever the repo
+  already declares. Do not add a parallel list beside it: two lists drift and the second goes
+  stale.
+- Every dependency resolution must yield the **x86_64 build on the Dell** and the **aarch64
+  build on the ProArt**. A dependency pinned for one architecture only is a defect, even if the
+  other box happens to have the package cached.
+- Pinned binary downloads name the asset per architecture (`linux.x86_64` / `linux.aarch64`,
+  `linux_x64` / `linux_arm64`) and pin **both** checksums. An unsupported host is **refused by
+  name**, never mapped onto a neighbouring asset.
+- The `.venv` (or equivalent) is **gitignored and built per box**. After a rebuild, prove the
+  interpreter and at least one wheel-backed import **on that box**. "It installed here" is not
+  evidence for there.
+
+## 3. Each box tends only its own registrations and state
+
+- The **x86_64 CI runner belongs to the Dell XPS15-9520**; the **aarch64 runner belongs to the
+  ASUS ProArt P16**.
+- A session diagnoses, reports and acts on **its own box's** registrations and services only.
+  A job queued for the other box's labels is that box's to serve — not a fault to fix here, and
+  not something this session investigates.
+- Before installing, registering, restarting or re-pointing a runner, establish which box this
+  is and which repo the registration serves.
+- The same confinement applies to state: this box's services, timers and lanes are yours to
+  inspect; the other box's are not.
+
+## 4. State which box a change was verified on
+
+Any hand-back that says "verified" names the box it was verified on. A change verified on one box
+and not the other is reported exactly that way — never as "works".
