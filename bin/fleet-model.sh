@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-10): `reconcile` DEFERS while a heavy job holds the card.  A live sweep
+#     holds a slot and sits on the sweep model by design, so reconciling it would restore
+#     the fleet underneath the measurement.  bin/heavy-job is the same question
+#     bin/llama-lane-retry.sh asks, in the same order.  Measured the same day: a finished
+#     `autotune-rows.sh` left that slot behind with the primary still on the sweep model,
+#     and `reconcile` restored it — so both sides of the boundary are real, and only the
+#     heavy-job flag separates them.
 #   v13 (2026-12-10): `reconcile` — the RED state, recovered at boot.  A reboot was found
 #     THREE times in one day with the fleet on the sweep model and the slot EMPTY (05:45,
 #     06:10, 15:51): the slot is written before the switch, so a restore that never
@@ -227,6 +234,20 @@ case "${1:-status}" in
         _cur="$(_current_primary)"
         if [[ -z "$_cur" ]]; then
             die "cannot read the current primary from $CONFIG — refusing to reconcile blind"
+        fi
+        # A MEASUREMENT IN PROGRESS IS NOT A LOST SWITCH (v14).  A live sweep holds a slot
+        # and sits on the sweep model BY DESIGN, so reconciling it would restore the fleet
+        # underneath the run and corrupt what it is measuring.  bin/heavy-job names the
+        # holder for a bench or a clean-room, so a busy card defers — the same question, asked
+        # in the same order, as bin/llama-lane-retry.sh.  Measured 2026-12-10: a finished
+        # autotune left this exact slot behind with the primary still on the sweep model, so
+        # the case is real on both sides of the boundary.
+        _heavy="${TAC_HEAVY_JOB_BIN:-$_FLEET_REPO_ROOT/bin/heavy-job}"
+        if _status="$("$_heavy" --status 2>&1)" && [[ "$_status" == *BUSY* ]]
+        then
+            warn "fleet-model: DEFERRED — a heavy job holds the card (${_status#heavy-job: })"
+            warn "fleet-model: a switch it is measuring is not a lost one; the run's own restore returns the fleet"
+            exit 2   # 2 = refused/deferred, nothing changed
         fi
         _saved=""
         # swallow-ok: an absent slot IS the answer here - reconciliation falls to the baseline arm

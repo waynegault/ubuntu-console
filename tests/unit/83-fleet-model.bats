@@ -336,3 +336,24 @@ PY
     [ ! -s "$STUB_LOG" ]
     [[ "$output" == *"nothing to reconcile"* ]]
 }
+
+@test "reconcile: a heavy job holding the card DEFERS — a live switch is not a lost one" {
+    # Measured 2026-12-10: a finished `autotune-rows.sh` left its slot behind with the
+    # primary still on the sweep model, and reconcile correctly restored it.  A run that is
+    # STILL measuring holds the same slot on purpose, so the same restore would undo the
+    # measurement.  bin/heavy-job is the only thing that separates the two, and this case
+    # pins that it is asked BEFORE anything is written.
+    # What this case would catch: a reconcile that restores over a live bench.
+    bash "$SRC" sweep
+    [ "$(primary)" = "$SWEEP_MODEL" ]
+    [ -f "$TAC_STATE_DIR/fleet-model.saved" ]
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: BUSY (holder pid=99, an autotune row)\\n"\n' \
+        > "$TMP/bin/heavy-job-busy"
+    chmod +x "$TMP/bin/heavy-job-busy"
+    export TAC_HEAVY_JOB_BIN="$TMP/bin/heavy-job-busy"
+    run bash "$SRC" reconcile
+    [ "$status" -eq 2 ]
+    [ "$(primary)" = "$SWEEP_MODEL" ]
+    [ -f "$TAC_STATE_DIR/fleet-model.saved" ]
+    [[ "$output" == *"DEFERRED"* ]]
+}
