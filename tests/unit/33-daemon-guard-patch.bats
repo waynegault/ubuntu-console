@@ -418,9 +418,53 @@ MOCK
     run "$REPO_ROOT/bin/markdownlint" --config "$REPO_ROOT/.markdownlint.json" --fix "$BATS_TEST_TMPDIR/note.md"
 
     [ "$status" -eq 2 ]
-    [[ "$output" == *"refusing --fix under a full config"* ]]
+    [[ "$output" == *"not proved whitespace-only (FULL)"* ]]
     [[ "$output" == *"markdownlint-fixable.jsonc"* ]]
     [ "$(cat "$BATS_TEST_TMPDIR/note.md")" = "$before" ]
+}
+
+@test "markdownlint shim: a config that never says default:false is FULL and refused" {
+    # THE POINT OF THE CONTENT CHECK, and its inverse is the bug it replaces: a config listing
+    # only per-rule overrides leaves every other rule ON, so treating a missing "default" as
+    # restricted would admit a fix under MD004/MD018 — the very rewriters this gate exists to
+    # stop.  Measured 2026-12-10: the first content-based draft let this config through.
+    printf '%s\n' '{ "MD013": false }' > "$BATS_TEST_TMPDIR/no-default.json"
+    printf '%s\n' 'a note with trailing spaces   ' > "$BATS_TEST_TMPDIR/note.md"
+    local before
+    before="$(cat "$BATS_TEST_TMPDIR/note.md")"
+
+    run env -u MARKDOWNLINT_ALLOW_FULL_FIX "$REPO_ROOT/bin/markdownlint" \
+        --config "$BATS_TEST_TMPDIR/no-default.json" --fix "$BATS_TEST_TMPDIR/note.md"
+
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not proved whitespace-only (FULL)"* ]]
+    [ "$(cat "$BATS_TEST_TMPDIR/note.md")" = "$before" ]
+}
+
+@test "markdownlint shim: a whitespace-only config passes the gate" {
+    # A config may now name only the whitespace rules and be allowed under a path that is not
+    # the blessed one — the restriction the old path-only rule imposed and this change lifts.
+    printf '%s\n' '{ "default": false, "MD012": true }' > "$BATS_TEST_TMPDIR/ws.json"
+    local stub
+    stub="$(stub_linter)"
+
+    run env MARKDOWNLINT_REAL="$stub" "$REPO_ROOT/bin/markdownlint" \
+        --config "$BATS_TEST_TMPDIR/ws.json" --fix "$BATS_TEST_TMPDIR/note.md"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STUB-LINTER"* ]]
+}
+
+@test "markdownlint shim: a whitespace-only config plus a text rewriter is refused" {
+    printf '%s\n' '{ "default": false, "MD012": true, "MD004": true }' > "$BATS_TEST_TMPDIR/ws-md004.json"
+    local stub
+    stub="$(stub_linter)"
+
+    run env MARKDOWNLINT_REAL="$stub" "$REPO_ROOT/bin/markdownlint" \
+        --config "$BATS_TEST_TMPDIR/ws-md004.json" --fix "$BATS_TEST_TMPDIR/note.md"
+
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not proved whitespace-only (FULL)"* ]]
 }
 
 @test "markdownlint shim: the fixable config passes through to the linter" {

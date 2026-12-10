@@ -74,27 +74,77 @@ do
     esac
 done
 
-# ── 2. Refuse a full-config fix — before resolving anything ───────────────────
+# ── 2. A fix runs only under a config PROVED to enable whitespace-level rules ─
+# The first rule was "only the one blessed path may fix", which refused every other safe config
+# (measured 2026-12-10: a blanks-only config over 53 repo docs was rejected although it enables
+# nothing able to rewrite prose). The test is now the CONFIG'S CONTENT, never its name, and it is
+# fail-closed on the point that matters: a config that does not say "default": false is a FULL
+# config whatever else it lists — markdownlint's own reading, and the inverse of it (treating a
+# missing key as restricted) would admit a fix under every rule. An unreadable config, a missing
+# JSON interpreter and an unknown rule all refuse too.
+_WS_RULES="MD009 MD010 MD012 MD022 MD023 MD032 MD047 MD048 MD058"
 if (( _fix )) && [[ "${MARKDOWNLINT_ALLOW_FULL_FIX:-0}" != "1" ]]
 then
-    # Compare RESOLVED paths, so ~/, a relative path and a symlink all agree.
+    # Compare RESOLVED paths first, so ~/, a relative path and a symlink all agree — and the
+    # blessed fixable config keeps working with no inspector needed.
     # swallow-ok: a config that cannot be resolved cannot be the safe one — readlink failing leaves this empty, and empty is treated as a refusal, never as consent
     _cfg_real="$(readlink -f "$_cfg" 2>/dev/null || printf '')"
     # swallow-ok: same for the fixable config — if IT cannot be resolved the shim must refuse rather than wave a fix through
     _fixable_real="$(readlink -f "$FIXABLE" 2>/dev/null || printf '')"
-    if [[ -z "$_cfg_real" || "$_cfg_real" != "$_fixable_real" ]]
+    if [[ -n "$_cfg_real" && "$_cfg_real" == "$_fixable_real" ]]
     then
-        {
-            printf '%s\n' \
-            "markdownlint shim: refusing --fix under a full config." \
-            "  A fixer cannot tell prose that wrapped onto a marker from real structure: measured" \
-            "  2026-09-30 it rewrote a quoted \"+ …\" to \"- …\" (MD004) and turned a wrapped" \
-            "  \"#144627/…\" into a heading (MD018) — and the note still linted clean afterwards." \
-            "  Safe fix:  markdownlint --config ~/.qwen/.markdownlint-fixable.jsonc --fix <file>" \
-            "  Reporting is unrestricted: run without --fix for the full rule set." \
-            "  Deliberate override: MARKDOWNLINT_ALLOW_FULL_FIX=1 markdownlint --config … --fix <file>"
-        } >&2
-        exit 2  # 2 = refused by policy, distinct from the linter's own 1 (findings) and 127 (absent)
+        :  # the blessed config: allowed, as before
+    else
+        _ws_python=""
+        for _py in python3 python
+        do
+            if command -v "$_py" >/dev/null 2>&1
+            then
+                _ws_python="$_py"
+                break
+            fi
+        done
+        _verdict="UNREADABLE"
+        if [[ -n "$_ws_python" ]]
+        then
+            _verdict="$(MARKDOWNLINT_SHIM_CFG="$_cfg" "$_ws_python" - "$_WS_RULES" <<'SHIM_INSPECT' 2>&1
+import json, os, sys
+
+allowed = set(sys.argv[1].split())
+try:
+    with open(os.environ.get("MARKDOWNLINT_SHIM_CFG", ""), encoding="utf-8") as handle:
+        text = handle.read()
+    # markdownlint reads JSONC; drop whole-line // comments, then parse strictly so anything
+    # malformed is UNREADABLE rather than guessed at.
+    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+    rules = json.loads(text)
+except Exception:
+    print("UNREADABLE")
+    raise SystemExit(0)
+if not isinstance(rules, dict) or rules.get("default") is not False:
+    print("FULL")  # no "default": false means every rule is on, including the text rewriters
+    raise SystemExit(0)
+enabled = {key for key, value in rules.items() if key.startswith("MD") and value is not False}
+print("WHITESPACE" if enabled <= allowed else "FULL")
+SHIM_INSPECT
+)"
+        fi
+        if [[ "$_verdict" != "WHITESPACE" ]]
+        then
+            {
+                printf '%s\n' \
+                "markdownlint shim: refusing --fix under a config not proved whitespace-only (${_verdict})." \
+                "  A fixer cannot tell prose that wrapped onto a marker from real structure: measured" \
+                "  2026-09-30 it rewrote a quoted \"+ …\" to \"- …\" (MD004) and turned a wrapped" \
+                "  \"#144627/…\" into a heading (MD018) — and the note still linted clean afterwards." \
+                "  A fix is allowed only when the config sets \"default\": false and enables nothing" \
+                "  outside: ${_WS_RULES}." \
+                "  Safe fix:  markdownlint --config ~/.qwen/.markdownlint-fixable.jsonc --fix <file>" \
+                "  Reporting is unrestricted: run without --fix for the full rule set." \
+                "  Deliberate override: MARKDOWNLINT_ALLOW_FULL_FIX=1 markdownlint --config … --fix <file>"
+            } >&2
+            exit 2  # 2 = refused by policy, distinct from the linter's own 1 (findings) and 127 (absent)
+        fi
     fi
 fi
 
