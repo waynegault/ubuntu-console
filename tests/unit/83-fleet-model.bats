@@ -284,3 +284,55 @@ primary() {
     [[ "$output" == *"openclaw models set $x64_baseline"* ]]
     [[ "$output" != *"cuda-qwen3coder-30b"* ]]
 }
+
+@test "reconcile: a pending slot is restored, exactly as restore would" {
+    # Measured 2026-12-10: a reboot was found with the fleet on the sweep model and the slot
+    # EMPTY (three times in one day), so `restore` refused and the recovery was a human
+    # typing the line `status` printed.  `reconcile` is that line in code: with a slot
+    # holding the previous primary, it must put it back and clear the slot.
+    # What this case would catch: a reconcile that clears the slot without switching, or
+    # that leaves the fleet on the sweep model with the slot consumed.
+    bash "$SRC" sweep
+    [ "$(primary)" = "$SWEEP_MODEL" ]
+    run bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
+    [ ! -e "$TAC_STATE_DIR/fleet-model.saved" ]
+}
+
+@test "reconcile: the RED state (sweep model, no slot) is cleared to the ruled baseline" {
+    # The state `status` exits 1 on: the fleet is on the sweep model and nothing records what
+    # to restore, because the restore never completed.  The recovery is the RULED baseline,
+    # which the fixture states rather than reads from this box.
+    python3 - "$OPENCLAW_CONFIG" "$SWEEP_MODEL" <<'PY'
+import json, sys
+path, model = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+doc["agents"]["defaults"]["model"]["primary"] = model
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+PY
+    rm -f "$TAC_STATE_DIR/fleet-model.saved"
+    run bash "$SRC" status
+    [ "$status" -eq 1 ]
+    run bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$BASELINE_MODEL" ]
+    run bash "$SRC" status
+    [ "$status" -eq 0 ]
+}
+
+@test "reconcile: a healthy fleet is left COMPLETELY alone" {
+    # The scope that keeps this safe to run unattended at boot: any primary that is not the
+    # sweep model, with no slot, is a deliberate choice (an autotuned lane, a row Wayne set
+    # by hand) and reconcile must not have an opinion about it.
+    # What this case would catch: a reconcile that always writes the baseline, which would
+    # undo a human's choice on every boot.
+    before="$(primary)"
+    run bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$before" ]
+    [ ! -s "$STUB_LOG" ]
+    [[ "$output" == *"nothing to reconcile"* ]]
+}

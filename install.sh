@@ -3,6 +3,13 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.26 (2026-12-10, the fleet reconcile is armed at install): linking a unit starts
+#   nothing, and a lane left merely `linked` is not started at boot.  Measured three times in
+#   one day on asus-n1n-rtx-spark: a reboot came up with `agents.defaults.model.primary` on
+#   the hosted sweep model, the saved slot empty, and the served lane down — every recovery a
+#   human typing the line `fleet-model.sh status` printed.  install.sh now ENABLES
+#   fleet-model-reconcile.service beside qwen-guard-selfheal.timer, so that state corrects
+#   itself at boot (and a failed enable is named, never swallowed).
 # v1.25 (2026-12-09, a runner drop-in knows which box it serves): a declared USER runner
 #   drop-in (`github-actions-runner*.service`) is installed only where that unit exists,
 #   exactly as the `system/` runner destinations already were.  This box runs its runner as
@@ -883,6 +890,23 @@ then
         else
             warn "  WARNING: could not enable qwen-guard-selfheal.timer" \
                  "           the patch self-heal will not run until it is armed"
+        fi
+    fi
+
+    # ARM the fleet reconcile (v1.x).  Linking a unit starts nothing, and a lane that is only
+    # `linked` is not started at boot either — measured 2026-12-10: three reboots in one day
+    # came up with the fleet on the hosted sweep model and the served lane down, and each
+    # recovery was a human typing the line `fleet-model.sh status` printed.  Enabling the
+    # reconcile is what makes that state self-correcting at boot; it writes a model default
+    # only when a switch is pending or the fleet is on the sweep model with no slot.
+    if [[ -e "$HOME/.config/systemd/user/fleet-model-reconcile.service" ]]
+    then
+        if systemctl --user enable fleet-model-reconcile.service >/dev/null 2>&1
+        then
+            echo "  fleet-model-reconcile.service - enabled (boot-time fleet reconcile)"
+        else
+            warn "  WARNING: could not enable fleet-model-reconcile.service" \
+                 "           a reboot will leave a lost switch for a human to clear"
         fi
     fi
 fi

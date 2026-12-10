@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-10): `reconcile` — the RED state, recovered at boot.  A reboot was found
+#     THREE times in one day with the fleet on the sweep model and the slot EMPTY (05:45,
+#     06:10, 15:51): the slot is written before the switch, so a restore that never
+#     completed leaves nothing to restore, `restore` refuses it, and only `status` named the
+#     recovery line for a human.  `reconcile` runs that line — the slot when there is one,
+#     the ruled baseline otherwise — and systemd/fleet-model-reconcile.service runs it at
+#     boot, enabled by install.sh beside this box's primary lane.
 #   v12 (2026-12-09): the fallback baseline moves to this box's new CUDA row,
 #     cuda-qwen4-35b-a3b/qwen4-35b-a3b.  The host profile declares it and this literal
 #     answers only when that profile cannot be read, so the two must not disagree; the
@@ -208,6 +215,39 @@ case "${1:-status}" in
         rm -f "$STATE"
         echo "fleet-model: fleet primary restored to $_saved"
         ;;
+    reconcile)
+        # THE RED STATE, RECOVERED (v13).  `status` names the recovery line for a human; this
+        # runs it, so a boot leaves the fleet on a lane that answers rather than waiting for
+        # someone to notice.  Two shapes, and the slot decides which:
+        #   * a slot holds the previous primary -> restore it (the ordinary return);
+        #   * no slot, and the fleet is ON the sweep model -> the RED state, whose only
+        #     recovery is the ruled baseline.  Every other primary is left alone: the fleet
+        #     may be on a different deliberate row (an autotuned lane, say), and overwriting
+        #     that would be this tool inventing an opinion it was never given.
+        _cur="$(_current_primary)"
+        if [[ -z "$_cur" ]]; then
+            die "cannot read the current primary from $CONFIG — refusing to reconcile blind"
+        fi
+        _saved=""
+        # swallow-ok: an absent slot IS the answer here - reconciliation falls to the baseline arm
+        _saved="$(cat -- "$STATE" 2>/dev/null)"
+        if [[ -n "$_saved" ]]; then
+            if ! _set_primary "$_saved"; then
+                die "FAILED to restore $_saved — set it by hand: openclaw models set $_saved"
+            fi
+            rm -f "$STATE"
+            echo "fleet-model: reconciled — fleet primary $_cur -> $_saved (the saved slot)"
+            exit 0
+        fi
+        if [[ "$_cur" != "$SWEEP_PRIMARY" ]]; then
+            echo "fleet-model: nothing to reconcile — the fleet is on $_cur, and no switch is pending"
+            exit 0
+        fi
+        if ! _set_primary "$BASELINE_PRIMARY"; then
+            die "FAILED to set the baseline $BASELINE_PRIMARY — set it by hand"
+        fi
+        echo "fleet-model: reconciled — RED state cleared, fleet primary $_cur -> $BASELINE_PRIMARY"
+        ;;
     status)
         _cur="$(_current_primary)"
         _saved=""
@@ -236,7 +276,7 @@ case "${1:-status}" in
         fi
         ;;
     *)
-        warn "usage: fleet-model.sh sweep|restore|status"
+        warn "usage: fleet-model.sh sweep|restore|status|reconcile"
         # 64 = usage (sysexits EX_USAGE), distinct from a refusal's 2.
         exit 64
         ;;
