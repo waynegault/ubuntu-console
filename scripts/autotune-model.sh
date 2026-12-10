@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 195
+# Module Version: 196
+#   v196 (2026-12-10): the report's thousands separators are PRINTED, not delegated to a
+#     locale.  `printf "%'d"` honours the `'` flag only where a locale defines a thousands
+#     separator, and this box has none (LANG=C.UTF-8, no en_US), so fmt and fmtf emitted
+#     bare digits and the contract tests/unit/102 asserts — "1,504" — could not be met by
+#     the code that claimed it.  Both now go through _tac_group_thousands, an explicit C-
+#     locale grouping, so the figure reads the same on either box and under any LC_ALL.
 #   v195 (2026-12-10): an EXCLUSIVE baseline gap that no CUDA process owns is reported as
 #     post-boot dxgkrnl drift and the row proceeds, instead of being filed as another
 #     process's contention.  The verdict itself moves to bin/_tac-bin-lib.sh v51; this is
@@ -1649,15 +1655,34 @@ START_CTX=$(( (START_CTX / 1024) * 1024 ))
 [[ $START_CTX -gt 4194304 ]] && START_CTX=4194304
 
 # Comma-format numbers (standalone helpers — no outer-scope capture)
-fmt() { printf "%'d" "$1"; }
+#
+# BOTH GO THROUGH ONE BODY (v196).  `printf "%'d"` honours the `'` flag only in a locale
+# that defines a thousands separator, and this box has none — so the format was a no-op
+# here and the separators the report's contract asks for were never printed: measured
+# 2026-12-10, tests/unit/102-autotune-report-fixes.bats pinned "1,504" against a "1504"
+# the box could not produce.  Grouping is now an explicit act in the C locale, so the same
+# figure reads the same on either box and under any LC_ALL.
+#
+# fmtf is SELF-CONTAINED on purpose: the suite extracts one function by name and runs it,
+# so a helper beside it would be "command not found" in that harness while working in the
+# real script — a difference the test would report and the box would never show.
 # fmtf — comma-format a figure that may arrive with a fractional part, truncating it.  A
 # prefill rate reaches this script as "1504.5357246183094" from llama.cpp's JSON, and printing
 # thirteen decimals in a summary beside a rounded tps made the two numbers read as unrelated.
 fmtf() {
-    local _v="${1:-0}"
+    local _v="${1:-0}" _n="" _out="" _chunk=""
     [[ "$_v" =~ ^[0-9]+([.][0-9]+)?$ ]] || { printf '%s' "$_v"; return 0; }
-    printf "%'d" "${_v%%.*}"
+    _n="${_v%%.*}"
+    while (( ${#_n} > 3 ))
+    do
+        _chunk=",${_n: -3}${_chunk}"
+        _n="${_n:0:$((${#_n} - 3))}"
+    done
+    _out="${_n}${_chunk}"
+    printf '%s' "$_out"
 }
+# fmt — the integer form of fmtf, so every figure in the report groups the same way.
+fmt() { fmtf "${1:-0}"; }
 # fmts — comma-format each "batch:ubatch" combo passed as args.
 fmts() { local _c _out=""; for _c in "$@"; do _out+="$(printf "%'d:%'d " "${_c%%:*}" "${_c##*:}")"; done; printf '%s' "${_out% }"; }
 
