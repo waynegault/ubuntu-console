@@ -16,6 +16,19 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 53
+#   v53 (2026-12-10): a `-12` (-ENOMEM) that lands AFTER the model load no longer refuses
+#     a card that then served.  The gate superseded a critical line only when it was older
+#     than the newest load, so a residency refusal raised mid-generation — the normal shape
+#     on a card sized near its ceiling — had nothing to supersede it.  Measured 17:12:58 on
+#     XPS15-9520: `dxgkio_make_resident: Ioctl failed: -12` at boot 503589.847, 0.7 s after
+#     the ctx-20480 load stamp (503589.14), and that same launch reported 28.76 tps eight
+#     seconds later; `model bench` refused model 2 of 18 and discarded a three-context quick
+#     scan, labelled "refused BEFORE any launch".  A completed generation now stamps a
+#     `serve` watermark (`_tac_dxg_record_model_served`, written by bench_once /
+#     bench_once_multi) and `_tac_dxg_alloc_watermark` takes the newer of it and the
+#     witnessed-OOM stamp for the `-12` arm.  `-75` and wait timeouts stay fatal, and a
+#     `-12` newer than the newest proof still refuses, so nothing was widened blindly.
 # Module Version: 52
 #   v52 (2026-12-10): a CI job in flight refuses the sweep BEFORE the fleet switch and before
 #     any stop, as a PURE READ.  On 05:40:25 the entry switched the fleet primary and stopped
@@ -1446,9 +1459,10 @@ _tac_monotonic_now() {
 _tac_dxg_stamp_path() {
     local _kind="${1:-}" _explicit="" _prefix="" _boot_id=""
     case "$_kind" in
-        load) _explicit="${TAC_DXG_LOAD_STAMP_FILE:-}"; _prefix="autotune-dxg-load-ts" ;;
-        oom)  _explicit="${TAC_DXG_OOM_STAMP_FILE:-}";  _prefix="autotune-dxg-oom-ts" ;;
-        *)    return 1 ;;
+        load)  _explicit="${TAC_DXG_LOAD_STAMP_FILE:-}";  _prefix="autotune-dxg-load-ts" ;;
+        oom)   _explicit="${TAC_DXG_OOM_STAMP_FILE:-}";   _prefix="autotune-dxg-oom-ts" ;;
+        serve) _explicit="${TAC_DXG_SERVE_STAMP_FILE:-}"; _prefix="autotune-dxg-serve-ts" ;;
+        *)     return 1 ;;
     esac
     if [[ -n "$_explicit" ]]; then
         printf '%s\n' "$_explicit"
@@ -1476,6 +1490,18 @@ _tac_dxg_record_model_load() {
 _tac_dxg_record_oom_refusal() {
     local _p="" _ts=""
     _p=$(_tac_dxg_stamp_path oom) || return 0
+    _ts=$(_tac_monotonic_now) || return 0
+    # swallow-ok: watermark persistence is best-effort; absence leaves -12 un-superseded
+    printf '%s\n' "$_ts" > "$_p" 2>/dev/null || true
+}
+
+# _tac_dxg_record_model_served — stamp boot-monotonic seconds after a launch returned a
+# measured generation.  Weights resident (the load stamp) is the weaker proof; a completed
+# decode proves the compute buffers were allocated AND the page tables resolved under it,
+# which is exactly what a `-12` from `dxgkio_make_resident` says failed.
+_tac_dxg_record_model_served() {
+    local _p="" _ts=""
+    _p=$(_tac_dxg_stamp_path serve) || return 0
     _ts=$(_tac_monotonic_now) || return 0
     # swallow-ok: watermark persistence is best-effort; absence leaves -12 un-superseded
     printf '%s\n' "$_ts" > "$_p" 2>/dev/null || true
@@ -1511,6 +1537,34 @@ _tac_last_model_load_monotonic() {
     fi
 }
 
+# _tac_dxg_alloc_watermark — newest boot-monotonic instant that proves the adapter
+# ALLOCATED and SERVED, i.e. the newer of the witnessed-OOM and served stamps.
+#
+# A `-12` (-ENOMEM) line is WDDM refusing ONE residency ioctl.  On a card sized near its
+# ceiling that is a candidate buffer, not corruption, and two stamps say so: llama.cpp's
+# own allocation-failure witness, and a launch that then returned a measured generation.
+# The LOAD stamp cannot cover the second, and that is the shape that fired: measured
+# 2026-12-10 on XPS15-9520, one `dxgkio_make_resident: Ioctl failed: -12` landed 0.7 s
+# AFTER the ctx-20480 load stamp (503589.847 vs 503589.14) and that same launch reported
+# 28.76 tps, so `model bench` refused a card serving at rate and discarded three
+# measured contexts.  `-75` and wait timeouts are never excused here (see the caller).
+_tac_dxg_alloc_watermark() {
+    local _kind _p _ts _best=""
+    for _kind in oom serve; do
+        _p="" _ts=""
+        _p=$(_tac_dxg_stamp_path "$_kind") || continue
+        # swallow-ok: an absent stamp is no watermark; the caller keeps the error and refuses
+        [[ -r "$_p" ]] || continue
+        read -r _ts _ < "$_p" || _ts=""
+        [[ "$_ts" =~ ^[0-9]+(\.[0-9]+)?$ ]] || continue
+        if [[ -z "$_best" ]] \
+            || awk -v a="$_ts" -v b="$_best" 'BEGIN { exit !(a + 0 > b + 0) }'; then
+            _best="$_ts"
+        fi
+    done
+    [[ -n "$_best" ]] && printf '%s\n' "$_best"
+}
+
 # _tac_dxg_health_check — inspect dmesg for critical WSL2 dxgkrnl bridge failures.
 #
 # Flags critical errors (-12 ENOMEM, -75 EOVERFLOW, wait_for_completion timeouts).
@@ -1520,11 +1574,12 @@ _tac_last_model_load_monotonic() {
 #   1. `loaded_at`: any critical line OLDER than the newest successful model load (from
 #      systemd journalctl or ephemeral autotune /health readiness) is superseded because
 #      the adapter allocated and served cleanly after it.
-#   2. `oom_at`: a `failed: -12` (-ENOMEM) line at or before a launch whose own log carried
-#      an explicit allocation-failure witness (`cudaMalloc failed`, `failed to allocate`,
-#      etc.) is WDDM refusing that oversized candidate buffer — NOT adapter corruption.
-#      `-75` (EOVERFLOW), `wait_for_completion` timeouts, unparsable timestamps, and any
-#      `-12` newer than `oom_at` remain fatal.
+#   2. `alloc_at` (`_tac_dxg_alloc_watermark`): a `failed: -12` (-ENOMEM) line at or before
+#      either an allocation-failure witness in the launch's own log (`cudaMalloc failed`,
+#      `failed to allocate`, …) or a launch that returned a measured generation is WDDM
+#      refusing an oversized candidate buffer — NOT adapter corruption.  `-75`
+#      (EOVERFLOW), `wait_for_completion` timeouts, unparsable timestamps, and any
+#      `-12` newer than `alloc_at` remain fatal.
 #
 # @returns 0 when healthy, 1 when critical kernel GPU errors are present (and prints reason on stdout).
 _tac_dxg_health_check() {
@@ -1555,13 +1610,10 @@ _tac_dxg_health_check() {
         ')
     fi
     [[ -n "$errs" ]] || return 0
-    local oom_path="" oom_at=""
-    if oom_path=$(_tac_dxg_stamp_path oom) && [[ -r "$oom_path" ]]; then
-        read -r oom_at _ < "$oom_path" || oom_at=""
-        [[ "$oom_at" =~ ^[0-9]+(\.[0-9]+)?$ ]] || oom_at=""
-    fi
-    if [[ -n "$oom_at" ]]; then
-        errs=$(printf '%s\n' "$errs" | awk -v oom="$oom_at" '
+    local alloc_at=""
+    alloc_at=$(_tac_dxg_alloc_watermark)
+    if [[ -n "$alloc_at" ]]; then
+        errs=$(printf '%s\n' "$errs" | awk -v alloc="$alloc_at" '
             {
                 ts = ""
                 if (match($0, /^[[:space:]]*\[[[:space:]]*[0-9]+(\.[0-9]+)?[[:space:]]*\]/)) {
@@ -1569,7 +1621,7 @@ _tac_dxg_health_check() {
                 low = tolower($0)
                 is_12 = (index(low, "failed: -12") > 0)
                 is_severe = (index(low, "failed: -75") > 0 || low ~ /wait_for_completion.*timeout/)
-                if (ts + 0 > 0 && is_12 && !is_severe && ts + 0 <= oom + 0) next
+                if (ts + 0 > 0 && is_12 && !is_severe && ts + 0 <= alloc + 0) next
                 print
             }
         ')

@@ -288,7 +288,93 @@ def test_witnessed_oom_stamp_supersedes_enomem_12_but_never_75_or_timeouts(tmp_p
         assert res_sev.returncode == 1
 
 
-def test_ephemeral_autotune_model_load_stamp_supersedes_older_dxg_errors(tmp_path: Path) -> None:
+def test_a_12_raised_after_the_load_during_a_served_generation_is_not_current(tmp_path: Path) -> None:
+    """A residency `-12` that lands AFTER the load, while the same launch serves, is not degradation.
+
+    The 2026-12-10 XPS15-9520 `model bench` refusal, reproduced from the box's own numbers:
+    the ctx-20480 load stamp was boot 503589.14, `dxgkio_make_resident: Ioctl failed: -12`
+    landed at 503589.847 — 0.7 s LATER — and that same launch reported 28.76 tps
+    (/tmp/at-2-c20480-b1024.log, 2026-12-10 17:13:08).  A completed generation proves the
+    compute buffers were allocated and resolved under the error.  The pre-fix gate only
+    superseded a line OLDER than the load, so it refused and the bench reported "refused
+    BEFORE any launch" having measured three contexts.
+    """
+    uptime = tmp_path / "uptime"
+    uptime.write_text("503630.00 600000.00\n", encoding="utf-8", errors="strict")
+    serve_stamp = tmp_path / "serve.ts"
+    _fake_dmesg(tmp_path, "[503589.847467] misc dxg: dxgk: dxgkio_make_resident: Ioctl failed: -12")
+    journal = _fake_journalctl(tmp_path, "503589.140000")
+    gate = (
+        f"source '{TAC_BIN_LIB}'"
+        f" && TAC_UPTIME_FILE='{uptime}'"
+        f" && TAC_DXG_SERVE_STAMP_FILE='{serve_stamp}'"
+        f" && TAC_DMESG_BIN='{tmp_path / 'fake_dmesg'}'"
+        f" && TAC_JOURNALCTL_BIN='{journal}'"
+        " && _tac_dxg_health_check"
+    )
+    record = (
+        f"source '{TAC_BIN_LIB}'"
+        f" && TAC_UPTIME_FILE='{uptime}'"
+        f" && TAC_DXG_SERVE_STAMP_FILE='{serve_stamp}'"
+        " && _tac_dxg_record_model_served"
+    )
+
+    # Without the served stamp the load stamp cannot cover it: still refused.
+    res_before = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, check=False)
+    assert res_before.returncode == 1, res_before.stdout
+    assert "-12" in res_before.stdout
+
+    assert subprocess.run(["bash", "-c", record], capture_output=True, text=True, check=False).returncode == 0
+    assert serve_stamp.read_text(encoding="utf-8").strip() == "503630.00"
+    res_after = subprocess.run(["bash", "-c", gate], capture_output=True, text=True, check=False)
+    assert res_after.returncode == 0, res_after.stdout
+    assert res_after.stdout.strip() == ""
+
+
+def test_a_12_newer_than_the_last_served_generation_is_still_refused(tmp_path: Path) -> None:
+    """The served watermark excuses only what precedes it — a fresh failure is still fatal.
+
+    Prevents the fix becoming "a `-12` after a load is always fine": a residency failure
+    raised after the last completed generation describes the card's state now.
+    """
+    serve_stamp = tmp_path / "serve.ts"
+    serve_stamp.write_text("503589.00\n", encoding="utf-8", errors="strict")
+    _fake_dmesg(tmp_path, "[503700.500000] misc dxg: dxgk: dxgkio_make_resident: Ioctl failed: -12")
+    cmd = (
+        f"source '{TAC_BIN_LIB}'"
+        f" && TAC_DXG_SERVE_STAMP_FILE='{serve_stamp}'"
+        f" && TAC_DMESG_BIN='{tmp_path / 'fake_dmesg'}'"
+        f" && TAC_JOURNALCTL_BIN='{_fake_journalctl(tmp_path, None)}'"
+        " && _tac_dxg_health_check"
+    )
+    res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
+    assert res.returncode == 1
+    assert "503700.500000" in res.stdout
+
+
+def test_the_served_watermark_never_excuses_75_or_a_wait_timeout(tmp_path: Path) -> None:
+    """EOVERFLOW and a completion timeout are not allocation refusals, however recently we served.
+
+    The `-12` arm is the only one this watermark excuses; widening it to `-75`/timeouts would
+    let a genuinely wedged adapter through on the strength of an earlier measurement.
+    """
+    serve_stamp = tmp_path / "serve.ts"
+    serve_stamp.write_text("503630.00\n", encoding="utf-8", errors="strict")
+    for severe_line in (
+        "[503589.847467] misc dxg: dxgk: dxgkio_reserve_gpu_va: Ioctl failed: -75",
+        "[503589.847467] dxgkrnl: wait_for_completion_interruptible_timeout failed",
+    ):
+        _fake_dmesg(tmp_path, severe_line)
+        cmd = (
+            f"source '{TAC_BIN_LIB}'"
+            f" && TAC_DXG_SERVE_STAMP_FILE='{serve_stamp}'"
+            f" && TAC_DMESG_BIN='{tmp_path / 'fake_dmesg'}'"
+            f" && TAC_JOURNALCTL_BIN='{_fake_journalctl(tmp_path, None)}'"
+            " && _tac_dxg_health_check"
+        )
+        res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
+        assert res.returncode == 1, severe_line
+
     """Ephemeral autotune llama-server spawns log to /tmp/at-*.log, not journalctl --user.
 
     _tac_dxg_record_model_load stamps TAC_DXG_LOAD_STAMP_FILE from /proc/uptime so a

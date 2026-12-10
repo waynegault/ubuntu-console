@@ -1,6 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 193
+#   v193 (2026-12-10): the failure reason says WHICH stage the refusal came from.  An
+#     autotuner refusal AFTER the quick scan had measured (10,240/15,360/20,480 probed,
+#     28.75 tps) was reported as "refused BEFORE any launch" and its measurements were
+#     presented as if none had been taken; scripts/autotune-model.sh now stages that
+#     refusal as `guarded` and this arm names it "halted mid-row, after probes that
+#     measured".
 # Module Version: 192
 #   v192 (2026-12-10): the bench QUEUE stops after LLM_BENCH_MAX_CONSECUTIVE_FAILURES
 #     (default 2) consecutive autotune failures and returns non-zero, instead of filing the
@@ -5111,6 +5118,7 @@ function __bench_autotune_failure_why() {
     [[ -n "$_detail" ]] && _suffix=" — ${_detail}"
     case "$_stage" in
         preflight) printf 'refused BEFORE any launch: %s%s' "$_reason" "$_suffix" ;;
+        guarded)   printf 'halted mid-row, after probes that measured: %s%s' "$_reason" "$_suffix" ;;
         launch)    printf '%s — no working configuration%s' "$_reason" "$_suffix" ;;
         collapse)  printf 'tps collapsed mid-row — %s%s' "$_reason" "$_suffix" ;;
         *)         printf '%s%s' "$_reason" "$_suffix" ;;

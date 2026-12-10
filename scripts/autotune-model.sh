@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 197
+#   v197 (2026-12-10): a launch that returned a measured generation stamps the dxg `serve`
+#     watermark, so a `-12` raised DURING that generation no longer refuses the card (the
+#     verdict moves with bin/_tac-bin-lib.sh v53).  Measured 17:12:58 on XPS15-9520: a
+#     `dxgkio_make_resident: -12` 0.7 s after the ctx-20480 load stamp, then 28.76 tps from
+#     the same launch, then model 2 of 18 refused.  A dxg refusal AFTER the row measured is
+#     now staged `guarded` instead of `preflight`, so the bench stops calling a three-context
+#     quick scan "refused BEFORE any launch".
 # Module Version: 196
 #   v196 (2026-12-10): the report's thousands separators are PRINTED, not delegated to a
 #     locale.  `printf "%'d"` honours the `'` flag only where a locale defines a thousands
@@ -7,6 +15,7 @@
 #     bare digits and the contract tests/unit/102 asserts — "1,504" — could not be met by
 #     the code that claimed it.  Both now go through _tac_group_thousands, an explicit C-
 #     locale grouping, so the figure reads the same on either box and under any LC_ALL.
+# Module Version: 195
 #   v195 (2026-12-10): an EXCLUSIVE baseline gap that no CUDA process owns is reported as
 #     post-boot dxgkrnl drift and the row proceeds, instead of being filed as another
 #     process's contention.  The verdict itself moves to bin/_tac-bin-lib.sh v51; this is
@@ -1045,6 +1054,14 @@ _cuda_guard_or_exit() {
         && declare -f _tac_dxg_health_check >/dev/null 2>&1; then
         local _dxg_err
         if ! _dxg_err=$(_tac_dxg_health_check); then
+            # The stage is decided by whether this run MEASURED, not by the fact that this
+            # guard sits ahead of the next spawn: measured 2026-12-10, a refusal after a
+            # three-context quick scan (10,240/15,360/20,480 probed, 28.75 tps) read
+            # "refused BEFORE any launch" and threw the measurements away from the report.
+            # A refusal now always costs the row, but the operator must hear which it was.
+            if [[ -n "${BEST_COMBO:-}" && "${BEST_CTX:-0}" -gt 0 ]]; then
+                _PREFLIGHT_STAGE="guarded"
+            fi
             warn "ERROR: WSL2 dxgkrnl reported critical kernel GPU errors (-12/-75/wait timeout):"
             while IFS= read -r _l; do warn "  $_l"; done <<< "$_dxg_err"
             warn "       Restart WSL from Windows ('wsl --shutdown') to clear adapter state."
@@ -3191,6 +3208,7 @@ bench_once() {
     fi
     _bench_stop "$_BENCH_PID"
     [[ -n "$tps" ]] || { echo ""; return 1; }
+    declare -f _tac_dxg_record_model_served >/dev/null && _tac_dxg_record_model_served
     echo "$tps"
     return 0
 }
@@ -3317,6 +3335,7 @@ bench_once_multi() {
         | awk 'NR==1{min=$1} {max=$1} END{if (max>0) printf "%.2f", (max-min)*100/max}')
     printf '%s\n' "$_spread" > "/tmp/at-spread-$$"
     printf '%s\n' "${vals[*]}" > "/tmp/at-spread-vals-$$"
+    declare -f _tac_dxg_record_model_served >/dev/null && _tac_dxg_record_model_served
     echo "$tps"
     return 0
 }
