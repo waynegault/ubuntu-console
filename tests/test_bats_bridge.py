@@ -962,6 +962,19 @@ def test_filtered_run_gives_the_process_more_budget_than_the_case(
     assert seen[0] > 120, f"the process budget {seen[0]}s does not exceed the case budget 120s"
 
 
+class _ConfigureStub:
+    """The one attribute ``pytest_configure`` touches: the raw positional args.
+
+    A declared attribute, not a ``type("_Config", (), {"args": ...})`` throwaway: an
+    ad-hoc class carries no annotation, so a type checker cannot see ``.args`` and the
+    tests read as errors in the editor even though they pass.  ``config.args`` is a plain
+    list pytest hands over before collection, which is all the hook needs.
+    """
+
+    def __init__(self, args: list[str]) -> None:
+        self.args = args
+
+
 def test_a_renamed_bridged_id_is_dropped_and_NAMED_not_fatal() -> None:
     """An editor's cached id for a renamed case must not cost the whole run.
 
@@ -982,9 +995,7 @@ def test_a_renamed_bridged_id_is_dropped_and_NAMED_not_fatal() -> None:
     live = generated[0]
     stale = f"{live}_renamed"
     other = "tests/test_some_other_module.py::test_something"
-    config = type(
-        "_Config", (), {"args": [f"tests/test_bats_bridge.py::{stale}", f"tests/test_bats_bridge.py::{live}", other]}
-    )()
+    config = _ConfigureStub([f"tests/test_bats_bridge.py::{stale}", f"tests/test_bats_bridge.py::{live}", other])
 
     conftest.pytest_configure(config)
 
@@ -1006,12 +1017,12 @@ def test_a_dropped_bridged_id_is_printed_and_an_unreadable_bridge_drops_nothing(
     assert generated, "expected the bridge to generate at least one case"
     stale = f"{generated[0]}_renamed"
 
-    config = type("_Config", (), {"args": [f"tests/test_bats_bridge.py::{stale}"]})()
+    config = _ConfigureStub([f"tests/test_bats_bridge.py::{stale}"])
     conftest.pytest_configure(config)
     assert config.args == [], config.args
     assert stale in capsys.readouterr().err, "a dropped id must be named in the output"
 
     monkeypatch.setattr(conftest, "_bridge_names", lambda: None)
-    untouched = type("_Config", (), {"args": [f"tests/test_bats_bridge.py::{stale}"]})()
+    untouched = _ConfigureStub([f"tests/test_bats_bridge.py::{stale}"])
     conftest.pytest_configure(untouched)
     assert untouched.args == [f"tests/test_bats_bridge.py::{stale}"], untouched.args
