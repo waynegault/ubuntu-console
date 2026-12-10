@@ -279,6 +279,42 @@ def test_model_eval_artefact_path_resolves_contract_and_perf_independently(tmp_p
     assert "PERF=old_dir_alpha.gguf.perf.json" in res.stdout
 
 
+def test_model_list_states_the_active_directory_from_the_store(tmp_path: Path) -> None:
+    """`model list` shows each row's FULL file path, joined from the store it is told.
+
+    A registry row records its file by NAME only (its identity is the path relative to the
+    store), and the row's MODEL name is the GGUF's own general.name — so two copies of the
+    same weights print identically and only a path tells them apart.  The expectation is
+    the requirement: the path is the STORE joined to the recorded name, so a hardcoded
+    /mnt/m/active would pass on this box's default and fail wherever a box points elsewhere.
+    """
+    registry = tmp_path / "models.conf"
+    registry.write_text(
+        "#|name|file|size_gb\n1|Fixture Model|fixture.gguf|1.0G\n2|Fixture Model|sub/fixture-copy.gguf|1.0G\n",
+        encoding="utf-8",
+    )
+    store = tmp_path / "elsewhere" / "active"
+    res = _run(_source() + f'LLM_REGISTRY="{registry}"\nLLAMA_MODEL_DIR="{store}"\n' + "__model_list\n")
+    assert res.returncode == 0, res.stderr
+    # The header names the column, and each row carries store + recorded name.
+    assert "PATH" in res.stdout
+    assert f"{store}/fixture.gguf" in res.stdout
+    # ...which is what tells the two same-named rows apart, including a nested one.
+    assert f"{store}/sub/fixture-copy.gguf" in res.stdout
+    assert res.stdout.count("Fixture Model") == 2
+    # A store given with a trailing slash is not double-joined.
+    res_slash = _run(_source() + f'LLM_REGISTRY="{registry}"\nLLAMA_MODEL_DIR="{store}/"\n' + "__model_list\n")
+    assert res_slash.returncode == 0, res_slash.stderr
+    assert f"{store}/fixture.gguf" in res_slash.stdout
+    assert f"{store}//fixture.gguf" not in res_slash.stdout
+    # The machine-readable modes keep their own shape: --json carries the registry's own
+    # relative "file", not the joined path.
+    res_json = _run(_source() + f'LLM_REGISTRY="{registry}"\nLLAMA_MODEL_DIR="{store}"\n' + "__model_list --json\n")
+    assert res_json.returncode == 0, res_json.stderr
+    assert '"models"' in res_json.stdout
+    assert store.as_posix() not in res_json.stdout
+
+
 def test_model_list_eval_cell_formats_multi_axis_summary(tmp_path: Path) -> None:
     """__model_list_eval_cell surfaces accuracy, ok/cases, inv/abs flags, and contract ratio."""
     latest = tmp_path / "state" / "evals" / "latest"
