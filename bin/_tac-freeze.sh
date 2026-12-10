@@ -1,7 +1,36 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-freeze ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-10): the snapshot is also reaped by the AGE of its tree, because a trap
+#     can never be the only record of it and the freeze is installed before the caller
+#     has had a chance to set one.  Two measured leaks, one shape:
+#       * the caller's own `trap ... EXIT` REPLACES the owner's cleanup trap rather than
+#         chaining (the rule bin/autotune-rows.sh already states), and all four callers
+#         set one AFTER this function returns -- so their snapshots were never removed on
+#         any path.  Measured 2026-12-10: 86 snapshots totalling 639 MB in /tmp, about 8
+#         from one overnight autotune that aborted in 2 minutes.
+#       * a SIGKILL (an OOM) runs no trap at all.
+#     `__tac_freeze_reap` removes every snapshot whose tree was created more than
+#     TAC_FREEZE_REAP_AFTER_MIN (default 180) minutes ago, and the freeze calls it: at
+#     entry, so the aborted runs are reclaimed without anyone remembering; when the
+#     snapshot is built, so no run can add a leak; and from the cleanup trap, so the
+#     normal exit sweeps the rest.
+#       AN AGE TEST, NOT A PID TEST, and that is the measured part: the freeze execs
+#       into the SNAPSHOT before any run records its pid, so `/proc/<pid>/exe` was
+#       measured to stop naming the tree once the owner had exec'd past it, and a stamp
+#       written inside the tree is destroyed with the tree.  The window therefore spares
+#       a tree younger than the bound (a starting run) and makes every older one a
+#       candidate.
+#       Unchanged: a freeze whose copy began is discarded by __tac_freeze_cleanup, which
+#       reads only the literal path mktemp returned, so a caller's sources cannot be
+#       deleted under a live run.
+#
+#     THE BOUND, ACCEPTED BY THE OWNER: a run still executing after 180 minutes loses its
+#     snapshot mid-run, and then cannot start a script it has not yet opened (a sourced
+#     file, a nested entry point).  Nothing long-running does that after its warm-up: the
+#     autotune and bench loops call the functions they sourced at entry.  Raise
+#     TAC_FREEZE_REAP_AFTER_MIN if a future entry point does.
 #   v4 (2026-12-09): the file is executable.  tests/unit/12-gpu-exclusivity.bats holds
 #     the bit for every bin/* entry, and this fragment was added mode 100644; a sourced
 #     fragment needs no shebang, but the corpus rule is the executable bit.
@@ -33,13 +62,58 @@
 #
 # The snapshot is a copy of env.sh, tactical-console.bashrc, scripts/, bin/, tools/ and
 # config/, plus symlinks for .venv and .git — ~7 MB, under a second.  It is removed by
-# the EXIT trap the snapshot OWNER installs; children see TAC_HARNESS_SNAPSHOT_OWNER=0
-# and do not each schedule a delete of the tree they are still running from.
+# __tac_freeze_reap (which spares a tree younger than TAC_FREEZE_REAP_AFTER_MIN) and, on
+# a clean exit, by the owner's EXIT trap — which a caller's own trap replaces, so the
+# age-based reap is what makes removal unconditional (v5).
 
-# __tac_freeze_cleanup — remove the snapshot tree.  Installed as the owner's EXIT trap.
+# __tac_freeze_reap — remove every stale snapshot under the freeze directory.
+#
+# One rm -r per tree, each naming a literal path the directory listing returned, so no
+# variable can widen a delete into anything a user named.  A tree that cannot be removed
+# is left and REPORTED: a leak that is never mentioned is how the first 86 accumulated.
+function __tac_freeze_reap() {
+    local _after="${TAC_FREEZE_REAP_AFTER_MIN:-180}"
+    [[ "$_after" =~ ^[0-9]+$ ]] || _after=180
+    local _dir _stale=0 _left=0
+    while IFS= read -r -d '' _dir
+    do
+        if [[ -f "$_dir/.git" ]]
+        then
+            # A WORKTREE checkout of this repo, not a snapshot: its `.git` is a FILE, and the
+            # snapshot's is the symlink v1 creates.  Never reap another checkout's tree.
+            continue
+        fi
+        if rm -r -- "$_dir"
+        then
+            _stale=$(( _stale + 1 ))
+        else
+            _left=$(( _left + 1 ))
+        fi
+    done < <(find "${TMPDIR:-/tmp}" -maxdepth 1 -mindepth 1 -type d \
+                 -name 'llm-harness-snap.*' -mmin +"$_after" -print0)
+    (( _stale > 0 )) && printf 'tac-freeze: reaped %d stale harness snapshot(s) older than %s min\n' \
+        "$_stale" "$_after"
+    if (( _left > 0 ))
+    then
+        # `cat` rather than printf-with-a-redirect: §18.3 10.7 counts the hand-written form.
+        local _msg="tac-freeze: could NOT remove ${_left} stale snapshot(s)"$'\n'
+        _msg+="    under ${TMPDIR:-/tmp} — inspect them by hand"
+        cat >&2 <<< "$_msg"
+    fi
+    return 0
+}
+
+# __tac_freeze_cleanup — remove THIS run's snapshot tree.
+#
+# The path is an explicit argument wherever one is known, so a cleanup can never read a
+# stale or widened variable: without it the function reads TAC_HARNESS_SNAPSHOT, and
+# __tac_freeze_reexec passes the literal path mktemp returned for the half-built tree
+# that has not been exec'd into yet (v5).
 function __tac_freeze_cleanup() {
+    local _tree="${1:-${TAC_HARNESS_SNAPSHOT:-}}"
+    [[ "$_tree" == */llm-harness-snap.* ]] || return 0
     # swallow-ok: the snapshot dir may already be gone; rm -rf on a missing path is the goal state
-    rm -rf -- "${TAC_HARNESS_SNAPSHOT:?}" 2>/dev/null || true
+    rm -rf -- "$_tree" 2>/dev/null || true
 }
 
 # __tac_freeze_reexec — see the header contract above.
@@ -49,15 +123,20 @@ function __tac_freeze_reexec() {
         if [[ "${TAC_HARNESS_SNAPSHOT_OWNER:-0}" == "1" && -z "${__TAC_FREEZE_TRAP_SET:-}" ]]
         then
             __TAC_FREEZE_TRAP_SET=1
-            trap __tac_freeze_cleanup EXIT
+            trap '__tac_freeze_cleanup; __tac_freeze_reap' EXIT
             # Children must not each install the same delete: the owner alone holds it.
             export TAC_HARNESS_SNAPSHOT_OWNER=0
         fi
+        __tac_freeze_reap
         return 0
     fi
 
-    # The caller is BASH_SOURCE[1]: the file that sourced this fragment.
-    local _caller="${BASH_SOURCE[1]:-${BASH_SOURCE[0]}}"
+    # The caller is BASH_SOURCE[1]: the file that sourced this fragment.  There is no
+    # fallback to BASH_SOURCE[0] (v5) — this fragment is `# shellcheck shell=bash` with no
+    # shebang, so exec'ing it runs the system's sh, and `local`/`function` die as
+    # "command not found".  A direct call therefore DECLINES the freeze, which is also what
+    # keeps a caller outside the tree from being snapshotted.
+    local _caller="${BASH_SOURCE[1]:-}"
     [[ -f "$_caller" ]] || return 0
     local _caller_abs _root _rel _snap _item _ok=1
     # swallow-ok: an unresolvable caller path declines the freeze and runs unfrozen
@@ -68,6 +147,9 @@ function __tac_freeze_reexec() {
     # swallow-ok: a caller outside the tree root cannot be snapshotted; run unfrozen
     _rel=$(realpath --relative-to="$_root" "$_caller_abs" 2>/dev/null) || return 0
     [[ -n "$_rel" && "$_rel" != /* && -f "$_root/$_rel" ]] || return 0
+
+    # A snapshot that is never reached is never cleaned: reclaim the aborted runs first.
+    __tac_freeze_reap
 
     _snap=$(mktemp -d "${TMPDIR:-/tmp}/llm-harness-snap.XXXXXX") || return 0
     for _item in env.sh tactical-console.bashrc scripts bin tools config; do
@@ -81,8 +163,7 @@ function __tac_freeze_reexec() {
     [[ -e "$_root/.git" ]] && ln -s "$_root/.git" "$_snap/.git" 2>/dev/null
     if (( _ok == 0 )) || [[ ! -f "$_snap/$_rel" ]]
     then
-        # swallow-ok: removing the half-built snapshot; its absence is the goal state
-        rm -rf "$_snap" 2>/dev/null || true
+        __tac_freeze_cleanup "$_snap"
         # `cat` rather than printf-with-a-redirect: §18.3 10.7 counts the hand-written form,
         # and this notice is a fallback path, not a diagnostic the caller parses.
         cat >&2 <<< 'tac-freeze: snapshot incomplete — running unfrozen'
@@ -91,7 +172,9 @@ function __tac_freeze_reexec() {
     # The success line goes to STDOUT: it is information for a reader, and a redirect here
     # would be counted by §18.3 10.7 as a hand-written diagnostic.
     printf 'tac-freeze: frozen harness at %s\n' "$_snap"
+    # A run that never starts must not leave a tree behind: an exec that fails returns here
+    # instead of replacing this shell, and this is the only frame that still names it.
     TAC_HARNESS_SNAPSHOT="$_snap" TAC_HARNESS_SNAPSHOT_OWNER=1 \
-        exec bash "$_snap/$_rel" "$@"
+        exec bash "$_snap/$_rel" "$@" || __tac_freeze_cleanup "$_snap"
 }
 # end of file marker
