@@ -192,6 +192,46 @@ _enter_with_runners() {
     kill "$_rp" 2>/dev/null || true
 }
 
+@test "v50: _tac_cleanroom_runners_in_flight reads the Worker-log window the hold refuses on" {
+    # The ONE predicate autotune's pre-flight waits on (v50).  Measured 2026-12-10 05:47:51:
+    # the pre-flight counted `Runner.Worker` only, read 0 when the job ended, announced
+    # "CI runner idle", and the clean-room refused on the log window one line later.
+    # FALSIFICATION: drop the log arm from the predicate and IN_FLIGHT reads 1.
+    local dir="$SANDBOX/inflight-runner"
+    mkdir -p "$dir/_diag"
+    : > "$dir/_diag/Worker_20261210-055000-utc.log"
+    # pgrep answers "no worker" (exit 1) so the log arm is the ONLY signal in play.
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _run_dir="$2"
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids()  { printf "424242|%s\n" "$_run_dir"; }
+        _tac_cleanroom_runners_in_flight; printf "IN_FLIGHT=%s\n" "$?"
+        touch -d "5 minutes ago" "$_run_dir"/_diag/Worker_*-utc.log
+        _tac_cleanroom_runners_in_flight; printf "AFTER_WINDOW=%s\n" "$?"
+    ' _ "$REPO_ROOT" "$dir"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"IN_FLIGHT=0"* ]]
+    [[ "$output" == *"AFTER_WINDOW=1"* ]]
+}
+
+@test "v50: a live Runner.Worker is in flight even with no readable runner _diag" {
+    # The other arm, and the one the old pre-flight counted alone: the process signal must
+    # still answer "busy" when no runner directory can be read, or a job that has not yet
+    # flushed its Worker log would read idle.
+    # FALSIFICATION: drop the pgrep arm and RC reads 1.
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        pgrep() { return 0; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids()  { :; }
+        _tac_cleanroom_runners_in_flight; printf "RC=%s\n" "$?"
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"RC=0"* ]]
+}
+
 @test "seam open: a SYSTEM-scope runner is named and refused, never stopped through sudo" {    # v48 enumerates both scopes, because the drop-ins this repo declares are for SYSTEM units.
     # A system unit's stop needs root, which no `systemctl` function can stand in for — so the
     # seam must refuse the system half rather than reach the real root manager.  The sudo stub

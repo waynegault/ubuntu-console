@@ -16,6 +16,13 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 50
+#   v50 (2026-12-10): `_tac_cleanroom_runners_in_flight` is the ONE reader of "is CI busy".
+#     autotune-rows' pre-flight wait counted `Runner.Worker` processes while the clean-room
+#     refused on a Worker log written in the last two minutes, so the pre-flight announced
+#     "CI runner idle" one line before the clean-room refused with 7 (measured 2026-12-10
+#     05:47:51, `model autotune 1`: exit 5, nothing measured).  The wait now asks the same
+#     predicate the refusal does.
 # Module Version: 49
 #   v49 (2026-12-10): a CI runner that is NOT a systemd unit is counted, and when it is
 #     mid-job the clean-room REFUSES rather than reporting "0 runner" over a busy box.
@@ -2001,6 +2008,34 @@ _tac_cleanroom_runner_busy() {
         _work=""
     fi
     [[ -n "$_work" ]]
+}
+
+# _tac_cleanroom_runners_in_flight — 0 when ANY CI runner on this box has a job in flight
+# (or one that ended inside the busy window), 1 when every runner is idle.
+#
+# ONE PREDICATE, TWO CALLERS (v50).  _tac_cleanroom_hold_runners decides "busy" per runner
+# and refuses with 7; autotune-rows' pre-flight wait must ask the SAME question before it
+# announces the box idle, or the two disagree one line apart.  Measured 2026-12-10 05:47:51
+# (`model autotune 1`): the pre-flight counted `Runner.Worker` processes, read 0 the second
+# the job ended, printed "CI runner idle after 105s", and the clean-room then refused for the
+# two minutes its Worker-log window stays hot — the batch exited 5 having measured nothing.
+_tac_cleanroom_runners_in_flight() {
+    local _scope _r _pid _dir
+    # A live Worker process is a job running, whatever the logs say.  This is the arm the
+    # pre-flight used to ask on its own; it stays as one SIGNAL, never the whole answer.
+    # swallow-ok: pgrep exit 1 means no worker runs, which is the idle answer
+    pgrep -fc '[R]unner\.Worker' >/dev/null 2>&1 && return 0
+    while IFS='|' read -r _scope _r; do
+        [[ -n "$_r" ]] || continue
+        # swallow-ok: an inactive unit has no job to be in flight
+        _tac_cleanroom_runner_ctl "$_scope" is-active --quiet "$_r" 2>/dev/null || continue
+        _tac_cleanroom_runner_busy "$_r" "$_scope" && return 0
+    done < <(_tac_cleanroom_runner_units)
+    while IFS='|' read -r _pid _dir; do
+        [[ -n "$_pid" ]] || continue
+        _tac_cleanroom_runner_busy_dir "$_dir" && return 0
+    done < <(_tac_cleanroom_runner_pids)
+    return 1
 }
 
 # _tac_cleanroom_foreign_tenant — 0 when the GPU belongs to another agent's run, after

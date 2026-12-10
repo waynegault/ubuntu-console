@@ -188,40 +188,58 @@ EOF
     [[ "$output" == *"finished: 1/1 tuned (0 certified, 1 indicative), 0 failed"* ]]
 }
 
-@test "autotune-rows: _autotune_wait_ci_idle waits until CI clears and skips when AUTOTUNE_CI_WAIT_SECONDS=0" {
-    local bin="$SANDBOX/cibin"
-    mkdir -p "$bin"
-    cat > "$bin/pgrep" <<'EOS'
-#!/usr/bin/env bash
-n=0; [[ -f "$CI_COUNT_FILE" ]] && n=$(cat "$CI_COUNT_FILE")
-n=$((n + 1)); printf '%s\n' "$n" > "$CI_COUNT_FILE"
-if (( n <= 2 )); then echo 1; exit 0; fi
-echo 0; exit 1
-EOS
-    chmod +x "$bin/pgrep"
-
+# _wait_script <path> <count-file> — the wait function alone, with the SHARED in-flight
+# predicate stubbed to "busy while the counter reads <= BUSY_POLLS".  The wait must ask that
+# name, because that is the question the clean-room refuses on (_tac-bin-lib.sh v50).
+# FALSIFICATION: if the wait goes back to counting `Runner.Worker` processes, the stub below
+# is never consulted and the counter file is never written.
+_wait_script() {
+    local _out="$1" _count="$2"
     {
+        cat <<EOS
+_tac_cleanroom_runners_in_flight() {
+    local n=0
+    [[ -f "$_count" ]] && n=\$(cat "$_count")
+    n=\$(( n + 1 )); printf '%s\n' "\$n" > "$_count"
+    (( n <= \${BUSY_POLLS:-2} ))
+}
+EOS
         _fn "$REPO_ROOT/bin/autotune-rows.sh" _autotune_wait_ci_idle
         echo "LOG='$SANDBOX/wait.log'"
         echo ': > "$LOG"'
-        echo 'AUTOTUNE_CI_WAIT_SECONDS=5 AUTOTUNE_CI_POLL_SECONDS=0 _autotune_wait_ci_idle'
-    } > "$SANDBOX/wait.sh"
+    } > "$_out"
+}
 
-    run env PATH="$bin:$PATH" CI_COUNT_FILE="$SANDBOX/ci_calls" bash "$SANDBOX/wait.sh"
+@test "autotune-rows: _autotune_wait_ci_idle waits until the clean-room's own CI predicate clears" {
+    # Measured 2026-12-10 05:47:51: the pre-flight counted `Runner.Worker` (0 the second a
+    # job ended) and printed "CI runner idle", while the clean-room refused on its 2-minute
+    # Worker-log window one line later — rc 7 surfaced as exit 5 with nothing measured.
+    local bin="$SANDBOX/cibin"
+    mkdir -p "$bin"
+    # A pgrep that ALWAYS finds a worker: the wait under test must not be reading it.
+    cat > "$bin/pgrep" <<'EOS'
+#!/usr/bin/env bash
+echo 1; exit 0
+EOS
+    chmod +x "$bin/pgrep"
+
+    _wait_script "$SANDBOX/wait.sh" "$SANDBOX/ci_calls"
+    echo 'AUTOTUNE_CI_WAIT_SECONDS=5 AUTOTUNE_CI_POLL_SECONDS=0 BUSY_POLLS=2 _autotune_wait_ci_idle' \
+        >> "$SANDBOX/wait.sh"
+
+    run env PATH="$bin:$PATH" bash "$SANDBOX/wait.sh"
     [ "$status" -eq 0 ]
     [[ "$output" == *"waiting up to 5s for CI to finish"* ]]
     [[ "$output" == *"CI runner idle after"* ]]
+    # Three polls: the initial ask, one while busy, one that read idle.
+    [ "$(cat "$SANDBOX/ci_calls")" -eq 3 ]
 
-    # With AUTOTUNE_CI_WAIT_SECONDS=0 it immediately warns and proceeds without polling
-    printf '0\n' > "$SANDBOX/ci_calls2"
-    {
-        _fn "$REPO_ROOT/bin/autotune-rows.sh" _autotune_wait_ci_idle
-        echo "LOG='$SANDBOX/wait2.log'"
-        echo ': > "$LOG"'
-        echo 'AUTOTUNE_CI_WAIT_SECONDS=0 _autotune_wait_ci_idle'
-    } > "$SANDBOX/wait2.sh"
+    # With AUTOTUNE_CI_WAIT_SECONDS=0 it warns and proceeds after ONE ask, never polling.
+    _wait_script "$SANDBOX/wait2.sh" "$SANDBOX/ci_calls2"
+    echo 'AUTOTUNE_CI_WAIT_SECONDS=0 BUSY_POLLS=99 _autotune_wait_ci_idle' \
+        >> "$SANDBOX/wait2.sh"
 
-    run env PATH="$bin:$PATH" CI_COUNT_FILE="$SANDBOX/ci_calls2" bash "$SANDBOX/wait2.sh"
+    run env PATH="$bin:$PATH" bash "$SANDBOX/wait2.sh"
     [ "$status" -eq 0 ]
     [[ "$output" == *"still active — measurements will be stamped INDICATIVE"* ]]
     [ "$(cat "$SANDBOX/ci_calls2")" -eq 1 ]
