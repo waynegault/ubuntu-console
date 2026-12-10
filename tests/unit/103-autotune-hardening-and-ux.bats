@@ -196,6 +196,9 @@ EOF
 _wait_script() {
     local _out="$1" _count="$2"
     {
+        # The wait is now _tac_ci_gate's (Wayne, 2026-12-10), so the fixture carries the real
+        # library and overrides only the predicate — the arm under test is still the wait.
+        echo "source \"$REPO_ROOT/bin/_tac-bin-lib.sh\""
         cat <<EOS
 _tac_cleanroom_runners_in_flight() {
     local n=0
@@ -224,7 +227,9 @@ EOS
     chmod +x "$bin/pgrep"
 
     _wait_script "$SANDBOX/wait.sh" "$SANDBOX/ci_calls"
-    echo 'AUTOTUNE_CI_WAIT_SECONDS=5 AUTOTUNE_CI_POLL_SECONDS=0 BUSY_POLLS=2 _autotune_wait_ci_idle' \
+    # The wait is now the operator's CHOICE (Wayne, 2026-12-10): the default refuses, so
+    # this case answers 'w' to reach the wait it is about.
+    echo 'TAC_CI_GATE_CHOICE=w TAC_CI_WAIT_SECONDS=5 TAC_CI_POLL_SECONDS=0 BUSY_POLLS=2 _autotune_wait_ci_idle' \
         >> "$SANDBOX/wait.sh"
 
     run env PATH="$bin:$PATH" bash "$SANDBOX/wait.sh"
@@ -234,15 +239,21 @@ EOS
     # Three polls: the initial ask, one while busy, one that read idle.
     [ "$(cat "$SANDBOX/ci_calls")" -eq 3 ]
 
-    # With AUTOTUNE_CI_WAIT_SECONDS=0 it warns and proceeds after ONE ask, never polling.
+    # A SPENT BUDGET REFUSES.  It never promises an indicative row (Wayne, 2026-12-10: "keep
+    # refuse-by-default ... I never want bench or autotune to run whilst something like ci is
+    # running"): the old arm here warned "measurements will be stamped INDICATIVE", returned 0,
+    # and the clean-room refused one line later for the same runner.
+    # What this case would catch: the promise coming back, or a budget of 0 that measures anyway.
     _wait_script "$SANDBOX/wait2.sh" "$SANDBOX/ci_calls2"
-    echo 'AUTOTUNE_CI_WAIT_SECONDS=0 BUSY_POLLS=99 _autotune_wait_ci_idle' \
+    echo 'TAC_CI_GATE_CHOICE=w TAC_CI_WAIT_SECONDS=0 BUSY_POLLS=99 _autotune_wait_ci_idle' \
         >> "$SANDBOX/wait2.sh"
 
     run env PATH="$bin:$PATH" bash "$SANDBOX/wait2.sh"
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"still active — measurements will be stamped INDICATIVE"* ]]
-    [ "$(cat "$SANDBOX/ci_calls2")" -eq 1 ]
+    [ "$status" -eq 7 ]
+    [[ "$output" != *"INDICATIVE"* ]]
+    # TWO asks, and no poll loop: the gate asks once to choose, the wait asks once before
+    # giving up on a zero budget.  The count is what proves nothing kept re-asking.
+    [ "$(cat "$SANDBOX/ci_calls2")" -eq 2 ]
 }
 
 @test "console UX: sequential Phase headers, drift-p2 before Summary, fmtf prefill, and column fixes" {
@@ -303,6 +314,9 @@ printf '13814\n'
 EOS
     chmod +x "$bin/nvidia-smi"
     {
+        # fmt delegates to fmtf since autotune-model.sh v196 (the separators are PRINTED,
+        # not delegated to a locale), so the harness must carry both.
+        _fn "$am" fmtf
         _fn "$am" fmt
         _fn "$am" _bench_log_vram_after_clear
         echo 'warn() { printf "%s\n" "$*" >&2; }'
@@ -390,4 +404,87 @@ EOS
     [ "$status" -eq 0 ]
     [[ "$output" == *"SPARK=10"* ]]
     [[ "$output" == *"XPS=6"* ]]
+}
+
+# ── the CI gate: refuse by default, cancel or wait on the operator's word ─────
+# Wayne, 2026-12-10: "keep refuse-by-default ... give the option to either cancel the ci and
+# run the bench/autotune or wait for the ci to finish first.  I never want bench or autotune
+# to run whilst something like ci is running."  Measured the same day at 18:18-18:24: the
+# pre-flight waited 300 s, WARNED rows would be "stamped INDICATIVE", returned 0, and the
+# clean-room then refused for the same runner — so the run promised what it did not deliver.
+# These cases pin the three arms and the absence of a fourth.
+
+# _ci_gate <predicate-body> [env assignments...] — run the gate with the predicate stubbed.
+_ci_gate() {
+    local _pred="$1"; shift
+    run env "$@" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runners_in_flight() { '"$_pred"'; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+}
+
+@test "ci gate: an idle card proceeds without asking anything" {
+    # What this case would catch: a gate that prompts (or refuses) when there is nothing to ask.
+    _ci_gate 'return 1'
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"IN FLIGHT"* ]]
+}
+
+@test "ci gate: CI in flight REFUSES by default and measures nothing" {
+    # The default arm, and the one that must survive: no tty, no choice → 7.
+    # What this case would catch: a gate that proceeds on an indicative stamp.
+    _ci_gate 'return 0'
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"CONTENDED"* ]]
+    [[ "$output" != *"INDICATIVE"* ]]
+}
+
+@test "ci gate: an explicit 'r' refuses even with a terminal" {
+    _ci_gate 'return 0' TAC_CI_GATE_CHOICE=r
+    [ "$status" -eq 7 ]
+}
+
+@test "ci gate: 'c' cancels the in_progress run it names, then proceeds" {
+    # The operator's CANCEL arm.  It must cancel by RUN ID, name the run, and only then treat
+    # the card as ours.  What this case would catch: a cancel that reports success without
+    # asking gh, or one that proceeds while the predicate still reads busy.
+    local _gh="$SANDBOX/stub-gh"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "run list" ]]; then printf '4242 Behavioral BATS\n'; exit 0; fi
+if [[ "$1 $2" == "run cancel" ]]; then printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0; fi
+exit 0
+STUB
+    chmod +x "$_gh"
+    export CANCEL_LOG="$BATS_TEST_TMPDIR/cancelled.txt"
+    : > "$CANCEL_LOG"
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _n=0
+        _tac_cleanroom_runners_in_flight() { _n=$((_n + 1)); (( _n == 1 )); }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    grep -q "cancelled 4242" "$CANCEL_LOG"
+}
+
+@test "ci gate: 'w' proceeds once the runner clears, and refuses when the wait is spent" {
+    # Both halves of WAIT.  What this case would catch: a wait that returns success without
+    # re-asking (measuring beside CI), and one that waits forever.
+    run env TAC_CI_GATE_CHOICE=w TAC_CI_WAIT_SECONDS=2 TAC_CI_POLL_SECONDS=1 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _n=0
+        _tac_cleanroom_runners_in_flight() { _n=$((_n + 1)); (( _n == 1 )); }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+
+    run env TAC_CI_GATE_CHOICE=w TAC_CI_WAIT_SECONDS=2 TAC_CI_POLL_SECONDS=1 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runners_in_flight() { return 0; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"STILL in flight"* ]]
 }

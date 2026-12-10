@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 193
+# Module Version: 194
+#   v194 (2026-12-10): `model bench` asks the CI gate before the clean-room: refuse by
+#     default, or CANCEL/WAIT on the operator's word.  Never measure beside a CI job.
 #   v193 (2026-12-10): the failure reason says WHICH stage the refusal came from.  An
 #     autotuner refusal AFTER the quick scan had measured (10,240/15,360/20,480 probed,
 #     28.75 tps) was reported as "refused BEFORE any launch" and its measurements were
@@ -5491,6 +5493,15 @@ function __model_bench() {
     # another tenant's) must stop the bench HERE: the enter records no stop, but continuing
     # would measure beside a live foreign run and fail its baseline after the spawn.
     local _bench_cleanroom_rc=0
+    # THE CARD MUST BE OURS FIRST (v194): refuse a CI job in flight, or cancel it / wait for
+    # it on the operator's word — never measure beside it (Wayne 2026-12-10).
+    if declare -f _tac_ci_gate &>/dev/null && ! _tac_ci_gate
+    then
+        __tac_info "Bench" \
+            "[CI is in flight on this box (rc=7) - a row beside it is CONTENDED; nothing measured]" \
+            "$C_Error"
+        return 7   # 7 = CI in flight; nothing was measured
+    fi
     if (( _bench_acquired_suspend == 1 )) && declare -f _tac_cleanroom_enter &>/dev/null
     then
         _tac_cleanroom_enter "${TAC_ROOT:-}" "${LLAMA_CUDA_LANE_UNIT:-}" "" --quiet \

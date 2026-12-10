@@ -16,7 +16,19 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 55
+# Module Version: 56
+#   v56 (2026-12-10): `_tac_ci_gate` — the card must be OURS before a bench or a sweep, and the
+#     operator chooses how.  Wayne, verbatim: "keep refuse-by-default ... give the option to
+#     either cancel the ci and run the bench/autotune or wait for the ci to finish first.  I
+#     never want bench or autotune to run whilst something like ci is running."  So the arms are
+#     CANCEL (gh run cancel on the in_progress runs, named as they go), WAIT (the one in-flight
+#     predicate, bounded), or REFUSE — and REFUSE is the default, the answer to no question
+#     asked, and what a spent wait returns.  There is no arm that measures anyway: the old
+#     pre-flight waited 300 s, WARNED that rows would be "stamped INDICATIVE", and returned 0
+#     while the clean-room refused one line later for the same runner (measured 18:18-18:24,
+#     `model autotune 3`, log autotune-20261210-181818-rows-3_to_3.log) — a promise the run
+#     never kept.  The choice is ASKED of the operator and never taken; a non-tty run refuses.
+#   v55 (2026-12-10): the runner refusal no longer DISARMS the restore it then asks for.
 #   v55 (2026-12-10): the runner refusal no longer DISARMS the restore it then asks for.  It
 #     cleared `_TAC_CLEANROOM_ENTERED` and called `_tac_cleanroom_restore`, whose guard is
 #     `ENTERED == 1`, so the restore was a no-op while its own comment said "runners held so
@@ -2252,6 +2264,121 @@ _tac_cleanroom_foreign_tenant() {
     _tac_cleanroom_warn \
         "    nothing was measured.  A restart will not fix it; re-run when the holder exits."
     return 0
+}
+
+# _tac_ci_cancel_in_flight — cancel the CI runs in flight on this repo, and say which.
+#
+# Only ever reached from _tac_ci_gate's explicit "c" choice: cancelling a peer's job is a
+# visible act and is never taken automatically.  gh is asked for in_progress runs only — a
+# QUEUED run holds no worker on the card, so it cannot contend and is left alone.
+_tac_ci_cancel_in_flight() {
+    local _gh="${TAC_GH_BIN:-gh}" _tpl='{{range .}}{{.databaseId}} {{.workflowName}}{{"\n"}}{{end}}'
+    local _ids="" _id="" _name=""
+    if ! command -v "$_gh" >/dev/null 2>&1
+    then
+        _tac_cleanroom_warn \
+            "=== cannot cancel CI: $_gh is not on PATH — REFUSING rather than measuring beside it"
+        return 1
+    fi
+    # swallow-ok: gh may be unauthenticated or offline; an empty answer refuses below
+    _ids="$("$_gh" run list --status in_progress --limit 20 --template "$_tpl" 2>/dev/null)" || _ids=""
+    if [[ -z "$_ids" ]]
+    then
+        _tac_cleanroom_warn \
+            "=== CI reads in flight but gh listed no in_progress run — REFUSING; cancel it by hand"
+        return 1
+    fi
+    while read -r _id _name
+    do
+        [[ -n "$_id" ]] || continue
+        # swallow-ok: a failed cancel is warned on the else branch below
+        if "$_gh" run cancel "$_id" >/dev/null 2>&1
+        then
+            _tac_cleanroom_msg "=== CI cancelled on your choice: run $_id ($_name)"
+        else
+            _tac_cleanroom_warn "=== FAILED to cancel CI run $_id ($_name) — cancel it by hand"
+        fi
+    done <<< "$_ids"
+    return 0
+}
+
+# _tac_ci_wait_idle — poll the ONE in-flight predicate until CI clears, or give up.
+# Returns 0 cleared, 1 still busy when the budget ran out (nothing was measured).
+_tac_ci_wait_idle() {
+    local _max="${TAC_CI_WAIT_SECONDS:-300}" _poll="${TAC_CI_POLL_SECONDS:-15}"
+    local _waited=0 _step=0
+    [[ "$_max" =~ ^[0-9]+$ ]] || _max=300
+    [[ "$_poll" =~ ^[0-9]+$ ]] || _poll=15
+    (( _poll > 0 )) || _poll=15
+    _tac_cleanroom_msg "=== waiting up to ${_max}s for CI to finish (poll ${_poll}s)"
+    while _tac_cleanroom_runners_in_flight
+    do
+        if (( _waited >= _max ))
+        then
+            _tac_cleanroom_warn \
+                "=== CI is STILL in flight after ${_waited}s — REFUSING; nothing was measured"
+            return 1
+        fi
+        _step=$_poll
+        (( _step > _max - _waited )) && _step=$(( _max - _waited ))
+        sleep "$_step"
+        _waited=$(( _waited + _step ))
+    done
+    _tac_cleanroom_msg "=== CI runner idle after ${_waited}s — proceeding"
+    return 0
+}
+
+# _tac_ci_gate — the card must be OURS before a bench or a sweep: refuse, cancel, or wait.
+#
+# Wayne, 2026-12-10: "keep refuse-by-default ... give the option to either cancel the ci and
+# run the bench/autotune or wait for the ci to finish first.  I never want bench or autotune
+# to run whilst something like ci is running."  So there is NO arm that measures anyway.
+# The pre-flight this replaces waited 300 s, then WARNED that rows would be "stamped
+# INDICATIVE" and returned 0, while the clean-room refused one line later for the same
+# runner (measured 18:18-18:24, `model autotune 3`) — a promise the run never kept.
+#
+# Returns 0 when the card is ours (CI idle, cancelled on request, or a wait that cleared);
+# 7 to refuse: the default, the answer "r", no controlling terminal, or a spent wait.
+# The choice is ASKED, never taken — cancelling someone's job is theirs to say.
+# TAC_CI_GATE_CHOICE=c|w|r answers without a terminal (scripted use and the suite).
+_tac_ci_gate() {
+    _tac_cleanroom_runners_in_flight || return 0
+    local _choice="${TAC_CI_GATE_CHOICE:-}"
+    if [[ -z "$_choice" ]]
+    then
+        if [[ ! -t 0 && ! -t 2 ]] || [[ -n "${GITHUB_ACTIONS:-}" ]]
+        then
+            _tac_cleanroom_warn \
+                "=== CI is IN FLIGHT on this box — REFUSING.  A bench or a sweep beside a CI" \
+                "job is CONTENDED (measured 8-15x) and its rows cannot certify; nothing was" \
+                "measured.  Re-run when CI is idle, or answer with TAC_CI_GATE_CHOICE=c|w."
+            return 7   # 7 = CI in flight; nothing was measured
+        fi
+        _tac_cleanroom_warn "=== CI is IN FLIGHT on this box.  A row taken beside it is CONTENDED (8-15x)."
+        _tac_cleanroom_warn "    [c] cancel the running CI job(s) and continue"
+        _tac_cleanroom_warn "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-300}s for CI to finish"
+        _tac_cleanroom_warn "    [r] refuse — nothing measured, nothing changed (DEFAULT)"
+        printf '    choice: ' > /dev/tty
+        IFS= read -r _choice < /dev/tty || _choice=""
+    fi
+    case "$_choice" in
+        c|C)
+            _tac_ci_cancel_in_flight || return 7   # 7 = the cancel failed; refuse
+            _tac_cleanroom_runners_in_flight || return 0
+            _tac_cleanroom_warn "=== CI still reads in flight after the cancel — REFUSING"
+            return 7   # 7 = CI still in flight after the cancel; nothing was measured
+            ;;
+        w|W)
+            _tac_ci_wait_idle || return 7   # 7 = the wait ran out; refuse
+            return 0
+            ;;
+        *)
+            _tac_cleanroom_warn \
+                "=== REFUSING — CI is in flight and the choice was '${_choice:-no answer}'." \
+                "Nothing was measured and nothing was changed."
+            return 7   # 7 = the operator refused, or gave no answer
+            ;;
+    esac
 }
 
 # _tac_cleanroom_enter [lane] — take the box exclusive for a measurement sweep.  Stops the

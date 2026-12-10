@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-12-10): the CI gate runs BEFORE the clean-room and can CANCEL or WAIT
+#     on request (Wayne: "I never want bench or autotune to run whilst something like
+#     ci is running").  A refusal is still the default and still exits 7.
 #   v19 (2026-12-10): NOTE, no code change — `model bench` now runs the
 #     capability-eval stage BY DEFAULT (11e v187), so a validation sweep through
 #     this wrapper pays the eval cost per row unless the caller exports
@@ -202,6 +205,16 @@ fi
 # hold it may not have set, releasing another run's hold mid-sweep.
 trap '_tac_suspend_release "$SUSPEND"; _tac_cleanroom_restore' EXIT
 _cleanroom_rc=0
+# THE CARD MUST BE OURS BEFORE THE CLEAN-ROOM (v20): a CI job in flight is refused, and the
+# operator may CANCEL it or WAIT for it — never measure beside it (Wayne 2026-12-10).  The
+# clean-room asks the same predicate again after any stop, so a job that starts in the gap is
+# still caught there; this arm is what makes the refusal CHEAP and the choice possible.
+if ! _tac_ci_gate
+then
+    echo "bench-rows: REFUSING — CI is in flight on this box (rc=7); a row beside it would be" \
+        "CONTENDED.  Nothing was measured; re-run when CI is idle." | tee -a "$LOG"
+    exit 7   # 7 = CI in flight; the caller can tell "wait for CI" from "another tenant"
+fi
 _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
 if (( _cleanroom_rc != 0 )); then
     # 5 = the GPU is another tenant's.  The enter records NO stop on a refusal, so the EXIT

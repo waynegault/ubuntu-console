@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 44
+#   v44 (2026-12-10): the pre-flight is the CI GATE, and it refuses by default.  It used to wait
+#     300 s, WARN that rows would be "stamped INDICATIVE" and return 0 — while the clean-room
+#     refused one line later for the same runner (measured 18:18-18:24, `model autotune 3`), so
+#     the run promised what it never delivered.  Wayne, verbatim: "keep refuse-by-default ...
+#     give the option to either cancel the ci and run the bench/autotune or wait for the ci to
+#     finish first.  I never want bench or autotune to run whilst something like ci is running."
+#     _autotune_wait_ci_idle now delegates to _tac_ci_gate (lib v56): CANCEL, WAIT, or REFUSE,
+#     and a refusal aborts the batch with 7 at both call sites instead of proceeding.
 # Module Version: 43
 #   v43 (2026-12-10): a DUPLICATED tail is removed.  Commit fa14da2e appended the whole
 #     updated pre-flight/clean-room section after `# end of file` instead of editing the
@@ -498,40 +507,13 @@ fi
 # 05:47:51, `model autotune 1`: 105s of waiting, then rc 7 mapped onto exit 5 and no row
 # measured.  One predicate, two callers: what this waits for is what the clean-room refuses on.
 _autotune_wait_ci_idle() {
-    local max_w="${AUTOTUNE_CI_WAIT_SECONDS:-}"
-    if [[ -z "$max_w" ]]; then
-        if [[ -n "${TAC_TEST_TMPDIR:-}" || -n "${BATS_TEST_TMPDIR:-}" \
-              || -n "${PYTEST_CURRENT_TEST:-}" || -n "${GITHUB_ACTIONS:-}" \
-              || "${TAC_CONTENDED:-0}" == "1" || "${FORCE_LIVE_FLEET:-0}" == "1" ]]; then
-            max_w=0
-        else
-            max_w=300
-        fi
+    local _rc=0
+    _tac_ci_gate || _rc=$?
+    if (( _rc == 0 ))
+    then
+        echo "=== PRE-FLIGHT: CI idle — proceeding with the clean-room" | tee -a "$LOG"
     fi
-    [[ "$max_w" =~ ^[0-9]+$ ]] || max_w=0
-    local poll_s="${AUTOTUNE_CI_POLL_SECONDS:-15}"
-    [[ "$poll_s" =~ ^[0-9]+$ ]] || poll_s=15
-    local busy=1 waited=0 step=0
-    _tac_cleanroom_runners_in_flight || busy=0
-    (( busy == 1 )) || return 0
-    if (( max_w > 0 )); then
-        echo "=== PRE-FLIGHT: CI is active — waiting up to ${max_w}s for CI to finish so rows" \
-             "can certify (set AUTOTUNE_CI_WAIT_SECONDS=0 to skip)" | tee -a "$LOG"
-        while (( busy == 1 && waited < max_w )); do
-            step=$poll_s
-            (( step > max_w - waited )) && step=$(( max_w - waited ))
-            (( step > 0 )) && sleep "$step"
-            waited=$(( waited + (step > 0 ? step : 1) ))
-            _tac_cleanroom_runners_in_flight || busy=0
-        done
-        if (( busy == 0 )); then
-            echo "=== PRE-FLIGHT: CI runner idle after ${waited}s — proceeding with clean-room" | tee -a "$LOG"
-            return 0
-        fi
-    fi
-    echo "=== WARN: CI is still active — measurements will be stamped INDICATIVE" \
-         "(re-run when CI is idle for certified results)" | tee -a "$LOG"
-    return 0
+    return "$_rc"
 }
 
 if [[ "${_autotune_preflight_ok:-0}" == "1" ]]; then
@@ -558,7 +540,12 @@ trap '_autotune_exit_prologue' EXIT
 trap '{ echo "=== WRAPPER KILLED by a signal — the rows were NOT measured to a verdict" \
             | tee -a "$LOG"
         exit 130; }' TERM INT
-_autotune_wait_ci_idle
+if ! _autotune_wait_ci_idle
+then
+    echo "=== ABORT: CI is in flight on this box (rc=7) — NOT launching the batch; a row taken" \
+         "beside a CI job is CONTENDED and cannot certify.  Nothing was measured." | tee -a "$LOG"
+    exit 7   # 7 = CI in flight; nothing was measured and nothing stood down
+fi
 _cleanroom_rc=0
 _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
 # v49: rc 7 = a CI runner has a job IN FLIGHT.  The enter left it running and released what
@@ -567,7 +554,12 @@ _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
 # pre-flight above would have done had the job's Worker log not been stale at that moment.
 if (( _cleanroom_rc == 7 )) && [[ -z "${_autotune_barred_ci:-}" ]]; then
     _autotune_barred_ci=1
-    _autotune_wait_ci_idle
+    if ! _autotune_wait_ci_idle
+    then
+        echo "=== ABORT: CI is STILL in flight after the clean-room refused (rc=7) — nothing was" \
+             "measured, and nothing was stood down" | tee -a "$LOG"
+        exit 7   # 7 = CI still in flight after the clean-room's own refusal
+    fi
     _cleanroom_rc=0
     _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
 fi
