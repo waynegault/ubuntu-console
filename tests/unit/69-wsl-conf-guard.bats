@@ -171,6 +171,12 @@ EOF
     # otherwise repairing one truncation re-introduces the boot-time CIFS failure.
     grep -qx 'enabled = true' "$TAC_WSL_CONF"
     grep -qx 'mountFsTab = false' "$TAC_WSL_CONF"
+    # [network] is regenerated, so the mirrored-mode loopback key must be written back
+    # with it.  It moved out of .wslconfig's [wsl2] block on 2026-12-10 because WSL 3.0.5
+    # does not read it there — every start logged Windows Event ID 0 "Unknown key
+    # 'wsl2.hostAddressLoopback' in C:\Users\wayne\.wslconfig:7", so the setting was inert
+    # while looking present.  A repair that omitted it would lose it the same silent way.
+    grep -qx 'hostAddressLoopback = true' "$TAC_WSL_CONF"
 
     # The before-copy must exist somewhere this user owns.  Writing it beside the
     # target (root-owned /etc) is the defect that made the guard abort forever.

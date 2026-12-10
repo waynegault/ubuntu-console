@@ -3,6 +3,14 @@
 # Module: 14-wsl-extras
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
+# Module Version: 15
+#   v15 (2026-12-10): the regenerated [network] block carries `hostAddressLoopback = true`.
+#   The key sat in C:\Users\wayne\.wslconfig's [wsl2] block, where WSL 3.0.5 does not read
+#   it: every start logged Windows Event ID 0 "Unknown key 'wsl2.hostAddressLoopback' in
+#   C:\Users\wayne\.wslconfig:7", so mirrored-mode loopback was inert while the config
+#   looked like it had set it.  Moving it to the section WSL reads is only half a repair
+#   while this function regenerates that section from scratch — a truncation repair would
+#   drop the key and restore the same silent state — so the template now writes it.
 # Module Version: 14
 #   v14 (2026-12-07): the repair neither regenerates the whole file nor refuses to act
 #   when it can act.  Two defects, both measured against the live /etc/wsl.conf:
@@ -265,9 +273,18 @@ function __tac_ensure_wsl_conf() {
     # The repair owns four sections.  Everything else in the file is carried over
     # verbatim — regenerating the whole file used to delete a [user] default=... line,
     # which changes the default WSL user at the next boot.
+    # `hostAddressLoopback = true` joins the [network] block on 2026-12-10.  It was
+    # carried in C:\Users\wayne\.wslconfig's [wsl2] block, where WSL 3.0.5 does not read
+    # it: every start logged Windows Event ID 0 "Unknown key 'wsl2.hostAddressLoopback' in
+    # C:\Users\wayne\.wslconfig:7", so the setting was silently inert while its presence
+    # suggested mirrored-mode loopback was on.  [network] is the section WSL reads, and
+    # this repair regenerates it — so a repair that omitted the key would lose it the same
+    # silent way.  It is only consulted under networkingMode=mirrored and is ignored
+    # otherwise, so one shared value is correct on both boxes.
     _content="$(printf '%s\n' \
         '[network]' \
         "generateResolvConf = $_resolv" \
+        'hostAddressLoopback = true' \
         '[boot]' \
         'systemd=true' \
         '[interop]' \
