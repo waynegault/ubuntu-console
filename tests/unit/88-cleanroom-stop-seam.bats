@@ -75,6 +75,12 @@ _enter() {
             printf "%s\n" "$*" >> "$SYS_LOG"
             return 0
         }
+        # The runner census is the SANDBOX: v51 asks "is CI busy" before any stop, and the
+        # live CI state on this machine must not decide the case (a job in flight would
+        # refuse it), so the answer comes from the stubs below.
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids()  { :; }
         LLM_AUTOTUNE_CENSUS="llama-cuda-qwen3embedding-embed.service"
         _tac_cleanroom_enter "$1" "llama-cuda-qwen3coder-30b-chat.service" "" --quiet
     ' _ "$REPO_ROOT"
@@ -114,6 +120,10 @@ EOS
         source "$1/bin/_tac-bin-lib.sh"
         systemctl() { return 0; }
         _tac_cleanroom_reap_unsupervised() { printf "REAPED\n"; }
+        # v51 asks "is CI busy" before any stop — answered from the SANDBOX, never the box.
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids()  { :; }
         LLM_AUTOTUNE_CENSUS=""
         _tac_cleanroom_enter "$1" "" "" --quiet
     ' _ "$REPO_ROOT"
@@ -157,6 +167,39 @@ _enter_with_runners() {
     [[ "$output" == *"EXIT=7 HELD="* ]]
     [[ "$output" == *"has a job IN FLIGHT - leaving CI alone"* ]]
     [[ "$output" == *"REFUSING"* ]]
+}
+
+@test "v51: a busy CI runner refuses BEFORE the fleet switch and before any stop" {
+    # Measured 2026-12-10 05:40:25, `model autotune 1`: the entry switched the fleet primary
+    # and stopped the serving lane, and only THEN did the runner hold name a busy runner and
+    # return 7 — a chat-lane outage for a sweep that measured nothing, recovered only because
+    # the EXIT trap happened to run.  The refusal must be the FIRST decision the entry makes.
+    # The witness is the stop log, not the exit code: an entry that refuses after the tear-down
+    # also exits 7.
+    # FALSIFICATION: delete the early `_tac_cleanroom_runners_in_flight` arm in
+    # _tac_cleanroom_enter and $SYS_LOG gains the watchdog/tenant/lane stops before the refusal.
+    export TAC_CLEANROOM_ALLOW_STOPS=1
+    export STUB_RUNNERS="424242|$SANDBOX/idle-runner"
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        pgrep() { return 1; }
+        systemctl() {
+            if [[ "${1:-}" == "--user" && "$2" == "is-active" ]]; then return 0; fi
+            printf "%s\n" "$*" >> "$SYS_LOG"
+            return 0
+        }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids()  { printf "%s\n" "$STUB_RUNNERS"; }
+        _tac_cleanroom_runner_busy_dir() { return 0; }
+        _tac_cleanroom_runner_ctl() { return 0; }
+        LLM_AUTOTUNE_CENSUS="llama-cuda-qwen3embedding-embed.service"
+        _tac_cleanroom_enter "$1" "llama-cuda-qwen3coder-30b-chat.service" "" --quiet
+        printf "EXIT=%s\n" "$?"
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"EXIT=7"* ]]
+    [ ! -s "$SYS_LOG" ]
+    [[ "$output" == *"Nothing was stood down"* ]]
 }
 
 @test "v49: an idle unit-less runner is held at SIGSTOP and resumed at restore" {
@@ -259,6 +302,10 @@ EOS
             return 0
         }
         LLM_AUTOTUNE_CENSUS=""
+        # The UNIT census stays real (the stub above declares the two units); the PROCESS
+        # census is the sandbox, so the live runners on this box cannot decide the case.
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_pids() { :; }
         _tac_cleanroom_enter "$1" "" ""
     ' _ "$REPO_ROOT"
     [ "$status" -eq 0 ]

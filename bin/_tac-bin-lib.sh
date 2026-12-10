@@ -16,7 +16,12 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 51
+# Module Version: 52
+#   v52 (2026-12-10): a CI job in flight refuses the sweep BEFORE the fleet switch and before
+#     any stop, as a PURE READ.  On 05:40:25 the entry switched the fleet primary and stopped
+#     the serving lane, and only then did the runner hold name a busy runner and return 7 —
+#     a chat-lane outage for a sweep that measured nothing.  The later hold still asks the
+#     same question (a job can start in the gap) and still releases what it held.
 #   v51 (2026-12-10): the exclusive VRAM-baseline verdict charges a gap to a PROCESS only
 #     when one can be NAMED (`_tac_cuda_contenders`: CUDA llama builds by exe, unioned with
 #     compute-apps).  Measured 2026-12-10 12:33-12:47 on the XPS15-9520: `model bench`
@@ -1875,9 +1880,10 @@ _tac_cleanroom_stops_allowed() {
 }
 
 # _tac_cleanroom_enter [repo_root] [lane_unit] [log_file] [quiet] — isolate GPU and CPU for
-# clean-room measurement.  Switches fleet model off the primary lane, holds watchdogs,
-# stops declared census tenants, holds actions.runner.* CI services, reaps unsupervised
-# CUDA servers, stops the primary lane, and waits for VRAM to drain.
+# clean-room measurement.  Refuses first (v51) while a CI runner has a job in flight or the
+# card is another run's — nothing is touched in either case.  Then switches the fleet model
+# off the primary lane, holds watchdogs, stops declared census tenants, holds actions.runner.*
+# CI services, reaps unsupervised CUDA servers, stops the primary lane, and drains the card.
 # _tac_cleanroom_runner_ctl <scope> <action> <unit> [flags...] — one runner unit driven in its
 # OWN systemd scope.  A user unit needs `--user`; a SYSTEM unit needs root, so its action goes
 # through `sudo -n` (never a prompt: a sweep must not hang waiting for a password) and its
@@ -2175,8 +2181,9 @@ _tac_cleanroom_foreign_tenant() {
 # each hold so a killed sweep is recoverable by bin/ci-runner-guard.sh.  Returns 0 on entry, 1
 # when the box could not be cleared, 5 when the GPU belongs to another tenant — in which case
 # NOTHING is stopped or switched, because a run that cannot measure must not stand the fleet
-# down for nothing — and 7 when a CI runner has a job IN FLIGHT (v49): the job is left to
-# finish, the runners held so far are released, and nothing is measured.
+# down for nothing — and 7 when a CI runner has a job IN FLIGHT (v49): refused before anything
+# is touched (v51), or, if the job appeared in the gap, leaving the job running and releasing
+# what had been held by then.  Nothing is measured either way.
 _tac_cleanroom_enter() {
     local _default_repo
     _default_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -2204,14 +2211,32 @@ _tac_cleanroom_enter() {
         return 5   # 5 = another tenant owns the card; nothing stood down, nothing measured
     fi
 
-    _TAC_CLEANROOM_ENTERED=1
-
-    _tac_cleanroom_switch_fleet "$_lane"
-
     # A test must never stop a production unit (measured 2026-11-14, three times).
     # Predicate and safety argument: _tac_cleanroom_stops_allowed above.
     local _stops_allowed=0
     _tac_cleanroom_stops_allowed && _stops_allowed=1
+
+    # A CI JOB IN FLIGHT IS ASKED BEFORE THE FLEET IS SWITCHED OR ANYTHING IS STOPPED (v51).
+    # This is the same question the runner hold asks below, so a race is still refused there;
+    # here it is asked as a PURE READ, because the refusal costs the caller the whole run and
+    # it must not cost the box its serving lane as well.  Measured 2026-12-10 05:40:25,
+    # `model autotune 1`: the fleet primary was switched to the hosted API and the chat lane
+    # stopped, the runner hold then named a busy runner, and the entry refused with 7 —
+    # a serving outage for a sweep that measured nothing.  An EXIT trap loses the restore on
+    # SIGKILL/OOM, so the exposure is not always recovered.
+    if (( _stops_allowed == 1 )) && [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]] \
+        && _tac_cleanroom_runners_in_flight; then
+        _tac_cleanroom_warn \
+            "=== clean-room: REFUSING — a CI runner has a job IN FLIGHT; a row taken beside it" \
+            "is CONTENDED (measured 8-15x).  Nothing was stood down and nothing will be" \
+            "measured; re-run when CI is idle."
+        _TAC_CLEANROOM_ENTERED=0
+        return 7   # 7 = CI in flight; no stop, no fleet switch, nothing measured
+    fi
+
+    _TAC_CLEANROOM_ENTERED=1
+
+    _tac_cleanroom_switch_fleet "$_lane"
 
     # A RUNNER CENSUS NEEDS NO STOP (v49).  The runner hold sits inside the stops_allowed gate
     # below only because every stop does; reading /proc and REPORTING is not a stop, and
