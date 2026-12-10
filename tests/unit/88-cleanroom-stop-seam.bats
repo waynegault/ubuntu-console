@@ -314,3 +314,53 @@ EOS
     ! grep -q "SUDO CALLED" "$SYS_LOG"
     [[ "$output" == *"NOT holding system runner actions.runner.sys.service"* ]]
 }
+
+# ── the fleet switch's RETURN ────────────────────────────────────────────────
+# The clean-room switches the fleet off the lane it denies and restores it on exit, and until
+# now NO case exercised either half: this suite points OPENCLAW_CONFIG at an absent file so the
+# sweep is skipped, and nothing else names _TAC_CLEANROOM_FLEET_SWITCHED.  Measured 2026-12-10:
+# a finished `autotune-rows.sh 3` left the fleet on the sweep model with its slot intact and no
+# line anywhere saying why — the restore ran from the run's FROZEN snapshot, and a snapshot can
+# be reaped by another run's cleanup before a long run ends.
+
+@test "fleet restore: a run whose snapshot lost fleet-model.sh still restores, through the real checkout" {
+    # What this case would catch: the silent skip.  The old code was `if [[ -f snap/tool ]]`
+    # with no else, so a vanished snapshot left the fleet on the paid lane and said nothing.
+    # The slot is an absolute path and restore is idempotent, so the real checkout must answer.
+    export TAC_STATE_DIR="$BATS_TEST_TMPDIR/state"
+    mkdir -p "$TAC_STATE_DIR"
+    printf '%s\n' "cuda-qwen4-35b-a3b/qwen4-35b-a3b" > "$TAC_STATE_DIR/fleet-model.saved"
+    export OPENCLAW_CONFIG="$SANDBOX/openclaw.json"
+    printf '%s\n' '{"agents":{"defaults":{"model":{"primary":"cheaperinference-deepseek-flash/deepseek-v4.1-flash-1017"}}}}' \
+        > "$OPENCLAW_CONFIG"
+    mkdir -p "$SANDBOX/stub"
+    cat > "$SANDBOX/stub/openclaw" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "models" && "${2:-}" == "set" ]]; then
+    python3 -c '
+import json, sys
+path, model = sys.argv[1], sys.argv[2]
+doc = json.load(open(path, encoding="utf-8"))
+doc["agents"]["defaults"]["model"]["primary"] = model
+open(path, "w", encoding="utf-8").write(json.dumps(doc))
+' "$OPENCLAW_CONFIG" "$3"
+fi
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub/openclaw"
+    export PATH="$SANDBOX/stub:/usr/bin:/bin"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_FLEET_SWITCHED=1
+        _TAC_CLEANROOM_REPO="$2/gone-snapshot"
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT" "$SANDBOX"
+
+    [ "$status" -eq 0 ]
+    # The observable is the CONFIG, not the warning: the fleet is back on the local lane...
+    [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["agents"]["defaults"]["model"]["primary"])' "$OPENCLAW_CONFIG")" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
+    # ...and the slot is consumed, so a later run cannot restore a stale primary.
+    [ ! -e "$TAC_STATE_DIR/fleet-model.saved" ]
+}

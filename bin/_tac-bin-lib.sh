@@ -16,7 +16,17 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 53
+# Module Version: 54
+#   v54 (2026-12-10): the clean-room's fleet restore falls back to the REAL checkout when the
+#     run's frozen snapshot no longer has a fleet-model.sh — and says so.  Measured the same
+#     day: a finished `autotune-rows.sh 3` left the fleet on the sweep model with its slot
+#     intact and nothing on disk explaining it.  A long run executes from
+#     /tmp/llm-harness-snap.*, and another run's cleanup reaps those trees BY AGE, so a run
+#     can outlive its own copy of the tool; the old `if [[ -f ]]` then skipped the restore in
+#     SILENCE, which is the one outcome nobody can see.  The slot is an absolute path and
+#     `restore` is idempotent, so the real checkout answers; only when neither copy exists
+#     does it refuse by name with the command a human needs.  untested until now: no case
+#     exercised the fleet switch-or-restore path at all.
 #   v53 (2026-12-10): a `-12` (-ENOMEM) that lands AFTER the model load no longer refuses
 #     a card that then served.  The gate superseded a critical line only when it was older
 #     than the newest load, so a residency refusal raised mid-generation — the normal shape
@@ -2423,11 +2433,27 @@ _tac_cleanroom_restore() {
     if (( ${_TAC_CLEANROOM_FLEET_SWITCHED:-0} == 1 )); then
         _TAC_CLEANROOM_FLEET_SWITCHED=0
         local _fleet_script="${_TAC_CLEANROOM_REPO:-}/bin/fleet-model.sh"
-        if [[ -f "$_fleet_script" ]]; then
-            if ! bash "$_fleet_script" restore; then
-                _tac_cleanroom_warn \
-                    "clean-room: FAILED to restore fleet model - run bin/fleet-model.sh restore"
-            fi
+        # A FROZEN SNAPSHOT CAN BE GONE BY THE TIME THE RUN ENDS (v53), and this used to skip
+        # the restore in SILENCE.  Measured 2026-12-10: a finished `autotune-rows.sh 3` left
+        # the fleet on the sweep model with its slot intact, and nothing on disk said why.  A
+        # long run executes from /tmp/llm-harness-snap.* and another run's cleanup reaps those
+        # trees BY AGE, so a run can outlive its own copy of this tool.  The slot is an
+        # absolute path and `restore` is idempotent, so the real checkout answers instead;
+        # only when NEITHER exists does this refuse, by name, with the command a human needs.
+        if [[ ! -f "$_fleet_script" ]]
+        then
+            _fleet_script="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/fleet-model.sh"
+            _tac_cleanroom_warn \
+                "clean-room: the run's snapshot has no fleet-model.sh - restoring through $_fleet_script"
+        fi
+        if [[ ! -f "$_fleet_script" ]]
+        then
+            _tac_cleanroom_warn \
+                "clean-room: FAILED to restore fleet model - no fleet-model.sh to run; run bin/fleet-model.sh restore"
+        elif ! bash "$_fleet_script" restore
+        then
+            _tac_cleanroom_warn \
+                "clean-room: FAILED to restore fleet model - run bin/fleet-model.sh restore"
         fi
     fi
 }
