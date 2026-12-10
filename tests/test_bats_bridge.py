@@ -960,3 +960,58 @@ def test_filtered_run_gives_the_process_more_budget_than_the_case(
 
     assert seen, "the filtered path never called _run_bats"
     assert seen[0] > 120, f"the process budget {seen[0]}s does not exceed the case budget 120s"
+
+
+def test_a_renamed_bridged_id_is_dropped_and_NAMED_not_fatal() -> None:
+    """An editor's cached id for a renamed case must not cost the whole run.
+
+    Measured 2026-12-10: the VS Code Testing panel asked for 104 saved ids and one of them
+    no longer existed, because that BATS case was RENAMED ("exclusive: a shared-memory box
+    keeps the byte bound").  pytest answered the stale id with "ERROR: not found" and
+    exit 4 **before running any of the other 103** — the panel showed "0 test(s)".
+
+    What this case would catch: a configure hook that drops too much (the live id and the
+    other modules' ids must survive), one that drops silently (the stale id must be NAMED,
+    or a genuinely vanished case loses its coverage with no trace), and one that only
+    looks right on the ids that happen to exist today — the stale id here is DERIVED from
+    a live one, so it cannot go stale itself.
+    """
+    conftest = _tests_conftest()
+    generated = sorted(_generated_tests())
+    assert generated, "expected the bridge to generate at least one case"
+    live = generated[0]
+    stale = f"{live}_renamed"
+    other = "tests/test_some_other_module.py::test_something"
+    config = type(
+        "_Config", (), {"args": [f"tests/test_bats_bridge.py::{stale}", f"tests/test_bats_bridge.py::{live}", other]}
+    )()
+
+    conftest.pytest_configure(config)
+
+    assert config.args == [f"tests/test_bats_bridge.py::{live}", other], config.args
+
+
+def test_a_dropped_bridged_id_is_printed_and_an_unreadable_bridge_drops_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The drop is SAID; and when the bridge cannot be read, nothing is dropped.
+
+    Two halves of one contract.  The stale id must be visible in the run's own output
+    (otherwise a case that really disappeared is lost without a trace), and an
+    unanswerable question must fall back to pytest's normal behaviour rather than
+    guessing which ids are dead.
+    """
+    conftest = _tests_conftest()
+    generated = sorted(_generated_tests())
+    assert generated, "expected the bridge to generate at least one case"
+    stale = f"{generated[0]}_renamed"
+
+    config = type("_Config", (), {"args": [f"tests/test_bats_bridge.py::{stale}"]})()
+    conftest.pytest_configure(config)
+    assert config.args == [], config.args
+    assert stale in capsys.readouterr().err, "a dropped id must be named in the output"
+
+    monkeypatch.setattr(conftest, "_bridge_names", lambda: None)
+    untouched = type("_Config", (), {"args": [f"tests/test_bats_bridge.py::{stale}"]})()
+    conftest.pytest_configure(untouched)
+    assert untouched.args == [f"tests/test_bats_bridge.py::{stale}"], untouched.args

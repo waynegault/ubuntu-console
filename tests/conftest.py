@@ -319,6 +319,80 @@ def _release_heavy_job_session() -> None:
         _HEAVY_JOB_FD = None
 
 
+def _bridge_names() -> set[str] | None:
+    """Every test name the BATS bridge defines, hand-written and generated alike.
+
+    The module namespace IS that set: one function per generated id is installed into
+    ``globals()`` beside the bridge's own cases.  Reading it here, rather than
+    re-implementing the sanitiser and the digest, is what stops the two drifting.
+    None means "cannot tell", and the caller then leaves the selection alone: a stale id
+    must not become a dropped id on a guess.
+    """
+    try:
+        import test_bats_bridge as bridge
+    except ImportError as exc:
+        # Stated, not swallowed: an unimportable bridge is collection's failure to report,
+        # and dropping ids on a guess would hide it.  The selection is left alone.
+        print(
+            f"[pytest] cannot import the BATS bridge ({exc}) - leaving the selection unfiltered",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return set(vars(bridge))
+
+
+def _stale_bridge_ids(args: list[str]) -> list[str]:
+    """The args that name a bridged test the bridge no longer defines.
+
+    Scope is deliberately narrow.  Only ``test_bats_bridge.py::<name>`` args are
+    considered, because those are the ids an editor CACHES; a missing id for any other
+    module is a real mistake and must still stop the run.
+    """
+    candidates = [arg for arg in args if _names_bridge(arg)]
+    if not candidates:
+        return []
+    live = _bridge_names()
+    if live is None:
+        return []
+    return [arg for arg in candidates if arg.partition("::")[2] not in live]
+
+
+def _names_bridge(arg: str) -> bool:
+    """True for ``<...>/test_bats_bridge.py::<name>``, whatever form the path takes."""
+    return "::" in arg and Path(arg.partition("::")[0]).name == "test_bats_bridge.py"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Drop a bridged node id that no longer exists, instead of aborting the whole run.
+
+    Measured 2026-12-10: the VS Code Testing panel asked for 104 saved ids, and one of
+    them — ``..._exclusive_with_no_census_the_byte_bound_is_unchanged`` — no longer
+    existed because that BATS case was RENAMED ("exclusive: a shared-memory box keeps
+    the byte bound") in the same commit that changed its behaviour.  The bridge's ids are
+    stem + case name, so a rename moves the id, and pytest answered the stale one with
+    "ERROR: not found" and **exit 4 before running any of the other 103**.  The same
+    class is recorded in the bridge's own docstring (2026-09-15, a truncated id VS Code
+    still held): an editor's cache is not a test failure, and it must not stand in for
+    the run.
+
+    The drop is SAID, never silent: each stale id is printed by name, so a case that
+    really did vanish is visible rather than quietly losing coverage.
+    """
+    args = list(config.args)
+    stale = _stale_bridge_ids(args)
+    if not stale:
+        return
+    drop = set(stale)
+    config.args = [arg for arg in args if arg not in drop]
+    for arg in stale:
+        print(
+            f"[pytest] dropped a stale bridged node id (that BATS case was renamed or removed): {arg}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def pytest_collection_finish(session: pytest.Session) -> None:
     """Gate a BATS-carrying SELECTION behind the box's heavy-job lock, and prune stale ids.
 
