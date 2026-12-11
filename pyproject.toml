@@ -60,7 +60,11 @@ check_untyped_defs = true
 # ARE installed and ship py.typed, so this override only changes their CI
 # resolution — it does not stop checking them where they exist.
 [[tool.mypy.overrides]]
-module = ["torch", "transformers", "yaml"]
+# huggingface_hub (2026-12-11): tools/hf_local.py imports it INSIDE the function that
+# needs it, and the real download path is the `hf` CLI (`bin/llm-pull` refuses when `hf`
+# is absent).  CI installs neither the package nor a stub, so mypy read import-not-found
+# and failed the Python job on ea88eb2f; the import is optional by design, not a gap.
+module = ["torch", "transformers", "yaml", "huggingface_hub"]
 ignore_missing_imports = true
 
 # NOTE (2026-10-09): pyright has no per-module import override, so the deps genuinely
