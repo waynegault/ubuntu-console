@@ -28,7 +28,7 @@ bash	beam_neighbors	scripts/autotune-model.sh	used	call:bash:beam_neighbors	used
 bash	__llm_build_opencl	scripts/11e-llm-model.sh	used	call:bash:__llm_build_opencl	used	11e-llm-model.sh:6923 mention
 bash	__model_usage	scripts/11e-llm-model.sh	used	call:bash:__model_usage	used	11e-llm-model.sh:5887 mention
 bash	mk_diverged	scripts/cache-ram-probe.sh	used	call:bash:mk_diverged	used	cache-ram-probe.sh:599 call
-bash	_tac_gpu_used_mib	bin/_tac-bin-lib.sh	used	call:bash:_tac_gpu_used_mib	used	cache-ram-probe.sh:938 call
+bash	_tac_gpu_used_mib	bin/_tac-lib-gpu.sh	used	call:bash:_tac_gpu_used_mib	used	cache-ram-probe.sh:938 call (moved by the 2026-12-10 library split)
 bash	_gpu_clock_mhz	scripts/slots-probe.sh	used	call:bash:_gpu_clock_mhz	used	slots-probe.sh:301 call
 bash	__llm_registry_sync_state	scripts/11a-llm-registry.sh	used	call:bash:__llm_registry_sync_state	used	11a-llm-registry.sh:104 mention
 bash	ocgs	scripts/04-aliases.sh	used	call:bash:ocgs	used	09c-oc-core.sh:502 mention
@@ -98,7 +98,7 @@ bash	__up_apt_update	scripts/08-maintenance.sh	used	call:bash:__up_apt_update	us
 bash	__calc_ctx_size	scripts/11d-llm-gpu.sh	used	call:bash:__calc_ctx_size	used	11e-llm-model.sh:926 call
 bash	__oc_gateway_started	scripts/09a-oc-gateway.sh	used	call:bash:__oc_gateway_started	used	09a-oc-gateway.sh:1115 mention
 bash	__probe_exit_cleanup	scripts/cache-ram-probe.sh	used	call:bash:__probe_exit_cleanup	used	cache-ram-probe.sh:917 string
-bash	_tac_cgroup_unit	bin/_tac-bin-lib.sh	used	call:bash:_tac_cgroup_unit	used	_tac-bin-lib.sh:908 call
+bash	_tac_cgroup_unit	bin/_tac-lib-gpu.sh	used	call:bash:_tac_cgroup_unit	used	_tac-lib-gpu.sh:152 call (moved by the 2026-12-10 library split)
 bash	ensure_armed	bin/autotune-resume.sh	used	call:bash:ensure_armed	used	autotune-resume.sh:1249 mention
 bash	__oc_purge_wait_rpc	scripts/09c-oc-core.sh	used	call:bash:__oc_purge_wait_rpc	used	09c-oc-core.sh:1299 call
 bash	_attr_argv	bin/gpu-busy.sh	used	call:bash:_attr_argv	used	gpu-busy.sh:1088 call
