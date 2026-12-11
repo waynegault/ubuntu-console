@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-freeze ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-11): a hermetic run (TAC_BENCH_HERMETIC=1) declines the freeze.  It measures
+#     nothing, so there is no offset to protect — and the re-exec moved PWD into the /tmp
+#     snapshot, which broke the worktree-wrapper test that sets the seam.  Same declaration
+#     `_tac_ci_gate` and `11g-llm-bench.sh` now honour.
 #   v6 (2026-12-10): export TAC_HARNESS_ORIG_REPO across the frozen re-exec so a run whose
 #     snapshot is reaped by age after TAC_FREEZE_REAP_AFTER_MIN still knows the real checkout
 #     root for _tac_cleanroom_restore's fleet-model.sh fallback.
@@ -121,6 +125,16 @@ function __tac_freeze_cleanup() {
 
 # __tac_freeze_reexec — see the header contract above.
 function __tac_freeze_reexec() {
+    # A HERMETIC RUN IS NOT A MEASUREMENT (2026-12-11).  The freeze exists to stop a peer's
+    # in-place edit corrupting a LONG measurement by shifting bash's byte offset; a hermetic
+    # run measures nothing, and re-exec'ing it from /tmp changes the PWD the sandbox asserts
+    # on (tests/test_bench_autotune_safety.py read `repo=/tmp/llm-harness-snap.*`, not its own
+    # worktree).  Declining here keeps the seam consistent with `_tac_ci_gate` and
+    # `11g-llm-bench.sh`, both of which now skip their machine checks for the same declaration.
+    if [[ "${TAC_BENCH_HERMETIC:-0}" == "1" ]]
+    then
+        return 0
+    fi
     if [[ -n "${TAC_HARNESS_SNAPSHOT:-}" ]]
     then
         if [[ "${TAC_HARNESS_SNAPSHOT_OWNER:-0}" == "1" && -z "${__TAC_FREEZE_TRAP_SET:-}" ]]

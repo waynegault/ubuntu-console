@@ -237,7 +237,16 @@ def test_worktree_wrappers_use_their_own_checkout(tmp_path: Path) -> None:
 
     shutil.copy2(REPO_ROOT / "bin" / "autotune-rows.sh", wt / "bin" / "autotune-rows.sh")
     shutil.copy2(REPO_ROOT / "bin" / "bench-rows.sh", wt / "bin" / "bench-rows.sh")
-    for lib_name in ("_tac-bin-lib.sh", "_tac-lib-gpu.sh", "_tac-lib-ci.sh", "_tac-lib-cleanroom.sh"):
+    for lib_name in (
+        "_tac-bin-lib.sh",
+        "_tac-lib-gpu.sh",
+        "_tac-lib-ci.sh",
+        "_tac-lib-cleanroom.sh",
+        # The wrapper sources this BEFORE anything else to snapshot itself
+        # (`__tac_freeze_reexec`).  Without it the sandbox aborted with
+        # "No such file or directory" and the case read as a wrapper fault.
+        "_tac-freeze.sh",
+    ):
         shutil.copy2(REPO_ROOT / "bin" / lib_name, wt / "bin" / lib_name)
 
     # Minimal stub 01-constants.sh inside the worktree to prove it is sourced from wt, not canonical REPO.
@@ -304,6 +313,11 @@ def test_worktree_wrappers_use_their_own_checkout(tmp_path: Path) -> None:
             # the same hermeticity 12/58/68/82/88/92 already use: absence is "free".
             "INVESTIGATOR_GPU_LOCK": str(tmp_path / "nonexistent-gpu.lock"),
             "BENCH_RESUME_PLAN": str(tmp_path / "bench-resume.rows"),
+            # The hermetic seam is an ENVIRONMENT declaration, not a repo constant: the
+            # wrapper sources _tac-freeze.sh and calls __tac_freeze_reexec BEFORE it loads
+            # 01-constants.sh, so a value written only into the stub constants was invisible
+            # to the freeze, which re-exec'd into /tmp and changed PWD (measured 2026-12-11).
+            "TAC_BENCH_HERMETIC": "1",
         }
     )
 

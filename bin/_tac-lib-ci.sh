@@ -6,7 +6,11 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-11): `_tac_ci_gate` honours TAC_BENCH_HERMETIC=1.  The suite declared the
+#     seam, 11g honoured it, and this gate did not — so tests/test_bench_autotune_safety.py
+#     read the machine and refused rc=7 on the CI runner, where the answer can only be
+#     "in flight".  A hermetic run is not a measurement, so it has nothing to contend with.
 #   v3 (2026-12-11): the gate's answer is read after stripping terminal control
 #     sequences.  Measured the same day: the prompt captured "^[[28~c" for a typed 'c'
 #     (a keypad/Page-Down escape), the byte-for-byte case missed it, and the run refused
@@ -549,6 +553,18 @@ _tac_ci_wait_idle() {
 # The choice is ASKED, never taken — cancelling someone's job is theirs to say.
 # TAC_CI_GATE_CHOICE=c|w|r answers without a terminal (scripted use and the suite).
 _tac_ci_gate() {
+    # A HERMETIC RUN IS NOT A MEASUREMENT (2026-12-11).  `scripts/11g-llm-bench.sh` v5
+    # already honours TAC_BENCH_HERMETIC=1, but this gate did not, so the suite's declared
+    # seam was inert on the wrapper path: tests/test_bench_autotune_safety.py sets it,
+    # autotune-rows.sh still asked the machine, and on the CI runner the answer can only
+    # be "in flight" (the job itself is the CI) — the run refused rc=7 and the case failed
+    # on the runner alone.  A hermetic run touches no card, so there is nothing to contend
+    # with; skipping the gate here cannot let a real measurement through, because a
+    # hermetic invocation never produces one.
+    if [[ "${TAC_BENCH_HERMETIC:-0}" == "1" ]]
+    then
+        return 0
+    fi
     _tac_cleanroom_runners_in_flight || return 0
     local _choice="${TAC_CI_GATE_CHOICE:-}"
     if [[ -z "$_choice" ]]
