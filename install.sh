@@ -3,6 +3,14 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.28 (2026-12-11, dependencies are provisioned): the venv is uv-created and carries NO
+#   pip, so nothing installed the Python dependencies locally.  ci.yml installs
+#   .github/ci-requirements.txt and scripts/pyproject.toml declares numpy/scipy for kgraph's
+#   PRIMARY centrality path; neither reached this box, so every commit logged
+#   "Eigenvector centrality (numpy) failed (No module named 'numpy'); using per-component
+#   fallback" and the tool used its weaker path silently (measured 2026-12-11).  deps_install
+#   installs both through uv (pip as the fallback, the exact command printed when neither
+#   exists) and is silent when numpy and scipy already import.
 # v1.27 (2026-12-10, the lane retry is armed at install): a start whose ExecCondition
 #   refuses is SKIPPED by systemd, and Restart= never fires for a skipped start — so a boot
 #   that lost the card to another CUDA lane left this box's primary lane down while the
@@ -122,7 +130,7 @@
 #   systemd/* linking loop (it ran before it, so on a FIRST install the target
 #   units did not exist yet and every alias was skipped), and a skipped alias now
 #   names its missing target on stderr instead of passing silently.
-VERSION="1.25"
+VERSION="1.28"
 # The pre-commit RUNNER, not a hook: .pre-commit-config.yaml pins the hook repos (ruff
 # v0.15.20, pre-commit-hooks v5.0.0) and this pins the binary that executes them.
 # precommit_install below puts it in the repo venv; the version matters because a
@@ -281,6 +289,53 @@ dropin() {
     rm -f "$dest"
     install -m 0644 "$src" "$dest"
     echo "  $dest (copy of $src)"
+}
+
+# deps_install <repo> — the CI toolchain and the kgraph runtime deps, into the repo venv.
+#
+# WHY (measured 2026-12-11): `.venv` is uv-created and carries NO pip, so nothing installs
+# dependencies locally.  ci.yml installs .github/ci-requirements.txt and
+# scripts/pyproject.toml declares numpy/scipy for kgraph's PRIMARY centrality path — neither
+# reached this box's venv, so every commit logged "Eigenvector centrality (numpy) failed
+# (No module named 'numpy'); using per-component fallback" and the tool silently used its
+# weaker path.  uv first (no pip here), pip as the fallback, the exact command printed when
+# neither exists.  SILENT when numpy and scipy both import, so a re-install says nothing.
+deps_install() {
+    local repo="$1" uv_bin
+    local py="$repo/.venv/bin/python3"
+    local req="$repo/.github/ci-requirements.txt"
+    if [[ ! -x "$py" ]]
+    then
+        echo "  no .venv/bin/python3 — dependencies are skipped (create the venv, then re-run)"
+        return 0
+    fi
+    if "$py" -c 'import numpy, scipy' >/dev/null 2>&1
+    then
+        echo "  $py — kgraph runtime deps present (numpy, scipy; skipped)"
+        return 0
+    fi
+    if uv_bin="$(command -v uv)"
+    then
+        if "$uv_bin" pip install --python "$py" -r "$req" &&
+           "$uv_bin" pip install --python "$py" "numpy>=1.26" "scipy>=1.11"
+        then
+            echo "  $py (CI toolchain + kgraph runtime deps via uv)"
+            return 0
+        fi
+        warn "  dependency install via uv FAILED — kgraph falls back to per-component centrality"
+        warn "    $uv_bin pip install --python $py -r $req numpy scipy"
+        return 0
+    fi
+    if [[ -x "$repo/.venv/bin/pip" ]]
+    then
+        if "$repo/.venv/bin/pip" install --quiet -r "$req" "numpy>=1.26" "scipy>=1.11"
+        then
+            echo "  $py (CI toolchain + kgraph runtime deps via pip)"
+            return 0
+        fi
+    fi
+    warn "  WARNING: no uv and no pip in .venv — dependencies were NOT installed"
+    warn "           install uv, then: uv pip install --python $py -r $req numpy scipy"
 }
 
 # pythonpath_pth <repo> — write the repo's import shim into every venv it finds.
@@ -1180,6 +1235,7 @@ pythonpath_pth "$REPO"
 echo ""
 echo "Commit-hook Python gates:"
 precommit_install "$REPO"
+deps_install "$REPO"
 
 if [[ "${PRINT_SUDO:-0}" == "1" ]]
 then
