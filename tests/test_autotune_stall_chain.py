@@ -118,6 +118,11 @@ def test_a_full_stall_chain_does_not_refuse_the_next_row(tmp_path: Path) -> None
         # the `Run Python tests` step hung here while an investigator job held the lock).
         # It is a fixture, not batch work, so it must not contend for the box's lock at all.
         "HEAVY_JOB_LOCK": str(tmp_path / "heavy-job.lock"),
+        # HERMETIC (2026-12-11): this file drives the real script with AUTOTUNE_SELFTEST
+        # canned curves and a sandboxed lock.  Without the declaration the CI gate read the
+        # RUNNER and refused (rc=1, "CI is IN FLIGHT") inside the runner's own job —
+        # measured run 48883789747, two cases red only in CI.
+        "TAC_BENCH_HERMETIC": "1",
     }
     res = subprocess.run(
         ["bash", str(SCRIPT), "1"],
@@ -179,6 +184,11 @@ def test_a_spec_sweep_winner_must_survive_the_same_window_recheck(tmp_path: Path
         "LLM_REGISTRY": str(registry),
         "LLM_STATE_DIR": str(tmp_path / ".llm"),
         "HEAVY_JOB_LOCK": str(tmp_path / "heavy-job.lock"),
+        # HERMETIC (2026-12-11): this file drives the real script with AUTOTUNE_SELFTEST
+        # canned curves and a sandboxed lock.  Without the declaration the CI gate read the
+        # RUNNER and refused (rc=1, "CI is IN FLIGHT") inside the runner's own job —
+        # measured run 48883789747, two cases red only in CI.
+        "TAC_BENCH_HERMETIC": "1",
     }
     res = subprocess.run(
         ["bash", str(SCRIPT), "1"],

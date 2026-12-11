@@ -30,7 +30,7 @@ setup() {
     git -C "$REPO" add -A
     git -C "$REPO" commit -qm init
     # CI must be unset here or the guard skips by design.
-    unset CI GITHUB_ACTIONS
+    unset CI
 }
 
 teardown() {
