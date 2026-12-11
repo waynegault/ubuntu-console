@@ -55,6 +55,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -465,31 +466,57 @@ GH_FALLBACKS = ("/home/linuxbrew/.linuxbrew/bin/gh", "/home/wayne/.local/bin/gh"
 def gh_binary() -> str:
     """Return the gh executable to invoke, independent of the caller's PATH."""
     found = shutil.which("gh")
-    if found:
+    # A path IS a name: `which("gh")` inside a CI job finds ./bin/gh because the runner
+    # is the cwd, and that resolves to the repo's bin DIRECTORY — which _gh_environment
+    # must then reject, because the shim cannot get a real CLI past a directory entry.
+    # `is_dir` is called on a str on purpose: tests replace `shutil` per module with
+    # SimpleNamespace(which=…), and `Path(...)` is fine there but `pathlib.Path.is_dir`
+    # on a str is what this needs.
+    if found and not os.path.isdir(found):
         return found
     for candidate in GH_FALLBACKS:
-        if os.access(candidate, os.X_OK):
+        # gh_binary() is PATH-or-fallbacks, and a fallback that is a DIRECTORY or is the
+        # shim itself names no CLI — the same refusal the `which` hit gets.
+        if _real_cli(candidate, (REPO_DIR / "bin" / "gh").resolve()):
             return candidate
     return "gh"
+
+
+def _real_cli(candidate: str, repo_shim: Path) -> str | None:
+    """The real gh an entry names, or None: not the shim, not executable, not a binary.
+
+    A DIRECTORY is the failure measured 2026-12-11: inside a CI job the runner is the
+    cwd, so `shutil.which("gh")` found ./bin/gh and resolved it to `$PWD/bin` — the
+    repo's Shim DIRECTORY, not the shim.  _gh_environment prepended that directory to
+    PATH, the shim then found only itself, and the gate reported "gh: …/bin/gh is the
+    only gh on PATH" as UNKNOWN — a strict-unknown FAIL on both lint jobs for a tree
+    whose own lint passes.
+    """
+    if os.path.isdir(candidate):
+        return None
+    if not os.access(candidate, os.X_OK):
+        return None
+    if Path(candidate).resolve() == repo_shim:
+        return None
+    return str(Path(candidate).resolve())
 
 
 def _gh_environment(executable: str) -> dict[str, str] | None:
     """Make the real CLI visible to the repo shim without bypassing its token bridge."""
     repo_shim = (REPO_DIR / "bin" / "gh").resolve()
-    if Path(executable).resolve() != repo_shim:
-        return None
-    real_cli = next(
-        (
-            candidate
-            for candidate in GH_FALLBACKS
-            if os.access(candidate, os.X_OK) and Path(candidate).resolve() != repo_shim
-        ),
-        None,
-    )
+    entries = (str(Path(executable).resolve().parent), *GH_FALLBACKS)
+    # Keep the user-site dir ahead of everything a real gh would prepend: a foreign
+    # `gh` there shadows the CLI and makes the gate read a verdict it never asked for.
+    site = sysconfig.get_paths().get("purelib")
+    real_cli = next((hit for entry in entries if (hit := _real_cli(entry, repo_shim))), None)
     if real_cli is None:
         return None
     env = os.environ.copy()
-    env["PATH"] = os.pathsep.join((str(Path(real_cli).parent), env.get("PATH", "")))
+    path = [str(Path(real_cli).parent)]
+    if site:
+        path.append(site)
+    path.append(env.get("PATH", ""))
+    env["PATH"] = os.pathsep.join(path)
     return env
 
 

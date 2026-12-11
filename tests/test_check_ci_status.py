@@ -704,6 +704,44 @@ class TestGhResolutionOrder:
         monkeypatch.setattr(mod, "GH_FALLBACKS", (str(present_but_not_executable), str(usable)))
         assert mod._gh_json([], timeout=30) == {"used": "fallback"}
 
+    def test_a_which_hit_that_is_a_directory_is_skipped(self, tmp_path, monkeypatch) -> None:
+        """Measured 2026-12-11 on the CI runner: ../bin/gh resolved to the repo's bin DIR.
+
+        Inside a job the runner is the cwd, so ``shutil.which("gh")`` found ``./bin/gh`` and
+        ``.resolve()`` produced ``$cwd/bin`` — a directory.  ``_gh_environment`` prepended it
+        to PATH, the shim saw only itself, and the gate read "refusing to exec itself" as
+        strict-unknown, failing both lint jobs on a tree whose own lint passes.
+
+        What this case would catch: a directory accepted as "the real gh", which the shim
+        then cannot use — the shim is the executor here, and it must reach a real binary.
+        """
+        repo = tmp_path / "repo"
+        bin_dir = repo / "bin"
+        bin_dir.mkdir(parents=True)
+        repo_shim = bin_dir / "gh"
+        (tmp_path / "npm-global").mkdir()
+        real = self._script(tmp_path / "npm-global" / "gh", "real")
+        # The SHIM is what executes, so ghost an `gh` binary inside bin/ itself — the same
+        # shape as ~/.local/bin/gh in the real tree.  Without it, which()→bin/ reaches
+        # _gh_json's cmd[0] as a directory, and this case would only prove that a
+        # directory cannot be EXECUTED, not that it was skipped.
+        (bin_dir / "gh").write_text(
+            f'#!/bin/sh\ncase "$PATH" in "{real.parent}":*) printf \'{{"used": "shim"}}\\n\' ;; *) exit 91 ;; esac\n',
+            encoding="utf-8",
+        )
+        repo_shim.chmod(0o755)
+        monkeypatch.setattr(mod, "REPO_DIR", repo)
+        monkeypatch.setattr(mod, "shutil", SimpleNamespace(which=lambda name: str(bin_dir)))
+        monkeypatch.setattr(mod, "GH_FALLBACKS", (str(bin_dir), str(real)))
+        # gh_binary() now refuses a DIRECTORY (2026-12-11) and resolves the real CLI from
+        # the fallbacks; _gh_environment must reject the same directory when the SHIM is
+        # the resolved executable.
+        assert mod.gh_binary() == str(real)
+        env = mod._gh_environment(str(repo_shim))
+        assert env is not None, "a directory hit left the shim with no real gh"
+        assert env["PATH"].split(":")[0] == str(real.parent), env["PATH"]
+        assert mod._gh_json([], timeout=30) == {"used": "real"}
+
     def test_nothing_resolvable_raises_unknown(self, tmp_path, monkeypatch) -> None:
         # gh_binary() falls back to the bare name "gh", which does not exist here, so the
         # exec fails — and the gate must say UNKNOWN rather than return something plausible.
