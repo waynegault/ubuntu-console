@@ -475,31 +475,65 @@ EOS
     : > "$calls"
     printf '%s\n' '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' > "$TAC_TEST_TMPDIR/.empty_registry"
 
+    # DRIVE THE SHIPPED FUNCTION, not the whole bench.  The 2026-12-11 library split
+    # (0dd7ef3b) put the "No on-disk models" exit AHEAD of the timer block, so an
+    # empty-registry __model_bench now returns before it ever asks systemctl (verified:
+    # zero calls), and this case's premise became unreachable.  The contract is the
+    # FUNCTION's: it takes the caller's resolved override and STOPs only.  A stub
+    # systemctl makes that observable with no registry, model or GPU.
     run env PATH="$bin:$PATH" SYSTEMCTL_LOG="$calls" bash -c "source '$REPO_ROOT/env.sh' >/dev/null || exit 125; \
-        LLM_REGISTRY='$TAC_TEST_TMPDIR/.empty_registry' \
-        LLM_BENCH_LOCK_FILE='$LLM_BENCH_LOCK_FILE' \
-        LLM_BENCH_PID_FILE='$LLM_BENCH_PID_FILE' \
         LLM_BENCH_WATCHDOG_TIMER='$LLM_BENCH_WATCHDOG_TIMER' \
-        __model_bench >/dev/null 2>&1 || true"
+        was_active=0; __bench_watchdog_hold was_active \"\$LLM_BENCH_WATCHDOG_TIMER\"; \
+        printf 'active=%s\n' \"\$was_active\""
 
     [[ "$status" -ne 125 ]]
+    [[ "$output" == *"active=1"* ]] || {
+        printf 'output:\n%s\n' "$output"
+        echo "FAIL: an ACTIVE stub timer was not recorded by the hold"
+        return 1
+    }
     # A stub that answered nothing would prove nothing about which name is used.
     local seen; seen=$(cat "$calls" 2>/dev/null || true)
-    # 1. The bench's OWN timer handling goes through the override.
+    # 1. The timer handling goes through the override.
     [[ "$seen" == *fake-watchdog.timer* ]] || {
-        printf 'systemctl calls the bench made:\n%s\n' "${seen:-<none>}"
+        printf 'systemctl calls the hold made:\n%s\n' "${seen:-<none>}"
         echo "FAIL: the bench never addressed LLM_BENCH_WATCHDOG_TIMER"
         return 1
     }
-    # 2. It never STARTS or RESTARTS the real watchdog — the 2026-09-18 hazard.  A stop
-    #    is clean-room holding the unit, which v128 made deliberate; a start would revive
+    # 2. It never names the REAL timer literally.
+    [[ "$seen" != *"llama-watchdog.timer"* ]] || {
+        printf 'systemctl calls the hold made:\n%s\n' "$seen"
+        echo "FAIL: the hold addressed the literal llama-watchdog.timer"
+        return 1
+    }
+    # 3. It never STARTS or RESTARTS a watchdog — the 2026-09-18 hazard.  A stop is
+    #    clean-room holding the unit, which v128 made deliberate; a start would revive
     #    a tenant mid-measurement, which is the thing that must not happen.
-    if grep -E -- '--user (start|restart|try-restart|reload-or-restart) .*llama-watchdog' <<< "$seen" >/dev/null
+    if grep -E -- '--user (start|restart|try-restart|reload-or-restart) ' <<< "$seen" >/dev/null
     then
-        printf 'systemctl calls the bench made:\n%s\n' "$seen"
-        echo "FAIL: the bench STARTS a real watchdog unit — that revives a tenant mid-run"
+        printf 'systemctl calls the hold made:\n%s\n' "$seen"
+        echo "FAIL: the bench STARTS a watchdog unit — that revives a tenant mid-run"
         return 1
     fi
+
+    # 4. And the property the reorder gives us: with nothing to measure, the bench
+    #    touches NO timer at all.  A stopped timer is a change to the box; an empty
+    #    registry should make none.
+    : > "$calls"
+    run env PATH="$bin:$PATH" SYSTEMCTL_LOG="$calls" TAC_BENCH_HERMETIC=1 \
+        bash -c "source '$REPO_ROOT/env.sh' >/dev/null || exit 125; \
+            LLM_REGISTRY='$TAC_TEST_TMPDIR/.empty_registry' \
+            LLM_BENCH_LOCK_FILE='$LLM_BENCH_LOCK_FILE' \
+            LLM_BENCH_PID_FILE='$LLM_BENCH_PID_FILE' \
+            LLM_BENCH_WATCHDOG_TIMER='$LLM_BENCH_WATCHDOG_TIMER' \
+            __model_bench >/dev/null 2>&1 || true"
+
+    [[ "$status" -ne 125 ]]
+    [[ ! -s "$calls" ]] || {
+        printf 'systemctl calls an empty-registry bench made:\n%s\n' "$(cat "$calls")"
+        echo "FAIL: a bench with nothing to measure changed a timer"
+        return 1
+    }
 }
 
 # ===== G) REGRESSION: EXISTING SUITE ALIGNMENT ===============================

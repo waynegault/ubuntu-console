@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-11): the watchdog hold is a FUNCTION, `__bench_watchdog_hold`.  The 2026-12-11
+#     split (0dd7ef3b) put the "No on-disk models" exit ahead of the timer block, so F3's
+#     "empty registry still addresses the timer" premise became unreachable and the case went
+#     red.  A function can be driven directly with a stubbed systemctl — the contract F3
+#     exists for (the OVERRIDE name, never the literal, never a start) is then testable
+#     without a registry, a model, or a GPU.
 #   v5 (2026-12-11): a HERMETIC run (TAC_BENCH_HERMETIC=1) skips the CI gate — a stubbed
 #     run never contends, and inside a CI job the gate's answer is always "in flight"
 #     because the job itself is the CI.  Two suite cases returned 7 on the runner while
@@ -389,6 +395,25 @@ function __bench_eval_python() {
 }
 
 # __model_bench — bench the selected registry rows one at a time, restoring traps after each.
+# __bench_watchdog_hold <flag-nameref> <timer-name> — stop the named watchdog timer and
+# record in the caller's flag whether it was ACTIVE.  STOP ONLY: a start or restart would
+# revive a tenant mid-measurement, which is the 2026-09-18 hazard.  The name is the
+# caller's resolved override (LLM_BENCH_WATCHDOG_TIMER), never a literal — and because it
+# is a function, tests/unit can drive the contract with a stubbed systemctl instead of
+# needing a registry, a model and a GPU.
+function __bench_watchdog_hold() {
+    local -n _bench_wd_flag_ref="$1"
+    local _bench_wd_timer="$2"
+    # swallow-ok: the probe's failure IS the answer — an inactive timer has nothing to stop
+    if systemctl --user is-active --quiet "$_bench_wd_timer" 2>/dev/null
+    then
+        _bench_wd_flag_ref=1
+        # swallow-ok: the active check just passed; a stop failure only warns implicitly
+        systemctl --user stop "$_bench_wd_timer" 2>/dev/null
+    fi
+}
+
+# __model_bench — bench the selected registry rows one at a time, restoring traps after each.
 function __model_bench() {
     local -a bench_selectors=("$@")
     # --eval-only / LLM_BENCH_EVAL_ONLY (v187): rate capability at each row's
@@ -699,12 +724,7 @@ function __model_bench() {
     fi
 
     # swallow-ok: the probe's failure IS the answer: an inactive timer has nothing to stop
-    if systemctl --user is-active --quiet "$bench_watchdog_timer" 2>/dev/null
-    then
-        _bench_watchdog_was_active=1
-        # swallow-ok: timer active check passed immediately above; stop failure only warns implicitly
-        systemctl --user stop "$bench_watchdog_timer" 2>/dev/null
-    fi
+    __bench_watchdog_hold _bench_watchdog_was_active "$bench_watchdog_timer"
 
     # Hold the CUDA suspend marker under this parent bench PID for the whole sweep so
     # child subshells do not stamp short-lived PIDs that read as dead between models.
