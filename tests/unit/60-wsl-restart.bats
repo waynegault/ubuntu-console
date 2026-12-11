@@ -915,3 +915,39 @@ PYGEN
     grep -qF 'if "%RELAUNCHED%"=="0" set FLAG=--new-window' <<<"$rendered" \
         || { echo "the first captured window does not start the fresh instance"; return 1; }
 }
+
+@test "wsl-restart: step 4b nudges the panel AFTER the relaunch, and never gates it (v32)" {
+    # Criterion (measured 2026-12-11, the 22:45 fire): the v31 fresh instance opened the window
+    # at 22:46:46 with the right saved layout and the right persisted session, yet NO qwen daemon
+    # existed until 23:18:34 — the first view resolve attaches over ACP and never spawns `serve`;
+    # a second connect does. So the wrapper must run the nudge after the relaunch, and the nudge
+    # must be non-gating (it exits 0 whatever happens).
+    local rendered nudge
+    rendered=$(cd "$REPO_ROOT" && bin/wsl-restart.sh --dry-run 2>&1 | tr -d '\r')
+    grep -qF 'REM 4b. NUDGE THE PANEL INTO STARTER' <<<"$rendered" \
+        || { echo "there is no step 4b"; return 1; }
+    grep -qF 'qwen-session-nudge.sh' <<<"$rendered" \
+        || { echo "step 4b does not call the nudge helper"; return 1; }
+    # 4b must come AFTER the relaunch calls, or it would nudge a window that does not exist yet
+    local line_relaunch line_nudge
+    line_relaunch=$(grep -n 'call "%CODE_CMD%"' <<<"$rendered" | tail -1 | cut -d: -f1)
+    line_nudge=$(grep -n 'qwen-session-nudge.sh' <<<"$rendered" | head -1 | cut -d: -f1)
+    [ -n "$line_relaunch" ] && [ -n "$line_nudge" ] && [ "$line_nudge" -gt "$line_relaunch" ] \
+        || { echo "step 4b runs before the relaunch (relaunch=$line_relaunch nudge=$line_nudge)"; return 1; }
+
+    nudge="$REPO_ROOT/bin/qwen-session-nudge.sh"
+    [ -x "$nudge" ] || { echo "the nudge helper is not executable"; return 1; }
+    # non-gating: every terminal path exits 0
+    ! grep -qE '^\s*exit [1-9]' "$nudge" || { echo "the nudge has a non-zero exit path"; return 1; }
+    # it must select the window by HANDLE: an empty MainWindowTitle was measured on a live window
+    grep -q 'MainWindowHandle -ne 0' "$nudge" \
+        || { echo "the nudge selects windows by title, which reads empty on this box"; return 1; }
+    # The PowerShell heredoc must be ASCII only: Windows parses those bytes, and a non-ASCII
+    # byte in a .cmd/.ps1 arrived as garbage on 2026-12-11 ("'M' is not recognized"). The shell
+    # comments above it are free to use the repo's em dashes, so this checks the heredoc body.
+    awk "/<<'PS1'/{f=1;next} /^PS1$/{f=0} f" "$nudge" > "$BATS_TEST_TMPDIR/nudge.ps1"
+    [ -s "$BATS_TEST_TMPDIR/nudge.ps1" ] || { echo "the nudge carries no PowerShell heredoc"; return 1; }
+    LC_ALL=C grep -qP '[^\x00-\x7F]' "$BATS_TEST_TMPDIR/nudge.ps1" \
+        && { echo "the nudge's PowerShell heredoc carries non-ASCII bytes"; return 1; }
+    return 0
+}

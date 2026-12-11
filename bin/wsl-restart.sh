@@ -110,7 +110,19 @@
 # wrapper's log is the other tell.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 31
+# Module Version: 32
+#   v32 (2026-12-11): step 4b NUDGES the panel, because a relaunched window does not start the
+#       Qwen daemon by itself. Measured on the 22:45 fire — the v31 fresh instance worked
+#       (`client closed after 0 check(s)`, window opened 22:46:46), the workspace's saved layout
+#       was already right (`activeviewletid = …qwen-code-sidebar`) and the conversation was
+#       already persisted (`qwenCode.webShellSessionId = c41c633f`), yet NO daemon existed until
+#       23:18:34, when the panel was opened by hand. The first view resolve attaches over ACP and
+#       never spawns `serve`; the SECOND connect does (same shape measured 2026-12-08). So the
+#       wrapper now runs bin/qwen-session-nudge.sh through the same distro hop as the gates: it
+#       waits (bounded), asks the palette for "Qwen Code: Focus Chat View", then "Qwen Code: Open",
+#       and reports. It never gates the fire. Its window selection uses MainWindowHandle, not
+#       MainWindowTitle — measured 23:20, the console window was alive with an EMPTY title, so a
+#       title filter found nothing and reported "no VS Code window to drive".
 #   v31 (2026-12-11): the RELAUNCH closes the client and starts a FRESH instance. Measured on the
 #       22:36 fire of that day: every step verified (boot 6ebd8bd93409 -> 84aad0734cb3, relaunch
 #       logged, the session's daemon returned at 22:37:20, ledger absent) and the session was
@@ -404,6 +416,10 @@ FLEET_CMD_UNIX="${TAC_WSL_RESTART_FLEET_CMD:-$HOME/.local/bin/fleet-quiesce.sh}"
 # returns the pages a deleted value freed, and this restart is the one window where nothing
 # holds the state DBs open.  Same stable path convention as the gate.
 COMPACT_CMD_UNIX="${TAC_WSL_RESTART_COMPACT_CMD:-$HOME/.local/bin/vscode-state-compact.sh}"
+# The SESSION NUDGE (v32): after the relaunch, wait for a Qwen daemon and, when the first view
+# resolve did not spawn one, ask the palette for the chat view - that second connect is what
+# starts it. Same stable-path convention as the gates, and it NEVER gates the restart.
+NUDGE_CMD_UNIX="${TAC_WSL_RESTART_NUDGE_CMD:-$HOME/.local/bin/qwen-session-nudge.sh}"
 # The QUIESCE step (1b) the wrapper runs BEFORE `wsl.exe --shutdown`: it stops the OpenClaw
 # gateway and waits for it to go inactive, so the next boot's start is not refused by the state
 # DB's "offline maintenance" marker (see the Module Version note).  Same stable path convention.
@@ -760,7 +776,15 @@ render_relaunch_step() {
         "    echo [%DATE% %TIME%] no captured windows - relaunching the configured folder >> \"%LOG%\"" \
         "    echo [%DATE% %TIME%] relaunching: %CODE_CMD% -n --remote wsl+${DISTRO} ${_folder} >> \"%LOG%\"" \
         "    call \"%CODE_CMD%\" -n --remote wsl+${DISTRO} \"${_folder//%/%%}\" >> \"%LOG%\" 2>&1" \
-        ')'
+        ')' \
+        '' \
+        'REM 4b. NUDGE THE PANEL INTO STARTER (v32, measured 2026-12-11). The relaunched window' \
+        'REM     carries the right saved layout and the right persisted session, but its FIRST' \
+        'REM     view resolve attaches over ACP and never spawns the qwen serve daemon - the 22:45' \
+        'REM     fire opened the window at 22:46:46 and no daemon existed until 23:18:34, when it' \
+        'REM     was opened by hand. A second connect is what spawns it, so the distro-side helper' \
+        'REM     waits, asks the palette for the chat view, and reports. It never gates the fire.' \
+        "wsl.exe -d ${DISTRO} -u wayne -- ${NUDGE_CMD_UNIX} \"${_folder}\" >> \"%LOG%\" 2>&1"
 }
 
 # The wrapper's QUIESCE step (1b), printed by its own function for the same §18.3 reason as the
