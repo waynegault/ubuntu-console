@@ -301,9 +301,13 @@ jobs:
         # DERIVED, not literal: tools/ci-boxes.sh reads config/hosts.d, so a box
         # with no runner cannot be left queued by a workflow that never asked.
         box: ${{ fromJSON(needs.boxes.outputs.boxes) }}
-    # Measured 735 s (12.3 min) on 2026-09-26 — the longest job on the push path, so this cap
-    # is also the longest a hang can hold the single runner.
-    timeout-minutes: 45
+    # Measured 2026-09-26 at 735 s (12.3 min); the suite has since grown to 1849 unit
+    # cases and 2026-12-11 measured it at 1651 cases by the 45-minute cap, i.e. killed
+    # while still PROGRESSING (the uploaded unit-tests.tap names the last case).  A cap
+    # that ends a growing suite is not a verdict, so 90 leaves the measured ~50-minute
+    # unit run plus the integration run a margin.  This is still the longest push job, so
+    # it is also the longest a hang can hold the single runner.
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v7
