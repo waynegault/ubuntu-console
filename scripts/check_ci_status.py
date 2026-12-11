@@ -511,13 +511,21 @@ def _real_cli(candidate: str, repo_shim: Path) -> str | None:
 
 
 def _gh_environment(executable: str) -> dict[str, str] | None:
-    """Make the real CLI visible to the repo shim without bypassing its token bridge."""
-    repo_shim = (REPO_DIR / "bin" / "gh").resolve()
-    entries = (str(Path(executable).resolve().parent), *GH_FALLBACKS)
+    """Give whatever gh is about to run a real CLI on PATH.
+
+    No "is this the checkout's shim" test: in a CI job `~/.local/bin/gh` resolves to the
+    MAIN checkout's shim, not this checkout's, so comparing against `REPO_DIR/bin/gh`
+    returned None and the shim ran with no real CLI (measured 2026-12-11, still
+    "refusing to exec itself" on a tree whose own lint passes).  Prepending the real
+    CLI's directory is harmless when the executable IS the real CLI, and it is what lets
+    a shim exec it while keeping its token bridge.
+    """
+    shim = Path(executable).resolve()
+    entries = (str(shim.parent), *GH_FALLBACKS)
     # Keep the user-site dir ahead of everything a real gh would prepend: a foreign
     # `gh` there shadows the CLI and makes the gate read a verdict it never asked for.
     site = sysconfig.get_paths().get("purelib")
-    real_cli = next((hit for entry in entries if (hit := _real_cli(entry, repo_shim))), None)
+    real_cli = next((hit for entry in entries if (hit := _real_cli(entry, shim))), None)
     if real_cli is None:
         return None
     env = os.environ.copy()
