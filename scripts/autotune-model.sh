@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 204
+# Module Version: 205
+#   v205 (2026-12-11): a HERMETIC run parks NOTHING.  v204 skipped the gate for
+#     TAC_BENCH_HERMETIC but still called _tac_cleanroom_hold_runners, whose process scan
+#     reads /proc directly — so on the CI runner it found that runner's own Runner.Listener,
+#     saw the job in flight and refused, and the e2e sandbox's row was never saved
+#     (row[44] IndexError on the runner, green locally).  A hermetic run measures nothing, so
+#     it has nothing to protect: it neither gates nor parks.  Measured in run 48875917505.
 #   v204 (2026-12-11): a standalone row PARKS the CI listeners; the gate alone was a
 #     point-in-time read.  Measured 19:23: `_tac_ci_gate` saw no Runner.Worker, the BATS job
 #     started while row 2 measured, and the row saved `meas_state=indicative` — a detector,
@@ -4178,7 +4184,9 @@ probe_upward() {
 # clean-room's journal letting bin/ci-runner-guard.sh recover a hard-killed run.  A caller
 # that already entered the clean-room (autotune-rows.sh) owns the hold, so this is
 # standalone-only and its release is guarded the same way.
-if (( ${_TAC_CLEANROOM_ENTERED:-0} != 1 )) && declare -f _tac_ci_gate >/dev/null 2>&1; then
+if (( ${_TAC_CLEANROOM_ENTERED:-0} != 1 )) \
+    && [[ "${TAC_BENCH_HERMETIC:-0}" != "1" ]] \
+    && declare -f _tac_ci_gate >/dev/null 2>&1; then
     if ! _tac_ci_gate; then
         _fail "CI is in flight - refusing; a row taken beside it cannot certify"
     fi
