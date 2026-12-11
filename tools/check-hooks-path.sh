@@ -25,14 +25,14 @@
 # Exit: 0 the hooks belong to this tree; 1 refused, with the reason named on stdout.
 # ==============================================================================
 # AI INSTRUCTION: Increment Module Version on significant changes.
-# Module Version: 5
-#   v5 (2026-12-11): a LINKED worktree is repaired, not refused.  `core.hooksPath` lives in
-#     the shared .git/config, so every linked worktree ran the MAIN tree's hooks, whose
-#     REPO_ROOT resolves to the main tree — a green about a different tree.  v4 printed the
-#     two commands and failed, so `tools/lint.sh` could not pass in any linked worktree
-#     (measured 2026-12-11: the only failure in a clean HEAD worktree was this guard).  It
-#     now enables extensions.worktreeConfig and writes the worktree's own value (git prefers
-#     it), prints what it did, and re-reads; `--no-repair` keeps the old report-only mode.
+# Module Version: 6
+#   v6 (2026-12-11): REVERT the v5 auto-repair.  v5 wrote a per-worktree core.hooksPath and
+#     turned an undeclared peer worktree into a pass — hiding the exact case this guard exists
+#     for.  tests/unit/84 caught it ("the pre-push scratch checkout is skipped, not refused as
+#     a peer worktree": without the marker, status must be 1).  The guard now only READS the
+#     per-worktree value, which git prefers, and still refuses an undeclared peer; a worktree
+#     that wants its own hooks sets them where it is created (fix_hint prints both commands).
+#   v5 (2026-12-11): a LINKED worktree is repaired, not refused — reverted above.
 #   v4 (2026-11-08): the repo-wide `# end of file` sentinel, which every tools/*.sh must
 #     carry — the nightly's hygiene case 131 was red on this file alone.
 #   v3 (2026-11-07): the pre-push hook's materialised checkout is skipped by design. That copy
@@ -65,11 +65,9 @@ die() {
 }
 
 REPO=""
-NO_REPAIR=0
 while (( $# > 0 )); do
     case "$1" in
         --repo) REPO="${2:-}"; shift 2 ;;
-        --no-repair) NO_REPAIR=1; shift ;;
         -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) die 64 "unknown argument: $1" ;;
     esac
@@ -142,20 +140,23 @@ fi
 
 EXPECTED="$(realpath_or_self "$REPO/tools/hooks")"
 
-# A LINKED worktree reads the SHARED core.hooksPath, so it inherits the main tree's value and
-# its hooks judge the main tree.  Git can hold a per-worktree value instead
-# (extensions.worktreeConfig=true + core.hooksPath in the worktree's own config.worktree), and
-# git PREFERS it.  Repair that here rather than printing commands nobody runs: v4 refused, so
-# tools/lint.sh could not pass in ANY linked worktree (measured 2026-12-11 on a clean HEAD
-# worktree — this guard was its only failure).  --no-repair keeps the report-only mode.
+# A LINKED worktree reads the SHARED core.hooksPath unless it has one of its own.  Git PREFERS
+# a per-worktree value (extensions.worktreeConfig=true + core.hooksPath in the worktree's own
+# config.worktree), so the EFFECTIVE value is that one when it exists.
+#
+# This guard READS that value and never writes it.  The criterion tests/unit/84 pins
+# (2026-11-07) is that an UNDECLARED peer worktree — shared value naming another tree, nothing
+# of its own — is REFUSED.  A guard that repaired the config would turn that refusal into a
+# pass and hide the very case it exists for (measured 2026-12-11: v5's auto-repair did exactly
+# that, and case 84 caught it).  A worktree that wants its own hooks sets them where it is
+# created; fix_hint prints both commands.
 IS_LINKED=0
 if [[ -n "$MAIN_WORKTREE" && "$(realpath_or_self "$REPO")" != "$MAIN_WORKTREE" ]]; then
     IS_LINKED=1
 fi
 
+WORKTREE_CFG=""
 if (( IS_LINKED == 1 )); then
-    # git's effective value: the worktree one when the feature is on and a value exists.
-    WORKTREE_CFG=""
     # swallow-ok: an unset boolean option is false, which is git's own answer here
     if [[ "$(git -C "$REPO" config --bool extensions.worktreeConfig 2>/dev/null || echo false)" == "true" ]]; then
         # swallow-ok: an unset per-worktree value exits 1 and the `if !` handles it
@@ -163,47 +164,16 @@ if (( IS_LINKED == 1 )); then
             WORKTREE_CFG=""
         fi
     fi
-    if [[ "$(realpath_or_self "$WORKTREE_CFG")" != "$EXPECTED" ]]; then
-        if (( NO_REPAIR == 1 )); then
-            echo "check-hooks-path: REFUSED — this linked worktree has no hooks path of its own."
-            echo "  expected (per worktree): $EXPECTED"
-            fix_hint "$EXPECTED"
-            exit 1
-        fi
-        write_ok=0
-        # swallow-ok: the failure is not hidden — the else branch below refuses and names it
-        if ! git -C "$REPO" config extensions.worktreeConfig true 2>/dev/null; then
-            write_ok=1
-        fi
-        # swallow-ok: the failure is not hidden — the else branch below refuses and names it
-        if ! git -C "$REPO" config --worktree core.hooksPath "$EXPECTED" 2>/dev/null; then
-            write_ok=1
-        fi
-        if (( write_ok == 0 )); then
-            echo "check-hooks-path: repaired — this linked worktree now carries its own core.hooksPath"
-            echo "  ($EXPECTED; extensions.worktreeConfig enabled). Shared config is untouched."
-        else
-            echo "check-hooks-path: REFUSED — could not write this worktree's own core.hooksPath."
-            fix_hint "$EXPECTED"
-            exit 1
-        fi
-    fi
 fi
 
-# Last value wins in git, so the last line of --get-all is the effective one.
-# An unset value exits 1; the `if !` turns that into the empty value the refusal below reads,
-# so the failure is handled rather than swallowed.
-# swallow-ok: an unset value IS the empty answer the refusal below reports
-if ! CONFIGURED="$(git -C "$REPO" config --get-all core.hooksPath 2>/dev/null | tail -n 1)"; then
-    CONFIGURED=""
-fi
-# In a linked worktree git uses the per-worktree value when it exists.
-if (( IS_LINKED == 1 )); then
-    # swallow-ok: an unset per-worktree value exits 1 and the `if !` handles it
-    if ! WORKTREE_CFG="$(git -C "$REPO" config --worktree --get core.hooksPath 2>/dev/null)"; then
-        WORKTREE_CFG=""
+if [[ -n "$WORKTREE_CFG" ]]; then
+    CONFIGURED="$WORKTREE_CFG"
+else
+    # Last value wins in git, so the last line of --get-all is the effective one.
+    # swallow-ok: an unset value IS the empty answer the refusal below reports
+    if ! CONFIGURED="$(git -C "$REPO" config --get-all core.hooksPath 2>/dev/null | tail -n 1)"; then
+        CONFIGURED=""
     fi
-    [[ -n "$WORKTREE_CFG" ]] && CONFIGURED="$WORKTREE_CFG"
 fi
 
 if [[ -z "$CONFIGURED" ]]; then
