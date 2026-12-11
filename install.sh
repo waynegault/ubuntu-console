@@ -3,6 +3,14 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.29 (2026-12-11, lane autostart follows the box profile): the installer linked
+#   profile-owned lane units but never reconciled which of them are ENABLED, so a lane
+#   armed by hand or on a previous profile kept autostarting beside the new primary.
+#   Measured on asus-n1n-rtx-spark: llama-cuda-qwen3coder-30b-chat was still enabled and
+#   took the card at login beside Qwen4, though the host conf has said since 2026-12-09
+#   that it is absent from LLAMA_LANE_SPECS.  The primary lane is enabled; a lane in
+#   LLAMA_LANE_SPECS or LLAMA_LANE_KEEP_UNITS keeps its own boot state; any other
+#   profile-owned llama-* lane that is enabled is DISABLED by name (startable by hand).
 # v1.28 (2026-12-11, dependencies are provisioned): the venv is uv-created and carries NO
 #   pip, so nothing installed the Python dependencies locally.  ci.yml installs
 #   .github/ci-requirements.txt and scripts/pyproject.toml declares numpy/scipy for kgraph's
@@ -130,7 +138,7 @@
 #   systemd/* linking loop (it ran before it, so on a FIRST install the target
 #   units did not exist yet and every alias was skipped), and a skipped alias now
 #   names its missing target on stderr instead of passing silently.
-VERSION="1.28"
+VERSION="1.29"
 # The pre-commit RUNNER, not a hook: .pre-commit-config.yaml pins the hook repos (ruff
 # v0.15.20, pre-commit-hooks v5.0.0) and this pins the binary that executes them.
 # precommit_install below puts it in the repo venv; the version matters because a
@@ -769,6 +777,72 @@ do
     echo "  repaired stale enable link ${_want#"$HOME"/} -> ../$_want_name"
 done
 unset _want _want_name
+
+# ── Lane autostart follows the PROFILE, not hand state ──────────────────────
+# The profile names the lanes this box serves.  Linking a unit is not a start
+# decision, and nothing used to reconcile the ENABLED set with the table — so a
+# lane armed on a previous profile, or by hand, kept autostarting beside the new
+# primary.  Measured 2026-12-11 on asus-n1n-rtx-spark: llama-cuda-qwen3coder-30b-
+# chat was still enabled and took the card at login (01:08:38 GMT) beside Qwen4,
+# while the host conf has said since 2026-12-09 that Coder is absent from
+# LLAMA_LANE_SPECS and "start it by hand only after stopping Qwen4".  The bench
+# then had to stop it mid-run, printing "resident on the card but not in this
+# box's lane table".
+#
+# THE RULE: the primary lane is enabled (llama-lane-retry.timer's premise); a
+# table lane (LLAMA_LANE_SPECS / LLAMA_LANE_KEEP_UNITS) keeps its own boot state
+# (the measure lane is started on demand); any OTHER profile-owned lane unit that
+# is enabled is DISABLED by name — it is startable by hand, never at boot.
+_repo_phys="$(cd "$REPO" && pwd -P)"
+if tac_host_profile_apply >/dev/null 2>&1
+then
+    _spec_lanes=" "
+    while IFS='|' read -r _sl _sp
+    do
+        [[ -n "$_sl" ]] && _spec_lanes+="$_sl "
+    done <<< "${LLAMA_LANE_SPECS:-}"
+    _keep_lanes=" ${LLAMA_LANE_KEEP_UNITS:-} "
+    _primary="${TAC_HOST_PRIMARY_LANE:-}"
+    for _u in "$HOME"/.config/systemd/user/llama-*.service
+    do
+        [[ -L "$_u" ]] || continue
+        _bn="${_u##*/}"
+        _tgt="$(readlink -f "$_u")"
+        # Only this repo's symlinks, owned by THIS profile, and only lane units: a
+        # watchdog or timer is shared infrastructure and is not judged here.
+        [[ "$_tgt" == "$_repo_phys"/systemd/* ]] || continue
+        [[ "$(tac_host_unit_profile "$_tgt")" == "$HOST_PROFILE" ]] || continue
+        [[ "$_bn" =~ ^llama-(cuda|cpu|xe)- ]] || continue
+        if [[ -n "$_primary" && "$_bn" == "$_primary" ]]
+        then
+            if ! systemctl --user is-enabled --quiet "$_bn" 2>/dev/null
+            then
+                systemctl --user enable "$_bn" >/dev/null 2>&1 \
+                    || warn "  WARNING: could not enable $_bn (this box's primary lane)"
+            fi
+        elif [[ "$_spec_lanes" == *" $_bn "* || "$_keep_lanes" == *" $_bn "* ]]
+        then
+            continue   # a table lane: its boot state is the operator's / the tool's
+        elif systemctl --user is-enabled --quiet "$_bn" 2>/dev/null
+        then
+            if systemctl --user disable "$_bn" >/dev/null 2>&1
+            then
+                # `disable` REMOVES a unit file that is itself a symlink (systemd reads
+                # it as an alias), and these unit files are links into this repo — put
+                # the alias back, or "start it by hand" would find no unit at all.
+                ln -sfn "$_tgt" "$_u"
+                systemctl --user daemon-reload >/dev/null 2>&1
+                echo "  $_bn - disabled (not in this box's lane table; start it by hand)"
+            else
+                warn "  WARNING: could not disable $_bn - it would autostart beside ${_primary:-the lane}"
+            fi
+        fi
+    done
+    unset _u _bn _tgt _spec_lanes _keep_lanes _primary _sl _sp
+else
+    warn "  WARNING: host profile did not apply - lane autostart left as found"
+fi
+unset _repo_phys
 
 # _unit_installed <unit> — is that system unit file present where systemd would load it?
 # A drop-in is read only by a unit that exists, so a declared destination whose unit is

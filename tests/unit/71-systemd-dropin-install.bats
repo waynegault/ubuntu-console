@@ -154,6 +154,38 @@ run_installer() {
     [[ "$output" != *"wsl-investigator.service.d"* ]]
 }
 
+# Measured 2026-12-11 on asus-n1n-rtx-spark: llama-cuda-qwen3coder-30b-chat was
+# still ENABLED and took the card at login beside Qwen4, though the host conf has
+# kept it out of LLAMA_LANE_SPECS since 2026-12-09 ("start it by hand only after
+# stopping Qwen4").  Linking a unit is not a start decision; the enabled set has
+# to follow the box profile.  What this case would catch: an installer that arms
+# the primary lane but leaves a stale lane armed beside it.
+@test "lane autostart: a profile lane outside the table is disabled, table lanes are not" {
+    local _log="$BATS_TEST_TMPDIR/systemctl.log"
+    : > "$_log"
+    cat > "$STUB_DIR/systemctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$_log"
+exit 0
+STUB
+    chmod +x "$STUB_DIR/systemctl"
+
+    run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
+        bash "$REPO_ROOT/install.sh"
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+
+    grep -q 'disable llama-cuda-qwen3coder-30b-chat.service' "$_log" \
+        || { echo "the unlisted lane was not disabled"; return 1; }
+    [[ "$output" == *"llama-cuda-qwen3coder-30b-chat.service - disabled"* ]] \
+        || { echo "out: $output"; return 1; }
+    # A lane the profile DOES name keeps its boot state: the primary and the
+    # always-on embedding lane are never disabled by this pass.
+    ! grep -q 'disable llama-cuda-qwen4-35b-a3b-chat.service' "$_log" \
+        || { echo "the primary lane was disabled"; return 1; }
+    ! grep -q 'disable llama-cuda-qwen3embedding-embed.service' "$_log" \
+        || { echo "the always-on embedding lane was disabled"; return 1; }
+}
+
 @test "drop-in install: a stray an older install created is removed, an operator's file is not" {
     mkdir -p "$FAKE_HOME/.config/systemd/user"
     ln -sfn "$REPO_ROOT/systemd/cpu-affinity-0-7.conf" \
