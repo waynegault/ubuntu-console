@@ -700,7 +700,9 @@ STUB
     # WHOLE suite: the unit run was killed at the 45-min job cap on 2026-12-11, then froze
     # for 57 min at 1,652/1,681 with this case next in line.  `timeout 5` makes a lost
     # rendezvous FAIL (status 124) in seconds instead of consuming a CI run.
-    run env TAC_CI_PROMPT_TIMEOUT=1 TAC_CI_PROMPT_FD="$_fifo" timeout 5 bash -c '
+    # GITHUB_ACTIONS would short-circuit the gate to "REFUSING" before the prompt: the case
+    # tests the PROMPT, which cannot exist under GITHUB_ACTIONS, so the child runs without it.
+    run env -u GITHUB_ACTIONS TAC_CI_PROMPT_TIMEOUT=1 TAC_CI_PROMPT_FD="$_fifo" timeout 5 bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         _tac_cleanroom_runners_in_flight() { return 0; }
         _tac_ci_gate

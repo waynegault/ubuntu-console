@@ -254,6 +254,9 @@ EOF
             printf "42.0 tps\n" > "$LLM_TPS_CACHE"
             return 0
         }
+        # Hermetic: every probe above is stubbed, so the CI gate and the runner park must not
+        # read this box — on the runner the job itself made the gate refuse (48875917505).
+        export TAC_BENCH_HERMETIC=1
         __model_bench
     ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
         "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
@@ -351,6 +354,9 @@ EOF
             printf "42.0 tps\n" > "$LLM_TPS_CACHE"
             return 0
         }
+        # Hermetic: every probe above is stubbed, so the CI gate and the runner park must not
+        # read this box — on the runner the job itself made the gate refuse (48875917505).
+        export TAC_BENCH_HERMETIC=1
         __model_bench
     ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
         "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
