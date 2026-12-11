@@ -1424,7 +1424,9 @@ EOF
     # indicative; a CLAMPED one refuses it outright (v187, see the case below).
     local src
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
-    [[ "$src" == *'__autotune_clock_state nvidia-smi'* ]]
+    # The SMI path is RESOLVED (TAC_SMI_BIN, the suite's own stub seam), so the literal
+    # `… nvidia-smi` the v151 case asserted no longer exists; the wiring is the same call.
+    [[ "$src" == *'__autotune_clock_state "${TAC_SMI_BIN:-nvidia-smi}"'* ]]
     [[ "$src" == *'was not at a steady clock'* ]]
     [[ "$src" == *'VOID: card clamped at'* ]]
 }
