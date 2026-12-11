@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 200
+# Module Version: 201
+#   v201 (2026-12-11): __model_is_embedding no longer reads `dd | grep -qa` under
+#     `set -o pipefail` (tac-exec sets it): grep's early exit SIGPIPEs dd and the pipeline
+#     reported dd's 141, so an embedding export was never recognised and the scan
+#     registered harrier-oss-v1-0.6b as a chat row.  Read the window first instead.
 #   v200 (2026-12-11): `model download` lands at the store's `<model>/<QUANT>/` convention
 #     through tools/hf_local.py (shared with the `hf` wrapper and llm-pull); a name that
 #     cannot be named is a FAIL row with the reason, never a flat or cache download.
@@ -1010,8 +1014,15 @@ function __model_is_embedding() {
         # every chat model.
         *embed*|*bert*) return 0 ;;
     esac
-    # swallow-ok: an unreadable file yields no match, i.e. "not an embedding export", which the scan then handles as before
-    dd if="$fpath" bs=262144 count=1 2>/dev/null | grep -qa 'pooling_type'
+    # `dd | grep -qa` breaks under `set -o pipefail` (tac-exec sets it): grep exits at the
+    # first match, dd takes SIGPIPE and the pipeline's status is dd's 141 — so every
+    # embedding export read as "not an embedding" and the scan registered harrier-oss-v1-0.6b
+    # as a chat row (measured 2026-12-11: `tac-exec model scan` found 4 models, the same scan
+    # from a plain shell found 3).  Read the whole window first: no early close, no SIGPIPE.
+    local _window=""
+    # swallow-ok: an unreadable file yields an empty window, i.e. "not an embedding export"
+    _window="$(dd if="$fpath" bs=262144 count=1 2>/dev/null)" || return 1
+    [[ "$_window" == *pooling_type* ]]
 }
 
 # __model_is_projector <path> — true when a GGUF is a multimodal PROJECTOR, which is not a

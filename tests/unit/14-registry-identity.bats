@@ -936,3 +936,22 @@ HARNESS
     [ "$carried" = "MARKER41|MARKER45|ENGRAM-SENTINEL" ] \
         || { echo "cols 41-51 did not carry: got '$carried'"; grep 'carry.gguf' "$LLM_REGISTRY"; return 1; }
 }
+
+@test "the embedding classifier survives pipefail (tac-exec's shell option)" {
+    # Measured 2026-12-11: `dd if=… | grep -qa pooling_type` under `set -o pipefail`
+    # returned dd's 141 when grep exited at the first match (SIGPIPE), so EVERY embedding
+    # export read as "not an embedding" — tac-exec's scan registered harrier-oss-v1-0.6b as
+    # a chat row while the same scan from a plain shell skipped it.  What this case would
+    # catch: the classifier reading "chat" for a file that declares the pooling key.
+    local src
+    src="$(sed -n '/^function __model_is_embedding()/,/^}/p' "$REPO_ROOT/scripts/11e-llm-model.sh")"
+    local emb="$BATS_TEST_TMPDIR/emb.gguf" chat="$BATS_TEST_TMPDIR/chat.gguf"
+    printf 'GGUF\0pooling_type\0last' > "$emb"
+    printf 'GGUF\0qwen3\0chat' > "$chat"
+
+    run bash -c "set -o pipefail; $src; __model_is_embedding '$emb' qwen3"
+    [ "$status" -eq 0 ] || { echo "an embedding export read as chat under pipefail"; return 1; }
+
+    run bash -c "set -o pipefail; $src; __model_is_embedding '$chat' qwen3"
+    [ "$status" -eq 1 ] || { echo "a chat model was misread as an embedding"; return 1; }
+}
