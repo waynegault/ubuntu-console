@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-11): the gate's answer is read after stripping terminal control
+#     sequences.  Measured the same day: the prompt captured "^[[28~c" for a typed 'c'
+#     (a keypad/Page-Down escape), the byte-for-byte case missed it, and the run refused
+#     while the operator had asked to cancel.  CSI sequences, whitespace and control
+#     characters are removed; anything left that is not exactly c/w/r still refuses.
 #   v2 (2026-12-11): the gate names the CI it refuses for, and can cancel it again.
 #     (1) `gh run list --status in_progress` missed run 48687042773, which read `queued`
 #     at run level while its job "Behavioral BATS (unit + integration) (ARM64)" was
@@ -584,6 +589,17 @@ _tac_ci_gate() {
                 "=== CI gate prompt timed out after ${_prompt_timeout}s — defaulting to REFUSE (rc=7)"
         fi
     fi
+    # A TERMINAL CAN DELIVER CONTROL SEQUENCES AROUND THE KEYSTROKE (measured 2026-12-11:
+    # the prompt read "^[[28~c" and the intended 'c' fell through to REFUSE).  Strip CSI
+    # sequences, whitespace and control characters; anything that is not then exactly one
+    # of c/w/r still refuses, so a stripped standby default never becomes an answer.
+    local _csi=$'\e\[[0-9;?]*[a-zA-Z~]'
+    while [[ "$_choice" =~ $_csi ]]
+    do
+        _choice="${_choice/"${BASH_REMATCH[0]}"/}"
+    done
+    _choice="${_choice//[[:space:]]/}"
+    _choice="${_choice//[[:cntrl:]]/}"
     case "$_choice" in
         c|C)
             _tac_ci_cancel_in_flight || return 7   # 7 = the cancel failed; refuse

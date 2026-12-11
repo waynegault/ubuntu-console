@@ -540,6 +540,37 @@ STUB
     [[ "$output" == *"gh run cancel <run-id>"* ]] || { echo "out: $output"; return 1; }
 }
 
+@test "ci gate: a control sequence before the answer still cancels" {
+    # Measured 2026-12-11: the operator typed c and the prompt captured "^[[28~c", so the
+    # byte-for-byte case missed it and the gate refused while the operator had asked to
+    # cancel.  What this case would catch: an answer compared before terminal controls are
+    # stripped (the same keystroke then reads as REFUSE).
+    local _gh="$SANDBOX/stub-gh-csi"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "run list")   printf 'in_progress|4242|CI\n'; exit 0 ;;
+    "run view")   printf '{"jobs":[{"status":"in_progress","runnerName":"wsl-console-arm64","labels":[]}]}\n'; exit 0 ;;
+    "run cancel") printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0 ;;
+esac
+if [[ "$1" == "api" ]]; then printf 'Behavioral BATS (unit + integration) (ARM64)|wsl-console-arm64\n'; exit 0; fi
+exit 0
+STUB
+    chmod +x "$_gh"
+    export CANCEL_LOG="$BATS_TEST_TMPDIR/cancelled-csi.txt"
+    : > "$CANCEL_LOG"
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=$'\e[28~c' TAC_HOST_CI_BOX=ARM64 \
+        TAC_CI_CANCEL_ALL_BOXES=1 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _n=0
+        _tac_cleanroom_runners_in_flight() { _n=$((_n + 1)); (( _n == 1 )); }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    grep -q "cancelled 4242" "$CANCEL_LOG" \
+        || { echo "the control sequence swallowed the answer: $output"; return 1; }
+}
+
 @test "ci gate: 'w' proceeds once the runner clears, and refuses when the wait is spent" {
     # Both halves of WAIT.  What this case would catch: a wait that returns success without
     # re-asking (measuring beside CI), and one that waits forever.
