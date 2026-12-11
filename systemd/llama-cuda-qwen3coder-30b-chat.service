@@ -88,7 +88,7 @@ Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
 # recheck).  No --spec-type: the same run's ngram sweep was skipped for budget, so neither
 # spec setting is measured for this model — the old drop-in that carried `ngram-mod` was
 # measured for the 30B at 131072 and is not evidence here.
-ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf --alias qwen3-coder-30b-gpu --port 18087 --host 127.0.0.1 --ctx-size 262144 --batch-size 2048 --ubatch-size 256 --threads 10 --parallel 1 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --jinja --metrics -ngl 999
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/Qwen3-Coder-Next/Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf --alias qwen3-coder-30b-gpu --port 18087 --host 127.0.0.1 --ctx-size 262144 --batch-size 2048 --ubatch-size 256 --threads 10 --parallel 1 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --jinja --metrics -ngl 999
 # Model load is 18.6 GiB from disk through the Windows driver into VRAM; the CPU tier
 # needed 600 s cold, so this gets the same.
 Restart=always

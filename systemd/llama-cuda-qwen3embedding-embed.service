@@ -81,7 +81,7 @@ Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
 # REF: "The Hidden Cost of LLM Routing: Why Switching Models Costs More"
 # (Nhu Hoang, TDS 2026-10-20) — https://towardsdatascience.com/the-hidden-cost-of-llm-routing-why-switching-models-costs-more/
 # CARD: SWITCH-CONSOLE-METRICS-001
-ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/harrier-oss-v1-0.6b-Q8_0.gguf --alias harrier-oss-v1-0.6b --port 18080 --host 127.0.0.1 --ctx-size 8192 --batch-size 8192 --ubatch-size 8192 --threads 8 --parallel 1 --cache-ram 0 --embeddings --pooling last --metrics -ngl 99
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/harrier-oss-v1-0.6b/Q8_0/harrier-oss-v1-0.6b-Q8_0.gguf --alias harrier-oss-v1-0.6b --port 18080 --host 127.0.0.1 --ctx-size 8192 --batch-size 8192 --ubatch-size 8192 --threads 8 --parallel 1 --cache-ram 0 --embeddings --pooling last --metrics -ngl 99
 # 610 MB of weights plus ~0.9 GiB of KV at 8192; the memory ceiling here is about bounding a
 # bug, not about capacity.
 Restart=always
