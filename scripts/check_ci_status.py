@@ -460,7 +460,16 @@ class CiStatusUnknown(RuntimeError):
 #: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin).  A bare "gh" then
 #: resolved nothing: every verdict degraded to UNKNOWN and tools/lint.sh printed PASS
 #: while reading nothing at all.  Being unable to ask is not evidence of green.
-GH_FALLBACKS = ("/home/linuxbrew/.linuxbrew/bin/gh", "/home/wayne/.local/bin/gh")
+GH_FALLBACKS = (
+    "/home/linuxbrew/.linuxbrew/bin/gh",
+    "/home/wayne/.local/bin/gh",
+    # The CI runner service's PATH carries the repo shim but NOT ~/.npm-global/bin
+    # (measured 2026-12-11: /home/wayne/.local/bin:…uv/python/current/bin:/usr/local/bin:
+    # /usr/bin:/bin), so the shim found no real CLI and the gate read UNKNOWN — a strict
+    # FAIL on both lint jobs.  This is the real gh on this box; absent elsewhere it is
+    # simply skipped by _real_cli.
+    str(Path.home() / ".npm-global/bin/gh"),
+)
 
 
 def gh_binary() -> str:
