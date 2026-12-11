@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-11): a HERMETIC run (TAC_BENCH_HERMETIC=1) skips the CI gate — a stubbed
+#     run never contends, and inside a CI job the gate's answer is always "in flight"
+#     because the job itself is the CI.  Two suite cases returned 7 on the runner while
+#     passing locally, where no runner was live.
 #   v4 (2026-12-11): the exit teardown says what it is doing.  The summary box printed
 #     before the EXIT trap, and the trap's silent server-stop/lane-restore/lock-release
 #     read as a hang ("bench still seems stuck", measured after the 02:08:47 box).
@@ -682,7 +686,13 @@ function __model_bench() {
     # The gate's own refusal is the verdict, and it now names the run and how to stop it.
     # A second "Bench [CI is in flight...]" line after "nothing was measured and nothing
     # was changed" read as the command carrying on (asked 2026-12-11).
-    if declare -f _tac_ci_gate &>/dev/null && ! _tac_ci_gate
+    # A HERMETIC RUN (v5) IS NOT A MEASUREMENT: TAC_BENCH_HERMETIC=1 is the suite's own
+    # claim that every probe is stubbed and LLM_STATE_DIR is a sandbox, so this run never
+    # contends.  The gate asks about THIS BOX, and inside a CI job the answer is always
+    # yes — the job itself is the CI.  Measured 2026-12-11: two suite cases returned 7 on
+    # the runner while passing locally, where no runner was live.
+    if [[ "${TAC_BENCH_HERMETIC:-0}" != "1" ]] \
+        && declare -f _tac_ci_gate &>/dev/null && ! _tac_ci_gate
     then
         __bench_cleanup
         return 7   # 7 = CI in flight; nothing was measured

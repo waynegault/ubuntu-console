@@ -179,6 +179,9 @@ def test_model_bench_unwritable_state_dir_reports_error_not_saved(tmp_path: Path
                 "LLM_WINDOW_MISMATCH_CACHE": str(tmp_path / "win.cache"),
                 "LLM_LOG_FILE": str(tmp_path / "llama.log"),
                 "UIWidth": "80",
+                # Stubbed probes + sandboxed state: this run cannot contend, and inside a
+                # CI job the box check can only see the job itself as "CI in flight".
+                "TAC_BENCH_HERMETIC": "1",
             }
         )
         script = f"""
@@ -242,6 +245,10 @@ def test_worktree_wrappers_use_their_own_checkout(tmp_path: Path) -> None:
         f'export LLM_STATE_DIR="{state_dir}"\n'
         'export LLAMA_CUDA_LANE_UNIT="test-lane.service"\n'
         'export TAC_HOST_PRIMARY_LANE="test-lane.service"\n'
+        # A stubbed run contends with nothing; on the CI runner the gate's box check can
+        # only answer "in flight" (the job itself is the CI), so the suite declares the
+        # hermetic seam rather than reading the machine it runs on.
+        'export TAC_BENCH_HERMETIC="1"\n'
         'export _WT_CONSTANTS_LOADED="yes"\n',
         encoding="utf-8",
     )
