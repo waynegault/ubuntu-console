@@ -695,11 +695,18 @@ STUB
     (sleep 3) > "$_fifo" &
     local _writer=$!
 
-    run env TAC_CI_PROMPT_TIMEOUT=1 TAC_CI_PROMPT_FD="$_fifo" bash -c '
+    # BOUNDED (2026-12-11): opening a FIFO for READ waits for a writer with no timeout of
+    # its own, so a writer that never arrives hangs the case — and a hanging case hangs the
+    # WHOLE suite: the unit run was killed at the 45-min job cap on 2026-12-11, then froze
+    # for 57 min at 1,652/1,681 with this case next in line.  `timeout 5` makes a lost
+    # rendezvous FAIL (status 124) in seconds instead of consuming a CI run.
+    run env TAC_CI_PROMPT_TIMEOUT=1 TAC_CI_PROMPT_FD="$_fifo" timeout 5 bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         _tac_cleanroom_runners_in_flight() { return 0; }
         _tac_ci_gate
     ' _ "$REPO_ROOT"
+    # A writer still blocked on its own open would hang `wait`; kill it first.
+    kill "$_writer" 2>/dev/null || true
     wait "$_writer" 2>/dev/null || true
 
     [ "$status" -eq 7 ]
