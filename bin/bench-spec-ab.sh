@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 8
+#   v8 (2026-12-10): delegate suspend hold, CI gate, clean-room entry/restore, and
+#     VRAM baseline wait to shared _tac_measurement_window_enter / _exit helpers.
+# Module Version: 7
+#   v7 (2026-12-10): parse args before `heavy-job` and `_tac-freeze.sh` so `--help` and
+#     `--print-plan` acquire no lock or snapshot; derive `REPO` from script realpath;
+#     freeze harness, check `_tac_gpu_foreign_owner` (exit 5) and `_tac_ci_gate` (exit 7)
+#     before clean-room; track `_AB_ACTIVE_PID` with TERM/INT/EXIT cleanup traps; capture
+#     `${PIPESTATUS[0]}` after `| tee` so measurement failure exits non-zero.
 # Module Version: 6
 #   v6 (2026-12-10): pass the clean-room's rc 7 (a CI job IN FLIGHT, _tac-bin-lib.sh v49)
 #     through as this wrapper's exit status instead of mapping it onto 5.
@@ -53,26 +62,19 @@
 
 set -uo pipefail
 
-# ── Box-wide heavy-job serialisation ─────────────────────────────────────────
-# Same prologue as bench-rows.sh: re-entrant through HEAVY_JOB_HELD so an enclosing
-# heavy job passes through instead of deadlocking on its own lock.
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" \
-        "${BASH:-bash}" "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
-fi
-
-REPO="${REPO:-/home/wayne/github-wsl/ubuntu-console}"
+_AB_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+_AB_SCRIPT_DIR="$(dirname "$_AB_SCRIPT_PATH")"
+REPO="${TAC_HARNESS_ORIG_REPO:-${REPO:-$(cd "$_AB_SCRIPT_DIR/.." && pwd)}}"
 # shellcheck source=../scripts/01-constants.sh
 source "$REPO/scripts/01-constants.sh"
 # The lane resolver lives in the shared library; 01-constants does NOT provide it.
 # shellcheck source=_tac-bin-lib.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_tac-bin-lib.sh"
+source "$_AB_SCRIPT_DIR/_tac-bin-lib.sh"
 # shellcheck source=../scripts/prompt-sets.sh
 source "$REPO/scripts/prompt-sets.sh"
 
 SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
 LOGDIR="${LLM_STATE_DIR:-$HOME/.llm}/autotune-logs"
-mkdir -p "$LOGDIR"
 
 # _ab_warn — the one place this script writes to stderr, so a message is never
 # hand-written per site (the opposite of the 12 scattered `>&2` this replaced).
@@ -85,6 +87,7 @@ REPS=2
 MAX_TOKENS=256
 PROMPT_SET="agentic"
 PRINT_PLAN=0
+_AB_ORIG_ARGS=("$@")
 
 # _ab_usage — the usage block, so an argument error names it instead of guessing.
 _ab_usage() {
@@ -247,7 +250,8 @@ _ab_measure() {
     read -r -a _args <<< "$_argv"
     "${_args[@]}" >/dev/null 2>&1 &
     _pid=$!
-    _ab_wait_up "$_pid" 300 || { _ab_stop "$_pid"; return 1; }
+    _AB_ACTIVE_PID="$_pid"
+    _ab_wait_up "$_pid" 300 || { _ab_stop "$_pid"; _AB_ACTIVE_PID=""; return 1; }
     # One discard request so CUDA graph capture is not counted as a measurement.  A
     # failure here aborts: /health answered but the server cannot complete a request,
     # and every number after it would be an artifact of that condition.
@@ -255,6 +259,7 @@ _ab_measure() {
         _ab_warn "bench-spec-ab: warm-up request failed on arm $_arm — aborting (a server" \
                   "that answers /health but not a request is not measurable)"
         _ab_stop "$_pid"
+        _AB_ACTIVE_PID=""
         return 1
     fi
     for (( _i = 0; _i < ${#PROMPTS[@]}; _i++ )); do
@@ -264,6 +269,7 @@ _ab_measure() {
                 _ab_warn "  ${PROMPT_NAMES[_i]} rep $_rep ERROR (${_errors} consecutive)"
                 if (( _errors >= 2 )); then
                     _ab_stop "$_pid"
+                    _AB_ACTIVE_PID=""
                     _ab_warn "bench-spec-ab: ABORT after 2 consecutive errors (bench fail-fast)"
                     return 1
                 fi
@@ -283,6 +289,7 @@ _ab_measure() {
         done
     done
     _ab_stop "$_pid"
+    _AB_ACTIVE_PID=""
     return 0
 }
 
@@ -327,17 +334,45 @@ if (( PRINT_PLAN == 1 )); then
     exit 0
 fi
 
-# ── The window: same order as bench-rows.sh, same helpers ────────────────────
-if ! _tac_suspend_acquire "$SUSPEND"; then
-    _owner="$(_tac_suspend_pid "$SUSPEND")"
-    _ab_warn "bench-spec-ab: REFUSING — $SUSPEND is held by a live run (owner pid ${_owner:-unknown})"
-    exit 1
+# ── Harness freeze & box-wide heavy-job serialisation ────────────────────────
+# shellcheck source=_tac-freeze.sh
+source "$_AB_SCRIPT_DIR/_tac-freeze.sh"
+__tac_freeze_reexec "${_AB_ORIG_ARGS[@]}"
+
+if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
+    exec "$REPO/bin/heavy-job" "${BASH:-bash}" "$_AB_SCRIPT_PATH" "${_AB_ORIG_ARGS[@]}"
 fi
+
+mkdir -p "$LOGDIR"
+
+if _tac_gpu_foreign_owner; then
+    _foreign_holder=""
+    # swallow-ok: diagnostic holder pid only; refusal stands without it
+    _foreign_holder="$(_tac_gpu_lock_holder 2>/dev/null || true)"
+    _ab_warn "bench-spec-ab: REFUSING — the GPU belongs to another agent's run" \
+        "(investigator GPU lock, pid ${_foreign_holder:-unknown}) — nothing was stood down"
+    exit 5   # 5 = another tenant owns the card
+fi
+
+# ── The window: shared clean-room / suspend / CI / baseline helpers ─────────
+_AB_ACTIVE_PID=""
+
+# _ab_exit_cleanup — stop any active bench server and release only what this run acquired.
+_ab_exit_cleanup() {
+    if [[ -n "${_AB_ACTIVE_PID:-}" ]]; then
+        _ab_stop "$_AB_ACTIVE_PID"
+        _AB_ACTIVE_PID=""
+    fi
+    _tac_measurement_window_exit
+}
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="$LOGDIR/spec-ab-$STAMP-$PROMPT_SET.log"
 ROWS="$LOGDIR/spec-ab-$STAMP-$PROMPT_SET.rows.tsv"
 : > "$ROWS"
-trap '_tac_suspend_release "$SUSPEND"; _tac_cleanroom_restore' EXIT
+trap '_ab_exit_cleanup' EXIT
+trap 'exit 143' TERM  # 143 = 128 + SIGTERM: run _ab_exit_cleanup before dying
+trap 'exit 130' INT   # 130 = 128 + SIGINT: run _ab_exit_cleanup before dying
 
 {
     echo "=== bench-spec-ab $UNIT  set=$PROMPT_SET reps=$REPS max_tokens=$MAX_TOKENS"
@@ -345,35 +380,21 @@ trap '_tac_suspend_release "$SUSPEND"; _tac_cleanroom_restore' EXIT
     echo "=== suspend: $SUSPEND  lane: $UNIT"
 } | tee -a "$LOG"
 
-_cleanroom_rc=0
-_tac_cleanroom_enter "$REPO" "$UNIT" "$LOG" || _cleanroom_rc=$?
-if (( _cleanroom_rc != 0 )); then
-    # 5 = the GPU is another tenant's.  The enter records NO stop on a refusal, so the EXIT
-    # trap's restore is a no-op and the fleet model was never switched.  v49 adds 7: a CI job
-    # IN FLIGHT, left running, which nothing was measured beside — passed through as 7.
-    if (( _cleanroom_rc == 7 )); then
-        echo "bench-spec-ab: REFUSING — a CI job is IN FLIGHT on this box (rc=7); a row beside" \
-            "it would be CONTENDED; nothing was measured" | tee -a "$LOG"
-        # 7 = CI in flight: this wrapper's own status, so the caller can tell it from 5
-        exit 7
-    fi
-    echo "bench-spec-ab: REFUSING — the clean-room refused (rc=${_cleanroom_rc}); nothing was measured" \
-        | tee -a "$LOG"
-    exit 5   # 5 = another tenant owns the card: the enter records no stop on a refusal
-fi
-_baseline_rc=0
-_baseline_out="$(_tac_gpu_wait_baseline 90 2)" || _baseline_rc=$?
-printf '%s\n' "$_baseline_out" | tee -a "$LOG"
-if (( _baseline_rc != 0 )); then
-    echo "bench-spec-ab: ABORT — the VRAM baseline is not clear; nothing measured" | tee -a "$LOG"
-    exit 1
-fi
+_win_rc=0
+_tac_measurement_window_enter "bench-spec-ab" "$SUSPEND" "$REPO" "$UNIT" "$LOG" 90 2 || _win_rc=$?
+(( _win_rc == 0 )) || exit "$_win_rc"
 
+_ab_rc=0
 {
     _ab_measure baseline || exit 1
     _ab_measure spec || exit 1
     _ab_summary
 } 2>&1 | tee -a "$LOG"
+_ab_rc=${PIPESTATUS[0]}
+if (( _ab_rc != 0 )); then
+    echo "bench-spec-ab: FAILED (rc=${_ab_rc}) — see $LOG" | tee -a "$LOG"
+    exit "$_ab_rc"
+fi
 
 echo "=== done $(date -Iseconds) — the lane is restored by the EXIT trap" | tee -a "$LOG"
 exit 0

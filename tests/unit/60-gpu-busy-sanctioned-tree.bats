@@ -43,6 +43,7 @@ setup() {
     [ -n "$last" ] || { echo "could not locate the main block in $SRC" >&2; return 1; }
     head -n "$((last - 2))" "$SRC" > "$TAC_TEST_TMPDIR/probe.sh"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$TAC_TEST_TMPDIR/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$TAC_TEST_TMPDIR/"
 }
 
 teardown() {

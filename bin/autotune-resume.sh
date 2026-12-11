@@ -60,7 +60,12 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 36
+# Module Version: 37
+#   v37 (2026-12-10): pause cleanly on transient contention refusals (`rc=7` CI in flight and
+#     `rc=5` foreign tenant) in `continue_after` BEFORE `apply_indicative_cap` so unmeasured
+#     contention never burns the indicative retry cap (and `rc=7` schedules retry); export
+#     `AUTOTUNE_AUTO_RESTART=0` alongside `AUTOTUNE_QUIET_GATE_PASSED=1` so `autotune-resume.sh`
+#     keeps ownership of restart decisions.
 #   v36 (2026-12-04): the row reads follow gguf_ctx (8) — ctx 9, tps 18, autotuned 19,
 #     p2_tps 26, meas_state 45 — so a pre-gguf_ctx registry is not read one field off.
 #     Carries a peer lane's plan-row resolution: a NUMERIC plan row resolves to its file
@@ -1049,6 +1054,19 @@ continue_after() {
         write_plan || return "$EXIT_PAUSED"
         return "$EXIT_ADAPTER"
     fi
+    if (( _rc == 7 )); then
+        printf 'not arming restart: chunk refused because CI was in flight (rc=7) —'
+        printf ' %s row(s) stay owed without charging the indicative cap\n' "$_before"
+        write_plan || return "$EXIT_PAUSED"
+        schedule_retry
+        return "$EXIT_PAUSED"
+    fi
+    if (( _rc == 5 )); then
+        printf 'not arming restart: chunk refused because a foreign tenant held the GPU (rc=5) —'
+        printf ' %s row(s) stay owed without charging the indicative cap\n' "$_before"
+        write_plan || return "$EXIT_PAUSED"
+        return "$EXIT_PAUSED"
+    fi
     # v7: KEEP GOING while rows are owed.  This used to advance only on the exit-4 budget halt, and
     # only when the remainder SHRANK - which contradicted Wayne's own ruling that the INDICATIVE rows
     # stay in the SCOPE and are RETRIED (2026-10-16): a boot that retried them and certified nothing
@@ -1213,7 +1231,7 @@ run_plan() {
     # away by replacing this process with the chunk.
     # Already gated: autotune-resume.service execs the quiet-gate, which asks once. Tell the
     # entry point so it does not ask a second time and refuse a chunk this arm approved.
-    AUTOTUNE_QUIET_GATE_PASSED=1 "$ENTRY" "${_kept[@]}" || _rc=$?
+    AUTOTUNE_AUTO_RESTART=0 AUTOTUNE_QUIET_GATE_PASSED=1 "$ENTRY" "${_kept[@]}" || _rc=$?
     printf 'entry point exited %s after %s row(s) were handed to it\n' "$_rc" "${#_kept[@]}"
     # RETIRE before deciding: the exit code HAS been read, so this run is no longer an
     # interrupted one however continue_after resolves it.  A stall that stops for a person

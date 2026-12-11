@@ -1,4 +1,11 @@
 #!/usr/bin/env bats
+# Module Version: 3
+#   v3 (2026-12-11): the library split copies its new modules too.  _build_test_profile
+#     staged only bin/_tac-bin-lib.sh into the fixture, so a sandboxed shell sourcing it
+#     found none of the files it now sources (_tac-lib-gpu.sh, _tac-lib-ci.sh,
+#     _tac-lib-cleanroom.sh) and every case that exercises a helper failed on
+#     "No such file or directory".  Bumped here because the refactor that needed the line
+#     did not bump this module.
 # Module Version: 2
 #   v2 (2026-12-04): the autotune fixture reads follow gguf_ctx (8) — ctx 9, tps 18,
 #     prefill 22, p2_ctx 23, p2_tps 26, p2_prefill 27 — so a save lands on the field the
@@ -185,6 +192,7 @@ _build_test_profile() {
     # stays unset, reddening the constants cases.
     mkdir -p "$TAC_TEST_TMPDIR/bin"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$TAC_TEST_TMPDIR/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$TAC_TEST_TMPDIR/bin/"
     # Replace 13-init with a minimal stub — skip expensive runtime
     # side-effects (pwsh.exe bridge, loopback, sha256, completions)
     # that are irrelevant to unit tests.

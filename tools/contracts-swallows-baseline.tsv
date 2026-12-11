@@ -30,6 +30,9 @@
 #
 # 2026-12-10: scripts/11e-llm-model.sh went 71 -> 70 — v187 classified one previously
 # unclassified swallow in the eval block; the row is LOWERED to the measured population.
+# 2026-12-10: scripts/11e-llm-model.sh went 70 -> 45 — v196 extracted the benchmark
+# engine into scripts/11g-llm-bench.sh (with 0 unclassified swallows) and classified
+# remaining eval-path sites.
 #
 unclassified	scripts/01-constants.sh	7
 unclassified	scripts/02-error-handling.sh	28
@@ -45,7 +48,7 @@ unclassified	scripts/09f-oc-misc.sh	15
 unclassified	scripts/11a-llm-registry.sh	6
 unclassified	scripts/11c-llm-server.sh	12
 unclassified	scripts/11d-llm-gpu.sh	85
-unclassified	scripts/11e-llm-model.sh	70
+unclassified	scripts/11e-llm-model.sh	45
 unclassified	scripts/11f-llm-runtime.sh	20
 unclassified	scripts/12-dashboard-help.sh	13
 unclassified	scripts/13-init.sh	7

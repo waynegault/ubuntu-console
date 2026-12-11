@@ -37,7 +37,7 @@ _fn11e() {
         index($0, n) != 1 { if (!on) next }
         { on = 1; print }
         on && /^}/ { exit }
-    ' "$REPO_ROOT/scripts/11e-llm-model.sh"
+    ' "$REPO_ROOT/scripts/11e-llm-model.sh" "$REPO_ROOT/scripts/11g-llm-bench.sh"
 }
 
 # _fn <name> — extract one top-level shell function from autotune-model.sh.

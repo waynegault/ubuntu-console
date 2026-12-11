@@ -31,6 +31,7 @@ _setup_batch_sandbox() {
     mkdir -p "$root/scripts" "$root/bin" "$root/home/models/active" "$SANDBOX/.llm" "$SANDBOX/tac"
     cp "$REPO_ROOT/scripts/run-autotune-batch.sh" "$root/scripts/"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$root/bin/"
     cat > "$root/scripts/01-constants.sh" <<EOF
 export LLM_REGISTRY="$reg"
 export LLM_DRAFT_ARCHS="dflash eagle3"
@@ -422,4 +423,132 @@ EOF
     [[ "$src" == *'spec-decode winner confirmed in-window'* ]] || { echo "the recheck's confirmation is not named"; return 1; }
     [[ "$src" == *'if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then'* ]]
     [[ "$src" == *'P2_TPS="$BEST_TPS"'* ]]
+}
+
+@test "p1-clock & warm-cold: P1 clamped refuses card_clamped; warm-cold >25% drift stamps indicative (F1)" {
+    local fn="$SANDBOX/p1clock.sh"
+    {
+        echo 'AUTOTUNE_PLATEAU_TOL_PCT=10'
+        echo 'AUTOTUNE_CLOCK_FLOOR_PCT=60'
+        echo 'AUTOTUNE_CLAMP_WAIT_SECONDS=0'
+        echo '_P1_CLOCK_STATE="5,25,55,700"'
+        echo '__AUTOTUNE_VERDICT_REASON=""'
+        echo '_PREFLIGHT_STAGE=""'
+        echo '_meas_state="certified"'
+        sed -n '/^_append_verdict_reason()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_eval_p1_clock()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        echo '_cuda_budget_has_headroom() { return 1; }'
+        echo '_preflight_refuse() { printf "REFUSE %s %s %s\n" "$1" "$2" "$3"; return 99; }'
+        echo '__autotune_eval_p1_clock'
+    } > "$fn"
+
+    run bash "$fn"
+    [ "$status" -eq 99 ]
+    [[ "$output" == *"VOID: P1 card clamped at 25%"* ]]
+    [[ "$output" == *"REFUSE card_clamped 1 P1 card clamped at 25%"* ]]
+
+    # Warm-cold expiry with >25% drift must no longer keep meas_state=certified.
+    local drift_blk
+    drift_blk=$(sed -n '/# 1a — the POSITION term/,/AUTOTUNE_SPREAD_WARN_PCT/p' "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$drift_blk" != *"so it does not demote"* ]]
+    [[ "$drift_blk" == *"warm-up below clock floor"* ]]
+    [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
+}
+
+@test "clock-throttle: __autotune_clock_throttle_from_samples detects hex bit 0x20 (F9)" {
+    local fn="$SANDBOX/throttle.sh"
+    sed -n '/^__autotune_clock_throttle_from_samples()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+
+    printf '2400,3003,70,0x0000000000000001\n2400,3003,72,0x0000000000000020\n' > "$SANDBOX/th_yes.csv"
+    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_yes.csv")" = "1" ]
+
+    printf '2400,3003,72,0x0000000000000060\n' > "$SANDBOX/th_comb.csv"
+    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_comb.csv")" = "1" ]
+
+    printf '2400,3003,65,0x0000000000000000\n2400,3003,66,0x0000000000000004\n' > "$SANDBOX/th_no.csv"
+    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_no.csv")" = "0" ]
+}
+
+@test "profile-save: spec_type=__CLEAR__ wipes stale spec columns and verifies meas_state col 45 (F8)" {
+    local reg="$SANDBOX/models.conf"
+    cat > "$reg" <<'EOF'
+#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_n_max|spec_ngl|spec_device|spec_accept_len|workload|ttft_ms|prompt_tok_p50|prompt_tok_p90|prompt_tok_avg|load_avg|sample_count|sample_spread_pct|pos_drift_pct|meas_state|ctx_policy|llama_build_id|gpu_carve|threads_tuned|mmap_tuned|fa_tuned|engram_offload
+1|M1|m1.gguf|1.0G|Q4_K_M/q8_0/q8_0|qwen2|999||8192|10|1024|256|1|1024|native|auto|on|0|no|no|no|||||||||||||||||||||||||||||
+EOF
+
+    run bash -c '
+        export HOME="$3" TAC_STATE_DIR="$3/tac" LLM_STATE_DIR="$3/.llm"
+        mkdir -p "$TAC_STATE_DIR" "$LLM_STATE_DIR"
+        source "$1/scripts/01-constants.sh"
+        source "$1/scripts/11d-llm-gpu.sh"
+        source "$1/scripts/11a-llm-registry.sh"
+        source "$1/scripts/11b-llm-autotune.sh"
+        export LLM_REGISTRY="$2"
+        export AUTOTUNE_SAVE_STATE="yes"
+        __llm_autotune_profile_save "m1.gguf" "native" "8192" "1024" "256" "1" "256" "45.0" \
+            "" "200.0" "4096" "1024" "256" "48.0" "210.0" "Q4_K_M/q8_0/q8_0" "999" \
+            "ngram" "draft.gguf" "4" "999" "gpu" "2.5" "chat" "120" \
+            "0.5" "5" "1.2" "3.4" "certified" "profile-fits:8192" || exit 91
+        awk -F"|" '\''$3=="m1.gguf"{print "SET=" $28 ":" $29 ":" $30 ":" $33 ":" $45}'\'' "$LLM_REGISTRY"
+        __llm_autotune_profile_save "m1.gguf" "native" "8192" "1024" "256" "1" "256" "46.0" \
+            "" "205.0" "4096" "1024" "256" "49.0" "215.0" "Q4_K_M/q8_0/q8_0" "999" \
+            "__CLEAR__" "" "" "" "" "" "chat" "120" \
+            "0.5" "5" "1.1" "2.9" "certified" "profile-fits:8192" || exit 92
+        awk -F"|" '\''$3=="m1.gguf"{print "CLR=" $28 ":" $29 ":" $30 ":" $33 ":" $45}'\'' "$LLM_REGISTRY"
+
+        mv() {
+            command mv "$@"
+            awk -F"|" -v OFS="|" '\''$3=="m1.gguf"{$45="tampered"}{print}'\'' "$LLM_REGISTRY" > "${LLM_REGISTRY}.t"
+            command mv "${LLM_REGISTRY}.t" "$LLM_REGISTRY"
+        }
+        if __llm_autotune_profile_save "m1.gguf" "native" "8192" "1024" "256" "1" "256" "47.0" \
+            "" "205.0" "4096" "1024" "256" "49.0" "215.0" "Q4_K_M/q8_0/q8_0" "999" \
+            "__CLEAR__" "" "" "" "" "" "chat" "120" \
+            "0.5" "5" "1.1" "2.9" "certified" "profile-fits:8192"; then
+            exit 93
+        fi
+        printf "TAMPER_REFUSED\n"
+    ' _ "$REPO_ROOT" "$reg" "$SANDBOX"
+
+    [ "$status" -eq 0 ]
+    grep -q '^SET=ngram:draft\.gguf:4:2\.5:certified$' <<< "$output"
+    grep -q '^CLR=::::certified$' <<< "$output"
+    grep -q '^TAMPER_REFUSED$' <<< "$output"
+}
+
+@test "probe-meta & write-result: arm metadata isolated across overwrite and kept_certified reported (F8, F9)" {
+    local fn="$SANDBOX/meta.sh" res="$SANDBOX/result.kv"
+    {
+        sed -n '/^__autotune_read_probe_meta()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_write_result()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        echo '_n="" _sp="" _sv="" _clk="" _th=""'
+        echo 'printf "3\n" > "/tmp/at-samples-$$"'
+        echo 'printf "4.50\n" > "/tmp/at-spread-$$"'
+        echo 'printf "50.1 51.2 49.0\n" > "/tmp/at-spread-vals-$$"'
+        echo 'printf "2,92,65,2760\n" > "/tmp/at-clock-$$"'
+        echo 'printf "1\n" > "/tmp/at-throttle-$$"'
+        echo '__autotune_read_probe_meta _n _sp _sv _clk _th'
+        echo 'printf "5\n" > "/tmp/at-samples-$$"'
+        echo 'printf "9.99\n" > "/tmp/at-spread-$$"'
+        echo 'printf "40.0 44.0\n" > "/tmp/at-spread-vals-$$"'
+        echo 'printf "15,50,70,1500\n" > "/tmp/at-clock-$$"'
+        echo 'printf "0\n" > "/tmp/at-throttle-$$"'
+        echo 'printf "ARM1=%s|%s|%s|%s|%s\n" "$_n" "$_sp" "$_sv" "$_clk" "$_th"'
+        echo 'rm -f "/tmp/at-samples-$$" "/tmp/at-spread-$$" "/tmp/at-spread-vals-$$" "/tmp/at-clock-$$" "/tmp/at-throttle-$$"'
+        echo 'ANY_OK=true; BEST_COMBO="1024:256"; BEST_CTX=8192; BEST_B=1024; BEST_U=256; BEST_TPS=50.1'
+        echo '_meas_state="indicative"; _ROW_KEPT_CERTIFIED=1; _BASELINE_MODE=""'
+        echo "LLM_AUTOTUNE_RESULT_FILE='$res'"
+        echo 'MODEL_FILE="m1.gguf"; MODEL="1"'
+        echo '__autotune_write_result 0'
+    } > "$fn"
+
+    run bash "$fn"
+    [ "$status" -eq 0 ]
+    grep -q '^ARM1=3|4.50|50.1 51.2 49.0|2,92,65,2760|1$' <<< "$output"
+    grep -q '^outcome=indicative$' "$res"
+    grep -q '^classification=indicative$' "$res"
+    grep -q '^registry_state=kept_certified$' "$res"
 }

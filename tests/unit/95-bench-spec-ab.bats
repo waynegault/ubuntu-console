@@ -82,3 +82,75 @@ plan() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"REFUSING"* ]]
 }
+
+@test "--help and --print-plan succeed immediately even when heavy-job lock is held (F11)" {
+    local lock="$BATS_TEST_TMPDIR/heavy.lock"
+    (
+        flock -x 9
+        sleep 10
+    ) 9>"$lock" &
+    local holder=$!
+    sleep 0.2
+
+    run env -u HEAVY_JOB_HELD TAC_HEAVY_JOB_LOCK="$lock" timeout 3 bash "$SCRIPT" --help
+    [ "$status" -eq 0 ]
+
+    run env -u HEAVY_JOB_HELD TAC_HEAVY_JOB_LOCK="$lock" timeout 3 bash "$SCRIPT" --print-plan --set agentic
+    local rc=$status
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+
+    [ "$rc" -eq 0 ]
+    [[ "$output" == *"baseline:"* ]]
+}
+
+@test "failed measurement arm exits non-zero (not masked by tee) and SIGTERM runs restore (F11)" {
+    local sb="$BATS_TEST_TMPDIR/sb-ab"
+    mkdir -p "$sb/bin" "$sb/scripts" "$sb/state" "$sb/logs"
+    cp "$REPO_ROOT/bin/bench-spec-ab.sh" "$sb/bin/bench-spec-ab.sh"
+    cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$sb/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$sb/bin/"
+    cp "$REPO_ROOT/bin/_tac-freeze.sh" "$sb/bin/_tac-freeze.sh"
+    cp "$REPO_ROOT/scripts/prompt-sets.sh" "$sb/scripts/prompt-sets.sh"
+    local restore_log="$sb/restore.log"
+    : > "$restore_log"
+    cat > "$sb/scripts/01-constants.sh" <<EOF
+export LLM_STATE_DIR="$sb/state"
+export LLAMA_CUDA_LANE_UNIT="fake-lane.service"
+EOF
+    cat >> "$sb/bin/_tac-bin-lib.sh" <<EOF
+_tac_gpu_foreign_owner() { return 1; }
+_tac_ci_gate() { return 0; }
+_tac_cleanroom_enter() { return 0; }
+_tac_cleanroom_restore() { printf 'RESTORED\n' >> "$restore_log"; return 0; }
+_tac_gpu_wait_baseline() { printf 'reason=ok\n'; return 0; }
+EOF
+
+    cat > "$sb/unit-fail.service" <<'UNIT'
+[Service]
+ExecStart=/bin/false --port 18087
+UNIT
+    run env HEAVY_JOB_HELD=1 TAC_HARNESS_ORIG_REPO="$sb" REPO="$sb" \
+        BENCH_SPEC_AB_UNIT_TEXT="$sb/unit-fail.service" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sb/susp.marker" \
+        bash "$sb/bin/bench-spec-ab.sh" --set agentic --reps 1
+    [ "$status" -ne 0 ]
+    [ ! -e "$sb/susp.marker" ]
+    grep -q '^RESTORED$' "$restore_log"
+
+    : > "$restore_log"
+    cat > "$sb/unit-sleep.service" <<'UNIT'
+[Service]
+ExecStart=/bin/sleep 20 --port 18087
+UNIT
+    HEAVY_JOB_HELD=1 TAC_HARNESS_ORIG_REPO="$sb" REPO="$sb" \
+        BENCH_SPEC_AB_UNIT_TEXT="$sb/unit-sleep.service" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sb/susp.marker" \
+        bash "$sb/bin/bench-spec-ab.sh" --set agentic --reps 1 >/dev/null 2>&1 &
+    local pid=$!
+    sleep 1
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" || true
+    [ ! -e "$sb/susp.marker" ]
+    grep -q '^RESTORED$' "$restore_log"
+}

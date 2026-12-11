@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 59
+# Module Version: 61
+#   v61 (2026-12-10): add typed Pydantic v2 __llm_autotune_profile_save_json backed by
+#     tools.autotune_record (update-registry + verify-registry) and share
+#     __llm_autotune_backup_registry across both registry save paths.
+# Module Version: 60
+#   v60 (2026-12-10): __llm_autotune_profile_save supports spec_type="__CLEAR__" to clear
+#     stale spec_* columns ($28-$33) when a re-tune drops speculation, fsyncs + os.replace
+#     the registry via __llm_atomic_replace_file, and verifies meas_state ($45) on read-back.
 #   v59 (2026-12-09): the v57/v56 history lines lose their own `# Module Version:` markers,
 #     so the module carries ONE anchored header.  The loader sums every anchored match, so
 #     three headers read this module as 171 rather than 58 — a miscount, not formatting —
@@ -623,6 +630,66 @@ function __llm_autotune_done_for_model() {
     ' "$LLM_REGISTRY" 2>/dev/null
 }
 
+# __llm_atomic_replace_file <tmp> <dest> — fsync tmp and atomically replace dest via mv.
+function __llm_atomic_replace_file() {
+    local _tmp="$1" _dest="$2"
+    if [[ -n "${TAC_PYTHON:-}" && -x "${TAC_PYTHON}" ]]; then
+        "$TAC_PYTHON" - "$_tmp" <<'PY' || return 1
+import os, sys
+with open(sys.argv[1], "r+b") as fh:
+    fh.flush()
+    os.fsync(fh.fileno())
+PY
+    fi
+    mv "$_tmp" "$_dest"
+}
+
+# ---------------------------------------------------------------------------
+# __llm_autotune_backup_registry — copy LLM_REGISTRY into backups/ and prune >50.
+# ---------------------------------------------------------------------------
+function __llm_autotune_backup_registry() {
+    local profile_file="$1"
+    local _backup_dir _bk_dest _bk_err _old_backup
+    _backup_dir="$(dirname "$profile_file")/backups"
+    mkdir -p "$_backup_dir"
+    _bk_dest="$_backup_dir/models.conf.$(date +%Y%m%d-%H%M%S)"
+    if ! _bk_err=$(cp "$profile_file" "$_bk_dest" 2>&1); then
+        warn "autotune: backup FAILED ($_bk_err) — continuing with no rollback copy at $_bk_dest"
+    fi
+    while IFS= read -r _old_backup
+    do
+        # swallow-ok: rm stderr is replaced by the explicit warn helper on the same line
+        rm -f -- "$_old_backup" 2>/dev/null || warn "autotune: could not prune old backup $_old_backup"
+    done < <(
+        # swallow-ok: an unreadable backup dir yields no files to prune
+        find "$_backup_dir" -maxdepth 1 -type f -name 'models.conf.*' -printf '%T@|%p\n' 2>/dev/null \
+            | sort -t'|' -k1,1nr \
+            | tail -n +51 \
+            | cut -d'|' -f2-
+    )
+}
+
+# ---------------------------------------------------------------------------
+# __llm_autotune_record_python — locate .venv Python and repo root for tools.autotune_record.
+# ---------------------------------------------------------------------------
+function __llm_autotune_record_python() {
+    local _mod_repo _rec_repo _py=""
+    _mod_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    _rec_repo="${TAC_HARNESS_ORIG_REPO:-${TACTICAL_REPO_ROOT:-$_mod_repo}}"
+    if ! declare -F _tac_python_path >/dev/null 2>&1 && [[ -f "$_rec_repo/tools/python-runtime.sh" ]]; then
+        # shellcheck source=../tools/python-runtime.sh
+        source "$_rec_repo/tools/python-runtime.sh"
+    fi
+    if declare -F _tac_python_path >/dev/null 2>&1; then
+        _py="$(_tac_python_path "$_rec_repo")" || return 1
+    elif [[ -x "$_rec_repo/.venv/bin/python3" ]]; then
+        _py="$_rec_repo/.venv/bin/python3"
+    else
+        return 1
+    fi
+    printf '%s|%s\n' "$_py" "$_rec_repo"
+}
+
 # ---------------------------------------------------------------------------
 # __llm_autotune_profile_save — Persist latest winning autotune as defaults.
 # Registry schema v6 (37 columns): the v5 32 columns plus the AUTOTUNE-001/003
@@ -763,7 +830,10 @@ function __llm_autotune_profile_save() {
     [[ "$p2_prefill" =~ ^[0-9]+(\.[0-9]+)?$ ]] || p2_prefill=""
     kv_quant=$(__llm_autotune_sanitize_token "$kv_quant")
     [[ "$ngl" =~ ^[0-9]+$ ]] || ngl=""
+    local _clear_spec=0
+    [[ "$spec_type" == "__CLEAR__" ]] && _clear_spec=1
     spec_type=$(__llm_autotune_sanitize_token "$spec_type")
+    (( _clear_spec == 1 )) && spec_type="__CLEAR__"
     spec_draft_model=$(__llm_autotune_sanitize_token "$spec_draft_model")
     [[ "$spec_n_max" =~ ^[0-9]+$ ]] || spec_n_max=""
     [[ "$spec_ngl" =~ ^[0-9]+$ ]] || spec_ngl=""
@@ -823,31 +893,8 @@ function __llm_autotune_profile_save() {
     # 17 (tps), 18 (autotuned); optional 5 (kv quant), 7 (ngl), 21-26
     # (prefill + profile 2). Legacy 20-column rows are padded to 26 so the
     # registry converges to the v4 schema on first save.
-    # Auto-backup registry before mutating, so 3 days of tuning data
-    # is never lost to a single command (model scan, machine reboot, etc.).
-    local _backup_dir
-    _backup_dir="$(dirname "$profile_file")/backups"
-    mkdir -p "$_backup_dir"
-    # A failed backup must not refuse the write — the row's own read-back is what decides that —
-    # but it must not be SILENT either: this copy is the only rollback before the mutation below,
-    # and the old `|| true` reported success whether or not a backup existed.
-    _bk_dest="$_backup_dir/models.conf.$(date +%Y%m%d-%H%M%S)"
-    if ! _bk_err=$(cp "$profile_file" "$_bk_dest" 2>&1); then
-        warn "autotune: backup FAILED ($_bk_err) — continuing with no rollback copy at $_bk_dest"
-    fi
-    # Keep only the 50 most recent backups
-    while IFS= read -r _old_backup
-    do
-        # -f: a backup a concurrent run already pruned is gone, which is the state sought.
-        # swallow-ok: rm stderr is replaced by the explicit warn helper on the same line
-        rm -f -- "$_old_backup" 2>/dev/null || warn "autotune: could not prune old backup $_old_backup"
-    done < <(
-        # swallow-ok: an unreadable backup dir yields no files to prune
-        find "$_backup_dir" -maxdepth 1 -type f -name 'models.conf.*' -printf '%T@|%p\n' 2>/dev/null \
-            | sort -t'|' -k1,1nr \
-            | tail -n +51 \
-            | cut -d'|' -f2-
-    )
+    # Auto-backup registry before mutating via shared helper.
+    __llm_autotune_backup_registry "$profile_file"
 
     local _thread_cap="${LLAMA_THREAD_CAP:-6}"
     [[ "$_thread_cap" =~ ^[0-9]+$ ]] || _thread_cap=6
@@ -942,12 +989,16 @@ function __llm_autotune_profile_save() {
                     $23 = p2_ctx_val; $24 = p2_batch_val; $25 = p2_ubatch_val
                     $26 = p2_tps_val; $27 = p2_prefill_val
                 }
-                if (spec_type_val != "") $28 = spec_type_val
-                if (spec_draft_model_val != "") $29 = spec_draft_model_val
-                if (spec_n_max_val != "") $30 = spec_n_max_val
-                if (spec_ngl_val != "") $31 = spec_ngl_val
-                if (spec_device_val != "") $32 = spec_device_val
-                if (spec_accept_len_val != "") $33 = spec_accept_len_val
+                if (spec_type_val == "__CLEAR__") {
+                    $28 = ""; $29 = ""; $30 = ""; $31 = ""; $32 = ""; $33 = ""
+                } else {
+                    if (spec_type_val != "") $28 = spec_type_val
+                    if (spec_draft_model_val != "") $29 = spec_draft_model_val
+                    if (spec_n_max_val != "") $30 = spec_n_max_val
+                    if (spec_ngl_val != "") $31 = spec_ngl_val
+                    if (spec_device_val != "") $32 = spec_device_val
+                    if (spec_accept_len_val != "") $33 = spec_accept_len_val
+                }
                 if (workload_val != "") $34 = workload_val
                 if (ttft_ms_val != "") $35 = ttft_ms_val
                 # 2b: columns 40-44 carry the measurement provenance, one block so
@@ -992,14 +1043,17 @@ function __llm_autotune_profile_save() {
             # LLAMA_THREAD_CAP (0 = uncapped, 6 on i9-12900HK P-cores).
             if (thread_cap > 0 && $10 != "" && $10 + 0 > thread_cap) $10 = thread_cap
             print
-        }' "$profile_file" > "${profile_file}.tmp"
+        }' "$profile_file" > "${profile_file}.tmp.$$"
 
     # Safety: never replace the registry with an empty or truncated file.
-    if [[ -s "${profile_file}.tmp" ]] && [[ "$(wc -l < "${profile_file}.tmp")" -ge 2 ]]
+    if [[ -s "${profile_file}.tmp.$$" ]] && [[ "$(wc -l < "${profile_file}.tmp.$$")" -ge 2 ]]
     then
-        mv "${profile_file}.tmp" "$profile_file" || return 1
+        __llm_atomic_replace_file "${profile_file}.tmp.$$" "$profile_file" || {
+            rm -f "${profile_file}.tmp.$$"
+            return 1
+        }
     else
-        rm -f "${profile_file}.tmp"
+        rm -f "${profile_file}.tmp.$$"
         return 1
     fi
 
@@ -1009,15 +1063,12 @@ function __llm_autotune_profile_save() {
     # mv and fail closed unless field 18 is the requested tps and field 19 is 'yes' —
     # and, when a ctx_policy was requested, unless field 46 is exactly that verdict too.
     # No message here: the CALLER must treat a non-zero return as fatal, not a warning.
-    local _verified="" _v_tps="" _v_autotuned="" _v_policy="" _v_rest=""
+    local _verified="" _v_tps="" _v_autotuned="" _v_meas_state="" _v_policy=""
     if ! _verified="$(awk -F'|' -v f="$model_file" \
-            '$3 == f {print $18 "|" $19 "|" $46; exit}' "$profile_file")"; then
+            '$3 == f {print $18 "|" $19 "|" $45 "|" $46; exit}' "$profile_file")"; then
         _verified=""
     fi
-    _v_tps="${_verified%%|*}"
-    _v_rest="${_verified#*|}"
-    _v_autotuned="${_v_rest%%|*}"
-    _v_policy="${_v_rest#*|}"
+    IFS='|' read -r _v_tps _v_autotuned _v_meas_state _v_policy <<< "$_verified"
     # The expected state, not a hardcoded "yes": a below-floor save legitimately writes
     # "slow" (2026-11-03) and this verifier is what refused it — the write was correct and
     # the check insisted on the certified value.
@@ -1026,9 +1077,49 @@ function __llm_autotune_profile_save() {
     if [[ "$_v_tps" != "$tps" || "$_v_autotuned" != "$_want_state" ]]; then
         return 1
     fi
+    if [[ -n "$meas_state" && "$_v_meas_state" != "$meas_state" ]]; then
+        return 1
+    fi
     if [[ -n "$ctx_policy" && "$_v_policy" != "$ctx_policy" ]]; then
         return 1
     fi
+}
+
+# ---------------------------------------------------------------------------
+# __llm_autotune_profile_save_json <json_path> — Pydantic v2 validated save + read-back.
+# ---------------------------------------------------------------------------
+function __llm_autotune_profile_save_json() {
+    local json_path="${1:-}"
+    local profile_file="$LLM_REGISTRY"
+    [[ -r "$json_path" && -f "$profile_file" ]] || return 1
+
+    local _py_pair _py _rec_repo
+    _py_pair="$(__llm_autotune_record_python)" || return 1
+    _py="${_py_pair%%|*}"
+    _rec_repo="${_py_pair#*|}"
+
+    __llm_autotune_backup_registry "$profile_file"
+    if ! PYTHONPATH="$_rec_repo" "$_py" -m tools.autotune_record update-registry \
+        --registry "$profile_file" \
+        --tmp "${profile_file}.tmp.$$" \
+        --json "$json_path" \
+        --header "$LLM_REGISTRY_HEADER" >/dev/null
+    then
+        rm -f "${profile_file}.tmp.$$"
+        return 1
+    fi
+    if [[ ! -s "${profile_file}.tmp.$$" ]] || [[ "$(wc -l < "${profile_file}.tmp.$$")" -lt 2 ]]
+    then
+        rm -f "${profile_file}.tmp.$$"
+        return 1
+    fi
+    __llm_atomic_replace_file "${profile_file}.tmp.$$" "$profile_file" || {
+        rm -f "${profile_file}.tmp.$$"
+        return 1
+    }
+    PYTHONPATH="$_rec_repo" "$_py" -m tools.autotune_record verify-registry \
+        --registry "$profile_file" \
+        --json "$json_path" || return 1
 }
 
 # (Removed 2026-09-20: __llm_autotune_verify_winner — its only caller was deleted in

@@ -234,7 +234,8 @@ def test_worktree_wrappers_use_their_own_checkout(tmp_path: Path) -> None:
 
     shutil.copy2(REPO_ROOT / "bin" / "autotune-rows.sh", wt / "bin" / "autotune-rows.sh")
     shutil.copy2(REPO_ROOT / "bin" / "bench-rows.sh", wt / "bin" / "bench-rows.sh")
-    shutil.copy2(REPO_ROOT / "bin" / "_tac-bin-lib.sh", wt / "bin" / "_tac-bin-lib.sh")
+    for lib_name in ("_tac-bin-lib.sh", "_tac-lib-gpu.sh", "_tac-lib-ci.sh", "_tac-lib-cleanroom.sh"):
+        shutil.copy2(REPO_ROOT / "bin" / lib_name, wt / "bin" / lib_name)
 
     # Minimal stub 01-constants.sh inside the worktree to prove it is sourced from wt, not canonical REPO.
     (wt / "scripts" / "01-constants.sh").write_text(

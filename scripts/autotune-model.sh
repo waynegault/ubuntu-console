@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 197
+# Module Version: 199
+#   v199 (2026-12-10): persist per-probe metadata atomically to /tmp/at-probe-$$.json via
+#     tools.autotune_record (write-probe/read-probe), dispatch registry saves through
+#     typed Pydantic v2 __llm_autotune_profile_save_json when loaded (retaining legacy
+#     __llm_autotune_profile_save fallback), and guard startup/__llm_kill_cuda/cleanup_gpu
+#     host-wide pkill/drop_caches calls when TAC_TEST_TMPDIR is set for hermetic E2E.
+# Module Version: 198
+#   v198 (2026-12-10): systematic correctness & parity fixes (F1, F8, F9, F11):
+#     (1) snapshot P1 loaded clock & SW thermal throttle alongside spread in
+#         __autotune_capture_cert_spread, evaluate P1 clock before P2 (wait/re-measure both
+#         on clamp or refuse VOID), query loaded clocks_throttle_reasons.active in
+#         _bench_clock_sampler, and remove the _P1_WARM_COLD drift-demotion exemption;
+#     (2) isolate spec-decode and engram recheck arm spread/clock before the baseline arm
+#         overwrites /tmp/at-*-$$, guard engram _eg_off_unmeasured, and pass __CLEAR__ to
+#         wipe stale spec_* columns when a re-tuned row drops speculation;
+#     (3) re-confirm BEST_TPS when TUNE_THREADS changes, prevent indicative runs from
+#         overwriting existing certified rows, report real _meas_state in outcome=, handle
+#         --help before heavy-job, and make fmts() C-locale safe.
 #   v197 (2026-12-10): a launch that returned a measured generation stamps the dxg `serve`
 #     watermark, so a `-12` raised DURING that generation no longer refuses the card (the
 #     verdict moves with bin/_tac-bin-lib.sh v53).  Measured 17:12:58 on XPS15-9520: a
@@ -517,6 +534,12 @@ set -uo pipefail
 # defined 200 lines later).
 warn() { printf '%s\n' "$*" >&2; }
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    echo "Usage: $(basename "$0") MODEL_NUM|MODEL_FILE [--workload chat|legal|agentic|mix]"
+    echo "       [--allow-contended|--refuse-contended]"
+    exit 0
+fi
+
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
 _AUTOTUNE_ORIG_ARGS=("$@")
 
@@ -791,6 +814,10 @@ _P1_WARM_COLD=0
 _P2_WARM_COLD=0
 _P2_PROF_WARM_COLD=0
 _BENCH_WARM_LABEL=""
+_P1_CLOCK_STATE=""
+_P1_THROTTLE_SW=0
+_ROW_KEPT_CERTIFIED=0
+_SPEC_SWEEP_RAN=0
 # Hard ceiling on one launch's readiness poll, however slow the load measured.  A wedged
 # adapter must still reach its verdict inside a bounded wall clock.
 LLM_AUTOTUNE_WINDOW_MAX_S="${LLM_AUTOTUNE_WINDOW_MAX_S:-1800}"
@@ -871,7 +898,7 @@ __autotune_write_result() {
     local _line=""
     [[ -n "$_out" ]] || return 0
     if (( _rc == 0 )); then
-        _outcome="certified"; _stage="certified"; _cls="certified"
+        _outcome="${_meas_state:-certified}"; _stage="certified"; _cls="${_meas_state:-certified}"
     elif [[ -n "${_COLLAPSE_DETAIL:-}" ]]; then
         # A mid-row tps collapse is not a preflight refusal and not a launch failure: it
         # is the adapter degrading under load, and the bench must say so (v144).
@@ -929,6 +956,9 @@ __autotune_write_result() {
                 printf 'tail=%s\n' "$_line"
             done < <(sed -n 's/^tail=//p' "/tmp/at-fail-$$")
         fi
+        if [[ "${_ROW_KEPT_CERTIFIED:-0}" == "1" ]]; then
+            _FINAL_REGISTRY_STATE="kept_certified"
+        fi
         if [[ -n "${_FINAL_REGISTRY_STATE:-}" ]]; then
             printf 'registry_state=%s\n' "$_FINAL_REGISTRY_STATE"
         fi
@@ -950,9 +980,10 @@ __autotune_exit_trap() {
     # swallow-ok: the result file is a report; a run that cannot write it has already reported on stderr
     __autotune_write_result "$_rc" 2>/dev/null || true
     # swallow-ok: temp per-run state cleanup is best-effort
-    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-remedy-$$" \
+    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-remedy-$$" \
         "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" \
         "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$" \
+        "/tmp/at-probe-$$.json" "/tmp/at-save-$$.json" \
         "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_AT_PHASE_FILE" "$_CUDA_STALL_SIG_FILE" 2>/dev/null || true
     # swallow-ok: temp spread sample list cleanup is best-effort
     rm -f "/tmp/at-spread-vals-$$" 2>/dev/null || true
@@ -1102,15 +1133,17 @@ _cuda_budget_has_headroom() {
 }
 
 # VRAM-baseline guarantee: the KV-math START_CTX below is only trustworthy
-if declare -f __llm_kill_cuda_llama_servers &>/dev/null; then
-    __llm_kill_cuda_llama_servers || true
-else
-    echo "WARN: __llm_kill_cuda_llama_servers not loaded — skipping llama cleanup (a name-based pkill would evict the Xe fleet)" >&2
-fi
+if [[ -z "${TAC_TEST_TMPDIR:-}" ]]; then
+    if declare -f __llm_kill_cuda_llama_servers &>/dev/null; then
+        __llm_kill_cuda_llama_servers || true
+    else
+        echo "WARN: __llm_kill_cuda_llama_servers not loaded — skipping llama cleanup (a name-based pkill would evict the Xe fleet)" >&2
+    fi
 
-# The sweep above SPARES every declared lane — right for a sweep, fatal for a baseline on
-if declare -f __llm_stand_down_cuda_lanes &>/dev/null; then
-    __llm_stand_down_cuda_lanes || true
+    # The sweep above SPARES every declared lane — right for a sweep, fatal for a baseline on
+    if declare -f __llm_stand_down_cuda_lanes &>/dev/null; then
+        __llm_stand_down_cuda_lanes || true
+    fi
 fi
 
 # Keep the lane down for the WHOLE run.  The stop above only wins until the watchdog's
@@ -1167,9 +1200,9 @@ fi
 # BOUNDED RETRY (2026-10-24): the run above forces kills and a cache drop, and a
 for _vram_attempt in 1 2 3; do
     VRAM_TOTAL=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     FREE_VRAM=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     [[ "$VRAM_TOTAL" =~ ^[0-9]+$ && "$FREE_VRAM" =~ ^[0-9]+$ ]] && break
     if (( _vram_attempt < 3 )); then sleep 1; fi
 done
@@ -1701,7 +1734,13 @@ fmtf() {
 # fmt — the integer form of fmtf, so every figure in the report groups the same way.
 fmt() { fmtf "${1:-0}"; }
 # fmts — comma-format each "batch:ubatch" combo passed as args.
-fmts() { local _c _out=""; for _c in "$@"; do _out+="$(printf "%'d:%'d " "${_c%%:*}" "${_c##*:}")"; done; printf '%s' "${_out% }"; }
+fmts() {
+    local _c _out=""
+    for _c in "$@"; do
+        _out+="$(fmt "${_c%%:*}"):$(fmt "${_c##*:}") "
+    done
+    printf '%s' "${_out% }"
+}
 
 # ── THE BOX'S SERVING CEILING (2026-11-30, Wayne) ─────────────────────────────
 # The KV math above asks "how much window fits in the pool", and on a unified-memory
@@ -1990,16 +2029,88 @@ __autotune_launch_record_ready() {
 # beside the p1 tps 30.10 and labelled the result "sample spread".  Two different
 # measurements were then judged by one number.  Call this immediately after every
 # BEST_TPS assignment that follows a multi-sample bench_ctx; the save reads the snapshot.
+# _at_record_python — resolve .venv Python and repo root for tools.autotune_record.
+_at_record_python() {
+    local _at_root _rec_repo _py=""
+    _at_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    _rec_repo="${TAC_HARNESS_ORIG_REPO:-$_at_root}"
+    if ! declare -F _tac_python_path >/dev/null 2>&1 && [[ -f "$_rec_repo/tools/python-runtime.sh" ]]; then
+        # shellcheck source=../tools/python-runtime.sh
+        source "$_rec_repo/tools/python-runtime.sh"
+    fi
+    if declare -F _tac_python_path >/dev/null 2>&1; then
+        _py="$(_tac_python_path "$_rec_repo")" || return 1
+    elif [[ -x "$_rec_repo/.venv/bin/python3" ]]; then
+        _py="$_rec_repo/.venv/bin/python3"
+    else
+        return 1
+    fi
+    printf '%s|%s\n' "$_py" "$_rec_repo"
+}
+
+# __autotune_capture_cert_spread — snapshot the sample count/spread/clock/throttle for BEST_TPS.
 __autotune_capture_cert_spread() {
+    if declare -F __autotune_read_probe_meta >/dev/null 2>&1; then
+        __autotune_read_probe_meta _CERT_SAMPLES_N _CERT_SPREAD_PCT _CERT_SPREAD_VALS \
+            _P1_CLOCK_STATE _P1_THROTTLE_SW
+        return 0
+    fi
     _CERT_SAMPLES_N=5
-    # `if`, not `[[ ]] && cmd`: the suite invokes this under `set -e`, where a false test
-    # in a short-circuit list is a failing command and aborts the case (measured 2026-12-04).
     if [[ -r "/tmp/at-samples-$$" ]]; then _CERT_SAMPLES_N=$(< "/tmp/at-samples-$$"); fi
     [[ "$_CERT_SAMPLES_N" =~ ^[0-9]+$ ]] || _CERT_SAMPLES_N=5
     _CERT_SPREAD_PCT=""
     if [[ -r "/tmp/at-spread-$$" ]]; then _CERT_SPREAD_PCT=$(< "/tmp/at-spread-$$"); fi
     _CERT_SPREAD_VALS=""
     if [[ -r "/tmp/at-spread-vals-$$" ]]; then _CERT_SPREAD_VALS=$(< "/tmp/at-spread-vals-$$"); fi
+    _P1_CLOCK_STATE=""
+    if [[ -r "/tmp/at-clock-$$" ]]; then _P1_CLOCK_STATE=$(< "/tmp/at-clock-$$"); fi
+    _P1_THROTTLE_SW=0
+    if [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; then
+        _P1_THROTTLE_SW=1
+    fi
+}
+
+# __autotune_read_probe_meta <n_var> <sp_var> <sv_var> <clk_var> <th_var> — snapshot the
+# five per-probe metadata files into caller variables before a sibling probe overwrites them.
+__autotune_read_probe_meta() {
+    local __rpm_n="5" __rpm_sp="" __rpm_sv="" __rpm_clk="" __rpm_th="0" __rpm_pair __rpm_py __rpm_repo
+    if [[ -r "/tmp/at-probe-$$.json" ]] && __rpm_pair="$(_at_record_python)"; then
+        __rpm_py="${__rpm_pair%%|*}"
+        __rpm_repo="${__rpm_pair#*|}"
+        local __rpm_out=""
+        local -a __rpm_cmd=(-m tools.autotune_record read-probe --file "/tmp/at-probe-$$.json" --format lines)
+        # swallow-ok: malformed or unreadable probe JSON falls back cleanly to raw per-probe files
+        if __rpm_out="$(PYTHONPATH="$__rpm_repo" "$__rpm_py" "${__rpm_cmd[@]}" 2>/dev/null)"; then
+            {
+                IFS= read -r __rpm_n
+                IFS= read -r __rpm_sp
+                IFS= read -r __rpm_sv
+                IFS= read -r __rpm_clk
+                IFS= read -r __rpm_th
+            } <<< "$__rpm_out"
+            [[ "$__rpm_n" =~ ^[0-9]+$ ]] || __rpm_n=5
+            [[ "$__rpm_th" == "1" ]] || __rpm_th=0
+            printf -v "$1" '%s' "$__rpm_n"
+            printf -v "$2" '%s' "$__rpm_sp"
+            printf -v "$3" '%s' "$__rpm_sv"
+            printf -v "$4" '%s' "$__rpm_clk"
+            printf -v "$5" '%s' "$__rpm_th"
+            return 0
+        fi
+    fi
+    if [[ -r "/tmp/at-samples-$$" ]]; then __rpm_n=$(< "/tmp/at-samples-$$"); fi
+    [[ "$__rpm_n" =~ ^[0-9]+$ ]] || __rpm_n=5
+    if [[ -r "/tmp/at-spread-$$" ]]; then __rpm_sp=$(< "/tmp/at-spread-$$"); fi
+    if [[ -r "/tmp/at-spread-vals-$$" ]]; then __rpm_sv=$(< "/tmp/at-spread-vals-$$"); fi
+    if [[ -r "/tmp/at-clock-$$" ]]; then __rpm_clk=$(< "/tmp/at-clock-$$"); fi
+    if [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; then
+        __rpm_th=1
+    fi
+    printf -v "$1" '%s' "$__rpm_n"
+    printf -v "$2" '%s' "$__rpm_sp"
+    printf -v "$3" '%s' "$__rpm_sv"
+    printf -v "$4" '%s' "$__rpm_clk"
+    printf -v "$5" '%s' "$__rpm_th"
 }
 
 # __autotune_warm_card <label> — hold the card at boost before a drift position.
@@ -2200,7 +2311,7 @@ __autotune_window_clock_state() {
         fi
     fi
     if (( _clock_rc != 0 )); then
-        _clock_state=$(__autotune_clock_state nvidia-smi)
+        _clock_state=$(__autotune_clock_state "${TAC_SMI_BIN:-nvidia-smi}")
         _clock_rc=$?
     fi
 }
@@ -2216,13 +2327,13 @@ _append_verdict_reason() {
     fi
 }
 
-# _bench_clock_sampler <smi> <out_file> — sample clocks.sm, clocks.max.sm, temperature.gpu under load.
+# _bench_clock_sampler <smi> <out_file> — sample clocks, temp, and throttle bitmask under load.
 _bench_clock_sampler() {
     local _smi="${1:-nvidia-smi}" _out="${2:-}" _line
     [[ -n "$_out" ]] || return 0
     : > "$_out"
     while :; do
-        _line=$("$_smi" --query-gpu=clocks.sm,clocks.max.sm,temperature.gpu \
+        _line=$("$_smi" --query-gpu=clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active \
             --format=csv,noheader,nounits \
             2>/dev/null | head -1 | tr -d ' ') # swallow-ok: background sampler ignores transient smi miss
         [[ -n "$_line" ]] && printf '%s\n' "$_line" >> "$_out"
@@ -2272,6 +2383,96 @@ __autotune_clock_state_from_samples() {
             printf "%d,%d,%d,%d\n", drift, pct, temp_med, sm_med
         }
     ' "$_file"
+}
+
+# __autotune_clock_throttle_from_samples <file> — print 1 if any sample reports SW thermal slowdown (0x20), else 0.
+__autotune_clock_throttle_from_samples() {
+    local _file="${1:-}"
+    if [[ ! -r "$_file" ]]; then
+        printf '0\n'
+        return 0
+    fi
+    awk -F',' '
+        BEGIN { found = 0 }
+        {
+            s = $4
+            gsub(/[[:space:]]/, "", s)
+            low = tolower(s)
+            sub(/^0x/, "", low)
+            if (length(low) >= 2 && substr(low, length(low) - 1, 1) ~ /[2367abef]/) {
+                found = 1
+                exit 0
+            }
+        }
+        END { printf "%d\n", found }
+    ' "$_file"
+}
+
+# __autotune_eval_p1_clock — enforce clock floor/trend on P1 certification before P2 judge/save.
+__autotune_eval_p1_clock() {
+    [[ -n "${_P1_CLOCK_STATE:-}" ]] || return 0
+    local _p1_drift="" _p1_pct="" _p1_rest="" _p1_verdict="" _p1_wait=0
+    local _re_p1="" _re_p2="" _served_p1="" _fd="" _fp=""
+    IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
+    _p1_verdict=$(__autotune_clock_verdict "$_p1_drift" "$_p1_pct")
+    case "$_p1_verdict" in
+        floor)
+            echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
+            _p1_wait="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
+            if [[ "$_p1_wait" =~ ^[0-9]+$ ]] && (( _p1_wait > 0 )) && _cuda_budget_has_headroom 2; then
+                echo "  waiting ${_p1_wait}s for the host to lift P1 clamp, then re-measuring P1 and P2"
+                sleep "$_p1_wait"
+                _P1_WARM_COLD=0
+                _apply_win_spec
+                _BENCH_WARM_LABEL="p1-lift"
+                _re_p1=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" \
+                    "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _re_p1=""
+                _BENCH_WARM_LABEL=""
+                _autotune_absorb_warm_state _P1_WARM_COLD
+                _clear_bench_spec
+                if [[ -n "$_re_p1" ]] && awk -v a="$_re_p1" 'BEGIN{exit !(a+0 > 0)}'; then
+                    BEST_TPS="$_re_p1"
+                    _served_p1=""
+                    # swallow-ok: served ctx file is optional when re-measuring P1
+                    _served_p1=$(cat "/tmp/at-served-ctx-$$" 2>/dev/null || true)
+                    # swallow-ok: missing metrics file leaves prefill at previous value
+                    IFS='|' read -r _fd _fp _ < "/tmp/at-metrics-$$" 2>/dev/null || true
+                    [[ -n "${_fp:-}" ]] && BEST_PREFILL="$_fp"
+                    [[ "${_served_p1:-}" =~ ^[0-9]+$ && "$_served_p1" -gt 0 ]] && AUTOTUNE_SERVED_CTX="$_served_p1"
+                    __autotune_capture_cert_spread
+                fi
+                if (( _pos2_skipped == 0 )); then
+                    _P2_WARM_COLD=0
+                    _apply_win_spec
+                    _BENCH_WARM_LABEL="drift-p2"
+                    _re_p2=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" \
+                        "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _re_p2=""
+                    _BENCH_WARM_LABEL=""
+                    _autotune_absorb_warm_state _P2_WARM_COLD
+                    _clear_bench_spec
+                    [[ -n "$_re_p2" ]] && _meas_pos2="$_re_p2"
+                    _meas_drift_pct=""
+                    [[ -n "${_meas_pos2:-}" ]] \
+                        && _meas_drift_pct=$(__autotune_position_drift "${BEST_TPS:-0}" "$_meas_pos2")
+                fi
+                if [[ -n "${_P1_CLOCK_STATE:-}" ]]; then
+                    IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
+                    _p1_verdict=$(__autotune_clock_verdict "$_p1_drift" "$_p1_pct")
+                fi
+            fi
+            if [[ "$_p1_verdict" == "floor" ]]; then
+                _append_verdict_reason "P1 SM clock ${_p1_pct}% < ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor (VOID)"
+                _PREFLIGHT_STAGE="clock"
+                _preflight_refuse card_clamped 1 \
+                    "P1 card clamped at ${_p1_pct}% of ceiling (drift ${_p1_drift} MHz)"
+            fi
+            ;;
+        trend)
+            _meas_state="indicative"
+            _append_verdict_reason "P1 clock trend (drift ${_p1_drift} MHz, ${_p1_pct}% of ceiling)"
+            ;;
+        *) ;;
+    esac
 }
 
 echo "============================================="
@@ -2396,26 +2597,28 @@ cleanup_gpu() {
     local max_retries="${1:-1}"
     local attempt=0
     while [[ $attempt -lt $max_retries ]]; do
-        # CUDA-scoped llama kill — never the Xe fleet / persistent units.
-        if declare -f __llm_kill_cuda_llama_servers &>/dev/null; then
-            __llm_kill_cuda_llama_servers || true
-        fi
-        sleep 1
-        if declare -f __gpu_clear_stale_processes &>/dev/null; then
-            __gpu_clear_stale_processes
-        fi
+        if [[ -z "${TAC_TEST_TMPDIR:-}" ]]; then
+            # CUDA-scoped llama kill — never the Xe fleet / persistent units.
+            if declare -f __llm_kill_cuda_llama_servers &>/dev/null; then
+                __llm_kill_cuda_llama_servers || true
+            fi
+            sleep 1
+            if declare -f __gpu_clear_stale_processes &>/dev/null; then
+                __gpu_clear_stale_processes
+            fi
 
-        # WSL2 ghost-VRAM workaround: kill nvidia-smi to recycle the CUDA
-        pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
-        sleep 1
-        sync 2>/dev/null || true
-        if [[ -w /proc/sys/vm/drop_caches ]]; then
-            echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            # WSL2 ghost-VRAM workaround: kill nvidia-smi to recycle the CUDA
+            pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
+            sleep 1
+            sync 2>/dev/null || true
+            if [[ -w /proc/sys/vm/drop_caches ]]; then
+                echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            fi
+            timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
+                nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits >/dev/null 2>&1 || true
+            pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
+            sleep 1
         fi
-        timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-            nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits >/dev/null 2>&1 || true
-        pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
-        sleep 1
 
         local waited=0
     local cleanup_port="${AUTOTUNE_PORT:-18082}"
@@ -2952,7 +3155,7 @@ _bench_spawn() {
     # GPU warmup: wake clocks from power-save (P5/P8 → P0).
     local warmup_tokens=8
     local _pstate; _pstate=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        nvidia-smi --query-gpu=pstate --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=pstate --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
     if [[ -n "$_pstate" ]] && [[ "$_pstate" != "P0" ]]; then
         warmup_tokens=64
     fi
@@ -3171,7 +3374,7 @@ _bench_log_vram_after_clear() {
     [[ -n "$_tag" && ! -f "$_tag" ]] || return 0
     # swallow-ok: an unreadable free-VRAM figure logs '?' below rather than failing the bench
     _g=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]; then
         warn "  VRAM after clear: $(fmt "${_g:-?}") MiB free" \
              "(gpu carve of $(fmt "$VRAM_TOTAL"); unified pool $(fmt "$EFFECTIVE_POOL_MB") MiB)"
@@ -3256,6 +3459,7 @@ bench_once_multi() {
     local samples="$1" c="$2" b="$3" u="$4" mmap_mode="${5:-auto}" override_ngl="${6:-}"
     local mode="${7:-quick}" kv_k="${8:-q8_0}" kv_v="${9:-q8_0}"
     local tag="/tmp/at-vram-${MODEL}-${c}"
+    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-probe-$$.json"
 
     _BENCH_FAIL_TYPE=""
     # cleanup_gpu failing is NOT an out-of-memory verdict: it means the card could not be
@@ -3283,7 +3487,7 @@ bench_once_multi() {
 
     local -a vals=()
     local _i _v _cold_metrics="" _clk_pid="" _clk_stat=""
-    if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+    if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v "${TAC_SMI_BIN:-nvidia-smi}" >/dev/null 2>&1; then
         _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
@@ -3306,6 +3510,9 @@ bench_once_multi() {
         # swallow-ok: missing/insufficient samples simply fall back to post-run smi query
         _clk_stat=$(__autotune_clock_state_from_samples "/tmp/at-clock-raw-$$" 2>/dev/null) || _clk_stat=""
         [[ -n "$_clk_stat" ]] && printf '%s\n' "$_clk_stat" > "/tmp/at-clock-$$"
+        if [[ -s "/tmp/at-clock-raw-$$" ]]; then
+            __autotune_clock_throttle_from_samples "/tmp/at-clock-raw-$$" > "/tmp/at-throttle-$$"
+        fi
     fi
     _bench_stop "$_BENCH_PID"
     # Restore the cold sample's metrics (decode|prefill|accept...) for the callers.
@@ -3335,6 +3542,24 @@ bench_once_multi() {
         | awk 'NR==1{min=$1} {max=$1} END{if (max>0) printf "%.2f", (max-min)*100/max}')
     printf '%s\n' "$_spread" > "/tmp/at-spread-$$"
     printf '%s\n' "${vals[*]}" > "/tmp/at-spread-vals-$$"
+    local _probe_th="0" _probe_pair _probe_py _probe_repo
+    [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]] && _probe_th="1"
+    if _probe_pair="$(_at_record_python)"; then
+        _probe_py="${_probe_pair%%|*}"
+        _probe_repo="${_probe_pair#*|}"
+        local -a _wp_cmd=(
+            -m tools.autotune_record write-probe
+            --out "/tmp/at-probe-$$.json"
+            --samples "${#vals[@]}"
+            --spread-pct "${_spread:-}"
+            --spread-vals "${vals[*]}"
+            --clock-verdict "${_clk_stat:-}"
+            --throttle-sw "$_probe_th"
+            --tps "${tps:-0}"
+        )
+        # swallow-ok: non-fatal when venv pydantic is unavailable in minimal sandboxes; raw files stand
+        PYTHONPATH="$_probe_repo" "$_probe_py" "${_wp_cmd[@]}" >/dev/null 2>&1 || true
+    fi
     declare -f _tac_dxg_record_model_served >/dev/null && _tac_dxg_record_model_served
     echo "$tps"
     return 0
@@ -4779,6 +5004,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     for _sb_type in $_sb_types
     do
         (( _sb_skip == 0 )) || break
+        _SPEC_SWEEP_RAN=1
         if [[ "$_sb_type" == "draft-mtp" ]]; then
             _sb_list="$MTP_N_MAX_LIST"
         elif [[ "$_sb_type" == "draft-dflash" ]]; then
@@ -4922,6 +5148,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 "filled" "$WIN_KVK" "$WIN_KVV") || _rc_arm=""
             # swallow-ok: bc on empty/garbage yields 0, normalized below
             _rc_arm=$(echo "$_rc_arm" | bc 2>/dev/null || echo "0"); [[ -z "$_rc_arm" ]] && _rc_arm=0
+            _rc_arm_n="" _rc_arm_sp="" _rc_arm_sv="" _rc_arm_clk="" _rc_arm_th=""
+            __autotune_read_probe_meta _rc_arm_n _rc_arm_sp _rc_arm_sv _rc_arm_clk _rc_arm_th
             _clear_bench_spec
             _cuda_guard_or_exit
             _rc_base=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
@@ -4940,7 +5168,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 if awk -v a="$_rc_arm" -v n="$_rc_need" "BEGIN{exit !(a+0 > n+0)}"; then
                     _rc_ok=1
                     BEST_TPS="$_rc_arm"
-                    __autotune_capture_cert_spread
+                    _CERT_SAMPLES_N="${_rc_arm_n:-3}"
+                    _CERT_SPREAD_PCT="${_rc_arm_sp:-}"
+                    _CERT_SPREAD_VALS="${_rc_arm_sv:-}"
+                    _P1_CLOCK_STATE="${_rc_arm_clk:-}"
+                    _P1_THROTTLE_SW="${_rc_arm_th:-0}"
+                    _P1_WARM_COLD=0
                     if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
                         P2_TPS="$BEST_TPS"
                     fi
@@ -5157,7 +5390,7 @@ then
             _eg_off_unmeasured=0
         fi
         _eg_prov="on"
-        if awk -v o="$_eg_t_off" -v n="$_eg_t_on" -v g="$_EG_MIN_GAIN_PCT" \
+        if (( _eg_off_unmeasured == 0 )) && awk -v o="$_eg_t_off" -v n="$_eg_t_on" -v g="$_EG_MIN_GAIN_PCT" \
             'BEGIN{exit !(o+0 > 0 && (n+0 <= 0 || o+0 > n+0*(1+g/100)))}'
         then
             _eg_prov="off"
@@ -5175,6 +5408,8 @@ then
                 "filled" "$WIN_KVK" "$WIN_KVV") || _eg_rc_off=""
             # swallow-ok: bc on empty/garbage yields 0, normalized below
             _eg_rc_off=$(echo "$_eg_rc_off" | bc 2>/dev/null || echo "0"); [[ -z "$_eg_rc_off" ]] && _eg_rc_off=0
+            _eg_off_n="" _eg_off_sp="" _eg_off_sv="" _eg_off_clk="" _eg_off_th=""
+            __autotune_read_probe_meta _eg_off_n _eg_off_sp _eg_off_sv _eg_off_clk _eg_off_th
             _cuda_guard_or_exit
             BENCH_ENGRAM="on"
             _eg_rc_on=$(bench_ctx "$BEST_CTX" "$_eg_b" "$_eg_u" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
@@ -5193,7 +5428,12 @@ then
                     _eg_ok=1
                     WIN_ENGRAM="off"
                     BEST_TPS="$_eg_rc_off"
-                    __autotune_capture_cert_spread
+                    _CERT_SAMPLES_N="${_eg_off_n:-3}"
+                    _CERT_SPREAD_PCT="${_eg_off_sp:-}"
+                    _CERT_SPREAD_VALS="${_eg_off_sv:-}"
+                    _P1_CLOCK_STATE="${_eg_off_clk:-}"
+                    _P1_THROTTLE_SW="${_eg_off_th:-0}"
+                    _P1_WARM_COLD=0
                     if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
                         P2_TPS="$BEST_TPS"
                     fi
@@ -5279,6 +5519,36 @@ if [[ $ANY_OK == true && -n $BEST_COMBO && "${AUTOTUNE_THREAD_SWEEP:-1}" != "0" 
             then
                 echo "  threads winner: ${TUNE_THREADS} (${_th_best_tps} tps — a material gain over the"
                 echo "                  recorded count, so column 9 is rewritten below)"
+                if _cuda_budget_has_headroom "${_POST_CERT_RESERVE:-2}"; then
+                    _cuda_guard_or_exit
+                    _apply_win_spec
+                    _BENCH_WARM_LABEL="threads-reconf"
+                    _th_reconf=$(bench_ctx "$BEST_CTX" "$_th_b" "$_th_u" 5 "$EFFECTIVE_MMAP" "$WIN_NGL" \
+                        "filled" "$WIN_KVK" "$WIN_KVV") || _th_reconf=""
+                    _BENCH_WARM_LABEL=""
+                    _clear_bench_spec
+                    if [[ -n "$_th_reconf" ]] && awk -v a="$_th_reconf" 'BEGIN{exit !(a+0 > 0)}'; then
+                        _autotune_absorb_warm_state _P1_WARM_COLD
+                        BEST_TPS="$_th_reconf"
+                        # swallow-ok: metrics file may be absent on edge failure; leave prefill unchanged
+                        IFS='|' read -r _fd_th _fp_th _ < "/tmp/at-metrics-$$" 2>/dev/null || true
+                        [[ -n "${_fp_th:-}" ]] && BEST_PREFILL="$_fp_th"
+                        __autotune_capture_cert_spread
+                    else
+                        BEST_TPS="$_th_best_tps"
+                        _CERT_SAMPLES_N=1
+                        _CERT_SPREAD_PCT=""
+                        _CERT_SPREAD_VALS=""
+                    fi
+                else
+                    BEST_TPS="$_th_best_tps"
+                    _CERT_SAMPLES_N=1
+                    _CERT_SPREAD_PCT=""
+                    _CERT_SPREAD_VALS=""
+                fi
+                if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
+                    P2_TPS="$BEST_TPS"
+                fi
             else
                 echo "  threads: ${_th_cap} measured ${_th_last_tps:-?} tps against the recorded" \
                      "${RECORDED_THREADS} — no material gain, keeping ${RECORDED_THREADS}"
@@ -5782,13 +6052,22 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # discarded measurement — the exact defect that made a clamped p2 look like instability.
         # v85: a thermally throttled card is NOT a comparable measurement.  The SW Thermal
         if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
-            _throttle=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" nvidia-smi --query-gpu=clocks_throttle_reasons.active \
-                --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
-            if [[ "$_throttle" =~ ^0x[0-9a-fA-F]+$ ]] && (( _throttle & 0x20 )); then
-                echo "  SW Thermal Slowdown is ACTIVE at certification — stamping this row INDICATIVE"
+            if [[ "${_P1_THROTTLE_SW:-0}" == "1" ]] \
+                || { [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; }; then
+                echo "  SW Thermal Slowdown was ACTIVE during measurement — stamping this row INDICATIVE"
                 _meas_state="indicative"
                 _append_verdict_reason "SW Thermal Slowdown active"
+            elif [[ ! -r "/tmp/at-throttle-$$" ]]; then
+                _throttle=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" \
+                    --query-gpu=clocks_throttle_reasons.active --format=csv,noheader 2>/dev/null \
+                    | head -1 | tr -d ' ') # swallow-ok: idle throttle fallback ignores missing smi
+                if [[ "$_throttle" =~ ^0x[0-9a-fA-F]+$ ]] && (( _throttle & 0x20 )); then
+                    echo "  SW Thermal Slowdown is ACTIVE at certification — stamping this row INDICATIVE"
+                    _meas_state="indicative"
+                    _append_verdict_reason "SW Thermal Slowdown active"
+                fi
             fi
+            __autotune_eval_p1_clock
             # Sample clocks DURING _meas_pos2 (saved in /tmp/at-clock-$$); the helper falls
             # back to __autotune_clock_state only when no loaded sample is present (v188).
             __autotune_window_clock_state
@@ -5913,16 +6192,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             _append_verdict_reason "second-position re-measurement failed"
         elif awk -v d="$_meas_drift_pct" -v w="$AUTOTUNE_DRIFT_WARN_PCT" 'BEGIN{exit !(d > w)}'; then
             if [[ "${_P1_WARM_COLD:-0}" == "1" || "${_P2_WARM_COLD:-0}" == "1" ]]; then
-                # A warm-up that expired below the floor makes that position a clock
-                # measurement, not a model one (v176).  Demoting here repeats the
-                # 2026-12-03 false INDICATIVE: p1 at 21% of max against a warm p2.
                 echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
-                     "the ${AUTOTUNE_DRIFT_WARN_PCT}% bound, but a warm-up expired below the" \
-                     "${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}% clock floor for that position —"
-                echo "  the drift measures the CLAMP, not the model, so it does not demote; the" \
-                     "certification's own spread and the in-window clock term still decide."
-                _drift_note="position drift ${_meas_drift_pct}% not comparable (warm-up below clock floor)"
-                _append_verdict_reason "$_drift_note"
+                     "the ${AUTOTUNE_DRIFT_WARN_PCT}% bound (warm-up expired below" \
+                     "${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}% clock floor) — stamping INDICATIVE"
+                _meas_state="indicative"
+                _append_verdict_reason \
+                    "position drift ${_meas_drift_pct}% > ${AUTOTUNE_DRIFT_WARN_PCT}% (warm-up below clock floor)"
             else
                 echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
                      "the ${AUTOTUNE_DRIFT_WARN_PCT}% hazard bound — stamping this row INDICATIVE"
@@ -6002,19 +6277,69 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # comparison is cross-coordinate as well as slower.  The collapse guard catches
         # only a >=2x drop; this is the ordinary band where a re-tune silently loses
         # throughput.  Keep the certified figure and name what this run measured.
-        if __autotune_certified_outranks "$_row_meas_state" "$_tps" "$BEST_TPS"; then
+        if [[ "${_row_meas_state:-}" == "certified" && "${_meas_state:-}" == "indicative" ]]; then
+            echo "  keeping the certified row: this run is INDICATIVE" \
+                 "(${__AUTOTUNE_VERDICT_REASON:-unstated}) — not overwriting certified ${_tps} tps"
+            _ROW_KEPT_CERTIFIED=1
+        elif __autotune_certified_outranks "$_row_meas_state" "$_tps" "$BEST_TPS"; then
             echo "  keeping the certified row: best this run ${BEST_TPS} tps at ctx $(fmt "$BEST_CTX")" \
                  "is slower than the certified ${_tps} tps at ctx $(fmt "$_ctx") — not saved"
+            _ROW_KEPT_CERTIFIED=1
         else
-            __llm_autotune_profile_save "$MODEL_FILE" "native" "$BEST_CTX" "$BEST_B" "$BEST_U" "$WIN_PARALLEL" "256" "$BEST_TPS" \
-                "" "$BEST_PREFILL" "${_P2ARGS[@]}" "$KV_QUANT_SAVE" "$WIN_NGL" \
-                "$WIN_SPEC_TYPE" "$WIN_SPEC_DRAFT_MODEL" "$WIN_SPEC_N_MAX" "$WIN_SPEC_NGL" "" "$WIN_SPEC_ACCEPT_LEN" \
-                "$WORKLOAD" "$TTFT_MS" \
-                "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
-                "$LLAMA_BUILD_ID" "$_save_carve" \
-                "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
-                "" "$WIN_ENGRAM" \
-                || { echo "  ERROR: registry write not verified - the winner was NOT saved"; exit 1; }
+            _save_spec_type="$WIN_SPEC_TYPE"
+            if (( _SPEC_SWEEP_RAN == 1 )) && [[ -z "${WIN_SPEC_N_MAX:-}" ]]; then
+                _save_spec_type="__CLEAR__"
+            fi
+            _save_pair=""
+            _save_py=""
+            _save_repo=""
+            if declare -F __llm_autotune_profile_save_json &>/dev/null \
+                && _save_pair="$(_at_record_python)"; then
+                _save_py="${_save_pair%%|*}"
+                _save_repo="${_save_pair#*|}"
+                PYTHONPATH="$_save_repo" "$_save_py" - "/tmp/at-save-$$.json" \
+                    "$MODEL_FILE" "native" "$BEST_CTX" "$BEST_B" "$BEST_U" "$WIN_PARALLEL" "256" "$BEST_TPS" \
+                    "$BEST_PREFILL" "${_P2ARGS[0]:-}" "${_P2ARGS[1]:-}" "${_P2ARGS[2]:-}" "${_P2ARGS[3]:-}" \
+                    "${_P2ARGS[4]:-}" "$KV_QUANT_SAVE" "$WIN_NGL" "$_save_spec_type" "$WIN_SPEC_DRAFT_MODEL" \
+                    "$WIN_SPEC_N_MAX" "$WIN_SPEC_NGL" "$WIN_SPEC_ACCEPT_LEN" "$WORKLOAD" "$TTFT_MS" \
+                    "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
+                    "$LLAMA_BUILD_ID" "$_save_carve" "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
+                    "$WIN_ENGRAM" "${AUTOTUNE_SAVE_STATE:-yes}" "${LLAMA_THREAD_CAP:-6}" <<'PY' \
+                    || { echo "  ERROR: failed to stage typed save payload"; exit 1; }
+import json, sys
+from tools.fsutil import atomic_write_text
+a = sys.argv[2:]
+payload = {
+    "model_ref": a[0], "backend": a[1], "ctx_size": int(a[2]),
+    "batch": int(a[3]), "ubatch": int(a[4]), "parallel": int(a[5]),
+    "fit_target_mb": int(a[6]), "tps": a[7], "prefill_tps": a[8],
+    "p2_ctx": a[9], "p2_batch": a[10], "p2_ubatch": a[11], "p2_tps": a[12],
+    "p2_prefill": a[13], "kv_quant": a[14], "ngl": a[15],
+    "spec_type": a[16], "spec_draft_model": a[17], "spec_n_max": a[18],
+    "spec_ngl": a[19], "spec_accept_len": a[20], "workload": a[21],
+    "ttft_ms": a[22], "meas_load": a[23], "meas_n": a[24],
+    "meas_spread_pct": a[25], "meas_drift_pct": a[26],
+    "meas_state": a[27], "ctx_policy": a[28], "llama_build": a[29],
+    "gpu_carve": a[30], "threads_override": a[31],
+    "mmap_mode_override": a[32], "flash_attn_override": a[33],
+    "engram": a[34], "save_state": "slow" if a[35] == "slow" else "yes",
+    "thread_cap": int(a[36]) if a[36].isdigit() else 6,
+}
+atomic_write_text(sys.argv[1], json.dumps(payload, indent=2) + "\n")
+PY
+                __llm_autotune_profile_save_json "/tmp/at-save-$$.json" \
+                    || { echo "  ERROR: registry write not verified - the winner was NOT saved"; exit 1; }
+            else
+                __llm_autotune_profile_save "$MODEL_FILE" "native" "$BEST_CTX" "$BEST_B" "$BEST_U" "$WIN_PARALLEL" "256" "$BEST_TPS" \
+                    "" "$BEST_PREFILL" "${_P2ARGS[@]}" "$KV_QUANT_SAVE" "$WIN_NGL" \
+                    "$_save_spec_type" "$WIN_SPEC_DRAFT_MODEL" "$WIN_SPEC_N_MAX" "$WIN_SPEC_NGL" "" "$WIN_SPEC_ACCEPT_LEN" \
+                    "$WORKLOAD" "$TTFT_MS" \
+                    "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
+                    "$LLAMA_BUILD_ID" "$_save_carve" \
+                    "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
+                    "" "$WIN_ENGRAM" \
+                    || { echo "  ERROR: registry write not verified - the winner was NOT saved"; exit 1; }
+            fi
         fi
     else
         # A missing helper used to take NEITHER branch and then still print the

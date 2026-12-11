@@ -205,4 +205,37 @@ _record() {
     [ "$status" -eq 1 ]
 }
 
+@test "recovers SIGSTOPped T-state Runner.Listener only when heavy-job is free (F12)" {
+    local proc="$SANDBOX/proc" hj="$SANDBOX/bin/heavy-job" kill_stub="$SANDBOX/bin/kill"
+    local kill_log="$SANDBOX/kill.log"
+    mkdir -p "$proc/4455"
+    printf 'Runner.Listener\n' > "$proc/4455/comm"
+    printf '4455 (Runner.Listener) T 1 4455 4455 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n' \
+        > "$proc/4455/stat"
+    cat > "$kill_stub" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$kill_log"
+exit 0
+EOF
+    chmod +x "$kill_stub"
+    export ACTIVE=active CI_RUNNER_GUARD_PROC_ROOT="$proc" CI_RUNNER_GUARD_TEST_PROC=1
+    export CI_RUNNER_GUARD_KILL="$kill_stub" CI_RUNNER_GUARD_HEAVY_JOB="$hj"
+
+    printf '#!/usr/bin/env bash\necho "heavy-job: BUSY (pid=99)"\n' > "$hj"
+    chmod +x "$hj"
+    : > "$kill_log"
+    run bash "$GUARD"
+    [ "$status" -eq 0 ]
+    [ ! -s "$kill_log" ]
+    [[ "$output" == *"deferred"* ]]
+
+    printf '#!/usr/bin/env bash\necho "heavy-job: FREE"\n' > "$hj"
+    chmod +x "$hj"
+    : > "$kill_log"
+    run bash "$GUARD"
+    [ "$status" -eq 0 ]
+    grep -qx -- '-CONT 4455' "$kill_log"
+    [[ "$output" == *"RESUMED frozen Runner.Listener pid=4455"* ]]
+}
+
 # end of file

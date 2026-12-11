@@ -126,6 +126,7 @@ EOS
     mkdir -p "$root/scripts" "$root/bin"
     cp "$REPO_ROOT/scripts/run-autotune-batch.sh" "$root/scripts/"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$root/bin/"
 
     local reg="$SANDBOX/models.conf"
     cat > "$reg" <<'EOF'
@@ -487,4 +488,113 @@ STUB
     ' _ "$REPO_ROOT"
     [ "$status" -eq 7 ]
     [[ "$output" == *"STILL in flight"* ]]
+}
+
+@test "vram_drift: real _tac_gpu_free_mib computes min free MiB and triggers exit 3 (F2)" {
+    local bin="$SANDBOX/smi-bin" base_file="$SANDBOX/vram-baseline" res_file="$SANDBOX/at.result"
+    mkdir -p "$bin"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+printf '8192\n4096\n'
+EOS
+    chmod +x "$bin/nvidia-smi"
+    printf '8000\n' > "$base_file"
+
+    run env TAC_SMI_BIN="$bin/nvidia-smi" _VRAM_BOOT_BASELINE_FILE="$base_file" \
+        LLM_AUTOTUNE_RESULT_FILE="$res_file" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        declare -F _tac_gpu_free_mib >/dev/null || exit 91
+        _free=$(_tac_gpu_free_mib)
+        printf "FREE=%s\n" "$_free"
+        [ "$_free" = "4096" ] || exit 92
+        _PREFLIGHT_STAGE="preflight"
+        _EXIT3_REASON=""
+        BEST_COMBO=""
+        BEST_CTX=0
+        CUDA_CYCLE_BUDGET=60
+        CUDA_DEGRADE_CONSECUTIVE_STALLS=3
+        LLM_AUTOTUNE_MAX_DRIFT_MIB=2048
+        AUTOTUNE_SELFTEST=1
+        _cuda_cycles() { echo 0; }
+        _cuda_stalls() { echo 0; }
+        _tac_dxg_health_check() { return 0; }
+        _preflight_refuse() {
+            printf "REFUSE cls=%s rc=%s reason=%s detail=%s\n" "$1" "$2" "$_EXIT3_REASON" "$3"
+            exit "$2"
+        }
+        warn() { printf "%s\n" "$*"; }
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" _cuda_guard_or_exit)"'
+        _cuda_guard_or_exit
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"FREE=4096"* ]]
+    [[ "$output" == *"REFUSE cls=adapter_degraded rc=3 reason=vram_drift"* ]]
+}
+
+@test "ci gate: 'c' waits boundedly for fresh Worker log to cool before proceeding (F6)" {
+    local _gh="$SANDBOX/stub-gh-f6" _rdir="$SANDBOX/runner-f6"
+    mkdir -p "$_rdir/_diag"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "run list" ]]; then printf '5151 LongJob\n'; exit 0; fi
+if [[ "$1 $2" == "run cancel" ]]; then printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0; fi
+exit 0
+STUB
+    chmod +x "$_gh"
+    export CANCEL_LOG="$SANDBOX/cancelled-f6.txt"
+    : > "$CANCEL_LOG"
+    local _wlog="$_rdir/_diag/Worker_20261210-120000-utc.log"
+    touch "$_wlog"
+
+    (
+        sleep 1
+        touch -d "5 minutes ago" "$_wlog"
+    ) &
+    local _ager=$!
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c \
+        TAC_CI_CANCEL_POLL_SECONDS=1 TAC_CI_CANCEL_WAIT_SECONDS=5 \
+        _RDIR="$_rdir" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids() { printf "99999|%s\n" "$_RDIR"; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    wait "$_ager" || true
+
+    [ "$status" -eq 0 ]
+    grep -q "cancelled 5151" "$CANCEL_LOG"
+    [[ "$output" == *"waiting up to 5s for CI to finish"* ]]
+
+    touch "$_wlog"
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c \
+        TAC_CI_CANCEL_POLL_SECONDS=1 TAC_CI_CANCEL_WAIT_SECONDS=2 \
+        _RDIR="$_rdir" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids() { printf "99999|%s\n" "$_RDIR"; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"STILL in flight"* ]]
+}
+
+@test "ci gate: interactive prompt times out cleanly to REFUSE (rc=7)" {
+    local _fifo="$SANDBOX/prompt.fifo"
+    mkfifo "$_fifo"
+    # Hold the FIFO writer open briefly with no newline so read -t fires deterministically.
+    (sleep 3) > "$_fifo" &
+    local _writer=$!
+
+    run env TAC_CI_PROMPT_TIMEOUT=1 TAC_CI_PROMPT_FD="$_fifo" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runners_in_flight() { return 0; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    wait "$_writer" 2>/dev/null || true
+
+    [ "$status" -eq 7 ]
+    [[ "$output" == *"prompt timed out after 1s — defaulting to REFUSE (rc=7)"* ]]
 }

@@ -53,6 +53,11 @@ setup() {
     # suite narrows PATH to a stub bin, so the real profile must not be read here: state
     # the fact in the sandbox, exactly as a profile would.
     export TAC_HOST_BASELINE_MODEL="$BASELINE_MODEL"
+    # Isolate repo-default tests from the host's config/hosts.d/*.conf while allowing
+    # boot-time tests to opt back in explicitly by unsetting TAC_HOST_PROFILE_DIR.
+    mkdir -p "$TMP/empty-profiles"
+    export TAC_HOST_PROFILE_DIR="$TMP/empty-profiles"
+    unset LLM_HOST_PROFILE
     # TAC_SWEEP_PRIMARY is EXPORTED by a box's host profile (asus-n1n-rtx-spark.conf), so
     # an interactive shell hands it to BATS.  Left inherited, the default-path cases below
     # assert the box's provider id instead of the repo default they exist to pin; the case
@@ -356,4 +361,33 @@ PY
     [ "$(primary)" = "$SWEEP_MODEL" ]
     [ -f "$TAC_STATE_DIR/fleet-model.saved" ]
     [[ "$output" == *"DEFERRED"* ]]
+}
+
+@test "reconcile: boot-time env without TAC_SWEEP_PRIMARY loads host profile sweep model (F3)" {
+    local asus_sweep="cheaperinference-deepseek-flash/deepseek-v4.1-flash-1017"
+    python3 - "$OPENCLAW_CONFIG" "$asus_sweep" <<'PY'
+import json, sys
+path, model = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+doc["agents"]["defaults"]["model"]["primary"] = model
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+PY
+    rm -f "$TAC_STATE_DIR/fleet-model.saved"
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: FREE\n"\nexit 0\n' > "$TMP/bin/heavy-job-free"
+    chmod +x "$TMP/bin/heavy-job-free"
+
+    run env -i PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP" \
+        TAC_STATE_DIR="$TAC_STATE_DIR" OPENCLAW_CONFIG="$OPENCLAW_CONFIG" STUB_LOG="$STUB_LOG" \
+        LLM_HOST_PROFILE="asus-n1n-rtx-spark" bash "$SRC" status
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"RED"* ]]
+
+    run env -i PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP" \
+        TAC_STATE_DIR="$TAC_STATE_DIR" OPENCLAW_CONFIG="$OPENCLAW_CONFIG" STUB_LOG="$STUB_LOG" \
+        TAC_HEAVY_JOB_BIN="$TMP/bin/heavy-job-free" \
+        LLM_HOST_PROFILE="asus-n1n-rtx-spark" bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$BASELINE_MODEL" ]
 }

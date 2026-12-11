@@ -57,7 +57,9 @@ EOS
     mkdir -p "$SANDBOX/bin"
     cat > "$SANDBOX/bin/pgrep" <<'EOS'
 #!/usr/bin/env bash
-printf '%s\n' "${STUB_CI_WORKERS:-0}"
+_c="${STUB_CI_WORKERS:-0}"
+printf '%s\n' "$_c"
+(( _c > 0 )) || exit 1
 exit 0
 EOS
     chmod +x "$SANDBOX/bin/pgrep"

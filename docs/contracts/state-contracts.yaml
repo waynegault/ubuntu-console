@@ -233,13 +233,16 @@ files:
     bindings: [_cuda_suspend, CUDA_SUSPEND_FILE, SUSPEND]
     producer:
       - scripts/11e-llm-model.sh
+      - scripts/11g-llm-bench.sh
       - scripts/retune-band-chunk.sh
     consumers:
       - file: bin/llama-watchdog.sh
       - file: scripts/11e-llm-model.sh
+      - file: scripts/11g-llm-bench.sh
       - file: scripts/retune-band-chunk.sh
     invalidators:
       - scripts/11e-llm-model.sh
+      - scripts/11g-llm-bench.sh
       - scripts/retune-band-chunk.sh
     format: empty marker file
     semantics: 'presence pins the CUDA card to the caller: the watchdog stands the

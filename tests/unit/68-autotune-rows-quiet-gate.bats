@@ -67,6 +67,7 @@ make_gate() { printf '#!/bin/sh\nexit %s\n' "$1" > "$GATE"; chmod +x "$GATE"; }
     mkdir -p "$root/bin"
     cp "$ENTRY" "$root/bin/autotune-rows.sh"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$root/bin/"
     # The baseline probe is REFUSED so the run aborts at the `_baseline_rc != 0` exit (1),
     # which is BEFORE the batch is launched.  Nothing here may reach the GPU or a lane:
     # measured 2026-11-17, an earlier draft of this case let the real batch run against the
@@ -176,6 +177,7 @@ $(awk -v f="$callee" '$0 ~ "^[[:space:]]*"f"\\(\\)" {on=1} on {print} on && /^}/
     mkdir -p "$root/bin"
     cp "$ENTRY" "$root/bin/autotune-rows.sh"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$root/bin/"
     cat >> "$root/bin/_tac-bin-lib.sh" <<EOF
 
 _tac_gpu_foreign_owner() { return 0; }
@@ -238,6 +240,7 @@ EOF
     mkdir -p "$root/bin"
     cp "$ENTRY" "$root/bin/autotune-rows.sh"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$root/bin/"
     cat >> "$root/bin/_tac-bin-lib.sh" <<EOF
 
 _tac_cleanroom_restore() { return 0; }

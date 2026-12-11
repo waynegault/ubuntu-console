@@ -1784,7 +1784,7 @@ EOS
     # the result writer's preflight branch, and the consumer that turns it into a sentence.
     eval "$(sed -n '/^__autotune_failure_label()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^__autotune_write_result()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
-    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11e-llm-model.sh")"
+    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11g-llm-bench.sh")"
     local out="$BATS_TEST_TMPDIR/preflight.result"
     (
         _PREFLIGHT_CLASS=resource_exhausted
@@ -1823,7 +1823,7 @@ EOS
     # read the same as a model that would not load.
     eval "$(sed -n '/^__autotune_failure_label()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^__autotune_write_result()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
-    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11e-llm-model.sh")"
+    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11g-llm-bench.sh")"
     local out="$BATS_TEST_TMPDIR/collapse.result"
     (
         _COLLAPSE_DETAIL="certified 2.19 tps vs 7.84 tps earlier (>=2x drop)"

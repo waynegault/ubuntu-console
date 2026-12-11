@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-freeze ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-10): export TAC_HARNESS_ORIG_REPO across the frozen re-exec so a run whose
+#     snapshot is reaped by age after TAC_FREEZE_REAP_AFTER_MIN still knows the real checkout
+#     root for _tac_cleanroom_restore's fleet-model.sh fallback.
 #   v5 (2026-12-10): the snapshot is also reaped by the AGE of its tree, because a trap
 #     can never be the only record of it and the freeze is installed before the caller
 #     has had a chance to set one.  Two measured leaks, one shape:
@@ -175,6 +178,7 @@ function __tac_freeze_reexec() {
     # A run that never starts must not leave a tree behind: an exec that fails returns here
     # instead of replacing this shell, and this is the only frame that still names it.
     TAC_HARNESS_SNAPSHOT="$_snap" TAC_HARNESS_SNAPSHOT_OWNER=1 \
+        TAC_HARNESS_ORIG_REPO="$_root" \
         exec bash "$_snap/$_rel" "$@" || __tac_freeze_cleanup "$_snap"
 }
 # end of file marker

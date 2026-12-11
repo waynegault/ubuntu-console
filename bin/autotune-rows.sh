@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 44
+# Module Version: 45
+#   v45 (2026-12-10): use `_tac_cleanroom_runners_in_flight` at the auto-restart CI guard
+#     instead of bare `pgrep -cf '[R]unner.Worker'` so the restart gate shares the exact
+#     same in-flight predicate (including quiet-window logs and runner units) as pre-flight.
 #   v44 (2026-12-10): the pre-flight is the CI GATE, and it refuses by default.  It used to wait
 #     300 s, WARN that rows would be "stamped INDICATIVE" and return 0 — while the clean-room
 #     refused one line later for the same runner (measured 18:18-18:24, `model autotune 3`), so
@@ -511,7 +514,7 @@ _autotune_wait_ci_idle() {
     _tac_ci_gate || _rc=$?
     if (( _rc == 0 ))
     then
-        echo "=== PRE-FLIGHT: CI idle — proceeding with the clean-room" | tee -a "$LOG"
+        echo "=== CI gate: idle — proceeding with the clean-room" | tee -a "$LOG"
     fi
     return "$_rc"
 }
@@ -724,8 +727,8 @@ if (( rc == 4 )); then
     # executable at the default path).
     elif [[ ! -x "$RESTART_TOOL" ]]; then
         echo "=== restart NOT armed: $RESTART_TOOL is not executable — restart WSL by hand" | tee -a "$LOG"
-    elif _ci=$(pgrep -cf '[R]unner.Worker') && [[ "${_ci:-0}" =~ ^[0-9]+$ ]] && (( _ci > 0 )); then
-        echo "=== restart NOT armed: ${_ci} CI job(s) executing on this box — a restart would kill them" | tee -a "$LOG"
+    elif _tac_cleanroom_runners_in_flight; then
+        echo "=== restart NOT armed: CI job in flight on this box — a restart would kill it" | tee -a "$LOG"
         echo "    re-arm by hand when the queue is empty:" | tee -a "$LOG"
         echo "      $RESTART_TOOL --restart --delay ${AUTOTUNE_RESTART_DELAY:-3}" | tee -a "$LOG"
     else

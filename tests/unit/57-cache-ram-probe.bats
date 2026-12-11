@@ -362,6 +362,7 @@ watch_layout() {
     # fail rather than the gate silently opening).
     cp "$WATCH" "$W_ROOT/scripts/cache-ram-probe-watch.sh"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$W_ROOT/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$W_ROOT/bin/"
     W_SCRIPT="$W_ROOT/scripts/cache-ram-probe-watch.sh"
     export W_SCRIPT
     : > "$W_LAUNCHES"
@@ -557,6 +558,7 @@ probe_layout() {
     # The shipped script and the shipped suspend/free-VRAM library, byte for byte.
     cp "$PROBE" "$P_SCRIPT"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$P_ROOT/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$P_ROOT/bin/"
     : > "$P_SERVER_LOG"
     touch "$P_MODELS/dummy.gguf"
     # A 39-field row (the probe indexes up to F[38]).  Only the columns it reads
@@ -713,6 +715,7 @@ rebench_layout() {
     # The shipped runner and the shipped lib, byte for byte.
     cp "$REPO_ROOT/scripts/rebench-rows.sh" "$R_ROOT/scripts/rebench-rows.sh"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$R_ROOT/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$R_ROOT/bin/"
     # heavy-job: exec what it is given (the real one takes the lock then execs).
     printf '%s\n' '#!/usr/bin/env bash' 'exec "$@"' > "$R_ROOT/bin/heavy-job"
     chmod +x "$R_ROOT/bin/heavy-job"

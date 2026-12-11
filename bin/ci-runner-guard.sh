@@ -44,7 +44,9 @@
 # and never touches a production unit.  See --selftest-* options at the foot of the file.
 #
 # AI INSTRUCTION: Increment Module Version on any change.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-10): recover unit-less Runner.Listener processes left frozen in state T
+#     (SIGSTOP) after a killed clean-room sweep, deferring whenever bin/heavy-job reports BUSY.
 #   v5 (2026-12-09): the USER scope recognises this box's hand-installed unit names too,
 #     `github-actions-runner*.service` beside GitHub's `actions.runner.*`; a runner under
 #     either name is one this guard owes a restart.  The unit list is de-duplicated so
@@ -85,6 +87,10 @@ SYSTEMCTL="${CI_RUNNER_GUARD_SYSTEMCTL:-systemctl}"
 # A SYSTEM-scope unit needs root.  `-n` so an unattended tick can never sit on a password
 # prompt; the failure is reported with the command that would fix it.
 SUDO="${CI_RUNNER_GUARD_SUDO:-sudo}"
+_GUARD_REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+PROC_ROOT="${CI_RUNNER_GUARD_PROC_ROOT:-/proc}"
+HEAVY_JOB_BIN="${CI_RUNNER_GUARD_HEAVY_JOB:-$_GUARD_REPO/bin/heavy-job}"
+KILL_BIN="${CI_RUNNER_GUARD_KILL:-kill}"
 
 # Logs read for hold requests.  Tests point these at fixtures.
 LOG_DIRS=()
@@ -207,12 +213,59 @@ _strike_set() {  # <unit> <n>
     else rm -f "$STRIKES/$1" 2>/dev/null || true; fi
 }
 
+# _recover_sigstopped_listeners — resume unit-less Runner.Listener processes stuck in state T
+# after a SIGKILLed sweep, deferring while a heavy job holds the card.
+_recover_sigstopped_listeners() {
+    if [[ -n "${TAC_TEST_TMPDIR:-}" && "${CI_RUNNER_GUARD_TEST_PROC:-0}" != "1" ]]; then
+        return 0
+    fi
+    local _d _pid _exe _stat _state _hj_out="" _p
+    local -a _frozen=()
+    for _d in "$PROC_ROOT"/[0-9]*; do
+        [[ -d "$_d" ]] || continue
+        _pid="${_d##*/}"
+        if [[ -L "$_d/exe" ]]; then
+            # swallow-ok: a process that exited mid-scan has no exe link
+            _exe="$(readlink -f "$_d/exe" 2>/dev/null)" || continue
+            _exe="${_exe##*/}"
+        elif [[ "${CI_RUNNER_GUARD_TEST_PROC:-0}" == "1" && -r "$_d/comm" ]]; then
+            # swallow-ok: synthetic test proc entry
+            IFS= read -r _exe < "$_d/comm" 2>/dev/null || continue
+        else
+            continue
+        fi
+        [[ "$_exe" == "Runner.Listener" ]] || continue
+        # swallow-ok: an exited process has no stat file
+        IFS= read -r _stat < "$_d/stat" 2>/dev/null || continue
+        _state="${_stat##*) }"
+        _state="${_state%% *}"
+        [[ "$_state" == "T" ]] && _frozen+=("$_pid")
+    done
+    (( ${#_frozen[@]} > 0 )) || return 0
+    if [[ -x "$HEAVY_JOB_BIN" ]]; then
+        # swallow-ok: unreadable heavy-job status reads as free rather than stranding runners
+        _hj_out="$("$HEAVY_JOB_BIN" --status 2>/dev/null)" || _hj_out=""
+        if [[ "$_hj_out" == *BUSY* ]]; then
+            warn "frozen Runner.Listener pid(s) (${_frozen[*]}) deferred — heavy job BUSY"
+            return 0
+        fi
+    fi
+    for _p in "${_frozen[@]}"; do
+        # swallow-ok: a process that exited before SIGCONT is no longer frozen
+        if "$KILL_BIN" -CONT "$_p" 2>/dev/null; then
+            warn "RESUMED frozen Runner.Listener pid=$_p (SIGCONT)"
+        fi
+    done
+}
+
 # ── main ────────────────────────────────────────────────────────────────────
 main() {
     if [[ -e "$GUARD_PAUSE" ]]; then
         warn "pause marker present ($GUARD_PAUSE) — standing down"
         return 0
     fi
+
+    _recover_sigstopped_listeners
 
     local units
     units=$(_enabled_runner_units)

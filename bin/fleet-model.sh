@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-10): resolve SWEEP_PRIMARY AFTER tac_host_profile_apply (preserving any
+#     caller-supplied TAC_SWEEP_PRIMARY).  Previously SWEEP_PRIMARY bound before the profile
+#     loaded, so boot-time `fleet-model-reconcile.service` (which has no env.sh) saw the repo
+#     default `cheaper-inference/...` instead of the host profile's `TAC_SWEEP_PRIMARY` and
+#     missed a RED state on asus-n1n-rtx-spark.
 #   v14 (2026-12-10): `reconcile` DEFERS while a heavy job holds the card.  A live sweep
 #     holds a slot and sits on the sweep model by design, so reconciling it would restore
 #     the fleet underneath the measurement.  bin/heavy-job is the same question
@@ -91,7 +96,7 @@ FLEET_PYTHON="$(_tac_python_path "$_FLEET_REPO_ROOT")"
 
 STATE_DIR="${TAC_STATE_DIR:-$HOME/.local/state/tactical-console}"
 STATE="$STATE_DIR/fleet-model.saved"
-SWEEP_PRIMARY="${TAC_SWEEP_PRIMARY:-cheaper-inference/deepseek-v4.1-flash-1017}"
+_caller_sweep_primary="${TAC_SWEEP_PRIMARY:-}"
 # The baseline the fleet must RETURN to (Wayne's policy, heartbeat-policy.md:32): the model
 # a human is told to set when a sweep's slot cannot answer.
 #
@@ -113,6 +118,9 @@ fi
 # The arm64 value answers only when the profile could not: the message this feeds must
 # print something actionable rather than an empty name.
 BASELINE_PRIMARY="${TAC_HOST_BASELINE_MODEL:-cuda-qwen4-35b-a3b/qwen4-35b-a3b}"
+# Resolved AFTER tac_host_profile_apply so systemd/fleet-model-reconcile.service (no env.sh)
+# sees the host profile's TAC_SWEEP_PRIMARY, while an explicit caller override still wins.
+SWEEP_PRIMARY="${_caller_sweep_primary:-${TAC_SWEEP_PRIMARY:-cheaper-inference/deepseek-v4.1-flash-1017}}"
 CONFIG="${OPENCLAW_CONFIG:-$HOME/.openclaw/openclaw.json}"
 
 # warn - the tool's ONE stderr path, so every refusal has the same shape (10.7).

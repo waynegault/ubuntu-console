@@ -421,3 +421,171 @@ STUB
     [ "$status" -eq 0 ]
     [ ! -s "$SYSTEMCTL_LOG" ]
 }
+
+@test "restore: falls back to TAC_HARNESS_ORIG_REPO when snapshot dir was reaped (F4)" {
+    local snap="$BATS_TEST_TMPDIR/snap"
+    mkdir -p "$snap/bin"
+    cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$snap/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$snap/bin/"
+    export TAC_STATE_DIR="$BATS_TEST_TMPDIR/state-f4"
+    mkdir -p "$TAC_STATE_DIR"
+    printf '%s\n' "cuda-qwen4-35b-a3b/qwen4-35b-a3b" > "$TAC_STATE_DIR/fleet-model.saved"
+    export OPENCLAW_CONFIG="$SANDBOX/openclaw-f4.json"
+    printf '%s\n' '{"agents":{"defaults":{"model":{"primary":"cheaperinference-deepseek-flash/deepseek-v4.1-flash-1017"}}}}' \
+        > "$OPENCLAW_CONFIG"
+    mkdir -p "$SANDBOX/stub-f4"
+    cat > "$SANDBOX/stub-f4/openclaw" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "models" && "${2:-}" == "set" ]]; then
+    python3 -c '
+import json, sys
+path, model = sys.argv[1], sys.argv[2]
+doc = json.load(open(path, encoding="utf-8"))
+doc["agents"]["defaults"]["model"]["primary"] = model
+open(path, "w", encoding="utf-8").write(json.dumps(doc))
+' "$OPENCLAW_CONFIG" "$3"
+fi
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub-f4/openclaw"
+    export PATH="$SANDBOX/stub-f4:/usr/bin:/bin"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        export TAC_HARNESS_ORIG_REPO="$2"
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_FLEET_SWITCHED=1
+        _TAC_CLEANROOM_REPO="$1"
+        rm -rf "$1"
+        _tac_cleanroom_restore
+    ' _ "$snap" "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["agents"]["defaults"]["model"]["primary"])' "$OPENCLAW_CONFIG")" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
+    [ ! -e "$TAC_STATE_DIR/fleet-model.saved" ]
+}
+
+@test "runner-refusal: releases suspend marker BEFORE restarting lane so arbiter allows start (F7)" {
+    export TAC_CLEANROOM_TEST_STOPS=1
+    export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/cuda.suspend"
+    export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/arbiter-start.log"
+    : > "$SYSTEMCTL_LOG"
+    mkdir -p "$SANDBOX/stub-arb"
+    cat > "$SANDBOX/stub-arb/systemctl" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "--user" && "$2" == "start" ]]; then
+    "$ARB_BIN" check --lane "${3:-}"
+    rc=$?
+    printf 'start %s rc=%s\n' "${3:-}" "$rc" >> "$SYSTEMCTL_LOG"
+    exit "$rc"
+fi
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub-arb/systemctl"
+    export ARB_BIN="$REPO_ROOT/bin/llama-lane-arbiter.sh"
+    export PATH="$SANDBOX/stub-arb:/usr/bin:/bin"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" || exit 90
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_TENANTS_STOPPED=("llama-cuda-qwen4-35b-a3b-chat.service")
+        _tac_cleanroom_hold_runners() { return 7; }
+        _tac_cleanroom_runner_report() { :; }
+        _tac_cleanroom_runner_refusal
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 7 ]
+    [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ]
+    grep -qx 'start llama-cuda-qwen4-35b-a3b-chat.service rc=0' "$SYSTEMCTL_LOG"
+}
+
+@test "stop-lane: non-census lane stopped by clean-room is recorded and restarted on restore (F7)" {
+    export TAC_CLEANROOM_TEST_STOPS=1
+    export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/lane-restore.log"
+    : > "$SYSTEMCTL_LOG"
+    mkdir -p "$SANDBOX/stub-lane"
+    cat > "$SANDBOX/stub-lane/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub-lane/systemctl"
+    export PATH="$SANDBOX/stub-lane:/usr/bin:/bin"
+
+    run bash -c '
+        export LLM_AUTOTUNE_CENSUS=""
+        source "$1/bin/_tac-bin-lib.sh"
+        _TAC_CLEANROOM_TENANTS_STOPPED=()
+        _tac_cleanroom_stop_lane "llama-xe-minicpm5-1b-chat.service"
+        _TAC_CLEANROOM_ENTERED=1
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    grep -qx -- '--user stop llama-xe-minicpm5-1b-chat.service' "$SYSTEMCTL_LOG"
+    grep -qx -- '--user start llama-xe-minicpm5-1b-chat.service' "$SYSTEMCTL_LOG"
+}
+
+@test "runner-units: discovers github-actions-runner*.service alongside actions.runner.* (F12)" {
+    mkdir -p "$SANDBOX/stub-units"
+    cat > "$SANDBOX/stub-units/systemctl" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "--user" && "$2" == "list-unit-files" ]]; then
+    case "${3:-}" in
+        actions.runner.*) printf 'actions.runner.a.service enabled\n' ;;
+        github-actions-runner*.service)
+            printf 'github-actions-runner-box.service enabled\n'
+            printf 'github-actions-runner-box.service enabled\n'
+            ;;
+        *) ;;
+    esac
+fi
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub-units/systemctl"
+    export PATH="$SANDBOX/stub-units:/usr/bin:/bin"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runner_units
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    grep -qx 'user|actions.runner.a.service' <<< "$output"
+    [ "$(grep -cx 'user|github-actions-runner-box.service' <<< "$output")" -eq 1 ]
+}
+
+@test "measurement window: normal exit restores clean-room and releases suspend; rc 7 releases only" {
+    local _susp="$SANDBOX/win.suspend" _log="$SANDBOX/win.log" _trace="$SANDBOX/win.trace"
+    : > "$_trace"
+
+    run env _TRACE="$_trace" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_ci_gate() { return 0; }
+        _tac_cleanroom_enter() { printf "ENTER\n" >> "$_TRACE"; return 0; }
+        _tac_cleanroom_restore() { printf "RESTORE\n" >> "$_TRACE"; return 0; }
+        _tac_gpu_wait_baseline() { printf "verdict=pass\n"; return 0; }
+        trap "_tac_measurement_window_exit" EXIT
+        _tac_measurement_window_enter "test-win" "'"$_susp"'" "$1" "fake.service" "'"$_log"'" 5 1
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    [ ! -e "$_susp" ]
+    grep -qx 'ENTER' "$_trace"
+    grep -qx 'RESTORE' "$_trace"
+
+    : > "$_trace"
+    run env _TRACE="$_trace" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_ci_gate() { printf "CI_REFUSE\n" >> "$_TRACE"; return 7; }
+        _tac_cleanroom_enter() { printf "MUST_NOT_ENTER\n" >> "$_TRACE"; return 0; }
+        _tac_cleanroom_restore() { printf "MUST_NOT_RESTORE\n" >> "$_TRACE"; return 0; }
+        trap "_tac_measurement_window_exit" EXIT
+        _tac_measurement_window_enter "test-win" "'"$_susp"'" "$1" "fake.service" "'"$_log"'" 5 1
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 7 ]
+    [ ! -e "$_susp" ]
+    grep -qx 'CI_REFUSE' "$_trace"
+    ! grep -q 'MUST_NOT_ENTER' "$_trace"
+    ! grep -q 'MUST_NOT_RESTORE' "$_trace"
+}

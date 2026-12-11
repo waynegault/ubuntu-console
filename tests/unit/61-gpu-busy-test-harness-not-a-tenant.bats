@@ -69,6 +69,7 @@ EOS
     export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
 
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$TAC_TEST_TMPDIR/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$TAC_TEST_TMPDIR/"
     local last
     last=$(grep -n '^if busy; then$' "$SRC" | tail -1 | cut -d: -f1)
     [ -n "$last" ] || { echo "could not locate the main block in $SRC" >&2; return 1; }

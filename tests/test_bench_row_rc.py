@@ -26,7 +26,7 @@ import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MODULE = REPO_ROOT / "scripts" / "11e-llm-model.sh"
+MODULE = REPO_ROOT / "scripts" / "11g-llm-bench.sh"
 
 EXTRACTED = ("__bench_clock_level", "__bench_clock_note", "__bench_row_attempt", "__bench_rc_reason")
 

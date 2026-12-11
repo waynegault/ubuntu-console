@@ -715,3 +715,130 @@ _fake_server() {
     [ "$status" -eq 0 ]
     [ "$(grep -cx 'llama-cuda-qwen25-3b-measure.service' "$STOP_LOG")" = "1" ]
 }
+
+@test "__model_bench early exit on missing selector or CI gate rc 7 leaks zero stops or suspend markers (F5)" {
+    touch "$LLAMA_MODEL_DIR/ready.gguf"
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
+1|Ready|ready.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|8192|6|1024|256|1|256|llama_server|auto|on|11.0|yes|no|no
+EOF
+    local sys_log="$SANDBOX/f5-sys.log"
+    : > "$sys_log"
+
+    run bash -c '
+        export HOME="$1" TAC_TEST_TMPDIR="$2" TAC_CACHE_DIR="$3"
+        export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$6"
+        export LLM_BENCH_LOCK_FILE="$8/bench-f5.lock"
+        export LLM_BENCH_PID_FILE="$8/bench-f5.pid"
+        export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
+        export LLM_BENCH_EVAL=0
+        export SYS_LOG="$8/f5-sys.log"
+        source "$9/env.sh" >/dev/null || exit 90
+        export LLM_REGISTRY="$4" LLAMA_MODEL_DIR="$5" ACTIVE_LLM_FILE="$7"
+        export LLM_STATE_DIR="$8/state" LLM_TPS_CACHE="$8/tps"
+        export LLM_WINDOW_MISMATCH_CACHE="$8/win_mismatch"
+        mkdir -p "$LLM_STATE_DIR"
+        __tac_header() { :; }
+        __tac_footer() { :; }
+        __tac_info() { :; }
+        __tac_cleanup_stale_locks() { :; }
+        _tac_adapter_health_check() { return 0; }
+        __bench_heavy_lock_acquire() { return 0; }
+        __bench_heavy_lock_release() { :; }
+        systemctl() { printf "%s\n" "$*" >> "$SYS_LOG"; return 0; }
+
+        __model_bench "nonexistent-model-xyz"
+        rc_miss=$?
+        [ "$rc_miss" -eq 1 ] || exit 91
+        [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ] || exit 92
+        [ ! -e "${LLM_BENCH_LOCK_FILE}" ] || exit 93
+
+        _tac_ci_gate() { return 7; }
+        __model_bench
+        rc_ci=$?
+        [ "$rc_ci" -eq 7 ] || exit 94
+        [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ] || exit 95
+        [ ! -e "${LLM_BENCH_LOCK_FILE}" ] || exit 96
+        printf "F5_OK\n"
+    ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
+        "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$SANDBOX/active_llm" "$SANDBOX" "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"F5_OK"* ]]
+    [ ! -s "$sys_log" ]
+}
+
+@test "__model_bench keeps b_notes index-aligned when FAIL_AUTOTUNE precedes a passing row (F10)" {
+    touch "$LLAMA_MODEL_DIR/untuned.gguf" "$LLAMA_MODEL_DIR/good.gguf"
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
+1|Untuned|untuned.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|8192|6|1024|256|1|256|llama_server|auto|on|0|no|no|no
+2|Good|good.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|8192|6|1024|256|1|256|llama_server|auto|on|11.0|yes|no|no
+EOF
+    export ACTIVE_LLM_FILE="$SANDBOX/active_llm"
+    printf '%s\n' "good.gguf" > "$ACTIVE_LLM_FILE"
+    local fake_at="$SANDBOX/fake-autotune.sh"
+    cat > "$fake_at" <<'EOF'
+#!/usr/bin/env bash
+printf 'outcome=failed\nclassification=resource_exhausted\nexit_rc=1\n' > "$LLM_AUTOTUNE_RESULT_FILE"
+exit 1
+EOF
+    chmod +x "$fake_at"
+
+    run bash -c '
+        export HOME="$1" TAC_TEST_TMPDIR="$2" TAC_CACHE_DIR="$3"
+        export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$6"
+        export LLM_BENCH_LOCK_FILE="$8/bench-f10.lock"
+        export LLM_BENCH_PID_FILE="$8/bench-f10.pid"
+        export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
+        export LLM_BENCH_COOLDOWN_SEC=0
+        export LLM_BENCH_MAX_CONSECUTIVE_FAILURES=0
+        export LLM_BENCH_EVAL=0
+        export FAKE_AT="$8/fake-autotune.sh"
+        source "$9/env.sh" >/dev/null || exit 90
+        export LLM_REGISTRY="$4" LLAMA_MODEL_DIR="$5" ACTIVE_LLM_FILE="$7"
+        export LLM_STATE_DIR="$8/state" LLM_TPS_CACHE="$8/tps"
+        export LLM_WINDOW_MISMATCH_CACHE="$8/win_mismatch"
+        mkdir -p "$LLM_STATE_DIR"
+        __tac_header() { :; }
+        __tac_footer() { :; }
+        __tac_info() { :; }
+        __tac_cleanup_stale_locks() { :; }
+        __llm_bench_perf_prep() { :; }
+        __llm_autotune_done_for_model() { [[ "$1" == "good.gguf" ]]; }
+        __autotune_script_path() { printf "%s\n" "$FAKE_AT"; }
+        __model_stop() { :; }
+        __gpu_clear_stale_processes() { :; }
+        __resolve_smi() { return 1; }
+        _tac_gpu_used_mib() { return 0; }
+        _tac_adapter_health_check() { return 0; }
+        _tac_ci_gate() { return 0; }
+        _tac_cleanroom_enter() { return 0; }
+        _tac_cleanroom_restore() { return 0; }
+        __bench_heavy_lock_acquire() { return 0; }
+        __bench_heavy_lock_release() { :; }
+        __bench_run_with_timeout() { shift; "$@"; }
+        __bench_clock_start() { :; }
+        __bench_clock_stop() { :; }
+        __bench_clock_note() { __BENCH_CLK_NOTE=""; }
+        __bench_build_identity() { printf "drv\tcuda\tbld\taarch64\n"; }
+        wake() { :; }
+        sudo() { return 0; }
+        systemctl() { return 1; }
+        __model_use() { return 0; }
+        burn() {
+            printf "42.0 tps\n" > "$LLM_TPS_CACHE"
+            printf "served 4096 != 8192\n" > "$LLM_WINDOW_MISMATCH_CACHE"
+            return 0
+        }
+        __model_bench
+    ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
+        "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
+
+    [ "$status" -eq 0 ] || { echo "status=$status output=$output"; return 1; }
+    local tsv
+    tsv=$(ls -1 "$SANDBOX/state"/bench_*.tsv | head -1)
+    [ -f "$tsv" ]
+    awk -F'\t' '$1=="1"{exit ($4=="FAIL_AUTOTUNE" && $5 ~ /^autotune failed:/ ? 0 : 1)}' "$tsv"
+    awk -F'\t' '$1=="2"{exit ($4=="42.0 tps" && $5 ~ /^window mismatch:/ ? 0 : 1)}' "$tsv"
+}

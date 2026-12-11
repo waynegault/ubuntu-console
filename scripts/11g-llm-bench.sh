@@ -1,0 +1,2121 @@
+# shellcheck shell=bash
+# ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
+# AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 1
+#   v1 (2026-12-10): extracted benchmark runner, eval harness, history/diff/trend,
+#     and timeout helpers from scripts/11e-llm-model.sh v195; classified all 19
+#     remaining silent-swallow sites cleanly.
+# ==============================================================================
+# 11g. LLM BENCHMARK HARNESS & HISTORY
+# ==============================================================================
+# @modular-section: llm-manager
+# @depends: constants, design-tokens, ui-engine, hooks, llm-registry,
+#   llm-autotune, llm-server, llm-gpu, llm-model, llm-runtime
+# @exports: __model_bench, __model_bench_diff, __model_bench_latest,
+#   __model_bench_history, __model_bench_trend
+
+# Idempotent include guard.
+[[ -n "${__TAC_MOD_11G_LLM_BENCH_LOADED:-}" ]] && return 0
+__TAC_MOD_11G_LLM_BENCH_LOADED=1
+
+: "${C_Text:=}"
+: "${C_Reset:=}"
+: "${C_Dim:=}"
+: "${C_Warning:=}"
+: "${C_Error:=}"
+: "${C_Success:=}"
+: "${C_Highlight:=}"
+: "${C_Warn:=}"
+: "${C_Info:=}"
+: "${UIWidth:=}"
+
+# ---------------------------------------------------------------------------
+# __bench_run_with_timeout — Wrap a command with an overall timeout.
+# Kills the entire process group if the timeout is exceeded, preventing runaway
+# llama-server or sleep processes from accumulating.
+#
+# SAFETY: Uses SIGTERM-first with a grace period to let EXIT traps fire.
+# SIGKILL is only used as a last resort, and ONLY on the child's own
+# process group — never on the parent. This prevents parent process
+# EXIT traps (lock file cleanup, model stop) from being bypassed.
+# @usage  __bench_run_with_timeout <seconds> <command...>
+# @returns 0 if command completes, 124 on timeout.
+# ---------------------------------------------------------------------------
+function __bench_run_with_timeout() {
+    local timeout_s="$1"
+    shift
+    if (( $# == 0 ))
+    then
+        __tac_info "Bench" "[Timeout wrapper called without a command]" "$C_Error"
+        return 2
+    fi
+    if [[ ! "$timeout_s" =~ ^[0-9]+$ ]] || (( timeout_s < 1 ))
+    then
+        timeout_s=120
+    fi
+    local _monitor_was_on=0
+    [[ "$-" == *m* ]] && _monitor_was_on=1
+    local _self_pgid=""
+    # swallow-ok: an empty pgid makes the SIGKILL guard below refuse to group-kill, which is its safe direction
+    _self_pgid=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')
+
+    local _is_shell_func=0
+    if declare -F "$1" >/dev/null 2>&1
+    then
+        _is_shell_func=1
+    fi
+
+    local _bench_runner_script="${TACTICAL_REPO_ROOT:-}/bin/bench-timeout-runner.sh"
+
+    local _bwt_err_fd=""
+    exec {_bwt_err_fd}>&2
+    if (( _is_shell_func == 1 ))
+    then
+        local _bench_profile_path="${TACTICAL_PROFILE_PATH:-}"
+        if [[ -z "$_bench_profile_path" || ! -f "$_bench_profile_path" ]]
+        then
+            _bench_profile_path="${TACTICAL_REPO_ROOT:-}/env.sh"
+        fi
+        # Shell functions cannot be exec'd by setsid directly.  Run them in a dedicated shell
+        # process-group when available.  The launcher is BUILT, not branched, so the launch is
+        # ONE statement and its marker can sit on the line directly above it: a comment inside
+        # the group's backslash continuation is joined to the launch and strips the prelude's
+        # `$1`/`$2` (the defect repaired in v160), and a marker above the `if` is not read for
+        # a site two levels down.
+        # swallow-ok: exporting a function into a subshell; the call below carries the outcome
+        declare -fx "$1" 2>/dev/null || true
+        (( _monitor_was_on == 1 )) && set +m
+        local -a _bwt_launch=()
+        if command -v setsid >/dev/null 2>&1
+        then
+            _bwt_launch=(setsid)
+        fi
+        _bwt_launch+=(bash -lc "__BENCH_MODE=${__BENCH_MODE:-1} \"\$1\" \"\$2\" \"\${@:3}\"" _)
+        _bwt_launch+=("$_bench_runner_script" "$_bench_profile_path" "$@")
+        # swallow-ok: interactive bash job-start noise ([1] pid); child stderr kept on _bwt_err_fd
+        { "${_bwt_launch[@]}" 2>&"${_bwt_err_fd}" & } 2>/dev/null
+    elif command -v setsid >/dev/null 2>&1; then
+        (( _monitor_was_on == 1 )) && set +m
+        # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr on _bwt_err_fd
+        { setsid "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
+    else
+        (( _monitor_was_on == 1 )) && set +m
+        # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr on _bwt_err_fd
+        { "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
+    fi
+    local cmd_pid=$!
+    exec {_bwt_err_fd}>&-
+    # swallow-ok: job-control bookkeeping for a process that is already running
+    disown "$cmd_pid" 2>/dev/null || true
+    __BENCH_TIMEOUT_LAST_PID="$cmd_pid"
+    local cmd_pgid=""
+    # swallow-ok: an empty pgid falls back to signalling the PID alone, which the phase comments spell out
+    cmd_pgid=$(ps -o pgid= -p "$cmd_pid" 2>/dev/null | tr -d ' ')
+    local waited=0
+    local interval=1
+    while (( waited < timeout_s ))
+    do
+        # swallow-ok: the probe's failure IS the answer: an exited pid needs no signal
+        if ! kill -0 "$cmd_pid" 2>/dev/null
+        then
+            # swallow-ok: this branch was taken because the child had exited, so there is nothing to wait for — and its status IS returned on the next line
+            wait "$cmd_pid" 2>/dev/null
+            if (( _monitor_was_on == 1 ))
+            then
+                # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
+                set -m 2>/dev/null || true
+            fi
+            return $?
+        fi
+        sleep "$interval"
+        waited=$(( waited + interval ))
+    done
+
+    # Phase 1 — SIGTERM with grace period (lets EXIT traps fire).
+    if [[ -n "$cmd_pgid" ]] && [[ "$cmd_pgid" =~ ^[0-9]+$ ]] && [[ -n "$_self_pgid" ]] && [[ "$cmd_pgid" != "$_self_pgid" ]]
+    then
+        # swallow-ok: TERM first, then the grace loop re-checks with kill -0; a group already gone is the outcome sought
+        kill -TERM -- "-$cmd_pgid" 2>/dev/null || true
+    else
+        # swallow-ok: the no-pgid fallback for the same TERM, checked by the same grace loop
+        kill -TERM -- "$cmd_pid" 2>/dev/null || true
+    fi
+
+    # Grace wait: poll for clean exit, giving the child time to run EXIT traps.
+    local _grace=10 _g_i
+    for (( _g_i=0; _g_i < _grace; _g_i++ ))
+    do
+        # swallow-ok: the probe's failure IS the answer: an exited pid needs no signal
+        if ! kill -0 "$cmd_pid" 2>/dev/null
+        then
+            # swallow-ok: child exited after SIGTERM; wait reaps status before returning 124
+            wait "$cmd_pid" 2>/dev/null
+            if (( _monitor_was_on == 1 ))
+            then
+                # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
+                set -m 2>/dev/null || true
+            fi
+            return 124
+        fi
+        sleep 1
+    done
+
+    # Phase 2 — SIGKILL only if the child process group is distinct from ours.
+    # NEVER send SIGKILL to our own process group — it would kill the parent
+    # without triggering EXIT traps, leaving stale lock files.
+    if [[ -n "$cmd_pgid" ]] && [[ "$cmd_pgid" =~ ^[0-9]+$ ]] && [[ -n "$_self_pgid" ]] && [[ "$cmd_pgid" != "$_self_pgid" ]]
+    then
+        # swallow-ok: SIGKILL is uncatchable, so a failure here can only mean the group is already gone
+        kill -KILL -- "-$cmd_pgid" 2>/dev/null || true
+    elif [[ "$cmd_pgid" =~ ^[0-9]+$ ]] && [[ "$cmd_pgid" == "$_self_pgid" ]]
+    then
+        # Child shares our PGID — can't safely SIGKILL it without killing
+        # ourselves. Just orphan it; our EXIT trap will clean locks anyway.
+        :
+    else
+        # No PGID info — last resort, try killing just the child PID.
+        # swallow-ok: the last-resort KILL of the PID alone, on the same uncatchable-signal ground
+        kill -KILL -- "$cmd_pid" 2>/dev/null || true
+    fi
+    # swallow-ok: waiting for a child that may already have been reaped
+    wait "$cmd_pid" 2>/dev/null || true
+    if (( _monitor_was_on == 1 ))
+    then
+        # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
+        set -m 2>/dev/null || true
+    fi
+    return 124
+}
+
+# ---------------------------------------------------------------------------
+# __bench_build_identity — the build a throughput number came from
+# @description Echo four TAB-separated fields: driver, cuda, build, arch.
+# @returns 0 always.  An unreadable field is echoed as "unknown", never as empty.
+#
+# Read once per bench run, not per row: the file is written when the run ends, so this
+# costs one nvidia-smi, one --version and one strings over the CUDA backend library.
+# Measured on this box 2026-11-04: 621.12 / 13.5 / commit 3c809f4 / sm_121.
+# ---------------------------------------------------------------------------
+function __bench_build_identity() {
+    local _drv="unknown" _cuda="unknown" _build="unknown" _arch="unknown"
+    local _out=""
+
+    # swallow-ok: a host without nvidia-smi gets "unknown" fields, not a refused bench.
+    if command -v nvidia-smi >/dev/null 2>&1
+    then
+        # swallow-ok: no NVIDIA driver is a legitimate reading of "unknown", not a refused bench.
+        _out=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)
+        [[ -n "$_out" ]] && _drv="$_out"
+        # The banner names it "CUDA Version" on older drivers, "CUDA UMD Version" now.
+        # swallow-ok: the banner is informational; its absence yields "unknown", not a refusal.
+        _out=$(nvidia-smi 2>/dev/null | grep -oE 'CUDA (UMD )?Version: *[0-9]+(\.[0-9]+)*' | head -n1)
+        _out="${_out##*: }"
+        [[ -n "$_out" ]] && _cuda="$_out"
+    fi
+
+    local _bin="${LLAMA_SERVER_BIN:-}"
+    if [[ -n "$_bin" && -x "$_bin" ]]
+    then
+        # --version writes to STDERR, not stdout: measured 2026-11-04, and the first
+        # version of this probe read the wrong stream and recorded "unknown" while the
+        # binary answered perfectly.
+        _out=$(timeout 10 "$_bin" --version 2>&1 | grep -oE 'commit [0-9a-f]+' | head -n1)
+        [[ -n "$_out" ]] && _build="${_out#commit }"
+        local _lib
+        _lib="$(dirname "$_bin")/libggml-cuda.so"
+        # swallow-ok: a missing "strings" is answered by the elif branch below, not hidden.
+        if [[ -r "$_lib" ]] && command -v strings >/dev/null 2>&1
+        then
+            # Arch targets are baked in at build time.  An empty set is the failure this
+            # column exists to make visible, so it is named rather than left blank.
+            # swallow-ok: an unreadable library is reported as "unreadable" further down.
+            _out=$(timeout 20 strings "$_lib" 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u | paste -sd, -)
+            [[ -n "$_out" ]] && _arch="$_out"
+        elif [[ -r "$_lib" ]]
+        then
+            _arch="unreadable"
+        else
+            _arch="no-cuda-lib"
+        fi
+    fi
+
+    printf '%s\t%s\t%s\t%s\n' "$_drv" "$_cuda" "$_build" "$_arch"
+}
+
+# ---------------------------------------------------------------------------
+# __bench_autotune_failure_why <result-file> <rc> — WHY an autotune failed, in the
+# autotuner's own words.  DEF-024: the bench used to print "(no working config)" for
+# EVERY non-zero return, including the measured case where the autotuner had refused
+# before launching anything ("VRAM baseline not cleared — 27626 MiB still held").
+# Reads the key=value result file the autotuner writes when LLM_AUTOTUNE_RESULT_FILE
+# is set; when it is absent it says so instead of inventing a cause.
+# @stdout a single-line reason. @returns 0 when a result file was read, 1 otherwise.
+# ---------------------------------------------------------------------------
+function __bench_autotune_failure_why() {
+    local _f="${1:-}" _rc="${2:-1}" _stage="" _reason="" _detail="" _line=""
+    if [[ -z "$_f" || ! -r "$_f" ]]; then
+        printf 'rc=%s, no result recorded — see the autotune output above' "$_rc"
+        return 1
+    fi
+    while IFS= read -r _line
+    do
+        case "$_line" in
+            # Three fixed keys and nothing else: this reads the file the autotuner writes,
+            # so the arms are exhaustive for that format rather than for any input.
+            stage=*) _stage="${_line#stage=}" ;;
+            reason=*) _reason="${_line#reason=}" ;;
+            detail=*) _detail="${_line#detail=}" ;;
+        esac
+    done < "$_f"
+    [[ -n "$_reason" ]] || _reason="unclassified failure (the autotuner recorded no reason)"
+    # The detail is the fact the caller would otherwise have to scroll up for — e.g. the
+    # 27626 MiB a foreign lane still held when the measured refusal fired.  Bounded so one
+    # failure cannot grow the summary line without limit.
+    _detail="${_detail:0:160}"
+    local _suffix=""
+    [[ -n "$_detail" ]] && _suffix=" — ${_detail}"
+    case "$_stage" in
+        preflight) printf 'refused BEFORE any launch: %s%s' "$_reason" "$_suffix" ;;
+        guarded)   printf 'halted mid-row, after probes that measured: %s%s' "$_reason" "$_suffix" ;;
+        launch)    printf '%s — no working configuration%s' "$_reason" "$_suffix" ;;
+        collapse)  printf 'tps collapsed mid-row — %s%s' "$_reason" "$_suffix" ;;
+        *)         printf '%s%s' "$_reason" "$_suffix" ;;
+    esac
+    return 0
+}
+
+# __bench_heavy_lock_acquire — acquire the global heavy-job lock when not already held.
+# Opens the lock into the caller's `_bench_heavy_fd` (name passed as $1, by reference, so
+# the caller can gate its own release on it — see v146), sets caller-scoped
+# _bench_acquired_heavy=1 and exports HEAVY_JOB_HELD=1.
+# Returns 0 on success (or re-entrant pass-through), 1 on open failure, 3 on lock timeout.
+function __bench_heavy_lock_acquire() {
+    # The nameref must NOT be called _bench_heavy_fd: bash warns "circular name
+    # reference" when a nameref's own name matches its target, and the warning is
+    # the only thing that would tell us the indirection had gone wrong.
+    local -n _bench_heavy_fd_ref="$1"
+    shift
+    local _lock="${HEAVY_JOB_LOCK:-/tmp/heavy-job.lock}"
+    local _wait="${LLM_BENCH_HEAVY_LOCK_WAIT_SECONDS:-}"
+    if [[ -n "${HEAVY_JOB_HELD:-}" ]] || ! command -v flock >/dev/null 2>&1
+    then
+        return 0
+    fi
+    if ! exec {_bench_heavy_fd_ref}>"$_lock"
+    then
+        __tac_info "Bench" "[Unable to open heavy-job lock: $_lock]" "$C_Error"
+        return 1
+    fi
+    if [[ -n "$_wait" ]]
+    then
+        if ! flock -x -w "$_wait" "$_bench_heavy_fd_ref"
+        then
+            __tac_info "Bench" "[Heavy-job lock still busy after ${_wait}s]" "$C_Error"
+            exec {_bench_heavy_fd_ref}>&-
+            # Exit 3: matches bin/heavy-job lock-timeout status
+            return 3
+        fi
+    elif ! flock -x -n "$_bench_heavy_fd_ref"
+    then
+        __tac_info "Bench" "[Waiting for box-wide heavy-job lock ($_lock)...]" "$C_Warning"
+        flock -x "$_bench_heavy_fd_ref"
+    fi
+    local _note
+    _note="pid=$$ started=$(date -Is) cmd=model bench $*"
+    # swallow-ok: advisory last-holder record; flock owns the lock even if write fails
+    printf '%s\n' "$_note" > "$_lock" 2>/dev/null || true
+    export HEAVY_JOB_HELD=1
+    _bench_acquired_heavy=1
+    return 0
+}
+
+# __bench_heavy_lock_release — release the global heavy-job lock if this bench acquired it.
+function __bench_heavy_lock_release() {
+    if (( ${_bench_acquired_heavy:-0} == 1 ))
+    then
+        # swallow-ok: releasing the heavy-job lock; releasing twice is harmless
+        flock -u "$_bench_heavy_fd" 2>/dev/null || true
+        # swallow-ok: closing the heavy-job lock fd; closing twice is harmless
+        exec {_bench_heavy_fd}>&- 2>/dev/null || true
+        unset HEAVY_JOB_HELD
+        _bench_acquired_heavy=0
+    fi
+}
+
+# __bench_eval_enabled — is the capability-eval stage on for this bench run?
+# DEFAULT ON (v187): a bench row's rating is the point of the run.  The v179
+# opt-in existed because the stage curled whatever answered
+# 127.0.0.1:$LLM_PORT; __bench_eval_row's served-model identity guard now names
+# a mismatched endpoint and skips instead of scoring it, which is the check the
+# opt-in was protecting.  LLM_BENCH_EVAL=0 / `model bench --no-eval` restores
+# the speed-only bench, and --eval-only runs the stage without the burn.
+# Top-level (not inside __model_bench) because the evals-TSV init calls it before
+# the inner __bench_* helper definitions execute.
+function __bench_eval_enabled() {
+    case "${LLM_BENCH_EVAL:-1}" in
+        0|false|no|off) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# __bench_eval_python — the .venv interpreter the eval tools run under (AGENTS §2).
+function __bench_eval_python() {
+    if [[ -n "${TAC_PYTHON:-}" && -x "${TAC_PYTHON}" ]]
+    then
+        printf '%s\n' "$TAC_PYTHON"
+        return 0
+    fi
+    if declare -f _tac_python_path >/dev/null 2>&1
+    then
+        _tac_python_path "${TACTICAL_REPO_ROOT:-.}"
+        return 0
+    fi
+    printf 'python3\n'
+}
+
+# __model_bench — bench the selected registry rows one at a time, restoring traps after each.
+function __model_bench() {
+    local -a bench_selectors=("$@")
+    # --eval-only / LLM_BENCH_EVAL_ONLY (v187): rate capability at each row's
+    # RECORDED config — no auto-autotune, no burn, no speed TSV.  The eval
+    # stage is forced on: an eval-only run that measured nothing would be a
+    # no-op, and correctness barely depends on the serving config, so an
+    # uncertified row can be rated where a speed figure could not.
+    local _bench_eval_only=0
+    case "${LLM_BENCH_EVAL_ONLY:-0}" in
+        1|true|yes|on) _bench_eval_only=1; export LLM_BENCH_EVAL=1 ;;
+    esac
+    if [[ ! -f "$LLM_REGISTRY" ]]
+    then
+        __tac_info "Registry" "[Not found - run 'model scan']" "$C_Error"
+        return 1
+    fi
+
+    # Upfront first check: refuse immediately if WSL2 GPU adapter is degraded or cycle budget exhausted.
+    local _bench_adapter_err=""
+    if declare -f _tac_adapter_health_check &>/dev/null
+    then
+        if ! _bench_adapter_err=$(_tac_adapter_health_check)
+        then
+            __tac_info "Error" "[WSL2 GPU adapter degraded: ${_bench_adapter_err}]" "$C_Error"
+            local _wsl_restart=""
+            _wsl_restart="${TAC_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/bin/wsl-restart.sh"
+            if [[ -x "$_wsl_restart" && -t 0 ]]
+            then
+                local _ans=""
+                read -r -p "Do you want to restart WSL now? [y/N]: " _ans
+                if [[ "$_ans" =~ ^[Yy] ]]
+                then
+                    __tac_info "Restart" "Arming immediate WSL restart via wsl-restart.sh..." "$C_Highlight"
+                    bash "$_wsl_restart" --restart --now --force \
+                        --reason "adapter degraded / CUDA cycle budget reached"
+                    return 1
+                fi
+            fi
+            __tac_info "Tip" \
+                "Run 'bin/wsl-restart.sh --restart --now' or Windows 'wsl --shutdown' to clear adapter state" "$C_Dim"
+            return 1
+        fi
+    fi
+
+    # ---------------------------------------------------------------------------
+    # Singleton guard: PID file + flock with stale-process detection.
+    # Prevents duplicate bench runs and cleans up after killed processes.
+    # ---------------------------------------------------------------------------
+    local bench_pid_file="${LLM_BENCH_PID_FILE:-/tmp/llm-bench.pid}"
+    local bench_lock_file="${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
+    # The MUTEX is a separate, never-unlinked file: flock's guarantee is attached
+    # to the inode, so removing the file on release lets a waiter keep the old
+    # inode while a third process locks a fresh one — two benches at once.  The
+    # $bench_lock_file stays what every existing probe reads: a PID MARKER that
+    # exists only while the mutex is held.
+    local bench_mutex="${bench_lock_file}.mutex"
+    local bench_lock_wait_seconds="${LLM_BENCH_LOCK_WAIT_SECONDS:-5}"
+    # The timer suspended for the duration of a bench.  Overridable so a test CAN point it
+    # at a name that cannot exist: this bench used to stop and start the REAL user service,
+    # and a test run (measured 2026-09-18 14:17:53, journalctl -u llama-watchdog.timer) that
+    # starts the scheduler mid-run can disturb a foreign GPU owner's run.
+    local bench_watchdog_timer="${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}"
+
+    # Clean up any orphaned locks, keepers, and processes from prior runs
+    # before attempting to acquire the bench lock.
+    __tac_cleanup_stale_locks
+
+    # Box-wide heavy-job serialisation (same lock & order as bin/bench-rows.sh).
+    local _bench_heavy_fd="" _bench_acquired_heavy=0 _bench_heavy_rc=0
+    __bench_heavy_lock_acquire _bench_heavy_fd "${bench_selectors[@]}" || _bench_heavy_rc=$?
+    if (( _bench_heavy_rc != 0 ))
+    then
+        return "$_bench_heavy_rc"
+    fi
+
+    local bench_lock_fd=""
+    if command -v flock >/dev/null 2>&1
+    then
+        if ! exec {bench_lock_fd}>"$bench_mutex"
+        then
+            __tac_info "Bench" "[Unable to open lock file: $bench_mutex]" "$C_Error"
+            __bench_heavy_lock_release
+            return 1
+        fi
+        if ! flock -w "$bench_lock_wait_seconds" "$bench_lock_fd"
+        then
+            __tac_info "Bench" "[Another bench run is already active (lock: $bench_lock_file)]" "$C_Error"
+            exec {bench_lock_fd}>&-
+            __bench_heavy_lock_release
+            return 1
+        fi
+        # Write our PID to the lock (cooperative PID tracking)
+        echo "$$" > "$bench_lock_file"
+    fi
+
+    # Write PID file for stale detection
+    echo "$$" > "$bench_pid_file"
+
+    # ---------------------------------------------------------------------------
+    # Cleanup trap: kill orphan processes and remove guard files on exit.
+    # Handles normal completion, SIGINT (Ctrl+C), and abrupt termination.
+    # The EXIT trap fires even under set -e or normal return, so lock files
+    # are always cleaned unless the process receives SIGKILL.
+    # ---------------------------------------------------------------------------
+    local bench_cleanup_spawned_pids=()
+    local _bench_cuda_suspend="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
+    local _bench_acquired_suspend=0
+    local _bench_cleanroom_entered=0
+    local _bench_watchdog_was_active=0
+    local _bench_halt_rc=1
+    local __bench_signal_rc=0
+    local __bench_cleaned=0
+    local __bench_prev_int_trap=""
+    local __bench_prev_term_trap=""
+    local __bench_prev_exit_trap=""
+    # swallow-ok: an empty result means no INT trap was set, and the restore below takes its `trap -` branch for exactly that case
+    __bench_prev_int_trap=$(trap -p INT || true)
+    # swallow-ok: the same for TERM: the restore below takes the `trap -` branch when there was none
+    __bench_prev_term_trap=$(trap -p TERM || true)
+    # swallow-ok: the same for EXIT: the restore below takes the `trap -` branch when there was none
+    __bench_prev_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    __bench_restore_traps() {
+        if [[ -n "$__bench_prev_int_trap" ]]
+        then
+            eval "$__bench_prev_int_trap"
+        else
+            trap - INT
+        fi
+        if [[ -n "$__bench_prev_term_trap" ]]
+        then
+            eval "$__bench_prev_term_trap"
+        else
+            trap - TERM
+        fi
+        if [[ -n "$__bench_prev_exit_trap" ]]
+        then
+            eval "$__bench_prev_exit_trap"
+        else
+            trap - EXIT
+        fi
+    }
+    # shellcheck disable=SC2329  # false positive: only referenced from the
+    # quoted EXIT/INT/TERM traps below, never called directly. Shellcheck 0.9.0
+    # raised the same false positive as SC2317.
+    __bench_cleanup() {
+        local _exit_code=$?
+        if (( __bench_cleaned == 1 ))
+        then
+            # Preserve original exit code from first call.
+            return "$_exit_code"
+        fi
+        __bench_cleaned=1
+        # Kill any subprocesses we spawned
+        if (( ${#bench_cleanup_spawned_pids[@]} > 0 ))
+        then
+            # swallow-ok: cleanup of spawned pids at exit; any of them may be gone already
+            kill "${bench_cleanup_spawned_pids[@]}" 2>/dev/null || true
+        fi
+        # On interrupt/termination, explicitly stop any active model server.
+        if (( __bench_signal_rc != 0 ))
+        then
+            # swallow-ok: a stop performed as part of cleanup must not fail the cleanup
+            __model_stop >/dev/null 2>&1 || true
+        fi
+        # Release the CUDA suspend hold only when this bench run acquired it.
+        if (( _bench_acquired_suspend == 1 ))
+        then
+            if declare -f _tac_suspend_release &>/dev/null
+            then
+                # swallow-ok: cleanup release of our own hold; an already-removed marker is harmless
+                _tac_suspend_release "$_bench_cuda_suspend" >/dev/null 2>&1 || true
+            else
+                rm -f "$_bench_cuda_suspend"
+            fi
+            _bench_acquired_suspend=0
+        fi
+        # Restore clean-room (watchdogs, tenants, CI runners, fleet model) if we entered it.
+        if (( _bench_cleanroom_entered == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null
+        then
+            # swallow-ok: cleanup restore at exit; failures are already reported to stderr
+            _tac_cleanroom_restore || true
+            _bench_cleanroom_entered=0
+        fi
+        if (( _bench_watchdog_was_active ))
+        then
+            # swallow-ok: best-effort watchdog restore during cleanup; timer absence is non-fatal
+            # swallow-ok: restoring watchdog timer during bench cleanup
+        systemctl --user start "$bench_watchdog_timer" 2>/dev/null || true
+            _bench_watchdog_was_active=0
+        fi
+        # Remove guard files (unconditionally — these are /tmp files, safe to rm)
+        rm -f "$bench_pid_file"
+        if [[ -n "$bench_lock_fd" ]]
+        then
+            # swallow-ok: releasing the bench lock; releasing it twice is harmless
+            flock -u "$bench_lock_fd" 2>/dev/null || true
+            # swallow-ok: closing the bench lock fd; closing it twice is harmless
+            exec {bench_lock_fd}>&- 2>/dev/null || true
+        fi
+        rm -f "$bench_lock_file"
+        __bench_heavy_lock_release
+        # The capability-eval hand-off to the row runner is per-attempt state;
+        # do not leave it exported for whatever runs in this shell next.  The
+        # eval functions themselves stay defined like every other __bench_*
+        # helper — only the export attribute and the env vars are per-run.
+        unset __BENCH_EVAL_RUN_ID __BENCH_EVAL_LOG_DIR __BENCH_EVAL_TSV
+        __bench_restore_traps
+        return "$_exit_code"
+    }
+    trap '__bench_cleanup' EXIT
+    trap '__bench_signal_rc=130; __bench_cleanup; return 130' INT
+    trap '__bench_signal_rc=143; __bench_cleanup; return 143' TERM
+
+    local bench_run_id
+    bench_run_id=$(date +%Y%m%d_%H%M%S)
+    local bench_log_dir="${TAC_CACHE_DIR:-/dev/shm}/llm-bench-logs/${bench_run_id}"
+    # swallow-ok: per-run log archival dir is best-effort; bench still runs without saved logs
+    mkdir -p "$bench_log_dir" 2>/dev/null
+
+    # The capability-eval stage's per-run summary.  Lives under LLM_STATE_DIR
+    # (~/.llm), NOT /dev/shm like bench_log_dir: ratings must survive a reboot.
+    local _bench_eval_tsv=""
+    if __bench_eval_enabled
+    then
+        _bench_eval_tsv="${LLM_STATE_DIR}/evals/eval_${bench_run_id}.tsv"
+        # swallow-ok: an unwritable evals dir downgrades to per-run artefacts only; the bench still runs
+        if ! mkdir -p "${LLM_STATE_DIR}/evals" 2>/dev/null
+        then
+            _bench_eval_tsv=""
+        fi
+    fi
+    if [[ -n "$_bench_eval_tsv" ]]
+    then
+        local _eval_hdr=$'#\tmodel\tfile\tacc\tcorrect\tincorrect\tabstain\tinvalid'
+        _eval_hdr+=$'\tcontract_legal\tcontract_agentic\tperf_decode_med\tttft_p90_ms'
+        _eval_hdr+=$'\tnotes'
+        # swallow-ok: an unwritable evals file downgrades to per-run artefacts only; the bench still runs
+        printf '%s\n' "$_eval_hdr" > "$_bench_eval_tsv" 2>/dev/null || _bench_eval_tsv=""
+    fi
+
+    local -a b_num=() b_name=() b_file=() b_size=() b_arch=() b_gpu=() b_tps=() b_notes=()
+    local -a b_quant=() b_ctx=()
+    local num name file size _quant_cache _arch gpu_layers _gguf_ctx _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram
+    while IFS='|' read -r num name file size _quant_cache _arch gpu_layers _gguf_ctx _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram _prefill _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
+    do
+        [[ "$num" == "#" || -z "$num" ]] && continue
+        [[ ! -f "$LLAMA_MODEL_DIR/$file" ]] && continue
+        if (( ${#bench_selectors[@]} > 0 ))
+        then
+            local _bench_match=0
+            local _selector _selector_lc
+            for _selector in "${bench_selectors[@]}"
+            do
+                [[ -z "$_selector" ]] && continue
+                _selector_lc="${_selector,,}"
+                if [[ "$_selector" =~ ^[0-9]+$ ]]; then
+                    [[ "$num" == "$_selector" ]] || continue
+                elif [[ "${name,,}" != *"$_selector_lc"* && "${file,,}" != *"$_selector_lc"* ]]; then
+                    continue
+                fi
+                if [[ "${num,,}" == "$_selector_lc" || "${name,,}" == *"$_selector_lc"* || "${file,,}" == *"$_selector_lc"* ]]
+                then
+                    _bench_match=1
+                    break
+                fi
+            done
+            (( _bench_match == 1 )) || continue
+        fi
+        b_num+=("$num")
+        b_name+=("$name")
+        b_file+=("$file")
+        b_size+=("$size")
+        b_arch+=("${_arch:-}")
+        b_gpu+=("${gpu_layers:-0}")
+        b_quant+=("${_quant_cache%%/*}")
+        b_ctx+=("${_ctx:-0}")
+    done < "$LLM_REGISTRY"
+
+    if (( ${#b_num[@]} == 0 ))
+    then
+        if (( ${#bench_selectors[@]} > 0 ))
+        then
+            __tac_info "Bench" "[No models matched selectors: ${bench_selectors[*]}]" "$C_Error"
+        fi
+        __tac_info "Bench" "[No on-disk models]" "$C_Warning"
+        __bench_cleanup
+        return 1
+    fi
+
+    # THE CARD MUST BE OURS FIRST (v195): validate selectors and run the CI gate BEFORE
+    # stopping the watchdog, taking the suspend marker, or tearing down clean-room state.
+    if declare -f _tac_ci_gate &>/dev/null && ! _tac_ci_gate
+    then
+        __tac_info "Bench" \
+            "[CI is in flight on this box (rc=7) - a row beside it is CONTENDED; nothing measured]" \
+            "$C_Error"
+        __bench_cleanup
+        return 7   # 7 = CI in flight; nothing was measured
+    fi
+
+    # swallow-ok: the probe's failure IS the answer: an inactive timer has nothing to stop
+    if systemctl --user is-active --quiet "$bench_watchdog_timer" 2>/dev/null
+    then
+        _bench_watchdog_was_active=1
+        # swallow-ok: timer active check passed immediately above; stop failure only warns implicitly
+        systemctl --user stop "$bench_watchdog_timer" 2>/dev/null
+    fi
+
+    # Hold the CUDA suspend marker under this parent bench PID for the whole sweep so
+    # child subshells do not stamp short-lived PIDs that read as dead between models.
+    if declare -f _tac_suspend_acquire &>/dev/null
+    then
+        local _bench_acquire_out=""
+        # swallow-ok: acquire stdout is debug log; if refused, refusal reason is retrieved via _tac_suspend_pid below
+        if _bench_acquire_out=$(_tac_suspend_acquire "$_bench_cuda_suspend" 2>&1)
+        then
+            _bench_acquired_suspend=1
+        # swallow-ok: ancestor check output is debug info; exit code is the verdict
+        elif declare -f _tac_suspend_owner_is_ancestor &>/dev/null \
+             && _tac_suspend_owner_is_ancestor "$_bench_cuda_suspend" >/dev/null 2>&1
+        then
+            _bench_acquired_suspend=0
+        else
+            local _bench_holder=""
+            # swallow-ok: pid display only; the live hold refusal below does not depend on it
+            _bench_holder=$(_tac_suspend_pid "$_bench_cuda_suspend" 2>/dev/null)
+            __tac_info "Error" \
+                "[CUDA card is held by a live sweep/bench (owner pid ${_bench_holder:-unknown})]" "$C_Error"
+            __bench_cleanup
+            return 1
+        fi
+    fi
+
+    # Enter clean-room when this bench owns the card so declared tenants (e.g. embedding
+    # lane), watchdogs, CI runners, unsupervised CUDA servers, and the primary lane are
+    # stopped before any autotune or benchmark probe runs.  A REFUSAL (5 = the GPU is
+    # another tenant's) must stop the bench HERE: the enter records no stop, but continuing
+    # would measure beside a live foreign run and fail its baseline after the spawn.
+    local _bench_cleanroom_rc=0
+    if (( _bench_acquired_suspend == 1 )) && declare -f _tac_cleanroom_enter &>/dev/null
+    then
+        _tac_cleanroom_enter "${TAC_ROOT:-}" "${LLAMA_CUDA_LANE_UNIT:-}" "" --quiet \
+            || _bench_cleanroom_rc=$?
+        if (( _bench_cleanroom_rc != 0 ))
+        then
+            # rc 7 is its own sentence (v186): a CI job IN FLIGHT was left running and nothing
+            # was measured, which is not "the clean-room refused" and is not the operator's
+            # fault to fix — it clears when the job finishes.
+            if (( _bench_cleanroom_rc == 7 ))
+            then
+                __tac_info "Error" \
+                    "[a CI job is IN FLIGHT on this box — NOT benchmarking: a measured row" \
+                    "beside it would be CONTENDED; re-run when CI is idle]" "$C_Error"
+            else
+                __tac_info "Error" \
+                    "[the clean-room refused (rc=${_bench_cleanroom_rc}) — NOT benchmarking]" "$C_Error"
+            fi
+            __bench_cleanup
+            return "$_bench_cleanroom_rc"
+        fi
+        _bench_cleanroom_entered=1
+    fi
+
+    # Capture the model to restore afterwards as its FILE name (the stable identity): a
+    # bench is exactly the window in which a rescan is plausible, and "restore whatever
+    # sits at row 26 now" is how the wrong model gets started afterwards.
+    local _bench_prev_file=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _bench_prev_file=$(< "$ACTIVE_LLM_FILE")
+    local _bench_clamped=0
+    # A QUEUE THAT FAILS THE SAME WAY MUST NOT KEEP GOING (Wayne, 2026-09-10: "after 2
+    # consecutive failures, stop and try to fix").  Measured 2026-12-10 12:33-12:47: an
+    # 18-row bench measured row 1 and then filed the SAME autotune failure for rows 2-18
+    # over 15 minutes, because a VRAM-baseline refusal is rc 1 (skip this row) and never
+    # reached the rc-3 halt above.  The counter is CONSECUTIVE, so two unrelated bad rows
+    # still let the queue continue; 0 disables the guard.
+    local _bench_fail_streak=0 _bench_max_streak="${LLM_BENCH_MAX_CONSECUTIVE_FAILURES:-2}"
+    local _bench_halted=0
+    [[ "$_bench_max_streak" =~ ^[0-9]+$ ]] || _bench_max_streak=2
+    local bench_backend=""
+    bench_backend=$(__llm_backend_normalize "${LLM_SERVER_BACKEND:-native}")
+    local bench_autotune_mode="unified"
+    if [[ -n "${LLM_BENCH_AUTOTUNE_ENGINE:-}" && "${LLM_BENCH_AUTOTUNE_ENGINE}" != "shell" ]]
+    then
+        __tac_info "Bench" "[Ignoring LLM_BENCH_AUTOTUNE_ENGINE=${LLM_BENCH_AUTOTUNE_ENGINE}; single autotuner mode uses shell]" "$C_Dim"
+    fi
+
+# __bench_clock_start <log> — sample the SM clock and GPU utilisation while a row runs.
+#
+# WHY (v154).  Measured 2026-12-02: the Modern Standby clamp holds 663-871 MHz of 3003 while the
+# GPU is 87-95% busy and drawing 2 W, and `model bench` recorded those rows as if they were
+# measurements (Calme 6.6 vs certified 27.2, LFM3 13.8 vs 96.3).  Autotune has a clock-LEVEL term
+# for exactly this; the bench had none.  The probe runs alongside the row and the level is read
+# after it, so the row can say "clamped" instead of a tps nobody should compare.
+function __bench_clock_start() {
+    __BENCH_CLK_LOG="${1:?__bench_clock_start needs a log path}"
+    : > "$__BENCH_CLK_LOG"
+    (
+        while :
+        do
+            # swallow-ok: a transient smi failure skips one sample; the median needs samples, not every one
+            nvidia-smi --query-gpu=clocks.sm,clocks.max.sm,utilization.gpu 2>/dev/null \
+                --format=csv,noheader,nounits >> "$__BENCH_CLK_LOG"
+            sleep 0.5
+        done
+    ) &
+    __BENCH_CLK_PID=$!
+}
+
+# __bench_clock_stop — end the sampler started by __bench_clock_start.
+function __bench_clock_stop() {
+    if [[ -n "${__BENCH_CLK_PID:-}" ]]
+    then
+        # swallow-ok: the sampler may have exited on its own; stopping a finished sampler is the state sought
+        kill "$__BENCH_CLK_PID" 2>/dev/null
+        # swallow-ok: `wait` on an already-reaped sampler has nothing to report
+        wait "$__BENCH_CLK_PID" 2>/dev/null
+        __BENCH_CLK_PID=""
+    fi
+}
+
+# __bench_clock_level <log> — median SM clock as a percentage of max over LOADED samples.
+# Echoes an integer, or nothing when the row never loaded the card (nothing to judge).
+function __bench_clock_level() {
+    local _log="$1"
+    local -a _pct=()
+    if [[ -f "$_log" ]]
+    then
+        mapfile -t _pct < <(awk -F', *' '$3 + 0 >= 50 && $2 + 0 > 0 { printf "%d\n", ($1 * 100) / $2 }' \
+            "$_log" | sort -n)
+    fi
+    (( ${#_pct[@]} )) || return 0
+    printf '%s\n' "${_pct[$((${#_pct[@]} / 2))]}"
+}
+
+# __bench_clock_note <log> — set __BENCH_CLK_NOTE to the row's clock verdict (empty = sane).
+#
+# A CLAMPED CARD IS NOT A MEASUREMENT (Wayne, 2026-12-02: "there is absolutely no point running
+# bench when the pc is clamped ... i'd prefer" lifting it).  The level comes from the samples
+# taken while THIS row ran, because an idle card reads 2431 of 3003 MHz even while the clamp
+# holds 663-871 under load -- an idle probe cannot see the defect.  Below the floor the function
+# sets the note the row carries and tries to lift the clamp; the caller stops the run.
+#
+# OUT-PARAM, NOT STDOUT (v185).  This used to echo the note, so the caller captured it with
+# $(...) — and that subshell discarded __bench_row_attempt's __BENCH_ROW_RC with it.
+function __bench_clock_note() {
+    local _log="$1" _pct _floor
+    __BENCH_CLK_NOTE=""
+    _pct=$(__bench_clock_level "$_log")
+    _floor="${LLM_BENCH_CLOCK_FLOOR_PCT:-60}"
+    [[ "$_floor" =~ ^[0-9]+$ ]] || _floor=60
+    if [[ ! "$_pct" =~ ^[0-9]+$ ]] || (( _pct >= _floor ))
+    then
+        return 0
+    fi
+    __tac_info "Bench" \
+        "[card clamped at ${_pct}% of max clock (floor ${_floor}%) - the row is VOID]" "$C_Error"
+    if __bench_unclamp
+    then
+        __tac_info "Bench" "[clock lock accepted - re-run the bench for real numbers]" "$C_Warning"
+    else
+        __tac_info "Bench" "[no clock control here: this driver refuses --lock AND --reset]" \
+            "$C_Warning"
+        __tac_info "Bench" "[the clamp is the host's power state - it lifts on the Windows side]" "$C_Warning"
+    fi
+    __BENCH_CLK_NOTE="VOID: card clamped at ${_pct}% of max clock"
+}
+
+# __bench_row_attempt <i> — one run of row <i> plus that attempt's clock verdict.
+# SETS TWO GLOBALS: __BENCH_ROW_RC (the runner's rc; 0 means the row ran) and
+# __BENCH_CLK_NOTE (the clock verdict; empty when the card is sane).  Extracted so the clamp
+# wait can re-run a row without duplicating the launch, the sampler and the cleanup.
+#
+# CALL IT AS A PLAIN STATEMENT — never in $(...).  It used to echo the note, so the caller
+# captured it with a command substitution; that is a subshell, and __BENCH_ROW_RC was assigned
+# inside it and thrown away (see v185: every measured row was filed "run failed (rc=)").
+function __bench_row_attempt() {
+    local _i="$1"
+    local _clk_log="$bench_log_dir/.clock-${b_num[$_i]}.log"
+    __BENCH_ROW_RC=0
+    __BENCH_CLK_NOTE=""
+    __bench_clock_start "$_clk_log"
+    # The capability eval runs INSIDE the row runner (see __bench_run_single_model):
+    # the runner's exit cleanup stops the server it launched, so an eval after
+    # __bench_run_with_timeout returns would find the endpoint already gone —
+    # measured 2026-12-09, the server was a reparented orphan the runner TERM'd
+    # on exit.  The eval functions cross the process boundary as exported
+    # definitions; the frame locals they need cross as env vars, and the b_*
+    # row arrays are rebuilt inside the runner from the registry row.
+    local _row_timeout="$bench_model_timeout"
+    if __bench_eval_enabled
+    then
+        export __BENCH_EVAL_RUN_ID="${bench_run_id:-}"
+        export __BENCH_EVAL_LOG_DIR="${bench_log_dir:-}"
+        export __BENCH_EVAL_TSV="${_bench_eval_tsv:-}"
+        # swallow-ok: exporting function definitions into the runner shell; a
+        # failure leaves the eval stage off for the row, not the bench broken
+        declare -fx __bench_eval_row __bench_eval_perf __bench_eval_outcomes \
+            __bench_eval_contract __bench_eval_summary __bench_clock_level \
+            2>/dev/null || true  # swallow-ok: best-effort export
+        # The eval phases self-bound, but the row runner must outlive all of
+        # them: budget = model timeout + perf + outcomes + contract probes.
+        local _evor="${LLM_BENCH_OUTCOMES_REPEAT:-1}"
+        [[ "$_evor" =~ ^[0-9]+$ ]] && (( _evor >= 1 )) || _evor=1
+        local _evp="${LLM_BENCH_EVAL_PERF_TIMEOUT:-3600}" \
+              _evo="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-$(( 2400 * _evor ))}" \
+              _evr="${LLM_BENCH_CONTRACT_REPEAT:-3}" \
+              _evt="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
+        [[ "$_evp" =~ ^[0-9]+$ ]] || _evp=3600
+        [[ "$_evo" =~ ^[0-9]+$ ]] || _evo=$(( 2400 * _evor ))
+        [[ "$_evr" =~ ^[0-9]+$ ]] || _evr=3
+        [[ "$_evt" =~ ^[0-9]+$ ]] || _evt=300
+        _row_timeout=$(( bench_model_timeout + _evp + _evo + _evr * _evt * 2 + 600 ))
+    fi
+    __BENCH_ROW_RC=0
+    __BENCH_ROW_TIMEOUT="$_row_timeout"
+    # >&2 keeps the row transcript OUT of this function's stdout: the caller
+    # captures it as the clock note, and any runner output there reads as a
+    # clamp — measured 2026-12-09, bench_20261209_001841.tsv filed the whole
+    # burn transcript under notes and stamped the row VOID after the wait
+    # budget.  stderr keeps the output live for the operator exactly as it
+    # was before the capture existed.
+    __bench_run_with_timeout "$_row_timeout" __bench_run_single_model "${b_file[$_i]}" >&2 \
+        || __BENCH_ROW_RC=$?
+    __bench_clock_stop
+    if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
+    then
+        bench_cleanup_spawned_pids+=("$__BENCH_TIMEOUT_LAST_PID")
+    fi
+    __bench_clock_note "$_clk_log"
+}
+
+# __bench_rc_reason <rc> <i> — the sentence an attempt earned, printed and echoed.
+function __bench_rc_reason() {
+    # stdout is the payload (the caller captures it as bench_reason); the
+    # operator-facing __tac_info lines go to stderr so they display live
+    # instead of landing in the notes column.
+    local _rc="$1" _i="$2" _t
+    case "$_rc" in
+        124) __tac_info "Bench" \
+                 "[Timed out after ${__BENCH_ROW_TIMEOUT:-$bench_model_timeout}s for model #${b_num[$_i]}]" \
+                 "$C_Error" >&2
+             printf 'timed out after %ss\n' "${__BENCH_ROW_TIMEOUT:-$bench_model_timeout}" ;;
+        2)   _t=$(__llm_health_timeout "${b_size[$_i]}" "${b_gpu[$_i]}" "${b_name[$_i]}")
+             __tac_info "Bench" "[Model did not reach healthy state in ${_t}s]" "$C_Error" >&2
+             printf 'never reached healthy in %ss\n' "$_t" ;;
+        3)   __tac_info "Bench" "[Burn failed for model #${b_num[$_i]}]" "$C_Error" >&2
+             printf 'burn failed\n' ;;
+        0)   : ;;
+        # An EMPTY rc is not a code that was lost quietly: it names itself, because
+        # "(rc=)" in a row note reads as a code that was never set (v185).
+        *)   __tac_info "Bench" "[Model run failed for model #${b_num[$_i]} (rc=${_rc:-unknown})]" "$C_Error" >&2
+             printf 'run failed (rc=%s)\n' "${_rc:-unknown}" ;;
+    esac
+}
+
+# __bench_unclamp — try to lift the Modern Standby clock clamp before a row is recorded.
+# Setting the clock needs root; the narrow sudoers grant here covers clear_vram.sh only, so this
+# attempts the lock, and reports rather than assumes. Returns 0 when the lock was accepted.
+function __bench_unclamp() {
+    # Absolute by necessity: `nvidia-smi` here is a symlink on ~/.npm-global/bin, which sudo's
+    # secure_path does not carry -- `sudo nvidia-smi` answers "command not found" (2026-12-02).
+    local _smi="${LLM_NVIDIA_SMI:-/usr/lib/wsl/lib/nvidia-smi}"
+    local _helper="${LLM_GPU_CLOCK_LOCK:-/usr/local/sbin/gpu-clock-lock.sh}"
+    local _max_sm _want
+    # swallow-ok: an unreadable max clock means the clamp cannot be lifted here; the caller reports that
+    _max_sm=$("$_smi" --query-gpu=clocks.max.sm --format=csv,noheader,nounits 2>/dev/null | head -1)
+    [[ "$_max_sm" =~ ^[0-9]+$ ]] || return 1
+    # 200 MHz under the device max: the clamp reads 663-942, and a lock at the exact max is the
+    # one the driver is most likely to refuse under thermal load.
+    _want=$(( _max_sm - 200 ))
+    # A GRANT NAMES A FILE, NOT A COMMAND.  sudoers cannot usefully grant `nvidia-smi -lgc`
+    # (PATH aside it needs a password), so the one root operation lives in bin/gpu-clock-lock.sh,
+    # which install.sh grants by name and which bounds its own argument to the device's range.
+    #
+    # RESET FIRST, FORCE SECOND.  Measured 2026-12-02: this driver REFUSES `--lock-gpu-clocks` at
+    # any value under WSL (1000 MHz and 2803 MHz both refused, with the card at 2236 by its own
+    # DVFS), so a forced lock is the weaker attempt and reset is the one that can work.
+    # swallow-ok: a refusal IS the answer when the sudoers entry is absent; the caller prints the grant
+    if sudo -n "$_helper" --reset >/dev/null 2>&1
+    then
+        __tac_info "Bench" "[clock lock cleared - the driver's own DVFS raises it under load]" "$C_Dim"
+        return 0
+    fi
+    # swallow-ok: the forced lock is the fallback attempt; a driver that refuses both is reported below
+    if sudo -n "$_helper" "$_want" >/dev/null 2>&1
+    then
+        __tac_info "Bench" "[clock locked at ${_want} MHz to leave the standby clamp]" "$C_Dim"
+        return 0
+    fi
+    return 1
+}
+
+# __bench_eval_row <i> — capability eval for bench row <i> while its server is up.
+#
+# The bench proves a row LOADS and how fast it decodes; this proves what it can
+# DO.  Three measured axes run against the production server __model_use
+# launched, using the repo's own tools (no new harness):
+#   perf       tools/llm_benchmark.py       — TTFT/prefill/decode percentiles
+#                                            over config/bench/workloads.jsonl
+#   outcomes   tools/llm_outcome_cases.py   — the 13 held-out right-answer cases
+#   contract   tools/llm_task_quality.py    — the same legal/agentic probes
+#                                            autotune certifies against
+# Artefacts land in $LLM_STATE_DIR/evals/<run>/ (per-run detail), evals/latest/
+# (per-model latest), and $LLM_STATE_DIR/outcomes/ — the directory
+# tools/llm_selection_report.py already reads.  A per-run evals TSV summarises
+# every row.  Every phase is bounded by its own timeout and non-fatal: a failed
+# phase is named in the TSV notes column and never aborts the sweep.
+# The phases are separate functions (each well under the §18.3 100-line bar) and
+# share this frame's locals through dynamic scope — _eval_root, _run_dir, _safe,
+# _log, _py, _base, _url, _req_timeout, _served, _notes and the b_* row arrays —
+# the same convention the other __bench_* helpers above use.
+function __bench_eval_row() {
+    local _i="$1"
+    __bench_eval_enabled || return 0
+    local _num="${b_num[$_i]:-}" _name="${b_name[$_i]:-}" _file="${b_file[$_i]:-}"
+    [[ -n "$_file" ]] || return 0
+
+    local _eval_root="${LLM_STATE_DIR}/evals"
+    local _run_dir="$_eval_root/${bench_run_id:-manual}"
+    # swallow-ok: an unwritable artefact dir skips the stage; the bench row still stands
+    if ! mkdir -p "$_run_dir" "$_eval_root/latest" "${LLM_STATE_DIR}/outcomes" 2>/dev/null
+    then
+        __tac_info "Bench" "[eval artefact dir unavailable — capability eval skipped]" "$C_Warning"
+        return 0
+    fi
+    local _safe="${_file//[^A-Za-z0-9._-]/_}"
+    local _log="${bench_log_dir}/eval-${_num}.log"
+    local _py
+    _py="$(__bench_eval_python)"
+    local _base="http://127.0.0.1:${LLM_PORT}"
+    local _url="$_base/v1/chat/completions"
+    local _req_timeout="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
+    [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
+    local _notes=""
+    # v184: __bench_run_single_model sets LLM_BENCH_SKIP_PERF when its own read
+    # of the still-running clock sampler saw a clamp — name the skip in the TSV
+    # so an absent perf profile is explained rather than looking like a failure.
+    [[ "${LLM_BENCH_SKIP_PERF:-0}" == "1" ]] &&
+        _notes="${_notes:+$_notes; }perf skipped (card clamped)"
+
+    # The id the served endpoint reports is the identity the outcomes artefact
+    # records, and the one llm_selection_report.py joins on (basename-normalised
+    # there).  An unanswered probe falls back to the file name; the eval still runs.
+    local _models=""
+    # swallow-ok: an unanswered /v1/models falls back to the file name; the eval still runs
+    _models=$(curl -fsS --max-time 10 "$_base/v1/models" 2>/dev/null) || _models=""
+    local _served=""
+    _served=$(jq -r '.data[0].id // empty' <<< "$_models" 2>>"$_log") || _served=""
+    [[ -n "$_served" ]] || _served="${_file##*/}"
+
+    # IDENTITY GUARD (v187): the eval scores whatever answers
+    # 127.0.0.1:$LLM_PORT, and the stage is on by default now — so a stale or
+    # foreign listener must be NAMED, not scored.  The served id names this
+    # row's file when it is the GGUF path/basename the launcher passed; an
+    # empty /v1/models already fell back to the file name above, which always
+    # matches.  The skip fires only when the endpoint POSITIVELY reports a
+    # different .gguf — an alias-style id ("llama3", a display name) cannot
+    # prove a mismatch and must not lock the stage out.
+    local _served_base="${_served##*/}" _file_base="${_file##*/}"
+    if [[ "$_served_base" == *.gguf && "$_served_base" != "$_file_base" \
+        && "$_served" != *"$_file_base"* ]]
+    then
+        _notes="${_notes:+$_notes; }served-model mismatch ('${_served}' vs '${_file##*/}') — eval skipped"
+        __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+        return 0
+    fi
+
+    __bench_eval_perf "$_i"
+    __bench_eval_outcomes "$_i"
+    __bench_eval_contract "$_i"
+    __bench_eval_summary
+
+    (( ${#_notes} > 0 )) && __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+    return 0
+}
+
+# __bench_eval_perf <i> — phase 1: throughput profile through tools/llm_benchmark.py.
+# Non-fatal: a failed run is named in the notes and the sweep continues.
+function __bench_eval_perf() {
+    local _i="$1"
+    local _wl_file="${TACTICAL_REPO_ROOT}/config/bench/workloads.jsonl"
+    [[ "${LLM_BENCH_SKIP_PERF:-0}" != "1" && -f "$_wl_file" ]] || return 0
+    local _ctx="${b_ctx[$_i]:-}"
+    [[ "$_ctx" =~ ^[0-9]+$ && "$_ctx" -gt 0 ]] || _ctx=4096
+    local _rtv="${LLAMA_BUILD_VERSION:-unknown}"
+    [[ -n "$_rtv" && "$_rtv" != "unknown" ]] || _rtv="llama.cpp"
+    local _rbuild=""
+    # swallow-ok: an unreadable build identity records "unknown", a value the artefact accepts
+    _rbuild=$(__bench_build_identity 2>/dev/null | cut -f3) || _rbuild=""
+    [[ -n "$_rbuild" ]] || _rbuild="unknown"
+    local _perf_timeout="${LLM_BENCH_EVAL_PERF_TIMEOUT:-3600}"
+    [[ "$_perf_timeout" =~ ^[0-9]+$ ]] || _perf_timeout=3600
+    local _perf_json="$_run_dir/${_safe}.perf.json"
+    local _perf_rc=0
+    __bench_run_with_timeout "$_perf_timeout" \
+        env PYTHONPATH="$TACTICAL_REPO_ROOT" "$_py" \
+        "$TACTICAL_REPO_ROOT/tools/llm_benchmark.py" run \
+        --endpoint "$_base" \
+        --workloads "$_wl_file" \
+        --output "$_perf_json" --force \
+        --model-id "$_served" \
+        --model-file "$LLAMA_MODEL_DIR/${b_file[$_i]}" \
+        --quantization "${b_quant[$_i]:-unknown}" \
+        --runtime-version "$_rtv" \
+        --runtime-build "$_rbuild" \
+        --context-size "$_ctx" \
+        --gpu-index 0 \
+        --max-tokens "${LLM_BENCH_EVAL_MAX_TOKENS:-256}" \
+        --repetitions "${LLM_BENCH_EVAL_REPETITIONS:-3}" \
+        --warmups "${LLM_BENCH_EVAL_WARMUPS:-1}" \
+        --concurrency 1 \
+        --timeout "$_req_timeout" >>"$_log" 2>&1 || _perf_rc=$?
+    if [[ "$_perf_rc" -eq 0 && -f "$_perf_json" ]]
+    then
+        # swallow-ok: the per-run copy is the artefact of record; latest/ is a convenience
+        cp "$_perf_json" "$_eval_root/latest/${_safe}.perf.json" 2>/dev/null || true
+    else
+        _notes="${_notes:+$_notes; }perf failed (rc=${_perf_rc})"
+    fi
+    return 0
+}
+
+# __bench_eval_outcomes <i> — phase 2: held-out right-answer cases.
+function __bench_eval_outcomes() {
+    [[ "${LLM_BENCH_SKIP_OUTCOMES:-0}" != "1" ]] || return 0
+    local _out_json="$_run_dir/${_safe}.outcomes.json"
+    local _out_repeat="${LLM_BENCH_OUTCOMES_REPEAT:-1}"
+    [[ "$_out_repeat" =~ ^[0-9]+$ ]] && (( _out_repeat >= 1 )) || _out_repeat=1
+    local _out_timeout="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-$(( 2400 * _out_repeat ))}"
+    [[ "$_out_timeout" =~ ^[0-9]+$ ]] || _out_timeout=$(( 2400 * _out_repeat ))
+    local _out_rc=0
+    __bench_run_with_timeout "$_out_timeout" \
+        env PYTHONPATH="$TACTICAL_REPO_ROOT" "$_py" \
+        "$TACTICAL_REPO_ROOT/tools/llm_outcome_cases.py" --run \
+        --base-url "$_base/v1" \
+        --model "$_served" \
+        --repeat "$_out_repeat" \
+        --write "$_out_json" \
+        --json \
+        --timeout "$_req_timeout" >>"$_log" 2>&1 || _out_rc=$?
+    if [[ -f "$_out_json" ]]
+    then
+        # swallow-ok: the per-run artefact is the record; latest/ is a convenience copy
+        cp "$_out_json" "$_eval_root/latest/${_safe}.outcomes.json" 2>/dev/null || true
+        # swallow-ok: the outcomes/ copy feeds llm_selection_report.py; the per-run artefact is already saved
+        cp "$_out_json" "${LLM_STATE_DIR}/outcomes/${_safe}.json" 2>/dev/null || true
+    else
+        _notes="${_notes:+$_notes; }outcomes failed (rc=${_out_rc})"
+    fi
+    return 0
+}
+
+# __bench_eval_contract <i> — phase 3: llm_task_quality.py on the autotune probes.
+function __bench_eval_contract() {
+    [[ "${LLM_BENCH_SKIP_CONTRACT:-0}" != "1" ]] || return 0
+    # prompt-sets.sh is a standalone library, not an interactive module — load it
+    # on demand through the shared helper, same guard as __model_register_trained.
+    if ! type -t __prompt_set_revision >/dev/null
+    then
+        # swallow-ok: a missing prompt-sets degrades the contract phase to a note, not a failed bench
+        __tac_source_submodules "$TACTICAL_REPO_ROOT/scripts" "llm-model" prompt-sets || true
+    fi
+    local _repeat="${LLM_BENCH_CONTRACT_REPEAT:-3}"
+    [[ "$_repeat" =~ ^[0-9]+$ ]] || _repeat=3
+    (( _repeat < 1 )) && _repeat=1
+    local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:256,temperature:0}'
+    local _work _probe _payload _resp _resp_file _checker_out _got=0
+    local -a _con_files=()
+    for _work in legal agentic
+    do
+        case "$_work" in
+            legal)   _probe="${PROMPTS_LEGAL[1]:-}" ;;
+            agentic) _probe="${PROMPTS_AGENTIC[0]:-}" ;;
+        esac
+        [[ -n "$_probe" ]] || continue
+        _resp_file="$_run_dir/${_safe}.contract.${_work}.responses.jsonl"
+        # swallow-ok: an unwritable responses file skips this workload; _got stays 0 and the note says so
+        : > "$_resp_file" 2>/dev/null || continue
+        _got=0
+        local _rep
+        for (( _rep=0; _rep < _repeat; _rep++ ))
+        do
+            # swallow-ok: a payload that cannot be built skips this rep; _got reports the real count
+            _payload=$(jq -nc --arg p "$_probe" "$_payload_filter" 2>/dev/null) || _payload=""
+            [[ -n "$_payload" ]] || break
+            local -a _curl=(curl -fsS --max-time "$_req_timeout" -H "Content-Type: application/json")
+            _curl+=(-d "$_payload" "$_url")
+            # swallow-ok: a failed probe request is simply not counted; _got reports the real sample size
+            _resp=$("${_curl[@]}" 2>/dev/null) || _resp=""
+            [[ -n "$_resp" ]] || continue
+            # swallow-ok: an unwritable responses file loses this sample; _got still reports requests made
+            printf '%s\n' "$_resp" >> "$_resp_file" 2>/dev/null || true
+            _got=$(( _got + 1 ))
+        done
+        if (( _got > 0 ))
+        then
+            _checker_out="$_run_dir/${_safe}.contract.${_work}.json"
+            local -a _tk=("$_py" "$TACTICAL_REPO_ROOT/tools/llm_task_quality.py"
+                --workload "$_work" --repeat "$_got" --json)
+            # swallow-ok: the checker's exit status IS the verdict; --json output is the artefact either way
+            "${_tk[@]}" < "$_resp_file" > "$_checker_out" 2>>"$_log" || true
+            _con_files+=("$_checker_out")
+        else
+            _notes="${_notes:+$_notes; }contract-${_work}: no responses"
+        fi
+    done
+    if (( ${#_con_files[@]} == 0 ))
+    then
+        _notes="${_notes:+$_notes; }contract produced no verdicts"
+        return 0
+    fi
+    local _con_json="$_run_dir/${_safe}.contract.json"
+    "$_py" - "$_run_dir" "$_safe" "$_served" "${_con_files[@]}" <<'PYEOF' > "$_con_json" 2>>"$_log"
+import json, os, sys
+d, safe, model = sys.argv[1], sys.argv[2], sys.argv[3]
+out = {"model": model, "policy": "strict"}
+for path in sys.argv[4:]:
+    workload = os.path.basename(path).rsplit(".", 2)[-2]
+    try:
+        with open(path, encoding="utf-8") as handle:
+            out[workload] = json.load(handle)
+    except Exception as exc:  # a missing verdict file is data, not a crash
+        out[workload] = {"error": str(exc)}
+print(json.dumps(out))
+PYEOF
+    # swallow-ok: latest/ is a convenience copy; the per-run artefact is the record
+    cp "$_con_json" "$_eval_root/latest/${_safe}.contract.json" 2>/dev/null || true
+    return 0
+}
+
+# __bench_eval_summary — append one TSV row for the row just evaluated.
+function __bench_eval_summary() {
+    [[ -n "${_bench_eval_tsv:-}" ]] || return 0
+    local _eval_fields=""
+    # swallow-ok: the summariser is best-effort — a missing artefact yields dashes, stderr stays out
+    _eval_fields=$("$_py" - "$_run_dir" "$_safe" <<'PYEOF' 2>/dev/null
+import json, os, sys
+d, safe = sys.argv[1], sys.argv[2]
+def load(name):
+    try:
+        with open(os.path.join(d, name), encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return None
+out = load(f"{safe}.outcomes.json") or {}
+summ = out.get("summary") or {}
+counts = summ.get("counts") or {}
+acc = summ.get("accuracy")
+acc_s = f"{acc:.3f}" if isinstance(acc, (int, float)) else "-"
+con = load(f"{safe}.contract.json") or {}
+def cfield(workload):
+    v = con.get(workload) or {}
+    p, n = v.get("passed"), v.get("probes")
+    return f"{p}/{n}" if isinstance(p, int) and isinstance(n, int) and n else "-"
+perf = load(f"{safe}.perf.json") or {}
+dec, ttft = [], []
+for w in perf.get("workloads") or []:
+    s = w.get("summary") or {}
+    dv = (s.get("decode_tokens_per_second") or {}).get("median")
+    tv = (s.get("ttft_ms") or {}).get("p90")
+    if isinstance(dv, (int, float)):
+        dec.append(dv)
+    if isinstance(tv, (int, float)):
+        ttft.append(tv)
+dec_s = f"{sorted(dec)[len(dec) // 2]:.2f}" if dec else "-"
+ttft_s = f"{max(ttft):.0f}" if ttft else "-"
+print("\t".join([
+    acc_s, str(counts.get("correct", "-")), str(counts.get("incorrect", "-")),
+    str(counts.get("abstain", "-")), str(counts.get("invalid", "-")),
+    cfield("legal"), cfield("agentic"), dec_s, ttft_s,
+]))
+PYEOF
+)
+    [[ -n "$_eval_fields" ]] || _eval_fields=$'\t\t\t\t\t\t\t\t'
+    local _eval_line
+    printf -v _eval_line '%s\t%s\t%s\t%s\t%s' "$_num" "$_name" "$_file" "$_eval_fields" "$_notes"
+    # swallow-ok: the TSV is the run's summary; a failed append loses a line, not the artefacts
+    printf '%s\n' "$_eval_line" >> "$_bench_eval_tsv" 2>/dev/null || true
+    return 0
+}
+
+    # NOTE: the __bench_* helpers below are deliberately global.  Bash has no
+    # function-local functions, so defining them here registers them for the
+    # whole shell; that is required because they are invoked from EXIT/INT/TERM
+    # traps and exported into the timeout wrapper's child shell.  They resolve
+    # this function's locals through dynamic scope while it is on the stack.
+    # shellcheck disable=SC2329  # false positive: passed by name to
+    # __bench_run_with_timeout, which runs it in a child shell, so there is no
+    # direct call site. Shellcheck 0.9.0 raised the same false positive as SC2317.
+    __bench_run_single_model() {
+        export __BENCH_MODE=1
+        # The bench loop hands over the model FILE name — the identity that survives the
+        # wait between selection and this run; __model_use takes a row number, so resolve
+        # it HERE rather than carrying a selection-time number across the boundary.
+        local bench_ref="$1" bench_num=""
+        if [[ "$bench_ref" =~ ^[0-9]+$ ]]
+        then
+            bench_num="$bench_ref"
+        else
+            # swallow-ok: missing file leaves bench_num empty, handled cleanly on the next line
+            bench_num=$(__llm_registry_row_for_file "$bench_ref" 2>/dev/null || true)
+        fi
+        if [[ -z "$bench_num" ]]
+        then
+            __tac_info "Bench" "[Model not in the registry any more: $bench_ref]" "$C_Error"
+            return 2
+        fi
+        if ! __model_use "$bench_num"
+        then
+            return 2
+        fi
+        # --eval-only (v187): __model_use already waited for /health, and the
+        # row's result is the capability eval — the burn is a TPS measurement
+        # this mode deliberately does not take.
+        local _row_eval_only=0
+        case "${LLM_BENCH_EVAL_ONLY:-0}" in
+            1|true|yes|on) _row_eval_only=1 ;;
+        esac
+        if (( _row_eval_only == 0 )) && ! burn
+        then
+            return 3
+        fi
+        # Capability eval while THIS server is up — deliberately inside the row
+        # runner: the runner's exit cleanup stops the server it launched, so an
+        # eval after __bench_run_with_timeout returns finds the endpoint already
+        # gone (measured 2026-12-09).  The b_* arrays and the frame locals the
+        # eval phases read are rebuilt here; they resolve through dynamic scope
+        # exactly as they did in the parent frame.  A failed eval never changes
+        # the row's verdict — every phase bounds itself and lands in notes.
+        if __bench_eval_enabled
+        then
+            local _erow
+            # swallow-ok: an unreadable registry row skips the eval; the bench row already stands
+            _erow=$(awk -F'|' -v n="$bench_num" '$1==n {print; exit}' "$LLM_REGISTRY" 2>/dev/null) || _erow=""
+            if [[ -n "$_erow" ]]
+            then
+                local _f_num _f_name _f_file _f_size _f_q _f_arch _f_gpu _f_ggufctx _f_ctx _f_rest
+                IFS='|' read -r _f_num _f_name _f_file _f_size _f_q _f_arch \
+                    _f_gpu _f_ggufctx _f_ctx _f_rest <<< "$_erow"
+                local -a b_num=("$_f_num") b_name=("$_f_name") b_file=("$_f_file") \
+                    b_ctx=("$_f_ctx") b_quant=("${_f_q%%/*}")
+                local bench_run_id="${__BENCH_EVAL_RUN_ID:-manual}"
+                local bench_log_dir="${__BENCH_EVAL_LOG_DIR:-${LLM_STATE_DIR:-/tmp}/evals}"
+                local _bench_eval_tsv="${__BENCH_EVAL_TSV:-}"
+                # The row's VOID verdict only exists AFTER this runner exits, so
+                # a clamped card is invisible to the parent-side gate.  The clock
+                # sampler is still writing .clock-<num>.log while eval runs —
+                # read it here: correctness and contract are clock-independent
+                # and still worth recording, but a perf profile taken under a
+                # clamp would land depressed TPS in evals/latest/ and could
+                # clobber a good prior measurement.  Empty/unreadable reads as
+                # sane, mirroring __bench_clock_note.
+                local _clk_pct _clk_floor="${LLM_BENCH_CLOCK_FLOOR_PCT:-60}"
+                [[ "$_clk_floor" =~ ^[0-9]+$ ]] || _clk_floor=60
+                # swallow-ok: an unreadable clock log reads as sane — the same default __bench_clock_note takes
+                _clk_pct=$(__bench_clock_level "${bench_log_dir}/.clock-${bench_num}.log" 2>/dev/null) || _clk_pct=""
+                if [[ "$_clk_pct" =~ ^[0-9]+$ ]] && (( _clk_pct < _clk_floor ))
+                then
+                    local LLM_BENCH_SKIP_PERF=1
+                    __tac_info "Bench" \
+                        "[eval #${bench_num}: card clamped at ${_clk_pct}% of max clock" \
+                        "— perf profile skipped, outcomes/contract still run]" \
+                        "$C_Warning"
+                fi
+                # swallow-ok: eval is best-effort by contract; each phase bounds itself
+                __bench_eval_row 0 || true
+            fi
+        fi
+        return 0
+    }
+    __tac_header "MODEL BENCHMARK" "open"
+    if (( _bench_watchdog_was_active )) || (( ${#_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]} > 0 ))
+    then
+        __tac_info "Watchdog" "Suspended for bench (will restore)" "$C_Dim"
+    fi
+    if (( _bench_cleanroom_entered == 1 ))
+    then
+        local _runners_total=$(( ${#_TAC_CLEANROOM_RUNNERS_STOPPED[@]} + ${#_TAC_CLEANROOM_RUNNERS_HELD[@]} ))
+        local _cr_summary="Isolated"
+        _cr_summary+=" (${#_TAC_CLEANROOM_TENANTS_STOPPED[@]} tenant,"
+        _cr_summary+=" ${_runners_total} runner,"
+        _cr_summary+=" ${#_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]} watchdog held)"
+        __tac_info "Clean-Room" "$_cr_summary" "$C_Success"
+    fi
+    if (( ${#bench_selectors[@]} > 0 ))
+    then
+        local _sel_str="${bench_selectors[*]}"
+        if (( ${#_sel_str} > 28 ))
+        then
+            _sel_str="${_sel_str:0:25}..."
+        fi
+        __tac_info "Models" "${#b_num[@]} selected (${_sel_str})" "$C_Text"
+    else
+        __tac_info "Models" "${#b_num[@]} queued" "$C_Text"
+    fi
+    # swallow-ok: a wake signal to a helper that may already have exited
+    wake 2>/dev/null || true
+    __llm_bench_perf_prep
+    printf '\n'
+
+    local __BENCH_MODE=1
+    local i
+    for i in "${!b_num[@]}"
+    do
+        local _prog_total="${#b_num[@]}"
+        local _prog_num="$(( i+1 ))"
+        printf "\n\n%s── [%s/%s] %s (%s) ──%s\n" "$C_Highlight" "$_prog_num" "$_prog_total" "${b_name[$i]}" "${b_size[$i]}" "$C_Reset"
+
+        # Full VRAM cleanup BEFORE checking VRAM state
+        # swallow-ok: the VRAM clear is best-effort; the free-VRAM reading taken immediately after is what the run reports
+        # swallow-ok: clear_vram is an optional privileged cleanup helper
+        sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+
+        local _bench_safe_overrides=0
+        local _bench_min_free_vram_mb="${LLM_BENCH_MIN_FREE_VRAM_MB:-1200}"
+        local _bench_free_vram_mb=0
+        local _bench_smi
+        # swallow-ok: missing smi leaves _bench_smi empty and falls through cleanly to 0
+        _bench_smi=$(__resolve_smi 2>/dev/null || true)
+        if [[ -n "$_bench_smi" ]]
+        then
+            # swallow-ok: unreadable memory.free defaults to 0 via numeric check below
+            _bench_free_vram_mb=$("$_bench_smi" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+        fi
+        [[ "$_bench_min_free_vram_mb" =~ ^[0-9]+$ ]] || _bench_min_free_vram_mb=256
+        [[ "$_bench_free_vram_mb" =~ ^[0-9]+$ ]] || _bench_free_vram_mb=0
+        if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]
+        then
+            local _bench_host_avail_mb _bench_keep_mb="${LLAMA_FIT_KEEP_RESERVE_MB:-12288}"
+            # swallow-ok: an unreadable /proc/meminfo leaves _bench_host_avail_mb empty and keeps the card figure
+            _bench_host_avail_mb=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
+            [[ "$_bench_keep_mb" =~ ^[0-9]+$ ]] || _bench_keep_mb=12288
+            if [[ "$_bench_host_avail_mb" =~ ^[0-9]+$ ]] && (( _bench_host_avail_mb > _bench_keep_mb ))
+            then
+                local _bench_eff_mb=$(( _bench_host_avail_mb - _bench_keep_mb ))
+                (( _bench_eff_mb > _bench_free_vram_mb )) && _bench_free_vram_mb=$_bench_eff_mb
+            fi
+        fi
+
+        # Compact VRAM line
+        if [[ "$_bench_free_vram_mb" =~ ^[0-9]+$ ]] && (( _bench_free_vram_mb > 0 )); then
+            printf "VRAM %s MiB VRAM free\n" "$_bench_free_vram_mb"
+        fi
+
+        if (( _bench_free_vram_mb > 0 && _bench_free_vram_mb < _bench_min_free_vram_mb ))
+        then
+            export LLAMA_GPU_LAYERS=0
+            export LLAMA_BATCH_SIZE=512
+            export LLAMA_UBATCH_SIZE=128
+            export LLAMA_PARALLEL_SLOTS=1
+            _bench_safe_overrides=1
+            __tac_info "  VRAM" "low (${_bench_free_vram_mb} MiB) — safe overrides: ngl=0" "$C_Warning"
+        fi
+
+        local _bench_quant_rating="unknown"
+        _bench_quant_rating=$(__llm_quant_rating "${b_file[$i]}")
+
+        # Auto-autotune only if this model/backend has never been autotuned.  Keyed by FILE
+        # (b_file[$i]): the row number is resolved from it inside, so a rescan during a
+        # bench run cannot make this read another model's status.
+        # --eval-only skips this entirely: capability does not need a certified
+        # speed config, and an untuned row launches at its recorded ctx (the
+        # AUTOTUNE-002 refusal still applies when the row carries none).
+        if (( _bench_eval_only == 0 )) && ! __llm_autotune_done_for_model "${b_file[$i]}" "$bench_backend"
+        then
+            if [[ "$_bench_quant_rating" == "discouraged" && "${LLM_ALLOW_AUTOTUNE_DISCOURAGED:-0}" != "1" ]]
+            then
+                __tac_info "Bench" "[Skipping autotune for discouraged quant on model #${b_num[$i]} (set LLM_ALLOW_AUTOTUNE_DISCOURAGED=1 to override)]" "$C_Warning"
+            else
+                # If safe overrides are active (low VRAM), temporarily lift them for
+                # autotune so the binary search finds the GPU-stable values, not
+                # CPU-gated ones. Restore safe overrides after autotune for the
+                # benchmark run itself.
+                if (( _bench_safe_overrides == 1 ))
+                then
+                    unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS
+                fi
+                __tac_info "  Autotune" "model #${b_num[$i]} (${bench_autotune_mode})..." "$C_Dim"
+                export LLM_AUTOTUNE_RESTORE_PREV=0
+                export LLM_AUTOTUNE_SKIP_LOCK=1
+
+
+                local _autotune_rc=0
+                local _autotune_result="${bench_log_dir}/autotune-${b_num[$i]}.result"
+                # Single autotuner policy: bench and interactive flows both
+                # use the standalone autotune script (no --fit bug, verified).
+                # DEF-024: the result file is how the failure gets a REASON — the
+                # autotuner writes it on every exit path, including a pre-flight refusal.
+                # HARNESS INTEGRITY: bash reads this script incrementally BY BYTE OFFSET,
+                # and the bench runs the shared tree's copy, so a peer lane's in-place
+                # edit shifts every later line under the running interpreter.  Measured
+                # 2026-12-08 16:41-17:00: v190 inserted 9 lines at line 3 while this run
+                # was at ~line 4800; bash then re-read valid source at the wrong offsets,
+                # executed a fragment ("ho: command not found") and hit an unmatched `fi`
+                # — and the failure was filed against the model as "unclassified".
+                # Hash before and after: if the file moved, the verdict is about the
+                # tree, not the model, and must not reach the row as a model failure.
+                local _at_script _at_sha_before _at_sha_after _harness_changed=0
+                _at_script=$(__autotune_script_path)
+                # swallow-ok: an unreadable script hashes empty, and the check below skips rather than assumes
+                _at_sha_before=$(sha256sum "$_at_script" 2>/dev/null | awk '{print $1}')
+                LLM_AUTOTUNE_RESULT_FILE="$_autotune_result" \
+                    bash "$_at_script" "${b_file[$i]}" 2>&1 || _autotune_rc=$?
+                # swallow-ok: as above, an empty after-hash cannot prove a change
+                _at_sha_after=$(sha256sum "$_at_script" 2>/dev/null | awk '{print $1}')
+                if [[ -n "$_at_sha_before" && "$_at_sha_before" != "$_at_sha_after" ]]
+                then
+                    _harness_changed=1
+                    # 4, not 3: 3 is the batch's "adapter degraded, restart WSL" code.
+                    (( _autotune_rc == 0 )) && _autotune_rc=4
+                fi
+                if (( _autotune_rc != 0 ))
+                then
+                    # Clear any lifted/safe overrides before skipping this model so
+                    # later iterations do not inherit a failed model's bench state.
+                    unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS
+                    unset LLM_AUTOTUNE_RESTORE_PREV
+                    unset LLM_AUTOTUNE_SKIP_LOCK
+                    local _autotune_why=""
+                    # swallow-ok: the helper's non-zero return means "no result file", which its own stdout already states; the bench line below must still print
+                    _autotune_why=$(__bench_autotune_failure_why "$_autotune_result" "$_autotune_rc") || true
+                    if (( _harness_changed == 1 ))
+                    then
+                        local _harness_msg="HARNESS: scripts/autotune-model.sh was REWRITTEN"
+                        _harness_msg+=" while the run was reading it — this verdict is about"
+                        _harness_msg+=" the tree, not model #${b_num[$i]}. Re-run on a quiet"
+                        _harness_msg+=" tree; a row may still have been saved."
+                        __tac_info "Bench" "[${_harness_msg}]" "$C_Error"
+                        b_tps+=("FAIL_HARNESS")
+                        b_notes+=("harness rewritten during autotune")
+                    else
+                        __tac_info "Bench" \
+                            "[Autotune failed for model #${b_num[$i]}: ${_autotune_why} - skipping benchmark]" \
+                            "$C_Error"
+                        b_tps+=("FAIL_AUTOTUNE")
+                        b_notes+=("autotune failed: ${_autotune_why}")
+                    fi
+                    # swallow-ok: clear_vram is an optional privileged cleanup helper after autotune failure
+                    sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+                    # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
+                    __model_stop 2>/dev/null || true
+                    __gpu_clear_stale_processes
+                    if (( _autotune_rc == 3 ))
+                    then
+                        __tac_info "Bench" \
+                            "[Halting bench queue (rc=3): adapter degraded / budget exhausted]" \
+                            "$C_Error"
+                        __tac_info "Tip" \
+                            "Run 'bin/wsl-restart.sh --restart --now' or Windows 'wsl --shutdown' before retrying" \
+                            "$C_Dim"
+                        _bench_halted=1
+                        _bench_halt_rc=3
+                        break
+                    fi
+                    _bench_fail_streak=$(( _bench_fail_streak + 1 ))
+                    # The lib is sourced at 841 (line 841) for this whole module, so the
+                    # predicate is not optional: a guard that silently disappears when a
+                    # helper is missing is how a queue grinds a run to nothing.
+                    if _tac_streak_reached "$_bench_fail_streak" "$_bench_max_streak"
+                    then
+                        # The ROW was never measured, so the cause cannot be this model's
+                        # numbers: it is the box or the harness.  Repeating it costs a full
+                        # row's turnaround and teaches nothing.
+                        __tac_info "Bench" \
+                            "[Halting the queue: ${_bench_fail_streak} consecutive autotune failures" \
+                            "— the cause is the box, not one row (last: ${_autotune_why})]" \
+                            "$C_Error"
+                        __tac_info "Bench" \
+                            "[Fix the cause, then resume; LLM_BENCH_MAX_CONSECUTIVE_FAILURES=0 disables this guard]" \
+                            "$C_Dim"
+                        _bench_halted=1
+                        break
+                    fi
+                    sleep 2
+                    continue
+                fi
+                unset LLM_AUTOTUNE_RESTORE_PREV
+                unset LLM_AUTOTUNE_SKIP_LOCK
+                _bench_fail_streak=0
+                # Restore safe overrides that were lifted before autotune.
+                if (( _bench_safe_overrides == 1 ))
+                then
+                    export LLAMA_GPU_LAYERS=0
+                    export LLAMA_BATCH_SIZE=512
+                    export LLAMA_UBATCH_SIZE=128
+                    export LLAMA_PARALLEL_SLOTS=1
+                fi
+                # FIX-C2: Autotune success path must also clear VRAM before bench.
+                # Autotune's 6 OOM tests can leave VRAM fragmented or CUDA in a
+                # corrupted state. The failure path already calls clear_vram.sh;
+                # the success path was missing it, jumping straight to the bench.
+                # REF: ubuntu-console card b9ba4596 — Card 2
+                # swallow-ok: clear_vram is an optional privileged cleanup helper before bench
+                sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+            fi
+        fi
+
+        rm -f "$LLM_TPS_CACHE" "$LLM_WINDOW_MISMATCH_CACHE"
+        # Timeout guard: force-bound full model run (__model_use + burn).
+        # Derive from health + burn timeouts when LLM_BENCH_MODEL_TIMEOUT is unset
+        # so large checkpoints (e.g. 70G+ --cpu-moe) are not killed mid-load/burn.
+        local bench_model_timeout="${LLM_BENCH_MODEL_TIMEOUT:-}"
+        if [[ -z "$bench_model_timeout" ]]
+        then
+            local _bm_health_t _bm_burn_t=600
+            _bm_health_t=$(__llm_health_timeout "${b_size[$i]}" "${b_gpu[$i]}" "${b_name[$i]}")
+            if declare -F __llm_burn_request_timeout >/dev/null 2>&1
+            then
+                _bm_burn_t=$(__llm_burn_request_timeout \
+                    "${b_size[$i]}" "${b_gpu[$i]}" "${b_arch[$i]:-}" 1)
+            fi
+            bench_model_timeout=$(( _bm_health_t + _bm_burn_t ))
+            (( bench_model_timeout < 600 )) && bench_model_timeout=600
+        fi
+        # Cleared per row: a refusal from an earlier model must not be filed against this one.
+        __BENCH_LAST_REASON=""
+        # A ROW THAT FAILS MUST SAY WHY (2026-12-02).  Rows 5 and 7 of the bench_20261202 run
+        # read "FAIL" with an empty notes column: the reason was printed once, in passing, and
+        # the file kept no trace of it.  Every exit is captured here and written into the row.
+        local bench_reason="" _clk_note="" _attempt_rc=0 _left=0
+        local _log_before=-1
+        if [[ -f "$LLM_LOG_FILE" ]]
+        then
+            _log_before=$(stat -c %s "$LLM_LOG_FILE") || _log_before=-1
+        fi
+        # BOUNDED WAIT FOR THE HOST (v157).  Measured 2026-12-02: the guest cannot set this card's
+        # clock (--lock and --reset both refused), and the clamp lifted by itself within minutes
+        # (663-871 under load, then 2215-2436).  So the attempt is repeated until the loaded clock
+        # recovers or the budget runs out, instead of throwing away a run the host was about to
+        # let finish.  LLM_BENCH_CLAMP_WAIT_SECONDS=0 keeps the old abort-immediately behaviour.
+        local _wait_budget="${LLM_BENCH_CLAMP_WAIT_SECONDS:-900}"
+        [[ "$_wait_budget" =~ ^[0-9]+$ ]] || _wait_budget=900
+        local _wait_step="${LLM_BENCH_CLAMP_RETRY_SECONDS:-300}"
+        if ! [[ "$_wait_step" =~ ^[0-9]+$ ]] || (( _wait_step < 1 ))
+        then
+            _wait_step=300
+        fi
+        local _wait_deadline=$(( SECONDS + _wait_budget ))
+        while :
+        do
+            # A PLAIN CALL, not $(...): the attempt sets __BENCH_ROW_RC and
+            # __BENCH_CLK_NOTE in THIS shell.  A command substitution would run it in a
+            # subshell and return neither, which filed every measured row as
+            # "run failed (rc=)" (v185).
+            __bench_row_attempt "$i"
+            _attempt_rc=$__BENCH_ROW_RC
+            _clk_note=$__BENCH_CLK_NOTE
+            bench_reason=$(__bench_rc_reason "$_attempt_rc" "$i")
+            [[ -n "$_clk_note" ]] || break
+            if (( _bench_eval_only == 1 ))
+            then
+                # eval-only: the capability eval already ran inside the attempt
+                # and its correctness axes do not need the clock — the runner
+                # itself skipped only the perf profile on the same sampler log.
+                # Re-running would repeat 15-40 min of probes for a TPS this
+                # mode never records, so the clamp is a note, not a retry.
+                [[ "$_attempt_rc" == "0" ]] && bench_reason="${_clk_note#VOID: }"
+                break
+            fi
+            if (( _wait_budget == 0 )) || (( SECONDS >= _wait_deadline ))
+            then
+                bench_reason="$_clk_note"
+                _bench_clamped=1
+                break
+            fi
+            _left=$(( _wait_deadline - SECONDS ))
+            (( _left <= _wait_step )) || _left=$_wait_step
+            __tac_info "Bench" \
+                "[clamped - waiting ${_left}s for the host to lift it, then retrying the row]" "$C_Warning"
+            sleep "$_left"
+        done
+        # ONLY THIS ROW'S OUTPUT.  A run that never started a server leaves the previous row's
+        # log in place; copying it filed row 4's Bolt-74B transcript under row 5's Super-VL name
+        # (measured 2026-12-02).
+        if [[ -f "$LLM_LOG_FILE" ]]
+        then
+            local _log_after=$_log_before
+            _log_after=$(stat -c %s "$LLM_LOG_FILE") || _log_after=$_log_before
+            if [[ "$_log_after" != "$_log_before" ]]
+            then
+                # Named by FILE, not by selection-time number: the run-id directory bounds the
+                # ambiguity either way, but a number in the name is a claim about a row that a
+                # rescan can reassign.
+                # swallow-ok: archiving per-row server log is best-effort; row verdict stands
+                cp "$LLM_LOG_FILE" "$bench_log_dir/${b_file[$i]//[^A-Za-z0-9._-]/_}.log" 2>/dev/null
+            fi
+        fi
+        local tps="FAIL"
+        if (( _bench_eval_only == 1 ))
+        then
+            # eval-only: no burn ran, so there is no rate to read — the row's
+            # result IS the eval artefact set, and "EVAL" keeps the speed
+            # column honest instead of filing a bogus FAIL.
+            [[ "$_attempt_rc" == "0" ]] && tps="EVAL"
+        else
+            [[ -f "$LLM_TPS_CACHE" ]] && tps=$(< "$LLM_TPS_CACHE")
+            # The cache stores "57.5 tps" WITH the unit, so the rate test must accept it or every
+            # successful row gains a false "no rate recorded" note (caught 2026-12-02 on row 7,
+            # which had just read 57.5 tps).
+            if [[ ! "$tps" =~ ^[0-9]+(\.[0-9]+)?(\ tps)?$ ]] && [[ -z "$bench_reason" ]]
+            then
+                # Prefer the placement refusal when that is what stopped the row: it names the
+                # numbers that did not fit, which "exited 0" cannot.
+                bench_reason="${__BENCH_LAST_REASON:-no rate recorded (exited 0)}"
+            fi
+        fi
+        if (( _bench_clamped ))
+        then
+            tps="VOID"
+        fi
+        b_tps+=("$tps")
+        local win_note=""
+        [[ -f "$LLM_WINDOW_MISMATCH_CACHE" ]] && win_note="window mismatch: $(< "$LLM_WINDOW_MISMATCH_CACHE")"
+        local _row_note="$bench_reason"
+        [[ -n "$win_note" ]] && _row_note="${_row_note:+$_row_note; }$win_note"
+        b_notes+=("$_row_note")
+        # Capability eval ran INSIDE the row runner (see __bench_run_single_model)
+        # while the production server was guaranteed up; the runner's exit
+        # cleanup stops that server before control returns here.
+        # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
+        __model_stop 2>/dev/null
+        printf "\nClearing VRAM\n"
+        # swallow-ok: clear_vram is an optional privileged helper before post-row cooldown
+        sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+        # Always clean up any leaked overrides between model iterations.
+        # LLAMA_GPU_LAYERS etc. may have been set by a previous model's safe
+        # override block and persist into the next model if that model doesn't
+        # enter the override block._bench_safe_overrides only tracks whether
+        # //WE// set them, but another iteration may have set them earlier.
+        unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS
+        # Cooldown: flush cached file handles and release any lingering locks
+        # on the previous model's GGUF before the next model starts. Without
+        # this, rapid model cycling causes curl 52 (empty reply) as
+        # llama-server stalls on congested I/O.
+        local _cooldown_s="${LLM_BENCH_COOLDOWN_SEC:-4}"
+        [[ "$_cooldown_s" =~ ^[0-9]+$ ]] || _cooldown_s=4
+        if (( _cooldown_s > 0 )); then
+            # swallow-ok: best-effort filesystem flush before cooldown sleep
+            sync 2>/dev/null || true
+            sleep "$_cooldown_s"
+        fi
+        if (( _bench_clamped ))
+        then
+            __tac_info "Bench" \
+                "[stopping: the card is clamped, so every further row would be VOID too]" "$C_Error"
+            break
+        fi
+    done
+    unset __BENCH_MODE
+
+    echo ""
+    printf "${C_Dim}  %-4s %-30s %-7s %s${C_Reset}\n" "#" "MODEL" "SIZE" "TPS"
+    local _bench_rule
+    printf -v _bench_rule '%*s' $((UIWidth - 4)) ''
+    _bench_rule="${_bench_rule// /${BOX_SL}}"
+    printf "%s  %s${C_Reset}\n" "${C_Dim}" "$_bench_rule"
+    for i in "${!b_num[@]}"
+    do
+        printf "  %-4s %-30s %-7s %s\n" "${b_num[$i]}" "${b_name[$i]}" "${b_size[$i]}" "${b_tps[$i]}"
+        [[ -n "${b_notes[$i]:-}" ]] && printf "       ${C_Warning}⚠ %s${C_Reset}\n" "${b_notes[$i]}"
+    done
+
+    local bench_file _bench_tmp _bench_save_rc=0
+    # eval-only writes no speed TSV: "EVAL" is not a rate, and bench-diff /
+    # bench-trend parse this file numerically.  The eval_*.tsv below is the
+    # record for this mode.
+    if (( _bench_eval_only == 0 ))
+    then
+    bench_file="$LLM_STATE_DIR/bench_$(date +%Y%m%d_%H%M%S).tsv"
+    _bench_tmp="${bench_file}.tmp.$$"
+    # Build identity is read ONCE for the file, not per row: every row in one run came from
+    # the same binary, and a per-row probe would invent a difference that does not exist.
+    local _bi_drv _bi_cuda _bi_build _bi_arch
+    IFS=$'\t' read -r _bi_drv _bi_cuda _bi_build _bi_arch < <(__bench_build_identity)
+    if {
+        printf "#\tmodel\tsize\ttps\tnotes\tdriver\tcuda\tbuild\tarch\n"
+        for i in "${!b_num[@]}"
+        do
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                "${b_num[$i]}" "${b_name[$i]}" "${b_size[$i]}" "${b_tps[$i]}" "${b_notes[$i]:-}" \
+                "${_bi_drv:-unknown}" "${_bi_cuda:-unknown}" "${_bi_build:-unknown}" "${_bi_arch:-unknown}"
+        done
+    } > "$_bench_tmp" && mv -f "$_bench_tmp" "$bench_file"
+    then
+        __tac_info "Saved" "$bench_file" "$C_Dim"
+    else
+        # swallow-ok: removing partial temp TSV after write/mv failure; absence is fine
+        rm -f "$_bench_tmp" 2>/dev/null || true
+        __tac_info "Error" "[Failed to save benchmark TSV: $bench_file]" "$C_Error"
+        _bench_save_rc=1
+    fi
+    fi
+    __tac_info "Bench Logs" "$bench_log_dir" "$C_Dim"
+    if [[ -n "${_bench_eval_tsv:-}" && -f "$_bench_eval_tsv" ]]
+    then
+        __tac_info "Eval" "[$_bench_eval_tsv]" "$C_Dim"
+        local _eval_footer="artefacts: ${LLM_STATE_DIR}/evals/latest/"
+        _eval_footer+=" — scorecard: model report"
+        __tac_info "Eval" "[$_eval_footer]" "$C_Dim"
+    fi
+
+    # Rotate old bench log directories — keep only the last 5 runs.
+    local _bench_log_base="${TAC_CACHE_DIR:-/dev/shm}/llm-bench-logs"
+    if [[ -d "$_bench_log_base" ]]
+    then
+        local _stale_count
+        # swallow-ok: unreadable stale log dirs count as zero before rotation
+        _stale_count=$(find "$_bench_log_base" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
+        if (( _stale_count > 5 ))
+        then
+            local _old_dir
+            while IFS= read -r _old_dir
+            do
+                # swallow-ok: non-fatal stale bench log dir cleanup
+                rm -rf "$_old_dir" 2>/dev/null || true
+            done < <(
+                # swallow-ok: rotating old bench log dirs is best-effort exit cleanup
+                find "$_bench_log_base" -maxdepth 1 -mindepth 1 -type d -printf '%T@ %p\n' 2>/dev/null \
+                    | sort -n | head -n $(( _stale_count - 5 )) | cut -d' ' -f2-
+            )
+        fi
+    fi
+
+    # Release our bench suspend hold before restoring the prior model (now outside __BENCH_MODE).
+    if (( _bench_acquired_suspend == 1 ))
+    then
+        if declare -f _tac_suspend_release &>/dev/null
+        then
+            # swallow-ok: normal-exit release before restoring prior model; absence is harmless
+            _tac_suspend_release "$_bench_cuda_suspend" >/dev/null 2>&1 || true
+        else
+            rm -f "$_bench_cuda_suspend"
+        fi
+        _bench_acquired_suspend=0
+    fi
+
+    if [[ -n "$_bench_prev_file" ]]
+    then
+        # Resolve the row number NOW, from the captured file name (__model_use still takes
+        # a number; the identity that survives the wait is the file).
+        local _bench_prev_num=""
+        # swallow-ok: missing prior model row skips restore cleanly via empty guard on next line
+        _bench_prev_num=$(__llm_registry_row_for_file "$_bench_prev_file" 2>/dev/null || true)
+        __tac_info "Restoring" "Model #${_bench_prev_num:-?} ${_bench_prev_file}" "$C_Dim"
+        # swallow-ok: best-effort prior model restore during cleanup
+        [[ -n "$_bench_prev_num" ]] && __model_use "$_bench_prev_num" 2>/dev/null
+    fi
+
+    if (( _bench_cleanroom_entered == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null
+    then
+        _tac_cleanroom_restore
+        _bench_cleanroom_entered=0
+    fi
+
+    if (( _bench_watchdog_was_active ))
+    then
+        # swallow-ok: restoring watchdog timer during bench cleanup
+        systemctl --user start "$bench_watchdog_timer" 2>/dev/null
+        _bench_watchdog_was_active=0
+        __tac_info "Watchdog" "Restored" "$C_Dim"
+    fi
+    if [[ -n "$bench_lock_fd" ]]
+    then
+        # swallow-ok: releasing the bench lock; releasing it twice is harmless
+        flock -u "$bench_lock_fd" 2>/dev/null || true
+        exec {bench_lock_fd}>&-
+        rm -f "$bench_lock_file" "$bench_pid_file"
+    fi
+    __bench_heavy_lock_release
+    __bench_restore_traps
+    if (( _bench_halted )) && (( _bench_halt_rc != 3 ))
+    then
+        # An early halt is a failed run, not a completed one: the exit code must say so
+        # (a queue that stops itself and returns 0 is the success-message-without-a-write
+        # shape).  Rows after the halt were never attempted.
+        __tac_info "Bench" \
+            "[HALTED by the consecutive-failure guard after $(( _bench_fail_streak ))" \
+            "autotune failures — ${#b_num[@]} rows were planned, ${#b_tps[@]} attempted]" "$C_Error"
+    fi
+    __tac_footer
+    if (( _bench_clamped ))
+    then
+        return 1
+    fi
+    if (( _bench_halted ))
+    then
+        return "${_bench_halt_rc:-1}"
+    fi
+    return "$_bench_save_rc"
+}
+
+# ---------------------------------------------------------------------------
+# __model_bench_diff
+# @description Compare two benchmark TSV files and print throughput deltas.
+# @returns 0 on success, 1 if the bench files cannot be resolved.
+# ---------------------------------------------------------------------------
+function __model_bench_diff() {
+    local diff_files old_bench new_bench
+    diff_files=$(__bench_resolve_files "$@") || {
+        __tac_info "Usage" "[model bench-diff [old.tsv new.tsv]]" "$C_Error"
+        __tac_info "Hint" "Need two bench TSVs in $LLM_STATE_DIR" "$C_Dim"
+        return 1
+    }
+    IFS='|' read -r old_bench new_bench <<< "$diff_files"
+
+    if [[ ! -f "$old_bench" || ! -f "$new_bench" ]]
+    then
+        __tac_info "Error" "[Bench file missing]" "$C_Error"
+        return 1
+    fi
+
+    __tac_header "MODEL BENCH DIFF" "open"
+    __tac_info "Old" "$old_bench" "$C_Dim"
+    __tac_info "New" "$new_bench" "$C_Dim"
+    echo ""
+    printf "${C_Dim}  %-30s %-8s %-8s %-8s %s${C_Reset}\n" "MODEL" "OLD" "NEW" "DELTA" "TREND"
+    local _diff_rule
+    printf -v _diff_rule '%*s' $((UIWidth - 4)) ''
+    _diff_rule="${_diff_rule// /${BOX_SL}}"
+    printf "${C_Dim}  %s${C_Reset}\n" "$_diff_rule"
+
+    awk -F'\t' '
+        function tps_num(raw, val) {
+            val = raw
+            gsub(/ tps/, "", val)
+            return val + 0
+        }
+        FNR == NR {
+            if ($1 == "#" || $2 == "model") next
+            old[$2] = tps_num($4)
+            next
+        }
+        {
+            if ($1 == "#" || $2 == "model") next
+            model = $2
+            newv = tps_num($4)
+            oldv = ((model in old) ? old[model] : 0)
+            delta = newv - oldv
+            pct = (oldv > 0 ? (delta * 100.0 / oldv) : 0)
+            trend = (delta > 0.05 ? "UP" : (delta < -0.05 ? "DOWN" : "FLAT"))
+            printf "  %-30s %-8.1f %-8.1f %+7.1f %s (%+.1f%%)\n", model, oldv, newv, delta, trend, pct
+        }
+    ' "$old_bench" "$new_bench"
+    __tac_footer
+}
+
+# ---------------------------------------------------------------------------
+# __model_bench_latest
+# @description Show the most recent benchmark TSV summary.
+# @returns 0 on success, 1 if no benchmark TSV exists.
+# ---------------------------------------------------------------------------
+function __model_bench_latest() {
+    local latest_bench
+    latest_bench=$(__bench_latest_file)
+    if [[ -z "$latest_bench" || ! -f "$latest_bench" ]]
+    then
+        __tac_info "Bench" "[No benchmark TSV found]" "$C_Error"
+        return 1
+    fi
+    __tac_header "LATEST BENCH" "open"
+    __tac_info "File" "$latest_bench" "$C_Dim"
+    echo ""
+    awk -F'\t' '
+        $1 == "#" || $2 == "model" { next }
+        { printf "  %-4s %-30s %-7s %s\n", $1, $2, $3, $4 }
+    ' "$latest_bench"
+    __tac_footer
+}
+
+# ---------------------------------------------------------------------------
+# __model_bench_history
+# @description Summarise recent benchmark TSV files so throughput trends are visible at a glance.
+# @returns 0 on success, 1 if no benchmark TSV exists.
+# ---------------------------------------------------------------------------
+function __model_bench_history() {
+    local limit="${1:-5}"
+    [[ "$limit" =~ ^[0-9]+$ ]] || limit=5
+
+    local -a bench_files=()
+    local bench_file
+    while IFS= read -r bench_file
+    do
+        bench_files+=("$bench_file")
+    done < <(
+        # swallow-ok: missing or unreadable bench TSVs yield empty list handled cleanly below
+        find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f -printf '%T@ %p\n' 2>/dev/null \
+            | sort -n -r | head -n "$limit" | cut -d' ' -f2-
+    )
+
+    if (( ${#bench_files[@]} == 0 ))
+    then
+        __tac_info "Bench" "[No benchmark TSV found]" "$C_Error"
+        return 1
+    fi
+
+    __tac_header "BENCH HISTORY" "open"
+    printf "${C_Dim}  %-20s %-6s %-28s %s${C_Reset}\n" "RUN" "MODELS" "BEST MODEL" "AVG TPS"
+    local _hist_rule
+    printf -v _hist_rule '%*s' $((UIWidth - 4)) ''
+    _hist_rule="${_hist_rule// /${BOX_SL}}"
+    printf "${C_Dim}  %s${C_Reset}\n" "$_hist_rule"
+
+    local bench_file
+    for bench_file in "${bench_files[@]}"
+    do
+        local bench_label
+        bench_label="${bench_file##*/}"
+        bench_label="${bench_label#bench_}"
+        bench_label="${bench_label%.tsv}"
+        local summary
+        summary=$(
+            awk -F'\t' '
+                function tps_num(raw, val) {
+                    val = raw
+                    gsub(/ tps/, "", val)
+                    return (val ~ /^[0-9.]+$/ ? val + 0 : -1)
+                }
+                $1 == "#" || $2 == "model" { next }
+                {
+                    t = tps_num($4)
+                    total++
+                    if (t >= 0) {
+                        good++
+                        sum += t
+                        if (t > best_tps) {
+                            best_tps = t
+                            best_model = $2
+                        }
+                    }
+                }
+                END {
+                    avg = (good > 0 ? sum / good : 0)
+                    printf "%d|%s|%.1f", total, best_model, avg
+                }
+            ' "$bench_file"
+        )
+        local models_count best_model avg_tps
+        IFS='|' read -r models_count best_model avg_tps <<< "$summary"
+        [[ -z "$best_model" ]] && best_model="No valid TPS data"
+        printf "  %-20s %-6s %-28s %s\n" \
+            "$bench_label" "$models_count" "${best_model:0:28}" "${avg_tps} tps"
+    done
+    __tac_footer
+}
+
+
+# ---------------------------------------------------------------------------
+# __model_bench_trend
+# @description Compare latest two bench TSV files and flag per-model TPS drops >15%.
+# Stores a basic benchmark history so regressions are visible without manual
+# comparison.  Flags models whose TPS dropped >15% from the previous run.
+#
+# Reference: G-6 — node-level slowdown detection
+# (source: Kaarat, TDS 2026-06-11)
+# ---------------------------------------------------------------------------
+function __model_bench_trend() {
+    local -a bench_files=()
+    local bench_file
+    while IFS= read -r bench_file
+    do
+        bench_files+=("$bench_file")
+    done < <(
+        # swallow-ok: missing or unreadable bench TSVs yield <2 files handled cleanly below
+        find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f -printf '%T@ %p\n' 2>/dev/null \
+            | sort -n -r | head -2 | cut -d' ' -f2-
+    )
+
+    if (( ${#bench_files[@]} < 2 ))
+    then
+        __tac_info "Bench Trend" "[Need at least 2 benchmark runs — only ${#bench_files[@]} found]" "$C_Error"
+        return 1
+    fi
+
+    local old_file="${bench_files[1]}"  # older
+    local new_file="${bench_files[0]}"  # newer (latest)
+
+    # Read per-model TPS from both files (TSV format: #  model  file  tps  ...)
+    # Using awk to build lookup from old file, then compare with new file
+    local trend_output
+    trend_output=$(
+        awk -F'\t' '
+            function tps_num(raw, val) {
+                val = raw
+                gsub(/ tps/, "", val)
+                return (val ~ /^[0-9.]+$/ ? val + 0 : -1)
+            }
+
+            # First file (old): build lookup
+            NR == FNR {
+                if (FNR == 1 || $1 == "#") next
+                old_tps[$2] = tps_num($4)
+                old_ctx[$2] = $5  # ctx
+                next
+            }
+
+            # Second file (new): compare
+            {
+                if (FNR == 1 || $1 == "#") next
+                if ($1 == "") next
+                new_t = tps_num($4)
+                old_t = old_tps[$2]
+                if (old_t > 0 && new_t > 0) {
+                    pct = (new_t - old_t) / old_t * 100
+                    if (pct < -15) {
+                        printf "FLAG|%s|%.1f|%.1f|%.0f%%|%s\n", $2, old_t, new_t, pct, $5
+                    } else if (pct < -5) {
+                        printf "WARN|%s|%.1f|%.1f|%.0f%%|%s\n", $2, old_t, new_t, pct, $5
+                    }
+                }
+            }
+        ' "$old_file" "$new_file"
+    )
+
+    if [[ -z "$trend_output" ]]
+    then
+        __tac_info "Bench Trend" "[No significant TPS changes detected between last two runs]" "$C_Success"
+        return 0
+    fi
+
+    __tac_header "TPS TREND (last 2 runs)" "open"
+    printf "${C_Dim}  %-6s %-50s %10s %10s %8s %s${C_Reset}\n" "STATUS" "MODEL" "OLD TPS" "NEW TPS" "CHANGE" "CTX"
+    printf -v _trend_rule '%*s' $((UIWidth - 4)) ''
+    _trend_rule="${_trend_rule// /${BOX_SL}}"
+    printf "${C_Dim}  %s${C_Reset}\n" "$_trend_rule"
+
+    local old_ifs="$IFS"
+    while IFS='|' read -r status model old_tps new_tps pct ctx
+    do
+        local color="$C_Dim"
+        local label="ok"
+        case "$status" in
+            FLAG) color="$C_Error";  label="DROP" ;;
+            WARN) color="$C_Warning"; label="warn" ;;
+            *) ;;
+        esac
+        printf "  ${color}%-6s %-50s %8.1f %8.1f %7.0f%% %s${C_Reset}\n" "$label" "${model:0:50}" "$old_tps" "$new_tps" "$pct" "$ctx"
+    done <<< "$trend_output"
+    IFS="$old_ifs"
+    __tac_footer
+    __tac_info "Tip" "Run model bench-diff for detailed per-model comparison" "$C_Dim"
+}
+
+# ---------------------------------------------------------------------------
+
+# end of file

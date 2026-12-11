@@ -861,4 +861,28 @@ EOS
     [ ! -e "$TAC_RESUME_PLAN" ]
 }
 
+@test "autotune-resume: rc 7 and rc 5 pause without charging apply_indicative_cap (F13)" {
+    { _row_state indicative 1 one.gguf 25.00 yes 25.00; } > "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/one.gguf"
+    printf 'one.gguf\n' > "$TAC_RESUME_PLAN"
+    printf 'one.gguf 1\n' > "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak"
+
+    printf '7\n' > "$ENTRY_RC_FILE"
+    : > "$RETRY_ARGV"
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 4 ]
+    grep -qx 'one.gguf' "$TAC_RESUME_PLAN"
+    [ -s "$RETRY_ARGV" ]
+    [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 1 ]
+    [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
+
+    printf '5\n' > "$ENTRY_RC_FILE"
+    : > "$RETRY_ARGV"
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 4 ]
+    grep -qx 'one.gguf' "$TAC_RESUME_PLAN"
+    [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 1 ]
+    [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
+}
+
 # end of file
