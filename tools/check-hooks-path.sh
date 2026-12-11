@@ -25,7 +25,10 @@
 # Exit: 0 the hooks belong to this tree; 1 refused, with the reason named on stdout.
 # ==============================================================================
 # AI INSTRUCTION: Increment Module Version on significant changes.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-11): the CI skip reads `CI` alone.  A workflow always sets it, so the extra
+#     provider variable tested nothing and tied this guard to one CI service (removed with
+#     the gate's identical arm — ci lib v5).
 #   v6 (2026-12-11): REVERT the v5 auto-repair.  v5 wrote a per-worktree core.hooksPath and
 #     turned an undeclared peer worktree into a pass — hiding the exact case this guard exists
 #     for.  tests/unit/84 caught it ("the pre-push scratch checkout is skipped, not refused as
@@ -118,7 +121,7 @@ fix_hint() {
 # CI is the one place where no hooks are installed by design: a runner has no developer
 # config and the gates are the job itself. Say so rather than going red on something the
 # environment cannot fix.
-if [[ -n "${CI:-}${GITHUB_ACTIONS:-}" ]]; then
+if [[ -n "${CI:-}" ]]; then
     echo "check-hooks-path: skipped — CI runs the gates directly, so core.hooksPath is not in scope here"
     exit 0
 fi

@@ -6,7 +6,13 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-11): the "no terminal" test alone decides the prompt.  v4's extra provider
+#     variable arm refused a caller that HAD supplied TAC_CI_PROMPT_FD — exactly what
+#     tests/unit/103's prompt case does — so the case only passed by unsetting that
+#     variable.  A workflow's stdin is not a tty, which the first clause already sees; the
+#     arm added nothing but a hidden dependency on one CI provider.  Measured in run
+#     48883789747 (case 1653).
 #   v4 (2026-12-11): `_tac_ci_gate` honours TAC_BENCH_HERMETIC=1.  The suite declared the
 #     seam, 11g honoured it, and this gate did not — so tests/test_bench_autotune_safety.py
 #     read the machine and refused rc=7 on the CI runner, where the answer can only be
@@ -571,8 +577,7 @@ _tac_ci_gate() {
     then
         local _prompt_tty="${TAC_CI_PROMPT_FD:-/dev/tty}"
         local _prompt_timeout="${TAC_CI_PROMPT_TIMEOUT:-60}"
-        if { [[ -z "${TAC_CI_PROMPT_FD:-}" ]] && [[ ! -t 0 && ! -t 2 ]]; } \
-            || [[ -n "${GITHUB_ACTIONS:-}" ]]
+        if [[ -z "${TAC_CI_PROMPT_FD:-}" ]] && [[ ! -t 0 && ! -t 2 ]]
         then
             _tac_cleanroom_warn \
                 "=== CI is IN FLIGHT on this box — REFUSING.  A bench or a sweep beside a CI" \
