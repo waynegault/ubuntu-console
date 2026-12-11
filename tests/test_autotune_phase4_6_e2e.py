@@ -272,6 +272,13 @@ esac
             "TAC_HARNESS_SNAPSHOT": str(REPO_ROOT),
             "TAC_HARNESS_ORIG_REPO": str(REPO_ROOT),
             "HEAVY_JOB_HELD": "1",
+            # HERMETIC DECLARATION (2026-12-11).  This sandbox drives a fake llama-server and
+            # a stub nvidia-smi; it contends with nothing.  Without the declaration the CI
+            # gate reads the REAL box — measured here: a just-cancelled run left a fresh
+            # Runner.Worker log, the gate refused (correctly, for a real job), and this file's
+            # rows were never saved, so `row[44]` raised IndexError.  `_tac_ci_gate` honours
+            # this flag, and the runner hold is a no-op through the stubbed systemctl/pgrep.
+            "TAC_BENCH_HERMETIC": "1",
             "AUTOTUNE_SELFTEST": "0",
             "AUTOTUNE_SPEC_SWEEP": "0",
             "AUTOTUNE_ENGRAM_SWEEP": "0",
