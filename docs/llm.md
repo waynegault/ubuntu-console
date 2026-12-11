@@ -330,22 +330,33 @@ and the bench exists to reproduce that argv.
 
 ### Where a download lands
 
-Every lane launches with an explicit `-m "$LLAMA_MODEL_DIR/<file>.gguf"`, so the
-model tree is deliberately **flat** — no per-repo subdirectories. The console wraps
-`hf` (`scripts/04-aliases.sh`) so the CLI lands flat too; only a whole-repo download
-still writes the nested hub layout. A split set whose parts end up in **different**
-directories is reunited by `model scan` before it pairs them: each stray shard is
-moved beside the family's lowest-numbered shard (`mv -n`, so nothing is overwritten),
-which is where llama.cpp looks for it.
+The model store's convention is **`$LLAMA_MODEL_DIR/<model>/<QUANT>/`** (Wayne,
+2026-12-11), and every download path lands there. The derivation lives once in
+`tools/hf_local.py`: model from the repo id (a trailing `-GGUF` is dropped), quant from
+the requested file names — and an ambiguous request (a bare repo, two `--include`
+globs, mixed quants, a name with no quant token) is **refused with the reason**, never
+guessed. The Qwen4 lane already runs this shape:
+`qwen4-35b-a3b/UD-Q8_K_XL/…` with its draft head beside it in `qwen4-35b-a3b/MTP/`.
+The registry keys a row on the store-relative path, and `model scan` walks the tree
+recursively, so nesting costs nothing. Legacy flat rows keep working.
+
+A split set whose parts end up in **different** directories is reunited by `model scan`
+before it pairs them: each stray shard is moved beside the family's lowest-numbered
+shard (`mv -n`, so nothing is overwritten), which is where llama.cpp looks for it.
 
 | Path | Lands in | Notes |
 |---|---|---|
-| `model download <repo>:<file>` | `$LLAMA_MODEL_DIR` (`~/models/active` on this host), flat | Calls `hf download --local-dir "$LLAMA_MODEL_DIR"`. The filename may **not** contain `/`, so this is for GGUF files at the repo root only, named exactly once per shard. |
-| `llm-pull <repo> <glob>` | `$LLAMA_MODEL_DIR`, flat | For per-quant subdirectories (`Q4_K_M/…`) and sharded sets. Stages under `$HOME/models/.pull-staging`, moves each match out, removes the staging copy, then prints the `-m` line (lowest shard for a split set). Refuses to overwrite an existing file without `--force`. |
+| `model download <repo>:<file>` | `$LLAMA_MODEL_DIR/<model>/<QUANT>/` | Calls `hf download --local-dir` with the derived target. The filename may **not** contain `/`; a repo-relative spec is routed through `llm-pull` into the same target. |
+| `llm-pull <repo> <glob>` | `$LLAMA_MODEL_DIR/<model>/<QUANT>/` | For per-quant subdirectories and sharded sets. Stages under `$HOME/models/.pull-staging`, moves each match into the target, removes the staging copy, then prints the `-m` line (lowest shard for a split set). Refuses to overwrite without `--force`. |
+| `hf download <repo> <file.gguf>…` | `$LLAMA_MODEL_DIR/<model>/<QUANT>/` | The console's `hf` wrapper derives the target and appends `--local-dir` (saying so on stderr). A repo-relative name is routed through `llm-pull` into the same target. |
+| `hf download <repo> --include <glob>` | `$LLAMA_MODEL_DIR/<model>/<QUANT>/` | ONE glob, routed through `llm-pull`. Two `--include` flags are refused — they cannot name one quant. |
+| bare `hf download <repo>` | **refused** | A whole repo can hold several quants; the wrapper names the rule and suggests files, one `--include`, or an explicit `--local-dir`. |
+| `snapshot_download` / `hf_hub_download` (Python) | `$LLAMA_MODEL_DIR/<model>/<QUANT>/` | Use `tools/hf_local.py`, which injects `local_dir` the same way; an explicit `local_dir=` is honoured. A tracked-file gate refuses a bare call in repo Python. |
 | `llama-server -hf <repo>` / `--spec-draft-hf` | `~/.cache/llama.cpp` | Always `models--<org>--<repo>/blobs/<oid>` plus **symlinked** `snapshots/<commit>/<file>`. `LLAMA_CACHE` relocates that root; it cannot flatten the layout. Copy out with `cp -L`, or delete the cache root and the runs that point at it break. |
-| `hf download <repo> <file.gguf>…` | `$LLAMA_MODEL_DIR`, flat | The console's `hf` wrapper appends `--local-dir "$LLAMA_MODEL_DIR"` (and says so on stderr), so the CLI lands where `model download` does. Only `.gguf` names are rewritten. A repo-relative name (`Q2_0/x.gguf`) is routed through `llm-pull` instead, because `--local-dir` would recreate `Q2_0/` and hide the file from `model scan`. |
-| `hf download <repo> --include <glob>` | `$LLAMA_MODEL_DIR`, flat | With no extra flags or positional files, the wrapper routes the call through `llm-pull` (stage, then move flat). Otherwise it warns and lets `hf` nest. |
-| bare `hf download <repo>` | `$HF_HUB_CACHE` = the store itself here, **nested** | `models--<org>--<repo>/` with `blobs/` and symlinked snapshots. The wrapper warns and passes through; `model scan`'s non-recursive `*.gguf` glob will not see the file. Use `model download` or `llm-pull` for a servable model. |
+
+`HF_HOME` and `HF_HUB_CACHE` default to `$LLAMA_MODEL_DIR` (the host profile can name
+its own), so even a bare hub call with no `local_dir` stays inside the store. Gated or
+private repos need `hf auth login` once (or `HF_TOKEN`) before the download.
 
 `llm-pull` is the gap-filler, not a replacement: use `model download` for a plain
 root-level file, and `llm-pull` when the quant sits in a subdirectory or the model

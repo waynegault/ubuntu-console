@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# llm-pull - fetch GGUF files from Hugging Face straight into the model tree, FLAT.
-# The serving lanes pass an explicit -m "$HOME/models/active/<file>.gguf", so the
-# download must land at that path with no per-repo subdirectory. llama.cpp's own
+# llm-pull - fetch GGUF files from Hugging Face into the store's <model>/<QUANT>/ tree.
+# The serving lanes pass an explicit -m "<store>/<model>/<QUANT>/<file>.gguf"; the
+# download lands at that path, derived ONCE by tools/hf_local.py.  llama.cpp's own
 # `-hf` cannot do that: it always builds models--<org>--<repo>/blobs/<oid> plus
 # symlinked snapshots under the cache root, whatever LLAMA_CACHE is set to.
 # This wrapper stages with `hf download --local-dir`, then MOVES each matched file
-# into the destination, so the tree stays flat and the staging area is removed.
+# into $LLM_MODELS_DIR/<LLM_PULL_TARGET> (derived when not given), so the staging
+# area is removed and nothing but the model files remain.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-11): lands in <model>/<QUANT>/ (Wayne's store convention) instead of
+#     flat.  LLM_PULL_TARGET comes from the caller (the `hf` wrapper) or is derived by
+#     tools/hf_local.py from the repo + include; an underivable target is a refusal
+#     BEFORE the download, so no second copy or cache tree is written.
 #   v2 (2026-11-28): end-of-file sentinel added, so the repo's hygiene convention
 #   covers this entry point like every other shipped shell file.
 #   v1 (2026-11-05): first cut. Wayne asked for hf downloads to land in
 #   ~/models/active with no further folders inside it.
-VERSION="1.0.1"
+VERSION="1.1.0"
 
 if [[ "${1:-}" == "--version" || "${1:-}" == "-V" ]]; then
     echo "llm-pull $VERSION"
@@ -96,6 +101,26 @@ command -v hf >/dev/null 2>&1 || err "hf not found on PATH (install huggingface_
 
 dest_dir="${LLM_MODELS_DIR:-$HOME/models/active}"
 staging_root="${LLM_PULL_STAGING:-$HOME/models/.pull-staging}"
+
+# <model>/<QUANT>: the caller (the `hf` wrapper) passes it; otherwise derive it here
+# with the ONE implementation, tools/hf_local.py.  Refuse before downloading — a
+# guessed directory is a model no lane points at.
+target="${LLM_PULL_TARGET:-}"
+if [[ -z "$target" ]]; then
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    py=""
+    if [[ -r "$repo_root/tools/python-runtime.sh" ]]; then
+        # shellcheck source=../tools/python-runtime.sh
+        source "$repo_root/tools/python-runtime.sh"
+        py="$(_tac_python_path "$repo_root")" || py=""
+    fi
+    [[ -n "$py" ]] || py="$(command -v python3)" || py=""
+    [[ -n "$py" ]] || err "no python3 to derive <model>/<QUANT>; pass LLM_PULL_TARGET"
+    target="$(PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" \
+        "$py" -m tools.hf_local --target "$repo" --include "$include")" \
+        || err "cannot derive <model>/<QUANT> for $repo ($include); pass LLM_PULL_TARGET"
+fi
+dest_dir="$dest_dir/$target"
 
 mkdir -p "$dest_dir" || err "cannot create destination: $dest_dir"
 mkdir -p "$staging_root" || err "cannot create staging root: $staging_root"

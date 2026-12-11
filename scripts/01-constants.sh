@@ -2,7 +2,10 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 70
+# Module Version: 71
+#   v71 (2026-12-11): HF_HOME/HF_HUB_CACHE default to the model store, not ~/hf_cache,
+#     so a bare hub call still lands inside it; the per-box profile keeps ownership of
+#     the value.  Pairs with the <model>/<QUANT>/ download rule in tools/hf_local.py.
 #   v70 (2026-12-09): the v68 history line loses its own `# Module Version:` marker, so
 #     the module carries ONE anchored header.  The loader sums every anchored match, so
 #     two headers read this module as 137 rather than 69 — a miscount, not formatting —
@@ -816,7 +819,12 @@ fi
 export COPILOT_CLI_DIR="$HOME/.vscode-server/data/User/globalStorage/github.copilot-chat/copilotCli"
 
 # ---- Hugging Face ----
-export HF_HOME="${HF_HOME:-$HOME/hf_cache}"
+# The cache root defaults to the MODEL STORE, not ~/hf_cache (Wayne, 2026-12-11): a
+# bare `huggingface_hub.snapshot_download()` / `hf download` then lands inside the
+# store even when nothing passed --local-dir.  The per-box profile still owns the
+# value; this is the fallback when no profile fact was applied.
+export HF_HOME="${HF_HOME:-${LLAMA_MODEL_DIR:-$HOME/models/active}}"
+export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME}"
 
 # ---- Network & API ----
 # Overridable like its neighbours: sourcing this file must not discard a caller's

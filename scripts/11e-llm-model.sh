@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 199
+# Module Version: 200
+#   v200 (2026-12-11): `model download` lands at the store's `<model>/<QUANT>/` convention
+#     through tools/hf_local.py (shared with the `hf` wrapper and llm-pull); a name that
+#     cannot be named is a FAIL row with the reason, never a flat or cache download.
+#     HF_HOME/HF_HUB_CACHE default to the model store, not ~/hf_cache, so a bare
+#     huggingface_hub call still lands inside it.
 #   v199 (2026-12-11): `model bench --check` names the lock holder again.  The owner read
 #     was `$(< "$lock" 2>/dev/null) || owner=""`: bash's `$(<file)` fast path needs the
 #     substitution to be exactly `< file`, so the redirect made it a null command that
@@ -5381,7 +5386,9 @@ function __model_download() {
         echo ""
     fi
 
-    export HF_HOME="${HF_HOME:-$HOME/hf_cache}"
+    # The cache root IS the store (Wayne, 2026-12-11): a bare hub call still lands inside.
+    export HF_HOME="${HF_HOME:-$LLAMA_MODEL_DIR}"
+    export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME}"
     mkdir -p "$HF_HOME" "$LLAMA_MODEL_DIR"
 
     local ok=0
@@ -5541,6 +5548,19 @@ function __model_download() {
             fi
         fi
 
+        # <model>/<QUANT>/ is the store's convention (Wayne, 2026-12-11).  The pull form
+        # derives from the include pattern (which carries the quant), the direct form
+        # from the file name; an underivable target is a FAIL row, never a guess.
+        local _dl_source="$dl_file" _dl_pair="" _dl_target="" _dl_dest=""
+        (( _use_llm_pull )) && _dl_source="$_dl_pattern"
+        if ! _dl_pair="$(__model_download_target "$dl_repo" "$_dl_source")"
+        then
+            ((++fail))
+            continue
+        fi
+        _dl_target="${_dl_pair%%|*}"
+        _dl_dest="${_dl_pair#*|}"
+
         __tac_info "Downloading" "$dl_repo ${ARROW_R} $_dl_pattern" "$C_Highlight"
         if (( _use_llm_pull ))
         then
@@ -5550,7 +5570,8 @@ function __model_download() {
             [[ -z "$_pull_bin" && -x "${TACTICAL_REPO_ROOT:-}/bin/llm-pull" ]] \
                 && _pull_bin="${TACTICAL_REPO_ROOT}/bin/llm-pull"
             if [[ -n "$_pull_bin" ]] \
-               && LLM_MODELS_DIR="$LLAMA_MODEL_DIR" "$_pull_bin" "$dl_repo" "$_dl_pattern"
+               && LLM_MODELS_DIR="$LLAMA_MODEL_DIR" LLM_PULL_TARGET="$_dl_target" \
+                  "$_pull_bin" "$dl_repo" "$_dl_pattern"
             then
                 __tac_info "OK" "$_dl_pattern" "$C_Success"
                 ((++ok))
@@ -5558,7 +5579,7 @@ function __model_download() {
                 __tac_info "FAIL" "$dl_repo $_dl_pattern" "$C_Error"
                 ((++fail))
             fi
-        elif hf download "$dl_repo" "$dl_file" --local-dir "$LLAMA_MODEL_DIR"
+        elif hf download "$dl_repo" "$dl_file" --local-dir "$_dl_dest"
         then
             __tac_info "OK" "$dl_file" "$C_Success"
             ((++ok))
@@ -5572,6 +5593,55 @@ function __model_download() {
     __tac_info "Done" "$ok succeeded, $fail failed. Models in $LLAMA_MODEL_DIR" "$C_Dim"
     (( fail > 0 )) && return 1
     __model_scan
+}
+
+# __tac_hf_target <repo> [<include>] [<name>...] — <model>/<QUANT>, or a named refusal.
+# The derivation lives ONCE in tools/hf_local.py; this is the shell adapter used by
+# `model download` (11e), the `hf` wrapper (04-aliases) and anything else that needs it.
+function __tac_hf_target() {
+    local _repo="$1" _include="$2" _root="${TACTICAL_REPO_ROOT:-}" _py=""
+    shift 2
+    if [[ -z "$_root" ]]
+    then
+        __tac_info "Error" "TACTICAL_REPO_ROOT is not set, so tools/hf_local.py cannot be found" "$C_Error"
+        return 1
+    fi
+    if declare -F _tac_python_path >/dev/null 2>&1
+    then
+        _py="$(_tac_python_path "$_root")" || return 1
+    else
+        _py="$(command -v python3)"
+    fi
+    if [[ -z "$_py" ]]
+    then
+        __tac_info "Error" "no python3 to derive <model>/<QUANT>" "$C_Error"
+        return 1
+    fi
+    local -a _cmd=(--target "$_repo")
+    [[ -n "$_include" ]] && _cmd+=(--include "$_include")
+    (( $# > 0 )) && _cmd+=("$@")
+    PYTHONPATH="${_root}${PYTHONPATH:+:$PYTHONPATH}" "$_py" -m tools.hf_local "${_cmd[@]}"
+}
+
+# __model_download_target <repo> <file-or-pattern> — "<target>|<dest>", created, or a
+# named FAIL.  Keeps `model download` inside the function-length budget while giving
+# every caller the SAME derivation (tools/hf_local.py through __tac_hf_target).
+function __model_download_target() {
+    local _repo="$1" _source="$2" _target="" _dest=""
+    if ! _target="$(__tac_hf_target "$_repo" "" "$_source")"
+    then
+        __tac_info "FAIL" \
+            "$_repo $_source — cannot derive <model>/<QUANT>; name the files or pass --local-dir" \
+            "$C_Error"
+        return 1
+    fi
+    _dest="$LLAMA_MODEL_DIR/$_target"
+    if ! mkdir -p "$_dest"
+    then
+        __tac_info "FAIL" "$_repo $_source — cannot create $_dest" "$C_Error"
+        return 1
+    fi
+    printf '%s|%s\n' "$_target" "$_dest"
 }
 
 # ---------------------------------------------------------------------------

@@ -718,9 +718,10 @@ exit 0
 STUB
     cat > "$TMPDIR_BATS/bin/llm-pull" <<'STUB'
 #!/usr/bin/env bash
-printf '%s|%s\n' "$1" "$2" > "$LLM_MODELS_DIR/.pull-recorded"
-truncate -s 400M "$LLM_MODELS_DIR/Split-New-00001-of-00002.gguf"
-truncate -s 400M "$LLM_MODELS_DIR/Split-New-00002-of-00002.gguf"
+printf '%s|%s|%s\n' "$1" "$2" "${LLM_PULL_TARGET:-}" > "$LLM_MODELS_DIR/.pull-recorded"
+mkdir -p "$LLM_MODELS_DIR/${LLM_PULL_TARGET:-.}"
+truncate -s 400M "$LLM_MODELS_DIR/${LLM_PULL_TARGET:-.}/Split-New-00001-of-00002.gguf"
+truncate -s 400M "$LLM_MODELS_DIR/${LLM_PULL_TARGET:-.}/Split-New-00002-of-00002.gguf"
 STUB
     chmod +x "$TMPDIR_BATS/bin/hf" "$TMPDIR_BATS/bin/llm-pull"
     PATH="$TMPDIR_BATS/bin:$PATH"
@@ -728,10 +729,11 @@ STUB
 
     run __model_download "unsloth/Split-New-GGUF:Q8_0/Split-New-00001-of-00002.gguf"
     [ "$status" -eq 0 ]
-    [ "$(cat "$LLAMA_MODEL_DIR/.pull-recorded")" = "unsloth/Split-New-GGUF|Q8_0/Split-New-*-of-00002.gguf" ]
-    [ -f "$LLAMA_MODEL_DIR/Split-New-00001-of-00002.gguf" ]
-    [ -f "$LLAMA_MODEL_DIR/Split-New-00002-of-00002.gguf" ]
-    [ "$(awk -F'|' '$3 == "Split-New-00001-of-00002.gguf" {print $4}' "$LLM_REGISTRY")" = "0.8G" ]
+    # <model>/<QUANT> is derived once and handed to llm-pull; the file lands inside it.
+    [ "$(cat "$LLAMA_MODEL_DIR/.pull-recorded")" = "unsloth/Split-New-GGUF|Q8_0/Split-New-*-of-00002.gguf|Split-New/Q8_0" ]
+    [ -f "$LLAMA_MODEL_DIR/Split-New/Q8_0/Split-New-00001-of-00002.gguf" ]
+    [ -f "$LLAMA_MODEL_DIR/Split-New/Q8_0/Split-New-00002-of-00002.gguf" ]
+    [ "$(awk -F'|' '$3 == "Split-New/Q8_0/Split-New-00001-of-00002.gguf" {print $4}' "$LLM_REGISTRY")" = "0.8G" ]
 }
 
 # ---------------------------------------------------------------------------
