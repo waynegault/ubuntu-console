@@ -888,3 +888,30 @@ PYGEN
     # NOTHING reached Windows: not a query, not a create, not a delete.
     [ ! -s "$ARGV_LOG" ] || { echo "a refused name still called schtasks:"; cat "$ARGV_LOG"; return 1; }
 }
+
+@test "wsl-restart: the relaunch closes the client and starts a FRESH instance (v31)" {
+    # Criterion (measured 2026-12-11, the 22:36 fire): calling code.cmd into a client that was
+    # already running opens a window inside it, and that instance still holds the relay port of
+    # the window the VM took down — so the window comes up on a dead authority and the session is
+    # unreachable until a human restarts VS Code. Step 4 must therefore close the client, wait for
+    # it to exit, and start ONE fresh process (-n) rather than joining the dead instance.
+    # This case fails if the relaunch ever goes back to a bare `call CODE_CMD --folder-uri`.
+    local rendered
+    rendered=$(cd "$REPO_ROOT" && bin/wsl-restart.sh --dry-run 2>&1 | tr -d '\r')
+    [[ -n "$rendered" ]] || { echo "dry-run rendered nothing"; return 1; }
+
+    grep -qF 'taskkill /IM Code.exe /T /F' <<<"$rendered" \
+        || { echo "the client is not closed before the relaunch"; return 1; }
+    grep -qF ':wait_client_closed' <<<"$rendered" \
+        || { echo "the wrapper does not wait for the client to exit"; return 1; }
+    grep -qE 'if %CLOSE_TRIES% GEQ [0-9]+ goto client_closed' <<<"$rendered" \
+        || { echo "the client-exit wait is not bounded"; return 1; }
+    # the fallback starts a NEW instance
+    grep -qF -- '-n --remote wsl+' <<<"$rendered" \
+        || { echo "the configured-folder fallback does not start a fresh instance"; return 1; }
+    # the first captured window starts the instance, later ones join it
+    grep -qF 'set FLAG=--reuse-window' <<<"$rendered" \
+        || { echo "later windows do not reuse the fresh instance"; return 1; }
+    grep -qF 'if "%RELAUNCHED%"=="0" set FLAG=--new-window' <<<"$rendered" \
+        || { echo "the first captured window does not start the fresh instance"; return 1; }
+}

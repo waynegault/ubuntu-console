@@ -110,7 +110,20 @@
 # wrapper's log is the other tell.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 30
+# Module Version: 31
+#   v31 (2026-12-11): the RELAUNCH closes the client and starts a FRESH instance. Measured on the
+#       22:36 fire of that day: every step verified (boot 6ebd8bd93409 -> 84aad0734cb3, relaunch
+#       logged, the session's daemon returned at 22:37:20, ledger absent) and the session was
+#       STILL unreachable — Wayne restarted VS Code by hand. The relaunched window was a NEW
+#       window (pid 52280, started 22:37:10, titled "New Session - ubuntu-console") inside the
+#       client instance that was already running, and that instance still held the relay port of
+#       the window the VM took down, so the new window came up on a dead authority. Calling
+#       code.cmd into a live instance never starts a process, so no amount of --folder-uri /
+#       --new-window fixes it: step 4 now taskkills every Code window, waits (bounded, 20 x 1 s)
+#       for the processes to exit, then starts ONE fresh instance with `-n --remote` on the
+#       console folder and joins the rest with --reuse-window. This is the same cure the
+#       wrapper's own header already names for a dead relay ("only a fresh app process rebuilds
+#       the relay"), applied to the fire instead of to a human.
 #   v30 (2026-11-15): DOCUMENTED, not changed — what a clean stop does NOT promise.  The gateway's
 #       drain budget is ~20s (SESSION_WORK_ADMISSION_DRAIN_TIMEOUT_MS = 15e3 in the bundle, with no
 #       env override), and measured 2026-11-08..15: 43 drains, 23 of which hit that budget and
@@ -707,6 +720,28 @@ render_relaunch_step() {
         'REM    --folder-uri reopens a window on its OWN authority and folder. The' \
         'REM    configured folder is the FALLBACK (Wayne, 2026-10-15: this step used to' \
         'REM    relaunch one window and leave every other window the restart closed shut).' \
+        'REM' \
+        'REM    A FRESH INSTANCE IS REQUIRED (v31, measured 2026-12-11). Calling code.cmd into' \
+        'REM    a client that was already running does not start a new process: it opens a' \
+        'REM    window INSIDE that instance, which still holds the relay port of the window the' \
+        'REM    VM took down, so the window comes up on a dead authority (WebSocket 1006) and' \
+        'REM    the session is unreachable until a human restarts the client. The sequence' \
+        'REM    below closes every Code window, WAITS for the processes to exit, then starts' \
+        'REM    ONE fresh instance with `-n` (new window in a new process) on the console' \
+        'REM    folder. --reuse-window is what a LATER window joins; --new-window would route' \
+        'REM    into the instance just started and is no longer used here.' \
+        'taskkill /IM Code.exe /T /F >> "%LOG%" 2>&1' \
+        'echo [%DATE% %TIME%] closed the client; waiting for it to exit >> "%LOG%"' \
+        'set CLOSE_TRIES=0' \
+        ':wait_client_closed' \
+        'tasklist /fi "IMAGENAME eq Code.exe" 2>nul | findstr /i "Code.exe" >nul 2>&1' \
+        'if errorlevel 1 goto client_closed' \
+        'set /a CLOSE_TRIES+=1' \
+        'if %CLOSE_TRIES% GEQ 20 goto client_closed' \
+        'ping -n 2 127.0.0.1 >nul' \
+        'goto wait_client_closed' \
+        ':client_closed' \
+        'echo [%DATE% %TIME%] client closed after %CLOSE_TRIES% check(s) >> "%LOG%"' \
         "set \"CODE_CMD=${CODE_CMD_WIN}\"" \
         "set \"WINDOWS_TXT=${WINDOWS_TXT_WIN}\"" \
         'set RELAUNCHED=0' \
@@ -715,13 +750,16 @@ render_relaunch_step() {
         '    REM `call` is load-bearing - a .cmd invoked from a .cmd WITHOUT it does not return,' \
         '    REM so this step would never hand control back and the self-delete below never ran.' \
         '    REM Measured 2026-10-16 - the wrapper logged ZERO done lines across 16 fires.' \
-        '    call "%CODE_CMD%" --%%K "%%L" >> "%LOG%" 2>&1' \
+        '    REM The FIRST call starts the fresh instance; every later one joins it.' \
+        '    set FLAG=--reuse-window' \
+        '    if "%RELAUNCHED%"=="0" set FLAG=--new-window' \
+        '    call "%CODE_CMD%" %FLAG% --%%K "%%L" >> "%LOG%" 2>&1' \
         '    set RELAUNCHED=1' \
         ')' \
         'if "%RELAUNCHED%"=="0" (' \
         "    echo [%DATE% %TIME%] no captured windows - relaunching the configured folder >> \"%LOG%\"" \
-        "    echo [%DATE% %TIME%] relaunching: %CODE_CMD% --remote wsl+${DISTRO} ${_folder} >> \"%LOG%\"" \
-        "    call \"%CODE_CMD%\" --remote wsl+${DISTRO} \"${_folder//%/%%}\" >> \"%LOG%\" 2>&1" \
+        "    echo [%DATE% %TIME%] relaunching: %CODE_CMD% -n --remote wsl+${DISTRO} ${_folder} >> \"%LOG%\"" \
+        "    call \"%CODE_CMD%\" -n --remote wsl+${DISTRO} \"${_folder//%/%%}\" >> \"%LOG%\" 2>&1" \
         ')'
 }
 
