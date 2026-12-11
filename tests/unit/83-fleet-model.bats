@@ -49,6 +49,12 @@ setup() {
     TMP="$(mktemp -d)"
     export TAC_STATE_DIR="$TMP/state"
     export OPENCLAW_CONFIG="$TMP/openclaw.json"
+    # The reconcile guard asks bin/heavy-job, and a suite must not read the BOX's live lock
+    # (measured 2026-12-11: the three reconcile cases went red at rc 2 because a CI job held
+    # it).  Default to FREE; the defer case overrides with its own BUSY stub.
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: free (last holder: none)\\n"\n' > "$TMP/heavy-job-free"
+    chmod +x "$TMP/heavy-job-free"
+    export TAC_HEAVY_JOB_BIN="$TMP/heavy-job-free"
     # The profile applier is what fleet-model.sh resolves the baseline through.  This
     # suite narrows PATH to a stub bin, so the real profile must not be read here: state
     # the fact in the sandbox, exactly as a profile would.

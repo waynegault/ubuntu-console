@@ -1,6 +1,15 @@
 # docs/inspection.md §18.3 count ratchet — see tools/count-ratchet.sh
 # id<TAB>count.  A count may FALL freely; raising one is a deliberate act.
 #
+# 2026-12-11: 8.1.8 280 -> 291, 4.2.4 21 -> 24, 9.5 115 -> 119, 9.7 74 -> 85, 10.4 40 -> 43 and 10.7 264 -> 265 — CORPUS GROWTH from the 2026-12-10
+# library split (0dd7ef3b: _tac-lib-{gpu,ci,cleanroom}.sh + scripts/11g-llm-bench.sh), not
+# drift from this change: the commit that normalised the duplicate module headers only
+# DELETED nine comment lines, and the corpus measured 291/24 before it and after it.  The
+# eleven long lines live in the extracted modules and the three case blocks without a `*)`
+# arm arrived with the same extraction.  Measured with the counter, not `--update`, and
+# deliberately raised here so a single-row change does not have to rewrite another lane's
+# freshly extracted code.
+#
 # 2026-12-10: 10.7 263 -> 264 — CORPUS GROWTH, not drift.  bin/llama-lane-retry.sh is a
 # new tool writing to stderr on four paths (no declared lane, a deferred heavy job, the
 # arbiter's refusal, a failed start); its five hand-written redirects were routed through
@@ -282,13 +291,13 @@
 # Its absolute-path `case` states why it has no `*)` arm.  The rises are NOT drift: the
 # two files this change also edited FELL (tools/run-tests.sh 9.7 2 -> 1, 10.7 3 -> 2;
 # tools/test-state-sandbox.sh's own 9.7 4 -> 0, 10.7 3 -> 1).  Hand-edited, not --update.
-4.2.4	21
+4.2.4	24
 4.2.6	8
 4.3.6	31
 6.7	106
-8.1.8	280
-9.5	115
-9.7	74
-10.4	40
-10.7	264
+8.1.8	291
+9.5	119
+9.7	85
+10.4	43
+10.7	265
 10.8	0

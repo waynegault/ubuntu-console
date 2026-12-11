@@ -269,7 +269,12 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
     [[ "$fn_src" == *'_tac_streak_reached "$_bench_fail_streak" "$_bench_max_streak"'* ]]
     [[ "$fn_src" == *"LLM_BENCH_MAX_CONSECUTIVE_FAILURES"* ]]
     [[ "$fn_src" == *"_bench_halted=1"* ]]
-    [[ "$fn_src" == *"_bench_clamped || _bench_halted"* ]]
+    # The condition was SPLIT when the bench moved to scripts/11g-llm-bench.sh (v1): the
+    # clamp arm returns 1 and the halt arm returns its own rc, in two branches.  Both must
+    # still be present — a halt that fell through to the save rc would return 0, which is
+    # the success-message-without-a-write shape this case exists for.
+    [[ "$fn_src" == *"if (( _bench_clamped ))"* ]]
+    [[ "$fn_src" == *'return "${_bench_halt_rc:-1}"'* ]]
     # The success path must clear the streak, or a console bench of 18 rows halts at the
     # second failure no matter how many rows in between were measured.
     [[ "$fn_src" == *"_bench_fail_streak=0"* ]]

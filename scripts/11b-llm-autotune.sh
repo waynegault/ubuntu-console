@@ -1,11 +1,14 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 61
+# Module Version: 62
+#   v62 (2026-12-11): ONE header per file.  The module's history was being kept as
+#     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
+#     version drifted from the canonical total; tests/unit/11-module-versions.bats
+#     refuses it.  Each duplicate header is now its `#   vNN (date):` entry, unchanged.
 #   v61 (2026-12-10): add typed Pydantic v2 __llm_autotune_profile_save_json backed by
 #     tools.autotune_record (update-registry + verify-registry) and share
 #     __llm_autotune_backup_registry across both registry save paths.
-# Module Version: 60
 #   v60 (2026-12-10): __llm_autotune_profile_save supports spec_type="__CLEAR__" to clear
 #     stale spec_* columns ($28-$33) when a re-tune drops speculation, fsyncs + os.replace
 #     the registry via __llm_atomic_replace_file, and verifies meas_state ($45) on read-back.

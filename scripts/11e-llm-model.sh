@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 196
+# Module Version: 197
+#   v197 (2026-12-11): ONE header per file.  The module's history was being kept as
+#     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
+#     version drifted from the canonical total; tests/unit/11-module-versions.bats
+#     refuses it.  Each duplicate header is now its `#   vNN (date):` entry, unchanged.
 #   v196 (2026-12-10): extract benchmark engine, eval harness, timeout wrapper,
 #     and bench history/diff/trend into scripts/11g-llm-bench.sh (with lazy source
 #     fallback when 11e is sourced standalone).
@@ -19,14 +23,12 @@
 #     presented as if none had been taken; scripts/autotune-model.sh now stages that
 #     refusal as `guarded` and this arm names it "halted mid-row, after probes that
 #     measured".
-# Module Version: 192
 #   v192 (2026-12-10): the bench QUEUE stops after LLM_BENCH_MAX_CONSECUTIVE_FAILURES
 #     (default 2) consecutive autotune failures and returns non-zero, instead of filing the
 #     same failure for every remaining row.  Measured 2026-12-10 12:33-12:47: rows 2-18 of
 #     an 18-row bench each failed with the identical VRAM-baseline refusal for 15 minutes;
 #     a refusal is rc 1, so the existing rc-3 halt never fired.  The row was never
 #     measured, so the cause is the box, not the model — Wayne's 2026-09-10 rule.
-# Module Version: 191
 #   v191 (2026-12-10): the store's FULL PATH sits on the header's own row, above the columns.
 #     Every row is recorded relative to it (18 of 18 on this box), so a per-row PATH column
 #     repeated the same directory down the whole table.  Printed from $LLAMA_MODEL_DIR, never

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 199
+# Module Version: 200
+#   v200 (2026-12-11): ONE header per file.  The module's history was being kept as
+#     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
+#     version drifted from the canonical total; tests/unit/11-module-versions.bats
+#     refuses it.  Each duplicate header is now its `#   vNN (date):` entry, unchanged.
 #   v199 (2026-12-10): persist per-probe metadata atomically to /tmp/at-probe-$$.json via
 #     tools.autotune_record (write-probe/read-probe), dispatch registry saves through
 #     typed Pydantic v2 __llm_autotune_profile_save_json when loaded (retaining legacy
 #     __llm_autotune_profile_save fallback), and guard startup/__llm_kill_cuda/cleanup_gpu
 #     host-wide pkill/drop_caches calls when TAC_TEST_TMPDIR is set for hermetic E2E.
-# Module Version: 198
 #   v198 (2026-12-10): systematic correctness & parity fixes (F1, F8, F9, F11):
 #     (1) snapshot P1 loaded clock & SW thermal throttle alongside spread in
 #         __autotune_capture_cert_spread, evaluate P1 clock before P2 (wait/re-measure both
@@ -25,21 +28,18 @@
 #     the same launch, then model 2 of 18 refused.  A dxg refusal AFTER the row measured is
 #     now staged `guarded` instead of `preflight`, so the bench stops calling a three-context
 #     quick scan "refused BEFORE any launch".
-# Module Version: 196
 #   v196 (2026-12-10): the report's thousands separators are PRINTED, not delegated to a
 #     locale.  `printf "%'d"` honours the `'` flag only where a locale defines a thousands
 #     separator, and this box has none (LANG=C.UTF-8, no en_US), so fmt and fmtf emitted
 #     bare digits and the contract tests/unit/102 asserts — "1,504" — could not be met by
 #     the code that claimed it.  Both now go through _tac_group_thousands, an explicit C-
 #     locale grouping, so the figure reads the same on either box and under any LC_ALL.
-# Module Version: 195
 #   v195 (2026-12-10): an EXCLUSIVE baseline gap that no CUDA process owns is reported as
 #     post-boot dxgkrnl drift and the row proceeds, instead of being filed as another
 #     process's contention.  The verdict itself moves to bin/_tac-bin-lib.sh v51; this is
 #     the call site that says what the figure is and what returns the card.  Measured
 #     2026-12-10 12:33-12:47: an 18-row bench measured row 1, then refused rows 2-18 for
 #     15 minutes over 1431 MiB that nothing held (row 1 spent 27 of 60 CUDA cycles).
-# Module Version: 194
 #   v194 (2026-12-08): two measurement-reporting defects of the "value read, then
 #     silently not used" shape.  (1) The thread probe could only offer counts ABOVE the
 #     recorded one, so an overshoot was permanent — row 1 recorded 16 of 20 threads on a

@@ -3,7 +3,11 @@
 # Module: 14-wsl-extras
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-11): ONE header per file.  The module's history was being kept as
+#     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
+#     version drifted from the canonical total; tests/unit/11-module-versions.bats
+#     refuses it.  Each duplicate header is now its `#   vNN (date):` entry, unchanged.
 #   v15 (2026-12-10): the regenerated [network] block carries `hostAddressLoopback = true`.
 #   The key sat in C:\Users\wayne\.wslconfig's [wsl2] block, where WSL 3.0.5 does not read
 #   it: every start logged Windows Event ID 0 "Unknown key 'wsl2.hostAddressLoopback' in
@@ -11,7 +15,6 @@
 #   looked like it had set it.  Moving it to the section WSL reads is only half a repair
 #   while this function regenerates that section from scratch — a truncation repair would
 #   drop the key and restore the same silent state — so the template now writes it.
-# Module Version: 14
 #   v14 (2026-12-07): the repair neither regenerates the whole file nor refuses to act
 #   when it can act.  Two defects, both measured against the live /etc/wsl.conf:
 #   (1) the template carried only [network]/[boot]/[interop]/[automount], so repairing a

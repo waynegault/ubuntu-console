@@ -154,7 +154,15 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
 @test "exclusive: within the tolerance the verdict is unchanged" {
     # The bound itself: 800 MiB of hold is tolerated on a box that declares no tenant.
     : > "$BATS_TEST_TMPDIR/holders"
-    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
         LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
         bash -c 'source "$1"; _tac_vram_baseline_verdict 81120 81920' _ "$BINLIB"
     [ "$status" -eq 0 ]
@@ -173,7 +181,15 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
     # row's turnaround and nothing was measured.  Criterion: the gap belongs to a PROCESS
     # only when one can be named; with none, the row sizes against the free it actually has.
     : > "$BATS_TEST_TMPDIR/holders"
-    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
         LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
         bash -c 'source "$1"; _tac_vram_baseline_verdict 2665 4096' _ "$BINLIB"
     [ "$status" -eq 0 ]
@@ -186,7 +202,15 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
     # The other half of the same measurement: the attribution must not become a bypass.
     # Same free/total, one resident CUDA server -> the byte refusal stands.
     printf '4242|llama-cuda-llama32-3b-chat.service|llama-server\n' > "$BATS_TEST_TMPDIR/holders"
-    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
         LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
         bash -c 'source "$1"; _tac_vram_baseline_verdict 2665 4096' _ "$BINLIB"
     [ "$status" -eq 1 ]
@@ -199,7 +223,15 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
     # waved through.  That box declares a census, which never reaches this arm; this pins
     # the exclusive arm itself so a census-less shared box cannot inherit the discrete rule.
     : > "$BATS_TEST_TMPDIR/holders"
-    run env LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
         TAC_HOST_PROFILE_SHARED_MEMORY=1 \
         LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
         bash -c 'source "$1"; _tac_vram_baseline_verdict 77826 81920' _ "$BINLIB"

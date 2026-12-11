@@ -50,6 +50,12 @@ STUB
     # The real `systemctl` must never be reachable: a broken seam here would start the
     # box's live chat lane out of a unit test.
     export PATH="$STUB_DIR:/usr/bin:/bin"
+    # llama-lane-retry.sh asks bin/heavy-job before the arbiter.  Left to the box, a live
+    # CI job turned its REFUSED arm into DEFERRED and the case read the box rather than the
+    # code (measured 2026-12-11).  Default to FREE; a case that needs BUSY sets its own.
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: free (last holder: none)\\n"\n' > "$STUB_DIR/heavy-job-free"
+    chmod +x "$STUB_DIR/heavy-job-free"
+    export TAC_HEAVY_JOB_BIN="$STUB_DIR/heavy-job-free"
 
     export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/llama-watchdog-cuda.suspend"
     MARK="$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
