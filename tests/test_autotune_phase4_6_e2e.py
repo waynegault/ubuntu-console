@@ -263,7 +263,11 @@ esac
         {
             "HOME": str(home_dir),
             "LLAMA_DRIVE_ROOT": str(drive_dir),
-            "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
+            # The child's `python3` must be the interpreter pytest runs under: in CI the
+            # sandbox has no .venv, so a bare PATH resolved /usr/bin/python3, which cannot
+            # import tools.autotune_record's pydantic (measured 2026-12-11: three e2e cases
+            # red on the runner while green locally, where .venv supplied it).
+            "PATH": f"{Path(sys.executable).parent}:{bin_dir}:/usr/local/bin:/usr/bin:/bin",
             "TAC_TEST_TMPDIR": str(sandbox),
             "TAC_HARNESS_SNAPSHOT": str(REPO_ROOT),
             "TAC_HARNESS_ORIG_REPO": str(REPO_ROOT),
