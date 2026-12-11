@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-11): the exit teardown says what it is doing.  The summary box printed
+#     before the EXIT trap, and the trap's silent server-stop/lane-restore/lock-release
+#     read as a hang ("bench still seems stuck", measured after the 02:08:47 box).
 #   v3 (2026-12-11): the bench journals its clean-room runner hold into
 #     $LLM_STATE_DIR/autotune-logs, the directory ci-runner-guard scans.  v2 passed an
 #     EMPTY log path, so the "runner-hold-request" line existed only on a quiet stdout;
@@ -534,6 +537,11 @@ function __model_bench() {
             return "$_exit_code"
         fi
         __bench_cleaned=1
+        # The summary box prints BEFORE this EXIT trap runs, so the teardown (stop the
+        # server, restore the lanes, release the lock) read exactly like a hang —
+        # measured 2026-12-11, "bench still seems stuck" asked after the box appeared.
+        # Say what the silence is doing.
+        __tac_info "Cleanup" "[stopping the model server and restoring lanes...]" "$C_Dim"
         # Kill any subprocesses we spawned
         if (( ${#bench_cleanup_spawned_pids[@]} > 0 ))
         then
