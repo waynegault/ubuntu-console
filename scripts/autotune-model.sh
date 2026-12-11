@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 202
+# Module Version: 204
+#   v204 (2026-12-11): a standalone row PARKS the CI listeners; the gate alone was a
+#     point-in-time read.  Measured 19:23: `_tac_ci_gate` saw no Runner.Worker, the BATS job
+#     started while row 2 measured, and the row saved `meas_state=indicative` — a detector,
+#     not a barrier.  The row now runs `_tac_ci_gate` and then `_tac_cleanroom_hold_runners`
+#     before Phase 1, and `_tac_cleanroom_restore` in the EXIT trap starts them again; a
+#     caller that already entered the clean-room owns the hold, so this is standalone-only.
+#     A job that starts between the two calls is still caught: the hold re-checks each
+#     runner and refuses with 7 rather than measuring beside it.
+#   v203 (2026-12-11): the VRAM-drift guard is keyed to the CARD GEOMETRY.  Measured after
+#     the 17:49 restart: the baseline file written at 18:02 held `32000` MiB free while the
+#     card reported a 24576 MiB TOTAL, so `init_free - now_free` read 10504 MiB of "drift"
+#     that was a unified-memory CARVE change, and a fresh-boot row was refused twice.  The
+#     baseline now stores "FREE TOTAL"; a total different from the recorded one re-seeds the
+#     file with a printed note, because drift is only defined within one geometry.  The
+#     same-geometry threshold is unchanged, so a genuine wedge is still refused.
 #   v202 (2026-12-11): the clamp gate refuses only what the CARD reports.  Measured on
 #     XPS15-9520: row 3 (Grounded Phi3.5, ngl=8 of 30 blocks) sat at 780/2100 MHz = 37%,
 #     throttle reasons 0x1 (GpuIdle only), 10-16 W of a 45 W limit, with ZERO
@@ -999,6 +1014,12 @@ __autotune_exit_trap() {
     if declare -f __llm_restore_stopped_lanes &>/dev/null; then
         __llm_restore_stopped_lanes
     fi
+    # A standalone row parked the CI listeners for its duration (v204): put them back.  The
+    # restore is record-driven, so with no hold recorded it is a no-op, and a sweep that
+    # already owns the clean-room never reaches here with the flag set.
+    if (( ${_AUTOTUNE_CI_PARKED:-0} == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null; then
+        _tac_cleanroom_restore
+    fi
     # swallow-ok: the result file is a report; a run that cannot write it has already reported on stderr
     __autotune_write_result "$_rc" 2>/dev/null || true
     # swallow-ok: temp per-run state cleanup is best-effort
@@ -1124,12 +1145,39 @@ _cuda_guard_or_exit() {
         fi
     fi
     if [[ -f "$_VRAM_BOOT_BASELINE_FILE" ]]; then
-        local _init_free _curr_free _vram_drift
+        local _init_free _init_total _curr_free _curr_total _vram_drift
+        # The baseline carries "FREE TOTAL" (v203).  WSL2's unified-memory CARVE is not
+        # constant: measured 2026-12-11, the file written at 18:02 said 32000 MiB free
+        # while the card then reported a 24576 MiB TOTAL, so init-free - now-free read
+        # 10504 MiB of "drift" that was a geometry change, and the guard refused a row on
+        # a fresh boot whose ledger read absent.  Drift is only defined WITHIN one geometry;
+        # a changed total re-seeds the baseline and says so.
         # swallow-ok: baseline file read failure skips drift check
-        _init_free=$(cat "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null || echo "")
+        read -r _init_free _init_total < "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null || true
+        # swallow-ok: an unreadable card leaves this empty, and the numeric test below then skips
+        _curr_total=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" 2>/dev/null \
+            --query-gpu=memory.total --format=csv,noheader,nounits | tr -d ' ' | head -1)
+        if [[ "$_curr_total" =~ ^[0-9]+$ ]] \
+            && { { [[ "$_init_total" =~ ^[0-9]+$ ]] && (( _init_total != _curr_total )); } \
+                 || { [[ -z "$_init_total" && "$_init_free" =~ ^[0-9]+$ ]] && (( _init_free > _curr_total )); }; }
+        then
+            # The reader returns EMPTY on failure, which the numeric test handles — no
+            # redirection here, so there is no swallow to classify.
+            _curr_free=$(_tac_gpu_free_mib)
+            if [[ "$_curr_free" =~ ^[0-9]+$ ]]; then
+                warn "note: boot VRAM baseline (${_init_free} MiB free of ${_init_total:-?} MiB)" \
+                     "predates a carve change to ${_curr_total} MiB — re-seeding; drift across" \
+                     "geometries is not drift."
+                # swallow-ok: re-seeding is best-effort and a failure is reported on the next line
+                if ! printf '%s %s\n' "$_curr_free" "$_curr_total" > "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null; then
+                    warn "note: could not re-seed $_VRAM_BOOT_BASELINE_FILE; drift check skipped"
+                fi
+            fi
+            _init_free=""
+        fi
         if [[ "$_init_free" =~ ^[0-9]+$ ]] && declare -f _tac_gpu_free_mib >/dev/null 2>&1; then
-            # swallow-ok: gpu read failure is handled downstream by preflight vram check
-            _curr_free=$(_tac_gpu_free_mib 2>/dev/null || echo "")
+            # Empty on an unreadable card; the numeric test on the next line is the branch.
+            _curr_free=$(_tac_gpu_free_mib)
             if [[ "$_curr_free" =~ ^[0-9]+$ ]] && (( _init_free > _curr_free )); then
                 _vram_drift=$(( _init_free - _curr_free ))
                 if (( _vram_drift >= LLM_AUTOTUNE_MAX_DRIFT_MIB )); then
@@ -1234,8 +1282,10 @@ if ! [[ "$VRAM_TOTAL" =~ ^[0-9]+$ ]] || ! [[ "$FREE_VRAM" =~ ^[0-9]+$ ]]; then
     _fail "cannot read VRAM (total='${VRAM_TOTAL}' free='${FREE_VRAM}') - refusing to autotune."
 fi
 if [[ ! -f "$_VRAM_BOOT_BASELINE_FILE" && "$FREE_VRAM" =~ ^[0-9]+$ ]]; then
+    # The TOTAL is stored beside the free reading (v203): drift is only comparable within
+    # one carve, and this box's unified-memory total moves with it.
     # swallow-ok: recording initial post-boot VRAM baseline is best-effort
-    printf '%s\n' "$FREE_VRAM" > "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null || true
+    printf '%s %s\n' "$FREE_VRAM" "$VRAM_TOTAL" > "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null || true
 fi
 # Trust check: after clearing, free VRAM must sit ~at the card total.  A
 BASELINE_GAP_MAX=${LLM_AUTOTUNE_BASELINE_GAP_MAX:-800}
@@ -4119,6 +4169,28 @@ probe_upward() {
     fi
     return 0
 }
+
+# A QUEUED CI JOB MUST NOT BE ABLE TO START MID-ROW (2026-12-11).  The CI check in this
+# script was a POINT-IN-TIME read of Runner.Worker: at 19:23 it saw none, the BATS job then
+# began while row 2 was measuring, and the row saved as `indicative` — a detector, not a
+# barrier.  A single-row run now does what the sweep already does: the gate decides whether
+# CI is in flight (refuse/wait), and the listeners are then PARKED for the row, with
+# clean-room's journal letting bin/ci-runner-guard.sh recover a hard-killed run.  A caller
+# that already entered the clean-room (autotune-rows.sh) owns the hold, so this is
+# standalone-only and its release is guarded the same way.
+if (( ${_TAC_CLEANROOM_ENTERED:-0} != 1 )) && declare -f _tac_ci_gate >/dev/null 2>&1; then
+    if ! _tac_ci_gate; then
+        _fail "CI is in flight - refusing; a row taken beside it cannot certify"
+    fi
+    if declare -f _tac_cleanroom_hold_runners >/dev/null 2>&1; then
+        _ci_park_rc=0
+        _tac_cleanroom_hold_runners || _ci_park_rc=$?
+        if (( _ci_park_rc == 7 )); then
+            _fail "a CI runner has a job IN FLIGHT - refusing to measure beside it"
+        fi
+        _AUTOTUNE_CI_PARKED=1
+    fi
+fi
 
 _P1_CERT_OUTRANKED=0
 _autotune_set_phase "Phase 1: ctx probe"
