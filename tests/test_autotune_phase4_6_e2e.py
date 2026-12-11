@@ -403,7 +403,43 @@ esac
 
 
 def test_e2e_clamped_p1_clock_refuses_card_clamped(tmp_path: Path) -> None:
-    """Clamped P1 SM clock (<50% of max) triggers card_clamped refusal and never writes certified."""
+    """A card that REPORTS a clamp at a low clock triggers card_clamped and never writes certified.
+
+    Criterion (Wayne, 2026-12-11): the refusal is evidence-based — the clock alone is not proof.
+    Here the stub reports SW Power Cap (0x4) at 20% of max, which is the card naming a limit.
+    """
+    env, reg_path, result_file = _setup_e2e_sandbox(
+        tmp_path,
+        sm_clock=300,
+        max_clock=1500,
+        pstate="P8",
+        throttle_hex="0x0000000000000004",
+        fake_tps="25.0",
+    )
+    res = subprocess.run(
+        ["bash", str(AUTOTUNE_MODEL), "1", "--workload", "chat"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert res.returncode != 0, res.stdout + "\n" + res.stderr
+    kv = _parse_kv(result_file)
+    assert kv.get("classification") == "card_clamped", kv
+    row = reg_path.read_text(encoding="utf-8").splitlines()[1].split("|")
+    assert (row[44] if len(row) > 44 else "") != "certified"
+
+
+def test_e2e_low_clock_without_reported_clamp_is_not_refused(tmp_path: Path) -> None:
+    """A low clock with GpuIdle-only reasons is DVFS, not a clamp, so the row must certify.
+
+    Measured 2026-12-11 on XPS15-9520: a partially-offloaded row at 37% of max clock with
+    throttle reasons 0x1, no Modern Standby in 24 h and the keeper nudging every 30 s was
+    VOIDed as "clamped", burning a boot's cycle budget without certifying a row.  This case
+    fails if the gate ever returns to deciding the clamp from the clock percentage alone.
+    """
     env, reg_path, result_file = _setup_e2e_sandbox(
         tmp_path,
         sm_clock=300,
@@ -421,11 +457,13 @@ def test_e2e_clamped_p1_clock_refuses_card_clamped(tmp_path: Path) -> None:
         timeout=120,
         check=False,
     )
-    assert res.returncode != 0, res.stdout + "\n" + res.stderr
+    out = res.stdout + "\n" + res.stderr
+    assert "VOID: P1 card clamped" not in out, out
+    assert "VOID: card clamped" not in out, out
     kv = _parse_kv(result_file)
-    assert kv.get("classification") == "card_clamped", kv
+    assert kv.get("classification") != "card_clamped", kv
     row = reg_path.read_text(encoding="utf-8").splitlines()[1].split("|")
-    assert (row[44] if len(row) > 44 else "") != "certified"
+    assert row[44] == "certified", row
 
 
 def test_e2e_intel_xe_cuda_discrete_profile_parity(tmp_path: Path) -> None:

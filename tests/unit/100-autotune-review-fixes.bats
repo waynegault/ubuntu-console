@@ -431,12 +431,18 @@ EOF
         echo 'AUTOTUNE_PLATEAU_TOL_PCT=10'
         echo 'AUTOTUNE_CLOCK_FLOOR_PCT=60'
         echo 'AUTOTUNE_CLAMP_WAIT_SECONDS=0'
+        echo 'AUTOTUNE_CLAMP_POWER_W=0'
         echo '_P1_CLOCK_STATE="5,25,55,700"'
         echo '__AUTOTUNE_VERDICT_REASON=""'
         echo '_PREFLIGHT_STAGE=""'
         echo '_meas_state="certified"'
+        # Evidence must come from the card: a SW power cap (0x4) on every sample.
+        printf '700,2100,55,0x0000000000000004\n700,2100,55,0x0000000000000004\n' > "$SANDBOX/p1-clamped.csv"
+        echo "AUTOTUNE_RAW_CLOCK_FILE='$SANDBOX/p1-clamped.csv'"
         sed -n '/^_append_verdict_reason()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
         sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_clamp_evidence()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_judge_clock()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
         sed -n '/^__autotune_eval_p1_clock()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
         echo '_cuda_budget_has_headroom() { return 1; }'
         echo '_preflight_refuse() { printf "REFUSE %s %s %s\n" "$1" "$2" "$3"; return 99; }'
@@ -454,6 +460,57 @@ EOF
     [[ "$drift_blk" != *"so it does not demote"* ]]
     [[ "$drift_blk" == *"warm-up below clock floor"* ]]
     [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
+}
+
+@test "clamp-discriminator: a low clock is refused only when the card reports a clamp (v202)" {
+    local fn="$SANDBOX/clamp.sh"
+    {
+        echo 'AUTOTUNE_CLOCK_FLOOR_PCT=60'
+        echo 'AUTOTUNE_PLATEAU_TOL_PCT=10'
+        sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_clock_state_from_samples()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_clamp_evidence()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+    } > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+
+    # Criterion (Wayne, 2026-12-11): refuse only what the card reports. A partially-offloaded
+    # row at 37% of boost max with GpuIdle-only reasons is DVFS, not a clamp, and must certify.
+    printf '780,2100,59.50,0x0000000000000001\n780,2100,60.40,0x0000000000000001\n' > "$SANDBOX/idle.csv"
+    [ "$(__autotune_clamp_evidence "$SANDBOX/idle.csv")" = "0" ]
+    [ "$(__autotune_clock_verdict 0 37 "$(__autotune_clamp_evidence "$SANDBOX/idle.csv")")" = "ok" ]
+
+    # A reason bit the card sets IS a clamp: SW power cap 0x4.
+    printf '780,2100,64,0x0000000000000004\n780,2100,64,0x0000000000000004\n' > "$SANDBOX/cap.csv"
+    [ "$(__autotune_clamp_evidence "$SANDBOX/cap.csv")" = "1" ]
+    [ "$(__autotune_clock_verdict 0 37 "$(__autotune_clamp_evidence "$SANDBOX/cap.csv")")" = "floor" ]
+
+    # DisplayClock (0x100) is benign alongside Idle: still no clamp.
+    printf '780,2100,60,0x0000000000000101\n780,2100,60,0x0000000000000101\n' > "$SANDBOX/display.csv"
+    [ "$(__autotune_clamp_evidence "$SANDBOX/display.csv")" = "0" ]
+
+    # A reason bit on a FAST sample describes a boost, not the low clock being judged.
+    # Measured 2026-12-11: 0x400 sat on every 1830-1837 MHz / 29-31 W sample and on none of
+    # the 780 MHz ones, so a window mixing both must not refuse the row.
+    printf '780,2100,60,0x0000000000000001\n1830,2100,74,0x0000000000000400\n' > "$SANDBOX/boost.csv"
+    [ "$(__autotune_clamp_evidence "$SANDBOX/boost.csv")" = "0" ]
+    # ...but the SAME bit on a low-clock sample is the card naming a limit at that clock.
+    printf '780,2100,60,0x0000000000000400\n' > "$SANDBOX/lowcap.csv"
+    [ "$(__autotune_clamp_evidence "$SANDBOX/lowcap.csv")" = "1" ]
+
+    # An UNKNOWN signal (no samples) must never promote a row: it keeps the strict refuse.
+    [ "$(__autotune_clock_verdict 0 37 "$(__autotune_clamp_evidence "$SANDBOX/absent.csv")")" = "floor" ]
+
+    # The decimal temperature this driver reports is a real reading, not "unreadable".
+    [ "$(__autotune_clock_state_from_samples "$SANDBOX/idle.csv")" = "0,37,59,780" ]
+
+    # The wattage arm is OFF unless a box supplies its own measured threshold.
+    printf '780,2100,60,0x0000000000000001,4.2\n780,2100,60,0x0000000000000001,4.4\n' > "$SANDBOX/loww.csv"
+    [ "$(__autotune_clamp_evidence "$SANDBOX/loww.csv")" = "0" ]
+    AUTOTUNE_CLAMP_POWER_W=5
+    [ "$(__autotune_clamp_evidence "$SANDBOX/loww.csv")" = "1" ]
+    printf '780,2100,60,0x0000000000000001,12.0\n780,2100,60,0x0000000000000001,16.1\n' > "$SANDBOX/loadw.csv"
+    [ "$(__autotune_clamp_evidence "$SANDBOX/loadw.csv")" = "0" ]
 }
 
 @test "clock-throttle: __autotune_clock_throttle_from_samples detects hex bit 0x20 (F9)" {

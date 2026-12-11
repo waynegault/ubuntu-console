@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 201
+# Module Version: 202
+#   v202 (2026-12-11): the clamp gate refuses only what the CARD reports.  Measured on
+#     XPS15-9520: row 3 (Grounded Phi3.5, ngl=8 of 30 blocks) sat at 780/2100 MHz = 37%,
+#     throttle reasons 0x1 (GpuIdle only), 10-16 W of a 45 W limit, with ZERO
+#     Kernel-Power 506 Modern Standby entries in 24 h and the keeper's nudge answering
+#     rc=0 every 30 s — and the gate VOIDed it as "card clamped", burning the boot's cycle
+#     budget (43 -> 60) without certifying a row.  A low clock on a CPU-bound row is DVFS,
+#     not a clamp.  `__autotune_clamp_evidence` now decides from the sample row itself: a
+#     throttle reason other than GpuIdle (0x1) / DisplayClockSetting (0x100), plus an
+#     OPTIONAL median-power arm (AUTOTUNE_CLAMP_POWER_W, default 0 = off) that only a box
+#     with a measured wattage sets — the S0ix signature is a per-box fact, and the ASUS GB10
+#     has none.  `__autotune_clock_verdict` takes that evidence and only returns `floor` on
+#     positive proof; an unknown signal keeps the strict refuse.  `__autotune_judge_clock`
+#     prints the note when a sub-floor clock is NOT a clamp, so the change is never silent.
+#     Also: `__autotune_clock_state_from_samples` accepted only INTEGER temperatures, so this
+#     driver's `59.50` was rejected and every row printed "temp unreadable" / skipped the
+#     thermal term; the regex now takes a decimal and truncates it.
 #   v201 (2026-12-11): `__autotune_cpu_pressure_pct` actually reads the instrument.  Its
 #     `$(</proc/pressure/cpu 2>/dev/null)` substituted EMPTY on every box (the fast path
 #     needs the literal `$(<file)`; the redirect makes it a null command, rc 0), so the PSI
@@ -2252,6 +2268,13 @@ AUTOTUNE_SPREAD_WARN_PCT="${AUTOTUNE_SPREAD_WARN_PCT:-25}"
 # 0 restores the refuse-immediately behaviour; the wait is skipped anyway when the CUDA cycle
 # budget cannot pay for the extra launch.  300 matches `model bench`'s retry step.
 AUTOTUNE_CLAMP_WAIT_SECONDS="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
+# Wattage at or below which a MEDIAN power draw counts as clamp evidence (see
+# __autotune_clamp_evidence).  0 = OFF, and that is the shared default on purpose: the
+# threshold is a per-box measurement (this box: S0ix held 663-942 MHz at ~4 W on 2026-12-08,
+# while a loaded CPU-bound row draws 10-16 W on 2026-12-11), and the ASUS GB10 is unified
+# memory with different power reporting and no measurement.  A box sets it in its own
+# config/hosts.d conf; a box that has not keeps the throttle-bits arm alone.
+AUTOTUNE_CLAMP_POWER_W="${AUTOTUNE_CLAMP_POWER_W:-0}"
 
 # __autotune_clock_state <smi> — the two clock facts a certification needs, from ONE window.
 # Prints "<half-median drift pct>,<median SM clock as pct of median max>" on stdout.  Exit 0
@@ -2289,15 +2312,25 @@ __autotune_clock_state() {
     printf '%d,%d' "$drift" "$pct"
 }
 
-# __autotune_clock_verdict <drift pct> <pct of max> — the certification's clock verdict.
+# __autotune_clock_verdict <drift pct> <pct of max> [clamp evidence] — the certification's
+# clock verdict.
 # `floor` outranks `trend`: a card at a third of its clock is the more useful fact, and it is
 # what the 2026-11-04 standby rows looked like (663-942 MHz, 3.3x slower at c=1).  A floor
 # pct of exactly the bound PASSES, as does a drift of exactly the tolerance — the bounds are
 # inclusive, so a boundary value never demotes a row on rounding alone.
+#
+# `floor` now needs the CARD to have reported a clamp (third arg "1", see
+# __autotune_clamp_evidence).  A low clock with the card reporting none ("0") is a CPU-bound
+# row, not a wired-down one: measured 2026-12-11 on XPS15-9520, a partially-offloaded row at
+# 37% of boost max with throttle reasons GpuIdle-only was VOIDed as clamped while the host
+# had entered no Modern Standby at all.  An EMPTY/unknown third arg keeps the strict refuse,
+# so an unreadable signal can never promote a row — only positive refutation can.
 __autotune_clock_verdict() {
-    local drift="${1:-}" ofmax="${2:-}"
+    local drift="${1:-}" ofmax="${2:-}" clamp="${3:-}"
     if [[ ! "$drift" =~ ^[0-9]+$ || ! "$ofmax" =~ ^[0-9]+$ ]]; then printf 'unknown'; return 0; fi
-    if (( ofmax < AUTOTUNE_CLOCK_FLOOR_PCT )); then printf 'floor'; return 0; fi
+    if (( ofmax < AUTOTUNE_CLOCK_FLOOR_PCT )) && [[ "$clamp" != "0" ]]; then
+        printf 'floor'; return 0
+    fi
     if (( drift > AUTOTUNE_PLATEAU_TOL_PCT )); then printf 'trend'; return 0; fi
     printf 'ok'
 }
@@ -2342,7 +2375,7 @@ _bench_clock_sampler() {
     [[ -n "$_out" ]] || return 0
     : > "$_out"
     while :; do
-        _line=$("$_smi" --query-gpu=clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active \
+        _line=$("$_smi" --query-gpu=clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active,power.draw \
             --format=csv,noheader,nounits \
             2>/dev/null | head -1 | tr -d ' ') # swallow-ok: background sampler ignores transient smi miss
         [[ -n "$_line" ]] && printf '%s\n' "$_line" >> "$_out"
@@ -2359,7 +2392,10 @@ __autotune_clock_state_from_samples() {
     awk -F',' '
         $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 + 0 > 0 {
             n++; sm[n] = $1 + 0; mx[n] = $2 + 0
-            if ($3 ~ /^[0-9]+$/) { tn++; tp[tn] = $3 + 0 }
+            # The driver reports temperature.gpu as a DECIMAL (measured 2026-12-11 on
+            # XPS15-9520: 59.50), so an integer-only test rejected every sample and the
+            # row printed "temp unreadable" on a card that was reporting 59 °C.
+            if ($3 ~ /^[0-9]+(\.[0-9]+)?$/) { tn++; tp[tn] = int($3 + 0) }
         }
         END {
             # 2 = fewer than 2 valid clock samples
@@ -2417,13 +2453,96 @@ __autotune_clock_throttle_from_samples() {
     ' "$_file"
 }
 
+# __autotune_clamp_evidence <raw-samples-file> — did the CARD report a clamp?
+#
+# A low SM clock is NOT evidence of a clamp.  On a partially-offloaded row the GPU is not
+# the binding resource, so DVFS legitimately holds it near idle: measured 2026-12-11 on
+# XPS15-9520, ngl=8 of 30 blocks at 780/2100 MHz (37%), throttle reasons 0x1 (GpuIdle
+# only), 10-16 W of a 45 W limit, zero Kernel-Power 506 Modern Standby entries in 24 h
+# and the keeper's nudge answering rc=0 throughout — and that row was VOIDed as "clamped".
+# The gate now refuses only what the card itself reports (Wayne, 2026-12-11).
+#
+# Evidence, from the sample row's own fields:
+#   1. A throttle reason other than GpuIdle (0x1) or DisplayClockSetting (0x100):
+#      ApplicationsClocks 0x2, SWPowerCap 0x4, HwSlowdown 0x8, SyncBoost 0x10,
+#      SWThermal 0x20, HWThermal 0x40, HwPowerBrake 0x80.
+#   2. Optionally, a MEDIAN power draw at or below AUTOTUNE_CLAMP_POWER_W while the clock
+#      is low — the S0ix signature the keeper measured on 2026-12-08 (663-942 MHz, ~4 W)
+#      against this box's loaded DVFS floor (10-16 W).  Median, so one idle gap between
+#      requests cannot declare a clamp.  DISABLED unless a box sets it: the wattage is a
+#      per-box measurement, and the ASUS GB10 (unified memory) has none — see
+#      config/hosts.d/.  A box that has not measured it keeps the bits-only arm.
+#
+# Prints 1 when a sample AT THE LOW CLOCK carries that evidence, 0 when the samples are
+# readable and none does.  Exits 2 with no output when the file is unreadable or holds no
+# sample row, so the caller keeps the STRICT verdict rather than certifying on an absent
+# signal.
+#
+# The reason is read ONLY from samples below the floor, because a bit on a fast sample
+# describes a healthy boost, not the clamp being judged: measured 2026-12-11 in this box's
+# own keeper log, 0x400 appeared on every 1830-1837 MHz / 29-31 W sample (88% of max) and
+# on none of the 780 MHz ones.  Judging the whole window would refuse the row it belongs to.
+__autotune_clamp_evidence() {
+    local _file="${1:-}" _floor="${2:-${AUTOTUNE_CLOCK_FLOOR_PCT:-60}}"
+    local _line="" _sm="" _mx="" _tp="" _mask="" _p="" _med=""
+    local _pw="${AUTOTUNE_CLAMP_POWER_W:-0}" _seen=0
+    local -a _pwv=()
+    [[ -r "$_file" ]] || return 2   # 2 = no sample file, so the caller keeps the strict verdict
+    while IFS= read -r _line; do
+        [[ "$_line" =~ ^[0-9]+ ]] || continue
+        _seen=1
+        IFS=',' read -r _sm _mx _tp _mask _p <<< "$_line"
+        [[ "$_sm" =~ ^[0-9]+$ && "$_mx" =~ ^[0-9]+$ ]] || continue
+        (( _mx > 0 )) || continue
+        (( _sm * 100 / _mx < _floor )) || continue
+        _mask="${_mask//[[:space:]]/}"
+        if [[ "$_mask" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            # GpuIdle (0x1) and DisplayClockSetting (0x100) are the only benign reasons, so
+            # any other bit is the card naming a limit it is under at this clock.
+            if (( ( _mask & ~(0x1 | 0x100) ) != 0 )); then printf '1\n'; return 0; fi
+        fi
+        _p="${_p//[[:space:]]/}"
+        [[ "$_p" =~ ^[0-9]+(\.[0-9]+)?$ ]] && _pwv+=("$_p")
+    done < "$_file"
+    (( _seen == 1 )) || return 2    # 2 = the file held no sample row
+    if [[ "$_pw" =~ ^[0-9]+$ ]] && (( _pw > 0 )) && (( ${#_pwv[@]} >= 2 )); then
+        # The MEDIAN, so a single idle gap between requests cannot declare a clamp.
+        _med=$(printf '%s\n' "${_pwv[@]}" | sort -n | awk '
+            { a[NR] = $1 + 0 }
+            END {
+                n = NR
+                m = (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2
+                printf "%.2f\n", m
+            }')
+        if awk -v m="$_med" -v p="$_pw" 'BEGIN { exit !(m + 0 > 0 && m + 0 <= p + 0) }'; then
+            printf '1\n'; return 0
+        fi
+    fi
+    printf '0\n'
+}
+
+# __autotune_judge_clock <raw-samples-file> <drift pct> <pct of max> — judge one window and
+# print the note that must not be silent when a low clock is NOT a clamp.
+# Sets _CLOCK_VERDICT (ok/trend/floor/unknown); prints one line to stdout for the log.
+__autotune_judge_clock() {
+    local _jc_raw="${1:-}" _jc_drift="${2:-}" _jc_pct="${3:-}" _jc_ev=""
+    _jc_ev=$(__autotune_clamp_evidence "$_jc_raw") || _jc_ev=""
+    _CLOCK_VERDICT=$(__autotune_clock_verdict "$_jc_drift" "$_jc_pct" "$_jc_ev")
+    if [[ "$_CLOCK_VERDICT" != "floor" && "$_jc_pct" =~ ^[0-9]+$ ]] \
+        && (( _jc_pct < AUTOTUNE_CLOCK_FLOOR_PCT )) && [[ "$_jc_ev" == "0" ]]; then
+        echo "  clock ${_jc_pct}% of max, and the card reports no clamp — CPU-bound row (not clamped):"
+        echo "  the low clock is this row's own DVFS response, so the measurement stands."
+    fi
+}
+
 # __autotune_eval_p1_clock — enforce clock floor/trend on P1 certification before P2 judge/save.
 __autotune_eval_p1_clock() {
     [[ -n "${_P1_CLOCK_STATE:-}" ]] || return 0
     local _p1_drift="" _p1_pct="" _p1_rest="" _p1_verdict="" _p1_wait=0
     local _re_p1="" _re_p2="" _served_p1="" _fd="" _fp=""
     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
-    _p1_verdict=$(__autotune_clock_verdict "$_p1_drift" "$_p1_pct")
+    __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
+    _p1_verdict="$_CLOCK_VERDICT"
     case "$_p1_verdict" in
         floor)
             echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
@@ -2466,7 +2585,8 @@ __autotune_eval_p1_clock() {
                 fi
                 if [[ -n "${_P1_CLOCK_STATE:-}" ]]; then
                     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
-                    _p1_verdict=$(__autotune_clock_verdict "$_p1_drift" "$_p1_pct")
+                    __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
+                    _p1_verdict="$_CLOCK_VERDICT"
                 fi
             fi
             if [[ "$_p1_verdict" == "floor" ]]; then
@@ -6082,7 +6202,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             __autotune_window_clock_state
             if (( _clock_rc == 0 )); then
                 IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                _clk_verdict=$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")
+                __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max"
+                _clk_verdict="$_CLOCK_VERDICT"
                 case "$_clk_verdict" in
                     floor)
                            # A CLAMPED CARD IS NOT A MEASUREMENT (v187, 2026-12-08).  Wayne ruled
@@ -6134,7 +6255,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                __autotune_window_clock_state
                                if (( _clock_rc == 0 )); then
                                    IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                                   _clk_verdict=$(__autotune_clock_verdict "$_clock_trend_pct" "$_clock_of_max")
+                                   __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max"
+                                   _clk_verdict="$_CLOCK_VERDICT"
                                else
                                    _clk_verdict="unknown"
                                fi
