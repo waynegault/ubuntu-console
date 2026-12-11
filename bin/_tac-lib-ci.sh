@@ -6,7 +6,11 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-11): `_tac_cleanroom_runners_in_flight` honours STUB_CI_WORKERS (1 = in
+#     flight, 0 = idle).  tests/unit/92's deferral case already set it, but no code read
+#     it, so that case was green only while the box was busy and its ARM case went red on
+#     the runner (run 48887091342) — a test asking the machine it runs on.
 #   v5 (2026-12-11): the "no terminal" test alone decides the prompt.  v4's extra provider
 #     variable arm refused a caller that HAD supplied TAC_CI_PROMPT_FD — exactly what
 #     tests/unit/103's prompt case does — so the case only passed by unsetting that
@@ -298,6 +302,16 @@ _tac_cleanroom_runner_busy() {
 # two minutes its Worker-log window stays hot — the batch exited 5 having measured nothing.
 _tac_cleanroom_runners_in_flight() {
     local _scope _r _pid _dir
+    # STUB_CI_WORKERS — the TEST seam, "1" = in flight, "0" = idle, unset = ask the box.
+    # tests/unit/92 already passed STUB_CI_WORKERS=1 to its deferral case, but nothing
+    # honoured it: that case passed only because this box happened to be busy, and its
+    # ARM case failed on CI because the runner's own job made the answer "in flight"
+    # (measured 2026-12-11, run 48887091342).  Both arms now read the declaration, not the
+    # machine, and an unset value keeps the real survey.
+    if [[ -n "${STUB_CI_WORKERS:-}" ]]; then
+        [[ "$STUB_CI_WORKERS" == "1" ]]
+        return
+    fi
     # A live Worker process is a job running, whatever the logs say.  This is the arm the
     # pre-flight used to ask on its own; it stays as one SIGNAL, never the whole answer.
     # swallow-ok: pgrep exit 1 means no worker runs, which is the idle answer
