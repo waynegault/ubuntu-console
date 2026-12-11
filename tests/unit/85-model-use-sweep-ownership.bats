@@ -795,6 +795,7 @@ EOF
         export LLM_BENCH_MAX_CONSECUTIVE_FAILURES=0
         export LLM_BENCH_EVAL=0
         export FAKE_AT="$8/fake-autotune.sh"
+        export CLEANROOM_ARG="$8/cleanroom-log-arg"
         source "$9/env.sh" >/dev/null || exit 90
         export LLM_REGISTRY="$4" LLAMA_MODEL_DIR="$5" ACTIVE_LLM_FILE="$7"
         export LLM_STATE_DIR="$8/state" LLM_TPS_CACHE="$8/tps"
@@ -813,7 +814,7 @@ EOF
         _tac_gpu_used_mib() { return 0; }
         _tac_adapter_health_check() { return 0; }
         _tac_ci_gate() { return 0; }
-        _tac_cleanroom_enter() { return 0; }
+        _tac_cleanroom_enter() { printf "%s\n" "$3" > "$CLEANROOM_ARG"; return 0; }
         _tac_cleanroom_restore() { return 0; }
         __bench_heavy_lock_acquire() { return 0; }
         __bench_heavy_lock_release() { :; }
@@ -836,6 +837,14 @@ EOF
         "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
 
     [ "$status" -eq 0 ] || { echo "status=$status output=$output"; return 1; }
+    # The bench must hand the clean-room a journal path in the directory
+    # ci-runner-guard scans ($LLM_STATE_DIR/autotune-logs), or a long run's runner
+    # hold is invisible and the guard restarts the runners beside it (measured
+    # 2026-12-11 02:04 GMT while row 3 was still evaluating).
+    local _carg
+    _carg=$(cat "$SANDBOX/cleanroom-log-arg" 2>/dev/null)
+    [[ "$_carg" == "$SANDBOX/state/autotune-logs/bench-"*.log ]] \
+        || { echo "the bench journalled runner holds at '$_carg'"; return 1; }
     local tsv
     tsv=$(ls -1 "$SANDBOX/state"/bench_*.tsv | head -1)
     [ -f "$tsv" ]

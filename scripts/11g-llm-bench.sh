@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-11): the bench journals its clean-room runner hold into
+#     $LLM_STATE_DIR/autotune-logs, the directory ci-runner-guard scans.  v2 passed an
+#     EMPTY log path, so the "runner-hold-request" line existed only on a quiet stdout;
+#     the guard read "down with no hold record" twice and RESTARTED both runner units at
+#     02:04 GMT while the bench's third row was still evaluating — then the pushed CI run
+#     began beside it.  A failed log dir is now a named warning, never a silent empty path.
 #   v2 (2026-12-11): a CI-gate refusal no longer prints a second "Bench [CI is in flight…]"
 #     line after the gate's own verdict; the gate names the run and how to stop it.
 #   v1 (2026-12-10): extracted benchmark runner, eval harness, history/diff/trend,
@@ -715,7 +721,23 @@ function __model_bench() {
     local _bench_cleanroom_rc=0
     if (( _bench_acquired_suspend == 1 )) && declare -f _tac_cleanroom_enter &>/dev/null
     then
-        _tac_cleanroom_enter "${TAC_ROOT:-}" "${LLAMA_CUDA_LANE_UNIT:-}" "" --quiet \
+        # JOURNAL THE RUNNER HOLD WHERE ci-runner-guard READS IT.  The clean-room writes
+        # "runner-hold-request <unit> pid=… ts=…" into its log, and the guard scans
+        # $HOME/models/.llm/autotune-logs (and ~/.llm/autotune-logs) for those lines to
+        # keep a live sweep's hold.  An EMPTY path here (v2's call) put the line only on a
+        # quiet stdout, so a long bench's hold was invisible: measured 2026-12-11 02:04
+        # GMT, the guard read "down with no hold record" twice and RESTARTED both runners
+        # mid-run while row 3's eval was still on the card — then CI began beside it.
+        local _bench_cleanroom_log
+        _bench_cleanroom_log="${LLM_STATE_DIR:-$HOME/models/.llm}/autotune-logs/bench-$(date +%Y%m%d-%H%M%S)-$$.log"
+        if ! mkdir -p "$(dirname "$_bench_cleanroom_log")"
+        then
+            _bench_cleanroom_log=""
+            __tac_info "Bench" \
+                "[could not journal runner holds — ci-runner-guard may restart them mid-run]" \
+                "$C_Warning"
+        fi
+        _tac_cleanroom_enter "${TAC_ROOT:-}" "${LLAMA_CUDA_LANE_UNIT:-}" "$_bench_cleanroom_log" --quiet \
             || _bench_cleanroom_rc=$?
         if (( _bench_cleanroom_rc != 0 ))
         then
