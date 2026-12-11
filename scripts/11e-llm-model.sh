@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 197
+# Module Version: 198
+#   v198 (2026-12-11): `model scan` collapses its routine skips (under the 300 MB floor,
+#     multimodal projector, speculative draft head, embedding) into ONE counted summary
+#     line instead of a line per file — a HuggingFace snapshot tree held dozens of them and
+#     buried the found models.  In-flight and incomplete-split warnings still print per file.
 #   v197 (2026-12-11): ONE header per file.  The module's history was being kept as
 #     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
 #     version drifted from the canonical total; tests/unit/11-module-versions.bats
@@ -1169,6 +1173,11 @@ function __model_scan() {
     echo "$LLM_REGISTRY_HEADER" > "$tmpconf"
 
     local num=0
+    # Routine skips are counted, not printed: a store holding a HuggingFace snapshot tree
+    # carries dozens of tokenizer/floor/draft/projector files, and one line each buried the
+    # three models that were actually found.  Warnings (an in-flight file, a split model
+    # missing a shard) still print per file — those name an action, not a category.
+    local _skip_floor=0 _skip_projector=0 _skip_draft=0 _skip_embedding=0
     __tac_info "Reading" "files from $LLAMA_MODEL_DIR..." "$C_Dim"
     # Reunite a split family BEFORE pairing.  __model_split_shards_missing looks for a
     # shard in the file's OWN directory (llama.cpp resolves the rest beside the -m path),
@@ -1236,7 +1245,7 @@ function __model_scan() {
         [[ -n "$fbytes" ]] || continue
         if (( fbytes < 300000000 ))
         then
-            __tac_info "Skipping" "${rel} — under the 300 MB model floor (${fbytes} bytes)" "$C_Dim"
+            ((++_skip_floor))
             continue
         fi
 
@@ -1245,7 +1254,7 @@ function __model_scan() {
         # metadata read, because the decision does not need it.
         if __model_is_projector "$fname"
         then
-            __tac_info "Skipping" "multimodal projector $rel — a projector is not a model" "$C_Dim"
+            ((++_skip_projector))
             continue
         fi
 
@@ -1260,7 +1269,7 @@ function __model_scan() {
         # (measured 2026-11-23).
         if __model_is_draft_head "$fname" "$march"
         then
-            __tac_info "Skipping" "speculative draft head $rel — a draft head is not a standalone model" "$C_Dim"
+            ((++_skip_draft))
             continue
         fi
 
@@ -1269,7 +1278,7 @@ function __model_scan() {
         # removed by hand on 2026-11-05 (see the Module Version note).
         if __model_is_embedding "$gguf" "$march"
         then
-            __tac_info "Skipping" "embedding model $rel — the registry holds chat models only" "$C_Dim"
+            ((++_skip_embedding))
             continue
         fi
 
@@ -1410,6 +1419,19 @@ function __model_scan() {
         # Progress: not printing each model individually
     # swallow-ok: an unreadable store is reported by the caller's own mount/store check
     done < <(find -L "$LLAMA_MODEL_DIR" -name '*.gguf' 2>/dev/null | sort)
+
+    local _skip_total=$(( _skip_floor + _skip_projector + _skip_draft + _skip_embedding ))
+    if (( _skip_total > 0 ))
+    then
+        local _skip_msg="" _skip_s
+        (( _skip_floor > 0 )) && _skip_msg+="${_skip_floor} under the 300 MB floor, "
+        _skip_s="s"; (( _skip_projector == 1 )) && _skip_s=""
+        (( _skip_projector > 0 )) && _skip_msg+="${_skip_projector} projector${_skip_s}, "
+        _skip_s="s"; (( _skip_draft == 1 )) && _skip_s=""
+        (( _skip_draft > 0 )) && _skip_msg+="${_skip_draft} draft head${_skip_s}, "
+        (( _skip_embedding > 0 )) && _skip_msg+="${_skip_embedding} embedding${_skip_s}, "
+        __tac_info "Skipped" "${_skip_total} non-model files — ${_skip_msg%, }" "$C_Dim"
+    fi
 
     if (( num == 0 ))
     then

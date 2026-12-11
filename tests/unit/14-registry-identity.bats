@@ -865,6 +865,28 @@ HARNESS
         || { echo "an aged file was still skipped"; return 1; }
 }
 
+@test "model scan: routine skips are ONE counted line, not a line per file" {
+    # Measured 2026-12-11: a HuggingFace snapshot tree produced 46 "Skipping" lines —
+    # one per tokenizer/floor/projector/draft file — and buried the 3 models found.
+    # What this case would catch: a skip that silently vanishes (the count must still
+    # appear) and a per-file line coming back with it.
+    truncate -s 1M "$LLAMA_MODEL_DIR/tiny-a.gguf"
+    truncate -s 1M "$LLAMA_MODEL_DIR/tiny-b.gguf"
+    truncate -s 400M "$LLAMA_MODEL_DIR/mmproj-BF16.gguf"
+    truncate -s 400M "$LLAMA_MODEL_DIR/keeper.gguf"
+    __gguf_metadata() { printf 'Keeper|qwen2|40|8192|8\n'; }
+
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [[ "$output" == *"3 non-model files — 2 under the 300 MB floor, 1 projector"* ]] \
+        || { echo "the grouped skip line was not printed: $output"; return 1; }
+    [[ "$output" != *"tiny-a.gguf"* ]] \
+        || { echo "a per-file skip line came back: $output"; return 1; }
+    # The summary must never turn into "skipped silently": the model itself still registers.
+    [ "$(awk -F'|' '$3 == "keeper.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
+        || { echo "the keeper did not register"; return 1; }
+}
+
 @test "model scan --dry-run reports the diff and writes nothing" {
     # The dry-run builds the would-be registry, diffs it against the live one on the
     # `file` column, and returns before the backup/write/archive steps.
