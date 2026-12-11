@@ -28,6 +28,7 @@ and is unmet.
 from __future__ import annotations
 
 import ast
+import builtins
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -193,6 +194,10 @@ def isolated_symbols(graph: Graph) -> tuple[IsolatedSymbol, ...]:
 
 
 # A call whose NAME is a path or a well-known external program is not a missing
+#: Python's own builtins (`len`, `print`, `open`, …).  They are never defined in the
+#: repo, so an unresolved call to one is external, not a gap.
+_PY_BUILTINS = frozenset(dir(builtins))
+
 # function definition — it is a command the graph was never going to resolve.
 _EXTERNAL_BUILTINS = frozenset(
     {
@@ -257,7 +262,17 @@ _EXTERNAL_BUILTINS = frozenset(
 
 
 def _looks_external(name: str) -> bool:
-    return name.startswith("/") or name.startswith(".") or name.split(" ")[0] in _EXTERNAL_BUILTINS
+    head = name.split(" ")[0]
+    if name.startswith("/") or name.startswith(".") or head in _EXTERNAL_BUILTINS:
+        return True
+    if head in _PY_BUILTINS:
+        return True
+    # An unresolved CAPITALISED call is a constructor of a class this repo does not
+    # define — a locally-defined one carries an `ast_class` node and resolves since
+    # 2026-11-28.  So `Counter(...)`, `ArgumentParser(...)` and `BleakClient(...)` are
+    # imported, not gaps; counting them as unresolved inflated the figure to 1,904 on
+    # 2026-12-11, of which almost every non-shell name was a stdlib/third-party type.
+    return bool(head) and head[0].isupper()
 
 
 def unresolved_calls(graph: Graph) -> tuple[UnresolvedCall, ...]:
@@ -464,10 +479,12 @@ def format_report(report: DeadcodeReport, *, show_all: bool = False, limit: int 
 
     unresolved = report.unresolved
     external = [u for u in unresolved if u.external]
+    tests_only = [u for u in unresolved if u.in_tests]
     prod = [u for u in unresolved if not u.in_tests and not u.external]
     lines.append("")
     lines.append(
-        f"UNRESOLVED CALL SITES  ({len(unresolved)}: {len(external)} external command, "
+        f"UNRESOLVED CALL SITES  ({len(unresolved)}: {len(external)} external (command, "
+        f"builtin or imported class), {len(tests_only)} in tests only, "
         f"{len(prod)} code call with no known target)"
     )
     lines.append("  a call whose target is not a known function: builtin, external")
