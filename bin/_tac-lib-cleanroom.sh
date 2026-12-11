@@ -6,7 +6,11 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-11): the card drain's guard honours TAC_SMI_BIN.  It asked the ambient
+#     PATH (`command -v nvidia-smi`), which has no WSL nvidia-smi on the CI runner, so
+#     the drain returned before reading its stub and both suite cases failed there while
+#     passing on a shell carrying /usr/lib/wsl/lib.
 #   v1 (2026-12-10): extracted _tac_cleanroom_enter/_restore and companion
 #     isolators from bin/_tac-bin-lib.sh v57, and added shared lifecycle helpers
 #     _tac_measurement_window_enter and _tac_measurement_window_exit.
@@ -92,7 +96,12 @@ _tac_cleanroom_reap_unsupervised() {
 # none.  Settling on a tolerance band keeps the teeth against a draining tenant and stops
 # refusing a card that is merely breathing.  TAC_CLEANROOM_DRAIN_TOL_MIB overrides the band.
 _tac_cleanroom_drain_card() {
-    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    # The GUARD must honour the same seam as the reading below: `command -v nvidia-smi`
+    # asks the ambient PATH, and the CI runner's PATH has no WSL nvidia-smi, so the drain
+    # returned before reading its stub and both suite cases failed there while passing on a
+    # shell whose PATH carries /usr/lib/wsl/lib (measured 2026-12-11).
+    local _cr_smi="${TAC_SMI_BIN:-nvidia-smi}"
+    command -v "$_cr_smi" >/dev/null 2>&1 || return 0
     local _cr_used="" _cr_waited=0 _cr_n=0 _cr_tries=15
     local _cr_band="${TAC_CLEANROOM_DRAIN_TOL_MIB:-64}"
     local _cr_gap="${TAC_CLEANROOM_DRAIN_INTERVAL_S:-2}"
