@@ -8,7 +8,10 @@
 # into $LLM_MODELS_DIR/<LLM_PULL_TARGET> (derived when not given), so the staging
 # area is removed and nothing but the model files remain.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-11): the derivation resolves BASH_SOURCE through readlink, so the script
+#     works when reached via ~/.local/bin/llm-pull: the shallow dirname pointed at $HOME,
+#     the venv probe was skipped and system python3 could not import tools.hf_local.
 #   v3 (2026-12-11): lands in <model>/<QUANT>/ (Wayne's store convention) instead of
 #     flat.  LLM_PULL_TARGET comes from the caller (the `hf` wrapper) or is derived by
 #     tools/hf_local.py from the repo + include; an underivable target is a refusal
@@ -107,7 +110,11 @@ staging_root="${LLM_PULL_STAGING:-$HOME/models/.pull-staging}"
 # guessed directory is a model no lane points at.
 target="${LLM_PULL_TARGET:-}"
 if [[ -z "$target" ]]; then
-    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    # The script is normally reached through ~/.local/bin/llm-pull, a symlink: resolving
+    # BASH_SOURCE first is what finds THIS repo (measured 2026-12-11: without it the
+    # shallow path has no tools/, the venv was skipped and system python3 could not
+    # import tools.hf_local).
+    repo_root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
     py=""
     if [[ -r "$repo_root/tools/python-runtime.sh" ]]; then
         # shellcheck source=../tools/python-runtime.sh
