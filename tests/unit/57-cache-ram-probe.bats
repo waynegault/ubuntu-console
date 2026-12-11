@@ -72,15 +72,21 @@ setup() {
     export WATCH
     awk '/^gate_ok\(\)/,/^}/' "$WATCH" >> "$SANDBOX/fns.sh"
     grep -q 'gate_ok' "$SANDBOX/fns.sh" || { echo "FAIL: gate_ok not extracted from $WATCH"; return 1; }
-    # gate 4's READING is the shared helper now (bin/_tac-bin-lib.sh v6): the shipped
-    # gate_ok CALLS it, so the definition has to travel with the extraction — and it is
-    # extracted from the shipped library, not paraphrased, so these cases still pin the
-    # code that runs.  The `nvidia-smi` function each case defines intercepts its query.
-    BIN_LIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
+    # gate 4's READING is the shared helper: the shipped gate_ok CALLS it, so the
+    # definition has to travel with the extraction — and it is extracted from the
+    # shipped library, not paraphrased, so these cases still pin the code that runs.
+    # The `nvidia-smi` function each case defines intercepts its query.
+    #
+    # It lives in bin/_tac-lib-gpu.sh since the 2026-12-10 library split (the GPU
+    # helpers left _tac-bin-lib.sh).  Read it from the file that DEFINES it, and assert
+    # the DEFINITION was extracted: the old `grep _tac_gpu_used_mib` matched a COMMENT
+    # that still mentions the name, so the move turned into "command not found" at the
+    # first gate case instead of a loud setup failure (measured 2026-12-11, six reds).
+    BIN_LIB="$REPO_ROOT/bin/_tac-lib-gpu.sh"
     export BIN_LIB
     awk '/^_tac_gpu_used_mib\(\)/,/^}/' "$BIN_LIB" >> "$SANDBOX/fns.sh"
-    grep -q '_tac_gpu_used_mib' "$SANDBOX/fns.sh" \
-        || { echo "FAIL: _tac_gpu_used_mib not extracted from $BIN_LIB"; return 1; }
+    grep -q '^_tac_gpu_used_mib()' "$SANDBOX/fns.sh" \
+        || { echo "FAIL: _tac_gpu_used_mib definition not extracted from $BIN_LIB"; return 1; }
     LOAD_MAX="$(sed -n 's/^LOAD_MAX=\([0-9][0-9]*\).*$/\1/p' "$WATCH")"
     LEDGER_MAX="$(sed -n 's/^LEDGER_MAX=\([0-9][0-9]*\).*$/\1/p' "$WATCH")"
     VRAM_MAX="$(sed -n 's/^VRAM_MAX=\([0-9][0-9]*\).*$/\1/p' "$WATCH")"
