@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-11): a CI-gate refusal no longer prints a second "Bench [CI is in flight…]"
+#     line after the gate's own verdict; the gate names the run and how to stop it.
 #   v1 (2026-12-10): extracted benchmark runner, eval harness, history/diff/trend,
 #     and timeout helpers from scripts/11e-llm-model.sh v195; classified all 19
 #     remaining silent-swallow sites cleanly.
@@ -663,13 +665,11 @@ function __model_bench() {
         return 1
     fi
 
-    # THE CARD MUST BE OURS FIRST (v195): validate selectors and run the CI gate BEFORE
-    # stopping the watchdog, taking the suspend marker, or tearing down clean-room state.
+    # The gate's own refusal is the verdict, and it now names the run and how to stop it.
+    # A second "Bench [CI is in flight...]" line after "nothing was measured and nothing
+    # was changed" read as the command carrying on (asked 2026-12-11).
     if declare -f _tac_ci_gate &>/dev/null && ! _tac_ci_gate
     then
-        __tac_info "Bench" \
-            "[CI is in flight on this box (rc=7) - a row beside it is CONTENDED; nothing measured]" \
-            "$C_Error"
         __bench_cleanup
         return 7   # 7 = CI in flight; nothing was measured
     fi

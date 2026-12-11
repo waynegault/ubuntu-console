@@ -6,7 +6,16 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-11): the gate names the CI it refuses for, and can cancel it again.
+#     (1) `gh run list --status in_progress` missed run 48687042773, which read `queued`
+#     at run level while its job "Behavioral BATS (unit + integration) (ARM64)" was
+#     in_progress here — the job endpoint is now the candidate set, filtered to this box's
+#     runner; (2) the old `--template` call also exited 1 on gh 2.106 because --template
+#     now requires --json, and its stderr went to /dev/null — the same silent "no run";
+#     (3) a refusal that cannot name a run prints the busy local runner, its Worker log,
+#     the run id that log carries, and the exact `gh run list`/`gh run cancel` commands;
+#     (4) the no-tty refusal message names the manual identify/stop commands too.
 #   v1 (2026-12-10): extracted CI runner discovery, hold/sigstop, cancel/wait,
 #     and _tac_ci_gate from bin/_tac-bin-lib.sh v57; added TAC_CI_PROMPT_TIMEOUT
 #     (default 60s) and TAC_CI_PROMPT_FD test seam so interactive prompts time
@@ -345,29 +354,132 @@ raise SystemExit(0)
 PY
 }
 
+# _tac_ci_runs_running_jobs [gh] — "<run_id>|<workflow>|<job>|<runner>" per run with a job
+# IN PROGRESS on THIS box.  Returns 1 when no run can be named.
+#
+# THE RUN'S OWN STATUS IS NOT THE SIGNAL (measured 2026-12-11 01:09 UTC = 01:09 GMT).  Run
+# 48687042773 read `queued` in `gh run list` while its job "Behavioral BATS (unit +
+# integration) (ARM64)" was in_progress on wsl-console-arm64, so `--status in_progress`
+# listed nothing and the gate answered "gh listed no in_progress run — REFUSING; cancel it
+# by hand" without naming the run or a command.  The JOB endpoint carries the truth.
+#
+# `--template` also requires `--json` on gh 2.106: the old list call exited 1 into
+# /dev/null, which read exactly like "no run in flight" — the same silent failure twice.
+_tac_ci_runs_running_jobs() {
+    local _gh="${1:-${TAC_GH_BIN:-gh}}"
+    local _box="${TAC_HOST_CI_BOX:-}" _arch="" _sel_all _sel_job
+    local _rows="" _jobs="" _status="" _id="" _name="" _job="" _runner="" _found=0
+    _sel_all='.[] | select(.status=="queued" or .status=="in_progress") | "\(.status)|\(.databaseId)|\(.workflowName)"'
+    _sel_job='.jobs[] | select(.status=="in_progress") | "\(.name)|\(.runner_name)"'
+    if [[ -z "$_box" ]]; then
+        # swallow-ok: uname fallback only maps known arches; unknown leaves _box empty
+        _arch="$(uname -m 2>/dev/null)" || _arch=""
+        case "$_arch" in
+            aarch64|arm64) _box="ARM64" ;;
+            x86_64|amd64)  _box="X64" ;;
+            *) ;; # unknown arch leaves _box empty
+        esac
+    fi
+    # swallow-ok: gh may be unauthenticated or offline; an empty answer refuses by name above
+    _rows="$("$_gh" run list --limit 20 --json databaseId,workflowName,status --jq "$_sel_all" 2>/dev/null)" || _rows=""
+    [[ -n "$_rows" ]] || return 1
+    while IFS='|' read -r _status _id _name
+    do
+        [[ -n "$_id" ]] || continue
+        # swallow-ok: an unreadable run (deleted, or a permission gap) names no job and is skipped
+        _jobs="$("$_gh" api "repos/{owner}/{repo}/actions/runs/$_id/jobs" --jq "$_sel_job" 2>/dev/null)" || _jobs=""
+        while IFS='|' read -r _job _runner
+        do
+            [[ -n "$_job" ]] || continue
+            # A job on the OTHER box is not ours to cancel.  An unknown runner is kept: the
+            # local census already proved a job is in flight here, and a queued run whose
+            # job is running is the only explanation this box can offer.
+            if [[ -n "$_box" && -n "$_runner" && "${_runner,,}" != *"${_box,,}"* ]]; then
+                continue
+            fi
+            printf '%s|%s|%s|%s\n' "$_id" "$_name" "$_job" "${_runner:-unknown runner}"
+            _found=1
+        done <<< "$_jobs"
+    done <<< "$_rows"
+    (( _found == 0 )) && return 1
+    return 0
+}
+
+# _tac_ci_busy_runner_detail — the LOCAL evidence for an in-flight CI job, one line each:
+# the busy runner unit, or the unit-less listener pid with its _diag directory, the Worker
+# log, and the run id that log carries.  Printed only when gh named no run, so a refusal
+# still ends with something the operator can act on.
+_tac_ci_busy_runner_detail() {
+    local _scope _r _pid _dir _log _rid _wk="" _found=0
+    while IFS='|' read -r _scope _r
+    do
+        [[ -n "$_r" ]] || continue
+        # swallow-ok: an inactive unit has no job to be in flight
+        _tac_cleanroom_runner_ctl "$_scope" is-active --quiet "$_r" 2>/dev/null || continue
+        _tac_cleanroom_runner_busy "$_r" "$_scope" || continue
+        printf 'runner unit %s (%s scope) is executing a job\n' "$_r" "$_scope"
+        _found=1
+    done < <(_tac_cleanroom_runner_units)
+    while IFS='|' read -r _pid _dir
+    do
+        [[ -n "$_pid" ]] || continue
+        _tac_cleanroom_runner_busy_dir "$_dir" || continue
+        printf 'runner pid %s (%s) is executing a job\n' "$_pid" "$_dir"
+        # swallow-ok: a missing log only shortens this diagnostic line
+        _log="$(ls -t "$_dir"/_diag/Worker_*-utc.log 2>/dev/null | head -1)" || _log=""
+        if [[ -n "$_log" ]]; then printf '    worker log: %s\n' "$_log"; fi
+        # The log's "Job message" carries {"k": "run_id", "v": "<id>"} — the run id gh
+        # failed to list, read from the runner's own record.
+        # swallow-ok: an unparsable log simply leaves the run id out of this line
+        _rid="$(awk '/"k": "run_id"/{getline; gsub(/[^0-9]/, "", $0); print; exit}' "$_log" 2>/dev/null)" || _rid=""
+        if [[ -n "$_rid" ]]; then printf '    run id: %s  (stop: gh run cancel %s)\n' "$_rid" "$_rid"; fi
+        _found=1
+    done < <(_tac_cleanroom_runner_pids)
+    if (( _found == 0 ))
+    then
+        # The predicate's pgrep arm can see a worker whose _diag write has just stopped.
+        # swallow-ok: pgrep exit 1 means no worker runs, which the fallback line then says
+        _wk="$(pgrep -af '[R]unner\.Worker' 2>/dev/null)" || _wk=""
+        if [[ -n "$_wk" ]]
+        then
+            printf 'live worker: %s\n' "$_wk"
+        else
+            printf 'no runner process right now — the two-minute Worker-log window may only just have closed\n'
+        fi
+    fi
+}
+
 # _tac_ci_cancel_in_flight — cancel the CI runs in flight on this repo/box, and say which.
 #
 # Only ever reached from _tac_ci_gate's explicit "c" choice: cancelling a peer's job is a
-# visible act and is never taken automatically.  gh is asked for in_progress runs only — a
-# QUEUED run holds no worker on the card, so it cannot contend and is left alone.
+# visible act and is never taken automatically.  The CANDIDATE SET is every recent run with
+# a job in_progress — not `--status in_progress`, which misses a run GitHub still calls
+# `queued` while its job executes here (see _tac_ci_runs_running_jobs).
 _tac_ci_cancel_in_flight() {
-    local _gh="${TAC_GH_BIN:-gh}" _tpl='{{range .}}{{.databaseId}} {{.workflowName}}{{"\n"}}{{end}}'
-    local _ids="" _id="" _name="" _cancelled=0
+    local _gh="${TAC_GH_BIN:-gh}"
+    local _ids="" _id="" _name="" _job="" _runner="" _cancelled=0
     if ! command -v "$_gh" >/dev/null 2>&1
     then
         _tac_cleanroom_warn \
             "=== cannot cancel CI: $_gh is not on PATH — REFUSING rather than measuring beside it"
         return 1
     fi
-    # swallow-ok: gh may be unauthenticated or offline; an empty answer refuses below
-    _ids="$("$_gh" run list --status in_progress --limit 20 --template "$_tpl" 2>/dev/null)" || _ids=""
+    _ids="$(_tac_ci_runs_running_jobs "$_gh")" || _ids=""
     if [[ -z "$_ids" ]]
     then
         _tac_cleanroom_warn \
-            "=== CI reads in flight but gh listed no in_progress run — REFUSING; cancel it by hand"
+            "=== CI reads in flight on this box but gh named no run — REFUSING; cancel it by hand."
+        local _detail=""
+        while IFS= read -r _detail
+        do
+            [[ -n "$_detail" ]] && _tac_cleanroom_warn "    $_detail"
+        done < <(_tac_ci_busy_runner_detail)
+        _tac_cleanroom_warn \
+            "    list it:   gh run list --limit 20 --json databaseId,workflowName,status" \
+            "    stop it:   gh run view <run-id> --json jobs ; gh run cancel <run-id>"
         return 1
     fi
-    while read -r _id _name
+    while IFS='|' read -r _id _name _job _runner
     do
         [[ -n "$_id" ]] || continue
         if _tac_ci_run_on_other_box "$_gh" "$_id"; then
@@ -377,15 +489,18 @@ _tac_ci_cancel_in_flight() {
         # swallow-ok: a failed cancel is warned on the else branch below
         if "$_gh" run cancel "$_id" >/dev/null 2>&1
         then
-            _tac_cleanroom_msg "=== CI cancelled on your choice: run $_id ($_name)"
+            _tac_cleanroom_msg \
+                "=== CI cancelled on your choice: run $_id ($_name) — job '${_job}' was in_progress on ${_runner}"
             _cancelled=$(( _cancelled + 1 ))
         else
-            _tac_cleanroom_warn "=== FAILED to cancel CI run $_id ($_name) — cancel it by hand"
+            _tac_cleanroom_warn \
+                "=== FAILED to cancel CI run $_id ($_name) — cancel it by hand: gh run cancel $_id"
         fi
     done <<< "$_ids"
     (( _cancelled > 0 )) && return 0
     _tac_cleanroom_warn \
-        "=== CI reads in flight on this box but no matching run was cancelled — REFUSING"
+        "=== CI reads in flight on this box but no matching run was cancelled — REFUSING;" \
+        "the run(s) holding it were named above; stop one with: gh run cancel <run-id>"
     return 1
 }
 
@@ -442,6 +557,9 @@ _tac_ci_gate() {
                 "=== CI is IN FLIGHT on this box — REFUSING.  A bench or a sweep beside a CI" \
                 "job is CONTENDED (measured 8-15x) and its rows cannot certify; nothing was" \
                 "measured.  Re-run when CI is idle, or answer with TAC_CI_GATE_CHOICE=c|w."
+            _tac_cleanroom_warn \
+                "    name it:  gh run list --limit 20 --json databaseId,workflowName,status" \
+                "    stop it:  gh run view <run-id> --json jobs ; gh run cancel <run-id>"
             return 7   # 7 = CI in flight; nothing was measured
         fi
         [[ "$_prompt_timeout" =~ ^[0-9]+$ ]] || _prompt_timeout=60

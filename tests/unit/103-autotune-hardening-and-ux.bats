@@ -434,11 +434,13 @@ _ci_gate() {
 
 @test "ci gate: CI in flight REFUSES by default and measures nothing" {
     # The default arm, and the one that must survive: no tty, no choice → 7.
-    # What this case would catch: a gate that proceeds on an indicative stamp.
+    # What this case would catch: a gate that proceeds on an indicative stamp, and a
+    # refusal that leaves the operator without a way to name and stop the CI.
     _ci_gate 'return 0'
     [ "$status" -eq 7 ]
     [[ "$output" == *"CONTENDED"* ]]
     [[ "$output" != *"INDICATIVE"* ]]
+    [[ "$output" == *"gh run cancel <run-id>"* ]]
 }
 
 @test "ci gate: an explicit 'r' refuses even with a terminal" {
@@ -446,21 +448,32 @@ _ci_gate() {
     [ "$status" -eq 7 ]
 }
 
+# The gh 2.106 contract these stubs answer (measured 2026-12-11): the candidate set is
+# `run list --json … --jq` filtered to queued/in_progress, the job endpoint names the
+# runner, and `run view --json jobs` backs the other-box guard.  TAC_HOST_CI_BOX is pinned
+# so the case reads the same on the ARM64 and X64 boxes, and the cancel-all knob keeps the
+# other-box guard from turning the stub's runner label into a skip.
 @test "ci gate: 'c' cancels the in_progress run it names, then proceeds" {
     # The operator's CANCEL arm.  It must cancel by RUN ID, name the run, and only then treat
     # the card as ours.  What this case would catch: a cancel that reports success without
-    # asking gh, or one that proceeds while the predicate still reads busy.
+    # asking gh, a cancel whose message does not say which run went, or one that proceeds
+    # while the predicate still reads busy.
     local _gh="$SANDBOX/stub-gh"
     cat > "$_gh" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$1 $2" == "run list" ]]; then printf '4242 Behavioral BATS\n'; exit 0; fi
-if [[ "$1 $2" == "run cancel" ]]; then printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0; fi
+case "$1 $2" in
+    "run list")   printf 'in_progress|4242|CI\n'; exit 0 ;;
+    "run view")   printf '{"jobs":[{"status":"in_progress","runnerName":"wsl-console-arm64","labels":[]}]}\n'; exit 0 ;;
+    "run cancel") printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0 ;;
+esac
+if [[ "$1" == "api" ]]; then printf 'Behavioral BATS (unit + integration) (ARM64)|wsl-console-arm64\n'; exit 0; fi
 exit 0
 STUB
     chmod +x "$_gh"
     export CANCEL_LOG="$BATS_TEST_TMPDIR/cancelled.txt"
     : > "$CANCEL_LOG"
-    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c bash -c '
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c TAC_HOST_CI_BOX=ARM64 \
+        TAC_CI_CANCEL_ALL_BOXES=1 bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         _n=0
         _tac_cleanroom_runners_in_flight() { _n=$((_n + 1)); (( _n == 1 )); }
@@ -468,6 +481,63 @@ STUB
     ' _ "$REPO_ROOT"
     [ "$status" -eq 0 ]
     grep -q "cancelled 4242" "$CANCEL_LOG"
+    [[ "$output" == *"run 4242 (CI)"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"Behavioral BATS"* ]] || { echo "out: $output"; return 1; }
+}
+
+@test "ci gate: 'c' finds a run GitHub still calls queued and cancels it by id" {
+    # Measured 2026-12-11 01:09 UTC = 01:09 GMT: run 48687042773 read `queued` in
+    # `gh run list` while its job "Behavioral BATS (unit + integration) (ARM64)" was
+    # in_progress on this box.  The old candidate set was `--status in_progress`, so it
+    # listed nothing, answered "cancel it by hand", and never named the run.  What this
+    # case would catch: a cancel that trusts the RUN status instead of the JOB's.
+    local _gh="$SANDBOX/stub-gh-queued"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "run list")   printf 'queued|4242|CI\n'; exit 0 ;;
+    "run view")   printf '{"jobs":[{"status":"in_progress","runnerName":"wsl-console-arm64","labels":[]}]}\n'; exit 0 ;;
+    "run cancel") printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0 ;;
+esac
+if [[ "$1" == "api" ]]; then printf 'Behavioral BATS (unit + integration) (ARM64)|wsl-console-arm64\n'; exit 0; fi
+exit 0
+STUB
+    chmod +x "$_gh"
+    export CANCEL_LOG="$BATS_TEST_TMPDIR/cancelled-queued.txt"
+    : > "$CANCEL_LOG"
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c TAC_HOST_CI_BOX=ARM64 \
+        TAC_CI_CANCEL_ALL_BOXES=1 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _n=0
+        _tac_cleanroom_runners_in_flight() { _n=$((_n + 1)); (( _n == 1 )); }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    grep -q "cancelled 4242" "$CANCEL_LOG" || { echo "the queued run was not cancelled"; return 1; }
+    [[ "$output" == *"run 4242 (CI)"* ]] || { echo "out: $output"; return 1; }
+}
+
+@test "ci gate: an unnameable refusal names the local runner and the cancel command" {
+    # When gh cannot name the run, the operator must still be told WHAT is running (the
+    # busy runner, its Worker log, the run id that log carries) and HOW to stop it — the
+    # 2026-12-11 refusal said only "cancel it by hand".  What this case would catch: a
+    # refusal that drops the local evidence or the command.
+    local _gh="$SANDBOX/stub-gh-empty"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+    chmod +x "$_gh"
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runners_in_flight() { return 0; }
+        _tac_ci_busy_runner_detail() { printf "runner pid 999 (/tmp/runner) is executing a job\n"; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 7 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"gh named no run"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"runner pid 999"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"gh run cancel <run-id>"* ]] || { echo "out: $output"; return 1; }
 }
 
 @test "ci gate: 'w' proceeds once the runner clears, and refuses when the wait is spent" {
@@ -537,8 +607,12 @@ EOS
     mkdir -p "$_rdir/_diag"
     cat > "$_gh" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$1 $2" == "run list" ]]; then printf '5151 LongJob\n'; exit 0; fi
-if [[ "$1 $2" == "run cancel" ]]; then printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0; fi
+case "$1 $2" in
+    "run list")   printf 'in_progress|5151|LongJob\n'; exit 0 ;;
+    "run view")   printf '{"jobs":[{"status":"in_progress","runnerName":"wsl-console-arm64","labels":[]}]}\n'; exit 0 ;;
+    "run cancel") printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0 ;;
+esac
+if [[ "$1" == "api" ]]; then printf 'LongJob|wsl-console-arm64\n'; exit 0; fi
 exit 0
 STUB
     chmod +x "$_gh"
@@ -554,6 +628,7 @@ STUB
     local _ager=$!
     run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c \
         TAC_CI_CANCEL_POLL_SECONDS=1 TAC_CI_CANCEL_WAIT_SECONDS=5 \
+        TAC_HOST_CI_BOX=ARM64 TAC_CI_CANCEL_ALL_BOXES=1 \
         _RDIR="$_rdir" bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         pgrep() { return 1; }
@@ -570,6 +645,7 @@ STUB
     touch "$_wlog"
     run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c \
         TAC_CI_CANCEL_POLL_SECONDS=1 TAC_CI_CANCEL_WAIT_SECONDS=2 \
+        TAC_HOST_CI_BOX=ARM64 TAC_CI_CANCEL_ALL_BOXES=1 \
         _RDIR="$_rdir" bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         pgrep() { return 1; }
