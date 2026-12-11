@@ -547,14 +547,15 @@ _am_fn() {
 # 1606 1605 1626).  Both directions are pinned below: the jitter must SETTLE, and a
 # tenant still unloading must still be refused, or the term has lost its teeth.
 _drain_harness() {
+    # SOURCE THE LIBRARY, do not extract three functions by name (2026-12-11).  The
+    # 2026-12-10 split moved _tac_gpu_used_mib into _tac-lib-gpu.sh and
+    # _tac_cleanroom_drain_card into _tac-lib-cleanroom.sh, so the awk extractors read
+    # bin/_tac-bin-lib.sh, found nothing, and both cases died at the fixture.  The library
+    # sources its own modules, so it is the one seam that cannot go stale this way.
     local _out="$1"
-    {
-        awk '/^_tac_cleanroom_msg\(\) \{/,/^}/' "$BINLIB"
-        awk '/^_tac_gpu_used_mib\(\) \{/,/^}/' "$BINLIB"
-        awk '/^_tac_cleanroom_drain_card\(\) \{/,/^}/' "$BINLIB"
-    } > "$_out"
-    grep -q '_tac_cleanroom_drain_card() {' "$_out" &&
-        grep -q '_tac_gpu_used_mib() {' "$_out"
+    printf 'source %q\n' "$BINLIB" > "$_out"
+    bash -c 'source "$1"; declare -F _tac_cleanroom_drain_card >/dev/null &&
+        declare -F _tac_gpu_used_mib >/dev/null' _ "$_out"
 }
 
 # _seq_smi <name> <v1> <v2> ... — a stub nvidia-smi that walks the list, holding the
