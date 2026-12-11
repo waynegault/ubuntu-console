@@ -138,7 +138,12 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 28
+# Module Version: 29
+#   v29 (2026-12-11): only the NEWEST version of each companion tree is scanned. A
+#   superseded extension directory is never loaded, and scanning it costs a full pass over
+#   /mnt/c (drvfs: ~28 s WARM for two trees of 1,775 files; the cold boot tick hit its 900 s
+#   cap on 2026-12-11 and was killed). Unversioned entries (CLI node_modules, npm cache) and
+#   the QWEN_INDEX_PATCH_CHUNK_DIRS test seam are untouched.
 #   v28 (2026-12-08): v27's argument block landed with four §18.3 rises (long echo line, an
 #   uncommented function, two uncommented `exit 2`, two inline `echo >&2`), which reds the
 #   whole-tree ratchet this repo pushes through. The diagnostics go through a `warn` helper and
@@ -512,6 +517,34 @@ else
         # npm update cache
         "$HOME"/.qwen/updates/npm/*/versions/*/node_modules/@qwen-code/qwen-code/chunks
     )
+fi
+
+# Only the NEWEST version of each versioned companion tree is scanned (v29). A superseded
+# extension directory is never loaded, and scanning it costs a full pass over /mnt/c, which
+# is drvfs: measured 2026-12-11, two trees of 1,775 files took ~28 s WARM, and the cold boot
+# tick exceeded its 900 s cap and was killed. Unversioned entries are kept unchanged.
+if (( ${#chunk_dirs[@]} > 0 )); then
+    declare -A _newest_version=()
+    for _d in "${chunk_dirs[@]}"; do
+        if [[ "$_d" =~ ^(.*qwen-code-vscode-ide-companion-)([0-9][0-9.]*)(/.*)$ ]]; then
+            _prefix="${BASH_REMATCH[1]}"
+            _ver="${BASH_REMATCH[2]}"
+            _seen="${_newest_version[$_prefix]:-}"
+            if [[ -z "$_seen" ]] || [[ "$(printf '%s\n%s\n' "$_seen" "$_ver" | sort -V | tail -1)" == "$_ver" ]]; then
+                _newest_version["$_prefix"]="$_ver"
+            fi
+        fi
+    done
+    _kept_dirs=()
+    for _d in "${chunk_dirs[@]}"; do
+        if [[ "$_d" =~ ^(.*qwen-code-vscode-ide-companion-)([0-9][0-9.]*)(/.*)$ ]]; then
+            [[ "${_newest_version[${BASH_REMATCH[1]}]}" == "${BASH_REMATCH[2]}" ]] && _kept_dirs+=("$_d")
+        else
+            _kept_dirs+=("$_d")
+        fi
+    done
+    chunk_dirs=("${_kept_dirs[@]}")
+    unset _newest_version _kept_dirs _prefix _ver _seen _d
 fi
 
 files=()
