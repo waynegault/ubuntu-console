@@ -91,7 +91,13 @@ def test_a_child_interpreter_still_sees_the_user_site(hermetic_sandbox: Path) ->
     # measured), so requiring ONPATH unconditionally would fail on the developer box while
     # proving nothing — the CI shape is the one where the child enables it and the arm bites.
     enabled, onpath = lines[1], lines[2]
-    assert (enabled == "ENABLED") == (onpath == "ONPATH"), res.stdout
+    # CPython reports ENABLE_USER_SITE=True yet does NOT add a user-site directory that
+    # does not exist (measured 2026-12-11: /usr/bin/python3 on the CI runner reports
+    # ENABLED + OFFPATH because ~/.local/lib/python3.14/site-packages is absent).  The
+    # pair is consistent either way; requiring ONPATH unconditionally asserts a directory
+    # the box may not have, which is not the property this case protects.
+    expected_onpath = "ONPATH" if (enabled == "ENABLED" and Path(lines[0]).is_dir()) else "OFFPATH"
+    assert onpath == expected_onpath, res.stdout
 
 
 # --- VirtualProcfs Tests ---
