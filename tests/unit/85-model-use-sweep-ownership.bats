@@ -842,3 +842,31 @@ EOF
     awk -F'\t' '$1=="1"{exit ($4=="FAIL_AUTOTUNE" && $5 ~ /^autotune failed:/ ? 0 : 1)}' "$tsv"
     awk -F'\t' '$1=="2"{exit ($4=="42.0 tps" && $5 ~ /^window mismatch:/ ? 0 : 1)}' "$tsv"
 }
+
+@test "bench --check names the lock holder it recorded, not 'unknown'" {
+    # Measured 2026-12-11: /tmp/llm-bench.lock carried "304907" while `model bench --check`
+    # printed "lock held by PID unknown".  The read was `$(< "$lock" 2>/dev/null) || owner=""`
+    # — bash's `$(<file)` fast path needs the substitution to be EXACTLY `< file`, so the
+    # redirect made it a null command that substituted EMPTY and exited 0, and the fallback
+    # never ran.  What this case would catch: the recorded PID replaced by `unknown`.
+    local _lock="$SANDBOX/bench-check.lock" _marker="$SANDBOX/bench-check.held"
+    : > "$_lock"
+    printf '4242\n' > "$_lock"
+    ( flock -n 9 || exit 1; : > "$_marker"; exec sleep 10 ) 9>"${_lock}.mutex" &
+    local _hp=$!
+    local _w=0
+    while [[ ! -e "$_marker" ]] && (( _w < 100 )); do sleep 0.05; _w=$((_w + 1)); done
+    [ -e "$_marker" ] || { kill "$_hp" 2>/dev/null || true; echo "the mutex was never held"; return 1; }
+
+    run env HOME="$HOME" TAC_TEST_TMPDIR="$TAC_TEST_TMPDIR" TAC_CACHE_DIR="$TAC_CACHE_DIR" \
+        LLM_BENCH_LOCK_FILE="$_lock" bash -c '
+        source "$1/env.sh" >/dev/null 2>&1
+        __tac_info() { printf "%s %s\n" "$1" "$2"; }
+        model bench --check
+    ' _ "$REPO_ROOT"
+    kill "$_hp" 2>/dev/null || true
+
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"PID 4242"* ]] || { echo "the recorded holder was not named: $output"; return 1; }
+    [[ "$output" != *"unknown"* ]] || { echo "the holder still read unknown: $output"; return 1; }
+}

@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 198
+# Module Version: 199
+#   v199 (2026-12-11): `model bench --check` names the lock holder again.  The owner read
+#     was `$(< "$lock" 2>/dev/null) || owner=""`: bash's `$(<file)` fast path needs the
+#     substitution to be exactly `< file`, so the redirect made it a null command that
+#     substituted EMPTY and exited 0 — the fallback never ran and a lock body naming pid
+#     304907 printed "lock held by PID unknown".  It now reads the first line with
+#     `IFS= read -r`, keeping the value even without a trailing newline.
 #   v198 (2026-12-11): `model scan` collapses its routine skips (under the 300 MB floor,
 #     multimodal projector, speculative draft head, embedding) into ONE counted summary
 #     line instead of a line per file — a HuggingFace snapshot tree held dozens of them and
@@ -6016,11 +6022,18 @@ function model() {
                     fi
                     if (( _bench_live == 1 ))
                     then
-                        # Read the owner through a plain assignment: `$(<file || cmd)` is
-                        # not the read-then-fallback it looks like.  Bash's `$(<file)` takes
-                        # no trailing command, so the `|| echo unknown` never ran and an
-                        # unreadable lock reported an empty PID instead of `unknown`.
-                        _bench_owner=$(< "$_bench_lock" 2>/dev/null) || _bench_owner=""
+                        # `$(<file)`'s fast path needs the substitution to be EXACTLY
+                        # `< file`.  A trailing redirection turns it into a null command
+                        # that substitutes EMPTY and exits 0, so `$(<file 2>/dev/null)
+                        # || fallback` both lost the value and never ran the fallback:
+                        # measured 2026-12-11, `/tmp/llm-bench.lock` named 304907 while
+                        # `model bench --check` printed "lock held by PID unknown".  Read
+                        # the first line and KEEP it even without a trailing newline
+                        # (read returns 1 at EOF after assigning).
+                        _bench_owner=""
+                        # swallow-ok: an unreadable body leaves the value empty, rendered as 'unknown' below
+                        IFS= read -r _bench_owner < "$_bench_lock" 2>/dev/null
+                        _bench_owner="${_bench_owner//[[:space:]]/}"
                         __tac_info "Bench" "[RUNNING — lock held by PID ${_bench_owner:-unknown}]" "$C_Warning"
                         return 0
                     elif [[ -f "$_bench_lock" ]]

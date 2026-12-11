@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 200
+# Module Version: 201
+#   v201 (2026-12-11): `__autotune_cpu_pressure_pct` actually reads the instrument.  Its
+#     `$(</proc/pressure/cpu 2>/dev/null)` substituted EMPTY on every box (the fast path
+#     needs the literal `$(<file)`; the redirect makes it a null command, rc 0), so the PSI
+#     term always read "no instrument" — a pressure gate that could never fire.  It now
+#     takes an optional path (so a case can pass a fixture; /proc is not writable) and reads
+#     it with `IFS= read -r`.
 #   v200 (2026-12-11): ONE header per file.  The module's history was being kept as
 #     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
 #     version drifted from the canonical total; tests/unit/11-module-versions.bats
@@ -1876,11 +1882,14 @@ __autotune_measurement_verdict() {
     return 0
 }
 
-# __autotune_cpu_pressure_pct - `some avg10` from /proc/pressure/cpu, or EMPTY.
+# __autotune_cpu_pressure_pct [file] - `some avg10` from the pressure file, or EMPTY.
+# The path is a parameter so a case can hand it a fixture: /proc cannot be written, and
+# the old `$(<file 2>/dev/null)` substituted EMPTY for every file (the fast path only
+# matches the literal `$(<file)`), which read as "no instrument" on every box.
 __autotune_cpu_pressure_pct() {
-    local line=""
+    local line="" _file="${1:-/proc/pressure/cpu}"
     # swallow-ok: a kernel without CONFIG_PSI yields nothing, and the caller reads empty as no evidence
-    line=$(</proc/pressure/cpu 2>/dev/null) || return 0
+    IFS= read -r line < "$_file" 2>/dev/null
     # A line without some/avg10 yields EMPTY — "no instrument", the same reading as an
     [[ "$line" =~ some[[:space:]]+avg10=([0-9]+([.][0-9]+)?) ]] || return 0
     printf '%s' "${BASH_REMATCH[1]}"
