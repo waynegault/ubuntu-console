@@ -58,7 +58,7 @@ ExecStartPre=%h/.local/bin/llama-gpu-clear.sh %n
 #                 not fill even this ubatch, and a larger ubatch never showed a gain.
 # lane-deviation: gpu_layers 99 — the symbolic "all layers" form of the server, which the
 #                 loader resolves to the full 37 layers of this model.
-ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/qwen2.5-3b-instruct-q4_k_m.gguf --alias qwen2.5-3b-instruct --port 18089 --host 127.0.0.1 --ctx-size 32768 --batch-size 1024 --ubatch-size 128 --threads 6 --n-gpu-layers 99 --parallel 1 --cache-ram 0 --fit off --flash-attn on --kv-offload --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off --metrics
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/Qwen2.5-3B-Instruct/Q4_K_M/qwen2.5-3b-instruct-q4_k_m.gguf --alias qwen2.5-3b-instruct --port 18089 --host 127.0.0.1 --ctx-size 32768 --batch-size 1024 --ubatch-size 128 --threads 6 --n-gpu-layers 99 --parallel 1 --cache-ram 0 --fit off --flash-attn on --kv-offload --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off --metrics
 Restart=no
 # The 3B plus its KV at 32768 sits well under 7G; the cap keeps a runaway allocation
 # from taking the host down on a box that is already memory-tight.
