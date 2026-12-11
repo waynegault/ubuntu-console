@@ -98,7 +98,10 @@ EOF
     _logdir="$(bash -c 'source '"$REPO_ROOT"'/tools/host-profile.sh 2>/dev/null; tac_host_profile_apply 2>/dev/null; printf %s "${LLM_STATE_DIR:-$HOME/.llm}"' 2>/dev/null)/autotune-logs"
     _before=$(ls -t "$_logdir" 2>/dev/null | head -1)
 
-    run env REPO="$REPO_ROOT" HEAVY_JOB_HELD=1 AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
+    # Hermetic: the fixture stubs the fleet and the ledger, so the CI gate must not read
+    # this box and refuse with rc=7 before the baseline abort (measured under CI=1).
+    run env REPO="$REPO_ROOT" HEAVY_JOB_HELD=1 TAC_BENCH_HERMETIC=1 \
+        AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
         CUDA_CYCLE_FILE="$BATS_TEST_TMPDIR/ledger" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/suspend" \
         "$root/bin/autotune-rows.sh" some-model.gguf
@@ -203,7 +206,10 @@ EOF
     _logdir="$(bash -c 'source '"$REPO_ROOT"'/tools/host-profile.sh 2>/dev/null; tac_host_profile_apply 2>/dev/null; printf %s "${LLM_STATE_DIR:-$HOME/.llm}"' 2>/dev/null)/autotune-logs"
     _before=$(ls -t "$_logdir" 2>/dev/null | head -1)
 
-    run env REPO="$REPO_ROOT" HEAVY_JOB_HELD=1 AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
+    # Hermetic: the fixture stubs the fleet and the ledger, so the CI gate must not read
+    # this box and refuse with rc=7 before the baseline abort (measured under CI=1).
+    run env REPO="$REPO_ROOT" HEAVY_JOB_HELD=1 TAC_BENCH_HERMETIC=1 \
+        AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
         CUDA_CYCLE_FILE="$BATS_TEST_TMPDIR/ledger" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/suspend" \
         "$root/bin/autotune-rows.sh" some-model.gguf

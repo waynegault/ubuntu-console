@@ -117,6 +117,7 @@ run_wrapper() {
     # and printed PRE-FLIGHT while its own assertion was right.
     "$@" env PATH="$SANDBOX/bin:$PATH" \
         HEAVY_JOB_HELD=1 \
+        TAC_BENCH_HERMETIC=1 \
         LLM_STATE_DIR="$SANDBOX/.llm" \
         TAC_STATE_DIR="$SANDBOX/tac-state" \
         RESTART_CALLS="$CALLS" \
@@ -138,6 +139,7 @@ run_scope() {
     printf '%s\n' "$ledger" > "$ledger_file"
     env PATH="$SANDBOX/bin:$PATH" \
         HEAVY_JOB_HELD=1 \
+        TAC_BENCH_HERMETIC=1 \
         LLM_STATE_DIR="$SANDBOX/.llm" \
         TAC_STATE_DIR="$SANDBOX/tac-state" \
         LLM_REGISTRY="$reg" \
@@ -153,7 +155,9 @@ run_scope() {
 @test "ledger: a spent count ARMS the restart instead of only refusing" {
     # The measured fault: three runs refused and armed nothing, so the box stayed on a
     # boot that could not measure.  The arm is the whole point.
-    run run_wrapper 63
+    # STUB_CI_WORKERS=0 declares the idle answer: without it this case asked the machine,
+    # and on the runner its own job made the wrapper DEFER the arm (run 48887091342).
+    run run_wrapper 63 env STUB_CI_WORKERS=0
     [ -e "$CALLS" ]
     grep -q -- '--restart' "$CALLS" \
         || { echo "a spent ledger must ARM the restart; calls: $(cat "$CALLS")"; return 1; }
