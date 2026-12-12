@@ -52,7 +52,20 @@ and needed the same fix twice).
 | `llama-box --check` | reports 5 paths, writes nothing | the same 5, different root |
 | build path | `llm-build` pulls `LLAMA_SRC`, configures `LLAMA_BUILD_DIR` | unchanged: pulls and builds in place |
 | editor files | `asus-n1n-rtx-spark/settings.json` | none yet - add `intel-xe-cuda/` when one is measured |
-| after install | `.git/info/exclude` covers the untracked paths, `rebase.autoStash=true` | the same two steps |
+| after install | `.git/info/exclude` covers the untracked paths | the same steps |
+
+## patches/ — owed upstream, applied to nothing
+
+`patches/owed-upstream-server-tests-download-dir.diff` is a real fix for
+`tools/server/tests/utils.py` (`download_file` never created the `./tmp` its wget target needs, so
+every `test_lora` case errored). It was a local commit in the checkout until 2026-12-12, which is
+the one thing this directory exists to prevent: that mirror had something to push and a tracked
+upstream file permanently modified.
+
+The diff is kept for the eventual upstream PR and is applied to no working tree. Applying it locally
+would re-create exactly the state that was removed, so it is recorded, not installed. Drop the file
+when it lands in `ggml-org/llama.cpp`. Until then, a `tools/server/tests` run started from a
+directory without `./tmp` still fails that way - the checkout is upstream, upstream's bug.
 
 `BOX-RULES.md` is rendered into the checkout and points back at `docs/box-sensitive-code.md`, whose
 §5 states the rule this directory exists to satisfy: a checkout that cannot push carries no box
