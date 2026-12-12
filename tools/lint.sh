@@ -14,7 +14,10 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 36
+# Module Version: 37
+#   v37 (2026-12-12): the Stub Seam Census joins the whole-tree run — a seam a test exports
+#     must have a reader, which is the class that made STUB_CI_WORKERS inert and left the
+#     v49 hold case green over a stub the entry refused in front of.
 #   v36 (2026-12-12): the Artefact Hygiene gate joins both runs — whole-tree and --staged —
 #     including the path where NO shell file is staged, which used to exit 0 early and
 #     would have skipped a commit that only touches README/JSON.  It mirrors the CI gates
@@ -880,6 +883,23 @@ else
     rc=1
 fi
 unset _artefact_mode
+
+echo ""
+echo "=== Stub Seam Census ==="
+# WHOLE-TREE ONLY: it reads every test file and the production tree, so it cannot be scoped
+# to a commit (a peer's unstaged test would change the answer).  It reports a seam a test
+# EXPORTS that nothing reads — the shape that made STUB_CI_WORKERS inert for a day
+# (2026-12-11) and left suite 88 green over a stub its own refusal pre-empted.
+if [[ "${1:-}" == "--staged" ]]
+then
+    echo "  SKIP  staged run — the census reads the whole tests/ tree; CI enforces it"
+elif "$REPO_ROOT/tools/check-stub-seams.sh" "$REPO_ROOT" | grep -v '^VAR ' | tail -1
+then
+    echo "  PASS  stub seam census"
+else
+    echo "  FAIL  stub seam census — run tools/check-stub-seams.sh . for the table"
+    rc=1
+fi
 
 echo ""
 echo "=== Continuation-Comment Guard ==="
