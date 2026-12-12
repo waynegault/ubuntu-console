@@ -23,6 +23,7 @@ This repository runs in production across two distinct hardware boxes and must n
 3. **Single Source of Truth**:
    - Python tools resolve hardware profiles, VRAM headroom, and serving parameters through `tools.box` (`tools/box/models.py`, `tools/box/profiles.py`, `tools/box/prober.py`, `tools/box/cli.py`).
    - Shell scripts resolve host profiles through `tools/host-profile.sh` and `config/hosts.d/*.conf` (or `.venv/bin/python3 -m tools.box`).
+   - **A checkout that cannot push carries no box content.** The `llama.cpp` checkout's `origin` is `ggml-org/llama.cpp`, which refuses this fleet's push, so its box content (editor test adapter, rules pointer, local `pyproject.toml` edits) is versioned **here** in `tools/llama-box/` and placed by `llama-box`. That checkout stays an upstream mirror whose history holds none of it. See `docs/box-sensitive-code.md` §5.
 
 4. **Dependencies install the host's own build** (Wayne, 2026-12-10):
    - Whatever mechanism the repo declares dependencies through is the only one — `pyproject.toml` here — and every one of them must resolve the **x86_64 build on the Dell** and the **aarch64 build on this box**, never a single architecture baked in.

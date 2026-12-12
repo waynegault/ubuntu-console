@@ -2,8 +2,10 @@
 # ─── Module: 12-dashboard-help ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 39
-#   v39 (2026-12-04): the active row's tps is field 18 (was 17) — gguf_ctx (8) now sits
+# Module Version: 40
+#   v40 (2026-12-12): the help lists llama-box, which places this box's llama.cpp setup into its
+#     checkout from tools/llama-box/ - the checkout is a pure upstream mirror this box cannot push.
+#   v39 (2026-12-04): the active row's tps is field 18 (was 17) - gguf_ctx (8) now sits
 #     left of ctx, shifting every measurement column by one.
 #   v38 (2026-12-01): the `oc purge` row stops claiming it empties `hal`.  It has reset EVERY
 #   agent's main by default since v35 (2026-10-24) and skips the lane the shell is driving
@@ -795,6 +797,7 @@ function tactical_help() {
     __hSection "LLM — MODEL MANAGEMENT"
     __hRow "wake" "Lock GPU persistence mode"
     __hRow "llm-build [--quick] [--no-pull]" "Build/rebuild llama-server with CUDA from source (see docs/llm.md)"
+    __hRow "llama-box [--check]" "Place this box's llama.cpp setup into its checkout (tools/llama-box)"
     __hRow "gpu-status" "NVIDIA GPU: util, VRAM, temp"
     __hRow "gpu-check" "Quick CUDA verification"
     __hRow "llmconf" "Open models.conf in VS Code"

@@ -955,7 +955,7 @@ context-cycle ledger untouched (`--list-devices` reports none).
 Reproduce it with:
 
 ```bash
-cmake -S ~/llama.cpp -B ~/llama.cpp/build-cpu \
+cmake -S "${LLAMA_SRC:-$LLAMA_ROOT}" -B ~/llama.cpp/build-cpu \
     -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON \
     -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_SERVER=ON
 cmake --build ~/llama.cpp/build-cpu --target llama-server -j"$(nproc)"
@@ -1411,7 +1411,8 @@ one (`model autotune N --workload agentic`).
 
 | Path | Purpose |
 |---|---|
-| `~/llama.cpp/` | llama.cpp installation root (`$LLAMA_ROOT`) — upstream: [github.com/ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). See [Building llama.cpp](#building-llamacpp) below for CUDA compilation instructions. |
+| `~/llama.cpp/` | llama.cpp tree root (`$LLAMA_ROOT`): holds the build trees. **Not always the checkout** - see the next row. Upstream: [github.com/ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). See [Building llama.cpp](#building-llamacpp) below for CUDA compilation instructions. |
+| `${LLAMA_SRC:-$LLAMA_ROOT}` | The llama.cpp **checkout** that `llm-build` pulls and compiles. The arm64 box keeps it at `~/github-wsl/llama.cpp`, separate from the tree root above; a box that keeps both in one place needs no `LLAMA_SRC`. It carries **no box content** - that is `tools/llama-box/` here - so a plain `git status` stays clean and a pull is a fast-forward. |
 | `/mnt/m/active/` | Active GGUF model files (`$LLAMA_MODEL_DIR`) — `/mnt/m` is the `intel-xe-cuda` profile's `$LLAMA_DRIVE_ROOT`; each box has its own |
 | `/mnt/m/archive/` | Archived/discouraged models (`$LLAMA_ARCHIVE_DIR`) |
 | `${LLAMA_BUILD_DIR}/bin/llama-server` | Server binary (`$LLAMA_SERVER_BIN`) — custom-tuned CUDA build; the tree is the profile's (`build-cuda/` here, `build/` on the x86 box) (see [Building llama.cpp](#building-llamacpp) below) |
@@ -2005,8 +2006,12 @@ sudo apt install build-essential cmake ccache libssl-dev
 ### 1. Clone
 
 ```bash
-git clone https://github.com/ggml-org/llama.cpp.git ~/llama.cpp
-cd ~/llama.cpp
+# The checkout llm-build pulls and compiles.  The arm64 box keeps it away from the tree root and
+# declares LLAMA_SRC; a box that keeps both in ~/llama.cpp needs no variable.  This checkout is a
+# plain upstream mirror: run `llama-box` in the ubuntu-console checkout to place this box's
+# editor setup, rules pointer and local pyproject edits into it.
+git clone https://github.com/ggml-org/llama.cpp.git "${LLAMA_SRC:-$HOME/llama.cpp}"
+cd "${LLAMA_SRC:-$HOME/llama.cpp}"
 ```
 
 ### 2. Configure with CMake

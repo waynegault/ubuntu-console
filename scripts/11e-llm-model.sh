@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 201
+# Module Version: 202
+#   v202 (2026-12-12): __llm_build asks for NCCL only when the box has more than one CUDA device,
+#     because the recipe passed -DGGML_CUDA_NCCL=ON unconditionally and every single-card
+#     configure printed "Warning: NCCL not found" - a request nothing could satisfy.
+#     LLAMA_CUDA_NCCL=ON|OFF overrides the count.
+#     llm-build also learns LLAMA_SRC, the checkout to pull and compile, separate from LLAMA_ROOT
+#     (the tree's parent): this box clones under github-wsl and builds under ~/llama.cpp.  It
+#     defaults to LLAMA_ROOT live, so a box with one root is untouched; a tree inside a DIFFERENT
+#     source checkout is refused.  This retires the separate tools/build-box.sh recipe.
 #   v201 (2026-12-11): __model_is_embedding no longer reads `dd | grep -qa` under
 #     `set -o pipefail` (tac-exec sets it): grep's early exit SIGPIPEs dd and the pipeline
 #     reported dd's 141, so an embedding export was never recognised and the scan
@@ -6425,6 +6433,13 @@ function __llm_build_opencl() {
     return 0
 }
 
+# llama-box — place this box's llama.cpp setup (editor test adapter, the rules pointer, the local
+# pyproject edits) into its checkout.  That content is versioned here because the llama.cpp
+# checkout is a pure upstream mirror this box cannot push to.  See tools/llama-box/README.md.
+function llama-box() {
+    "$TACTICAL_REPO_ROOT/tools/llama-box/install.sh" "$@"
+}
+
 # llm-build — the entry point; its options and the pull/rebuild reasoning are in the block above.
 function llm-build() {
     local quick=false no_pull=false yes=false fresh=false
@@ -6439,15 +6454,21 @@ function llm-build() {
     done
 
     local root="${LLAMA_ROOT:-$HOME/llama.cpp}"
-    if [[ ! -d "$root" ]]; then
-        __tac_info "Clone" "Cloning llama.cpp from github.com/ggml-org/llama.cpp ..." "$C_Info"
-        git clone https://github.com/ggml-org/llama.cpp.git "$root" || {
+    # The CHECKOUT to pull and build from, which a box may keep away from the tree's parent:
+    # the arm64 box clones under ~/github-wsl/llama.cpp while the served tree is
+    # ~/llama.cpp/build-cuda, and there is no checkout under ~/llama.cpp at all.  Declared by
+    # the host profile (LLAMA_SRC); everywhere else the checkout IS LLAMA_ROOT, so this
+    # defaults to it rather than naming a second literal.
+    local src="${LLAMA_SRC:-$root}"
+    if [[ ! -d "$src" ]]; then
+        __tac_info "Clone" "Cloning llama.cpp from github.com/ggml-org/llama.cpp into ${src} ..." "$C_Info"
+        git clone https://github.com/ggml-org/llama.cpp.git "$src" || {
             __tac_info "Error" "Clone failed" "$C_Error"; return 1
         }
         no_pull=true  # already on latest after clone
     fi
 
-    cd "$root" || return 1
+    cd "$src" || return 1
 
     # The tree to build in.  One tree per box: the arm64 host serves build-cuda/, so a
     # rebuild that landed in build/ would spend 40-60 minutes producing a binary no
@@ -6461,6 +6482,15 @@ function llm-build() {
     if [[ "$build_dir" != "$root"/* ]]
     then
         __tac_info "Error" "LLAMA_BUILD_DIR (${build_dir}) is outside the checkout (${root}) - refusing" "$C_Error"
+        return 1
+    fi
+    # The same mistake from the other side: a build tree INSIDE the source checkout mixes the
+    # pair this function keeps apart and litters the checkout with objects.  Only a mistake when
+    # the two roots differ - a box with the checkout at LLAMA_ROOT builds in-tree on purpose.
+    if [[ "$src" != "$root" ]] && [[ "$build_dir" == "$src" || "$build_dir" == "$src"/* ]]
+    then
+        __tac_info "Error" "${build_dir} is inside the source checkout (${src}) - build somewhere\
+ else, or unset LLAMA_SRC to build in-tree" "$C_Error"
         return 1
     fi
 
@@ -6579,17 +6609,17 @@ function llm-build() {
         upstream="(skipped: --no-pull)"
     else
         # swallow-ok: a best-effort fetch that updates the comparison; the rows print '?' when it could not
-        git fetch --quiet origin 2>/dev/null || true
+        git -C "$src" fetch --quiet origin 2>/dev/null || true
         # swallow-ok: an unset upstream is the case the '?' rows below exist for
-        upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+        upstream=$(git -C "$src" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
         if [[ -n "$upstream" ]]; then
             # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-            behind=$(git rev-list --count "HEAD..$upstream" 2>/dev/null || echo "?")
+            behind=$(git -C "$src" rev-list --count "HEAD..$upstream" 2>/dev/null || echo "?")
             # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-            target=$(git rev-parse --short "$upstream" 2>/dev/null || echo "?")
+            target=$(git -C "$src" rev-parse --short "$upstream" 2>/dev/null || echo "?")
             # The hazard class that has actually bitten us: flag/default churn.
             # swallow-ok: a diffstat for the report; no output means the row simply omits the figure
-            churn=$(git diff --stat "HEAD..$upstream" -- common/arg.cpp common/common.h 2>/dev/null | tail -1)
+            churn=$(git -C "$src" diff --stat "HEAD..$upstream" -- common/arg.cpp common/common.h 2>/dev/null | tail -1)
             [[ -z "$churn" ]] && churn="none (no changes to common/arg.cpp or common/common.h)"
         else
             upstream="(no upstream tracking branch)"
@@ -6599,7 +6629,7 @@ function llm-build() {
     echo ""
     __tac_info "Plan" "llama.cpp build plan - nothing has changed yet" "$C_Info"
     # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-    echo "  source:   $root   @ $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+    echo "  source:   $src   @ $(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo '?')"
     if [[ "$no_pull" == "true" ]]; then
         echo "  pull:     $upstream"
     else
@@ -6656,7 +6686,7 @@ function llm-build() {
     if [[ "$no_pull" != "true" ]]
     then
         # swallow-ok: an untracked branch or a failed read counts as no jump, which leaves the tree alone
-        jump=$(git rev-list --count "HEAD..@{u}" 2>/dev/null) || jump=0
+        jump=$(git -C "$src" rev-list --count "HEAD..@{u}" 2>/dev/null) || jump=0
     fi
     # The tree's OWN commit, not only the pull's.  `HEAD..@{u}` answers "how far is the source
     # from upstream", which is 0 when the checkout has already advanced and only the build stood
@@ -6672,14 +6702,14 @@ function llm-build() {
     fi
     local head_short
     # swallow-ok: a checkout that cannot name HEAD has nothing to compare the tree against
-    head_short=$(git rev-parse --short HEAD 2>/dev/null) || head_short=""
+    head_short=$(git -C "$src" rev-parse --short HEAD 2>/dev/null) || head_short=""
     if [[ -n "$head_short" ]]
     then
         # swallow-ok: an object id this repo does not know cannot date the tree, and the elif reads that as stale
         if [[ -n "$tree_commit" ]] && git cat-file -e "${tree_commit}^{commit}" 2>/dev/null
         then
             # swallow-ok: a failed count leaves 0, which reads as a tree that matches HEAD
-            tree_behind=$(git rev-list --count "${tree_commit}..HEAD" 2>/dev/null) || tree_behind=0
+            tree_behind=$(git -C "$src" rev-list --count "${tree_commit}..HEAD" 2>/dev/null) || tree_behind=0
         elif [[ -d "$build_dir" ]]
         then
             # A tree that exists but cannot say what it was built from is stale by definition.
@@ -6727,7 +6757,7 @@ function llm-build() {
     # Pull latest upstream
     if [[ "$no_pull" != "true" ]]; then
         __tac_info "Pull" "Fetching latest upstream ..." "$C_Info"
-        git pull --ff-only || {
+        git -C "$src" pull --ff-only || {
             __tac_info "Error" "git pull failed (force-push? try: git fetch && git reset --hard origin/master)" "$C_Error"
             return 1
         }
@@ -6864,7 +6894,7 @@ function llm-build() {
             human_size="?"
         fi
         # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-        local commit; commit=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo "?")
+        local commit; commit=$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo "?")
         __tac_info "Done" "llama-server built: commit ${commit}, ${human_size}" "$C_Success"
 
         # No convenience symlink any more.  This used to create
@@ -6892,7 +6922,7 @@ function llm-build() {
     # Xe/OpenCL SECOND, never instead (Wayne, 2026-11-17: "add the Xe rebuild to the plan
     # after the CUDA one").  Non-fatal on purpose: the CUDA lane is the primary reader of
     # this function, and a Xe failure must not undo a build that just succeeded.
-    if ! __llm_build_opencl "$root" "$jobs" "$lock_wait" "$heavy_job" "$quick"; then
+    if ! __llm_build_opencl "$src" "$jobs" "$lock_wait" "$heavy_job" "$quick"; then
         __tac_info "Warning" "the OpenCL (Xe) tree did not build - the CUDA build above is unaffected" \
             "$C_Warning"
     fi

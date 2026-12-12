@@ -59,3 +59,29 @@ have — not a crash. Correctness on one box is not evidence of correctness on t
 
 Any hand-back that says "verified" names the box it was verified on. A change verified on one box
 and not the other is reported exactly that way — never as "works".
+
+## 5. Box content never lives in a checkout that cannot push
+
+`llama.cpp` is the case that forced this rule. Its checkout's `origin` is `ggml-org/llama.cpp`,
+which refuses this fleet's push (403), so anything committed there exists only on the box that wrote
+it — and every pull replays it against the same files sitting untracked on disk. That stopped a
+rebase on 2026-12-10 and again on 2026-12-12, when the abort also deleted `pyproject.toml` from the
+worktree. `llm-build` then needed a second, hand-maintained build recipe (`tools/build-box.sh`)
+purely because it could not be pointed at a checkout away from the tree root.
+
+- **Where it lives.** The checkout's box content — this box's editor test adapter, the rules
+  pointer, the local `pyproject.toml` edits — is versioned **in this repo**, under
+  `tools/llama-box/`, and placed into whichever checkout by `llama-box` (or
+  `tools/llama-box/install.sh`, which has `--check`).
+- **The checkout stays a mirror.** Its `git status` shows only the one tracked file the local edit
+  lives in, and `git pull` is a fast-forward instead of a replay. `tools/build-box.sh` is retired:
+  `llm-build` takes `LLAMA_SRC` for the checkout and `LLAMA_BUILD_DIR` for the tree.
+- **Its history must hold none of it, reflog included.** After the 2026-12-12 move,
+  `git reflog expire --expire=now --all && git gc --prune=now` removed the last reachable copies
+  and `git fsck --unreachable` reports 0. A rewrite that leaves the box commits in the reflog has
+  not moved the content out at all.
+- **Per box.** On the arm64 box the checkout is `~/github-wsl/llama.cpp` and its host profile
+  declares `LLAMA_SRC`; on the x86 Dell the checkout **is** `$LLAMA_ROOT`, so no `LLAMA_SRC` is
+  declared and nothing about the build path changes — the installer still places the editor files
+  and the rules pointer there. (The arm64 side is measured; the x86 side is the suite's control
+  case, not a run on that box.)

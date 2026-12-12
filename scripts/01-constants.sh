@@ -2,7 +2,12 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 71
+# Module Version: 72
+#   v72 (2026-12-12): LLAMA_SRC names the CHECKOUT that `llm-build` pulls and compiles,
+#     separately from LLAMA_ROOT (the tree's parent).  It defaults to LLAMA_ROOT, so a box
+#     with the checkout in the tree's parent is unchanged; the arm64 box declares it in its
+#     host profile because its checkout is ~/github-wsl/llama.cpp and its tree
+#     ~/llama.cpp/build-cuda.  The build-version badge reads the same source.
 #   v71 (2026-12-11): HF_HOME/HF_HUB_CACHE default to the model store, not ~/hf_cache,
 #     so a bare hub call still lands inside it; the per-box profile keeps ownership of
 #     the value.  Pairs with the <model>/<QUANT>/ download rule in tools/hf_local.py.
@@ -302,6 +307,13 @@ export OC_TMP_LOG="/tmp/openclaw/openclaw.log"
 #           the arch from the driver, takes LLAMA_BUILD_DIR from the host profile, and
 #           builds llama-server plus llama-tokenize/llama-cli/llama-bench.
 export LLAMA_ROOT="${LLAMA_ROOT:-$AI_STORAGE_ROOT/llama.cpp}"
+# The CHECKOUT to pull and build from.  A box may keep it away from the tree's parent:
+# the arm64 box clones under ~/github-wsl/llama.cpp while its served tree is
+# ~/llama.cpp/build-cuda, with no checkout under ~/llama.cpp at all.  That box declares
+# LLAMA_SRC in its host profile.  It is NOT defaulted here: a value exported at source time
+# freezes the LLAMA_ROOT of that moment, so a caller that points LLAMA_ROOT elsewhere would
+# silently keep building the old checkout.  `llm-build` resolves LLAMA_SRC live, which makes
+# "unset" mean "the same tree as LLAMA_ROOT".
 # LLAMA_DRIVE_ROOT is user-configurable at the top of this file.
 # A HOST PROFILE may name the store's directories directly, because a store is not
 # necessarily <root>/active on every box (measured 2026-10-30: the arm64 box keeps a
@@ -444,8 +456,8 @@ export LLAMA_CUDA_SERVER_BIN="${LLAMA_CUDA_SERVER_BIN:-$LLAMA_SERVER_BIN}"
 export LLAMA_XE_SERVER_BIN="${LLAMA_XE_SERVER_BIN:-${LLAMA_OPENCL_DIR:-$LLAMA_ROOT/build-opencl}/bin/llama-server}"
 export LLAMA_CPU_SERVER_BIN="${LLAMA_CPU_SERVER_BIN:-$LLAMA_ROOT/build-cpu/bin/llama-server}"
 export LLAMA_BUILD_VERSION
-if [[ -d "$LLAMA_ROOT" ]]; then
-    LLAMA_BUILD_VERSION=$(git -C "$LLAMA_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+if [[ -d "$LLAMA_SRC" ]]; then
+    LLAMA_BUILD_VERSION=$(git -C "$LLAMA_SRC" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 else
     LLAMA_BUILD_VERSION="unknown"
 fi
