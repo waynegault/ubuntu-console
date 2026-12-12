@@ -60,6 +60,18 @@ if ! "$REPO_ROOT/tools/lint.sh" --staged; then
     rc=1
 fi
 
+# ── Artefact hygiene (AI INSTRUCTION / Module Version / sentinel / exec bit) ──
+# Staged-scoped, and its own gate rather than a lint.sh stage, because lint.sh exits
+# early when NO shell file is staged — and a commit of only README/JSON can still add a
+# bin/ script's defect in another lane and then be misdiagnosed.  The rules mirror the CI
+# gates of the same name (see the tool's header); measured 2026-12-12 when a 100644
+# bin/qwen-session-nudge.sh without a header passed this hook and failed four CI gates.
+echo "=== pre-commit: artefact hygiene ==="
+if ! "$REPO_ROOT/tools/check-staged-artefacts.sh" --staged "$REPO_ROOT"; then
+    echo "  FAIL  staged files break the AI INSTRUCTION / version / sentinel / exec-bit rules"
+    rc=1
+fi
+
 # ── Module Version discipline ──────────────────────────────────────────────
 # TACTICAL_PROFILE_VERSION is the SUM of every module's `# Module Version: N`,
 # so a forgotten bump mislabels every version derived from it.  The check is

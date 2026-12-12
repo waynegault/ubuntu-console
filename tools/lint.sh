@@ -14,7 +14,11 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 35
+# Module Version: 36
+#   v36 (2026-12-12): the Artefact Hygiene gate joins both runs — whole-tree and --staged —
+#     including the path where NO shell file is staged, which used to exit 0 early and
+#     would have skipped a commit that only touches README/JSON.  It mirrors the CI gates
+#     that a 100644 header-less bin/ script failed four times (2026-12-12).
 #   v35 (2026-12-03): the Continuation-Comment Guard joins the --staged chain as well, by
 #     invoking tools/check-continuation-comments.sh — the fixed tool — rather than a helper.  A commit-time omission would let the defect it
 #     exists for (`timeout` with no command) pass bash -n and shellcheck on the very commit
@@ -526,6 +530,14 @@ then
     if [[ -z "$staged" ]]
     then
         echo "  (no staged shell files)"
+        # A commit can stage ONLY non-shell files (a README, a JSON fixture) and still need
+        # the artefact-hygiene gate, which owns files this selection does not carry — and an
+        # `exit 0` here would skip it.  The gate that must always see a commit is run before
+        # leaving (2026-12-12).
+        if ! "$REPO_ROOT/tools/check-staged-artefacts.sh" --staged "$REPO_ROOT"; then
+            echo "  FAIL  artefact hygiene"
+            exit 1
+        fi
         exit 0
     fi
     if ! command -v shellcheck >/dev/null 2>&1
@@ -845,6 +857,29 @@ else
     echo "  FAIL  repository boundary guard"
     rc=1
 fi
+
+echo ""
+echo "=== Staged/Committed Artefact Hygiene ==="
+# THREE GATES pre-commit lacked (2026-12-12).  bin/qwen-session-nudge.sh shipped at mode
+# 100644 without an AI INSTRUCTION, a Module Version, or the end-of-file sentinel; the
+# pre-commit path accepted it and four CI gates then failed on every tip carrying it.  This
+# runs the same rules at commit time AND here, so the class is caught before a push.
+# Whole-tree in this script, staged-only through the pre-commit hook (same split as every
+# other gate here: a shared working tree must not fail your commit for a peer's unstaged work).
+if [[ "${1:-}" == "--staged" ]]
+then
+    _artefact_mode="--staged"
+else
+    _artefact_mode="--tree"
+fi
+if "$REPO_ROOT/tools/check-staged-artefacts.sh" "$_artefact_mode" "$REPO_ROOT"
+then
+    echo "  PASS  artefact hygiene"
+else
+    echo "  FAIL  artefact hygiene"
+    rc=1
+fi
+unset _artefact_mode
 
 echo ""
 echo "=== Continuation-Comment Guard ==="
