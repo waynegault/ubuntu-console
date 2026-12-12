@@ -462,6 +462,40 @@ EOF
     [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
 }
 
+@test "collapse-baseline: an empty-cache probe is not compared with a filled certification (v207)" {
+    local fn="$SANDBOX/collapse.sh"
+    {
+        sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_row_quick_collapsed()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+    } > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+
+    # Criterion (measured 2026-12-12 14:23 on row 3): 10.93 tps filled at SM 1837 MHz (87%),
+    # against a 34.46 tps EMPTY-CACHE probe, is the row's best measurement — the guard threw
+    # it away, so on this card's protocol the comparison must not be made at all.
+    TAC_HOST_PROFILE_SHARED_MEMORY=0
+    if __autotune_row_quick_collapsed 34.46 10.93; then
+        echo "a discrete card compared an empty-cache probe with a filled certification"
+        return 1
+    fi
+
+    # On a unified-memory host the ngl ladder is skipped, both probes are the same protocol
+    # position, and the same ratio IS the dxgkrnl signature this arm exists to catch.
+    TAC_HOST_PROFILE_SHARED_MEMORY=1
+    if ! __autotune_row_quick_collapsed 34.46 10.93; then
+        echo "a shared-memory host lost its within-row collapse detection"
+        return 1
+    fi
+
+    # Like-for-like always fires, whichever card: two filled decodes, one at a third.
+    TAC_HOST_PROFILE_SHARED_MEMORY=0
+    if ! __autotune_collapse_verdict 10.93 3.00; then
+        echo "a 3.6x filled-vs-filled drop was not read as a collapse"
+        return 1
+    fi
+}
+
 @test "clamp-discriminator: a low clock is refused only when the card reports a clamp (v202)" {
     local fn="$SANDBOX/clamp.sh"
     {

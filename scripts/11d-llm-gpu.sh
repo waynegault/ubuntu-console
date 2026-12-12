@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 66
+# Module Version: 67
+#   v67 (2026-12-12): __llm_restore_stopped_lanes reads its record through a guarded local
+#     array.  A shell that reached the function without this file's file-scope
+#     __LLM_LANES_STOPPED expanded `${#__LLM_LANES_STOPPED[@]}` as an unbound variable
+#     under `set -u` and the autotune engine's EXIT trap died there — before the result
+#     file and the clean-room restore — so a row that had measured a figure was filed
+#     "failed (exit 3)".  Measured 2026-12-12 14:23 (row 3), log's last line
+#     `environment: line 1: __LLM_LANES_STOPPED: unbound variable`.
 #   v66 (2026-12-08): __spec_launch_flags accepts the row's five spec columns as
 #     POSITIONAL arguments, with LLM_SPEC_* still outranking them (an operator override
 #     must beat the row) and the old dynamic-scope row_spec_* fallback kept for
@@ -1054,8 +1061,24 @@ function __llm_stand_down_cuda_lanes() {
 # stop left behind when a request was in flight and the server outran its stop budget.
 function __llm_restore_stopped_lanes() {
     local _unit
-    (( ${#__LLM_LANES_STOPPED[@]} > 0 )) || return 0
-    for _unit in "${__LLM_LANES_STOPPED[@]}"
+    # THE RECORD DOES NOT ALWAYS TRAVEL WITH THE FUNCTION (v67, 2026-12-12).  This body runs
+    # from the autotune engine's EXIT trap, and a shell that reached the function without
+    # this file's file-scope array expanded `${#__LLM_LANES_STOPPED[@]}` as an unbound
+    # variable under `set -u` — which killed the trap before the result file, the clean-room
+    # restore and the temp cleanup were written, and the batch filed the row "failed
+    # (exit 3)".  Measured 2026-12-12 14:23, autotune-20261212-142321-rows-3_to_3.log's last
+    # line: `environment: line 1: __LLM_LANES_STOPPED: unbound variable`.
+    #
+    # A shell with no record stood nothing down and has nothing of its own to put back — the
+    # same answer the declared-and-empty case below already gives — so the record is copied
+    # through a local array rather than read in place.  That is not a silent fallback: an
+    # absent record and an empty one are one fact, and every start site logs its own line.
+    local -a _stopped=()
+    if declare -p __LLM_LANES_STOPPED >/dev/null 2>&1; then
+        _stopped=("${__LLM_LANES_STOPPED[@]}")
+    fi
+    (( ${#_stopped[@]} > 0 )) || return 0
+    for _unit in "${_stopped[@]}"
     do
         # swallow-ok: reset-failed exits non-zero for a unit that is not failed, which is the good case
         systemctl --user reset-failed "$_unit" >/dev/null 2>&1 || true

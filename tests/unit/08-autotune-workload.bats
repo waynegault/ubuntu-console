@@ -78,6 +78,36 @@ STUB
     [ ! -s "$log" ]
 }
 
+@test "autotune-127b: the restorer survives a shell that never held the record (v67)" {
+    # Measured 2026-12-12 14:23 on row 3: the engine's EXIT trap died on
+    # `environment: line 1: __LLM_LANES_STOPPED: unbound variable` under `set -u`, before the
+    # result file and the clean-room restore, so a row that had measured a figure was filed
+    # "failed (exit 3)".  Catches: any consumer that reaches the restorer in a shell where
+    # this file's file-scope array was never read.
+    local stub="$TMPDIR_BATS/bin2" log="$TMPDIR_BATS/systemctl2.log"
+    mkdir -p "$stub"
+    cat > "$stub/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+exit 0
+STUB
+    chmod +x "$stub/systemctl"
+    : > "$log"
+    run env PATH="$stub:$PATH" STUB_LOG="$log" bash -c '
+        source "$1/scripts/01-constants.sh" >/dev/null 2>&1
+        source "$1/scripts/11d-llm-gpu.sh" >/dev/null 2>&1
+        set -u
+        unset __LLM_LANES_STOPPED
+        warn() { printf "%s\n" "$*" >&2; }
+        __llm_restore_stopped_lanes
+        printf "rc=%s\n" "$?"' _ "$REPO_ROOT"
+    [[ "$output" == *"unbound variable"* ]] \
+        && { echo "the restorer expanded an absent record: $output"; return 1; }
+    [[ "$output" == *"rc=0"* ]]
+    # Nothing was recorded, so nothing may be started.
+    [ ! -s "$log" ]
+}
+
 @test "autotune-001: prompt sets resolve per workload (shared with spec-decode-bench)" {
     __resolve_prompt_set legal
     [[ "${#PROMPTS[@]}" -eq 5 ]]

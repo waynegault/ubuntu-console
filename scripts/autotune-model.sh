@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 206
+# Module Version: 207
+#   v207 (2026-12-12): the save-time collapse guard compares LIKE WITH LIKE.  Its row-own arm
+#     pitted `_ROW_BEST_QUICK_TPS` — an empty-cache probe from `probe_upward`, on a card that
+#     had not yet done the row's work — against the filled-cache 5-sample certification, and
+#     on a discrete card that ratio is expected, not a collapse: measured 14:23 on row 3,
+#     the descent reached `✓ floor met at ctx 4,096 — 10.93 tps` at `SM 1837 MHz (87%)` and
+#     the guard discarded it against a 34.46 tps empty-cache probe (3.1x).  `record_best`'s
+#     mid-row arm already declines this comparison on a discrete card (the ngl ladder probes
+#     partial offload, legitimately slower); the save-time arm now asks the same question
+#     through `__autotune_row_quick_collapsed`, so it fires only where both figures are one
+#     protocol position (shared-memory hosts).  The registry arm is a previous CERTIFICATION
+#     and stays as it was.  A failed p1 warm-up is now printed BESIDE the certification's own
+#     clock, because the two disagree by 2x here and apart they read as a contradiction.
 #   v206 (2026-12-12): the runner park honours the hermetic UMBRELLA (TAC_TEST_HERMETIC), so a
 #     suite can declare "nothing is measured" once rather than per probe.
 #   v205 (2026-12-11): a HERMETIC run parks NOTHING.  v204 skipped the gate for
@@ -1974,6 +1986,28 @@ __autotune_collapse_verdict() {
     local recorded="${1:-}" measured="${2:-}"
     [[ "$recorded" =~ ^[0-9]+([.][0-9]+)?$ && "$measured" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
     awk -v r="$recorded" -v m="$measured" 'BEGIN{exit !(r > 0 && r < 1000 && r >= 2*m)}'
+}
+
+# __autotune_row_quick_collapsed <row quick probe> <certified> — the collapse guard's
+# ROW-OWN arm, which only applies where the two figures are the same protocol position.
+#
+# WHY THE POSITION TEST IS HERE AND NOT AT THE CALL SITE (v207, 2026-12-12).  The row's
+# `_ROW_BEST_QUICK_TPS` is an EMPTY-CACHE probe from `probe_upward`, taken before the card
+# has done the row's work; certification is a FILLED-CACHE 5-sample decode on a card that
+# has been under load for minutes.  Comparing them is not a collapse test, and treating it
+# as one destroyed the only floor-clearing figure a row produced all day: measured
+# 2026-12-12 14:23 on row 3 — descent `3.00 4.01 5.83 7.44 10.93 ✓ floor met at ctx 4,096`,
+# then `⚠ tps collapse — certified 10.93 tps vs 34.46 tps earlier in this row` and
+# `NOT SAVING this row`.  The 34.46 was an empty-cache probe; the 10.93 was the row's BEST
+# measurement, taken at 87% clock.  `record_best`'s own mid-row arm already declines this
+# comparison on a discrete card for the same reason (the ngl ladder probes partial offload,
+# which is legitimately slower); the save-time arm was never given the same test.
+#
+# The registry baseline is unaffected: it is a previous CERTIFICATION (filled, this
+# protocol), so that arm stays filled-vs-filled and keeps its dxgkrnl duty on a re-tune.
+__autotune_row_quick_collapsed() {
+    [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] || return 1
+    __autotune_collapse_verdict "${1:-0}" "${2:-0}"
 }
 
 # __autotune_certified_outranks <meas_state> <recorded_tps> <measured_tps> — 0 when a
@@ -5028,6 +5062,17 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     else
         echo "  thermal at certification: temp ${_gt_temp} °C, SM ${_gt_sm:-?} MHz"
     fi
+    # THE FIGURE'S OWN CLOCK, BESIDE THE WARM-UP THAT FAILED TO REACH ITS FLOOR (v207).  A
+    # warm-up that expires records only that a 96-token probe could not ramp the card — it
+    # does not say the measurement ran slow, and on this card the two disagree by 2x:
+    # measured 2026-12-12 14:23 on row 3, every warm-up read 787-1042 MHz (37-49%) while
+    # this same row's certification read SM 1837 MHz.  Printed together, a reader can see
+    # which reading governs the figure; printed apart, they read as a contradiction.
+    if [[ "${_P1_WARM_COLD:-0}" == "1" ]]; then
+        echo "  the p1 warm-up expired below its ${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}% clock floor" \
+             "(${__AUTOTUNE_WARM_NOTES:-no note}); the certified figure above was taken at" \
+             "SM ${_gt_sm:-?} MHz"
+    fi
 
     # tps-collapse guard (WSL2 dxgkrnl degradation).  Two baselines: the row's own best
     # quick probe (v144, works on a fresh row) and the registry's recorded figure (a
@@ -5036,18 +5081,18 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # collapsed certification: clear _meas_collapse when certified BEST_TPS is healthy
     # against both baselines, and only refuse/exit 3 when certification itself collapsed.
     if [[ "${_meas_collapse:-0}" == "1" ]] \
-        && ! __autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
         && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
         echo "  note: transient mid-sweep tps dip recovered by certification" \
              "(certified ${BEST_TPS} tps vs peak ${_ROW_BEST_QUICK_TPS} tps) — keeping row."
         _meas_collapse=0
     fi
     if [[ "${_meas_collapse:-0}" == "1" ]] \
-        || __autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        || __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
         || __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
         _meas_collapse=1
         echo ""
-        if __autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}"; then
+        if __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}"; then
             echo "  ⚠ WARN: tps collapse — certified ${BEST_TPS} tps vs" \
                  "${_ROW_BEST_QUICK_TPS} tps earlier in this row (>=2x drop)."
         else
