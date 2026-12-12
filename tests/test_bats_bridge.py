@@ -176,17 +176,6 @@ def _parse_bats_tests(bats_file: Path, *, raw: bool = False) -> list[str]:
     return names
 
 
-def _timeout_tail(exc: subprocess.TimeoutExpired) -> tuple[list[str], list[str]]:
-    stdout_tail: list[str] = []
-    stderr_tail: list[str] = []
-    for attr, dst in [("output", stdout_tail), ("stderr", stderr_tail)]:
-        raw = getattr(exc, attr, None)
-        if raw is not None:
-            out: str = raw.decode() if isinstance(raw, bytes) else raw
-            dst.extend(out.splitlines()[-40:])
-    return stdout_tail, stderr_tail
-
-
 def _read_temp_files(tf_out, tf_err) -> tuple[str, str]:
     tf_out.seek(0)
     tf_err.seek(0)

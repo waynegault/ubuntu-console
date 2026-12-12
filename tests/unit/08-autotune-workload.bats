@@ -1331,15 +1331,25 @@ STUB
     [[ "$src" == *'transient mid-sweep tps dip recovered by certification'* ]]
 
     eval "$(sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^__autotune_row_quick_collapsed()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     declare -f __autotune_collapse_verdict >/dev/null
+    declare -f __autotune_row_quick_collapsed >/dev/null
 
+    # THE SIMULATION MIRRORS THE GUARD'S OWN TERMS (f74b4d15, 2026-12-12).  It used to call
+    # `__autotune_collapse_verdict` for the ROW comparison, which is the term that fix
+    # replaced: on a discrete card a cold quick probe against a filled certification is
+    # expected, so the comparison is asked through `__autotune_row_quick_collapsed`, which
+    # declines it there.  The flag is set explicitly, so this case reads the same on the
+    # shared-memory ASUS and the discrete Dell.
+    #
     # Simulate row 8: transient dip set _meas_collapse=1, peak was 8.38, certified recovered to 8.05.
+    TAC_HOST_PROFILE_SHARED_MEMORY=1
     _meas_collapse=1
     _ROW_BEST_QUICK_TPS="8.38"
     _tps="7.82"
     BEST_TPS="8.05"
     if [[ "${_meas_collapse:-0}" == "1" ]] \
-        && ! __autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
         && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
         _meas_collapse=0
     fi
@@ -1349,11 +1359,28 @@ STUB
     _meas_collapse=1
     BEST_TPS="2.19"
     if [[ "${_meas_collapse:-0}" == "1" ]] \
-        && ! __autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
         && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
         _meas_collapse=0
     fi
     [[ "$_meas_collapse" -eq 1 ]] || { echo "truly collapsed certification (2.19 vs 8.38) must keep _meas_collapse=1"; return 1; }
+
+    # DISCRETE CARD (the reason f74b4d15 exists): a cold 34.46 tps probe against a 10.93 tps
+    # certification is NOT a collapse there — the ngl ladder probes partial offload, which is
+    # legitimately slower — so the row comparison is declined and the flag is cleared.  This
+    # measurement (2026-12-12 14:23, row 3, SM 1837 MHz) was discarded by the old term.
+    TAC_HOST_PROFILE_SHARED_MEMORY=0
+    _meas_collapse=1
+    _ROW_BEST_QUICK_TPS="34.46"
+    _tps="10.93"
+    BEST_TPS="10.93"
+    if [[ "${_meas_collapse:-0}" == "1" ]] \
+        && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        _meas_collapse=0
+    fi
+    [[ "$_meas_collapse" -eq 0 ]] \
+        || { echo "on a discrete card the cold-probe comparison is declined, not a collapse"; return 1; }
 }
 
 @test "3c: thread baseline lifts legacy rows below LLAMA_CPU_THREADS_BASE" {
