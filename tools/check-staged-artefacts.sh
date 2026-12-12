@@ -29,7 +29,7 @@
 #
 # Exit: 0 clean; 1 findings, each printed as "<check>: <path>: <detail>".
 #
-# Module Version: 3
+# Module Version: 4
 #   v3 (2026-12-12): the exec-bit rule covers bin/*.sh only.  scripts/NN-*.sh are sourced and
 #     27 of them are 100644 by design, so including them fires on a green tree.
 #   v2 (2026-12-12): rules narrowed to the gates' own shapes after the first draft produced
@@ -41,13 +41,27 @@ MODE="staged"
 REPO=""
 while (( $# > 0 )); do
     case "$1" in
+        # no *) arm is needed: any argument that is not a mode is the repository path,
+        # taken below.  This comment records that deliberately (the ratchet asks for one).
         --staged) MODE="staged"; shift ;;
         --tree)   MODE="tree";   shift ;;
         -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
         *) REPO="$1"; shift ;;
     esac
 done
-[[ -n "$REPO" ]] || { printf 'check-staged-artefacts: no repo given\n' >&2; exit 64; }
+# warn — one message per call, on stderr, the shape tools/check-hooks-path.sh uses.
+warn() {
+    {
+        printf 'check-staged-artefacts: %s\n' "$*"
+    } >&2
+}
+
+# die — one refusal path, so the exit code and stream have a single home.
+die() {
+    warn "$*"
+    exit 64   # 64 = EX_USAGE, the same code check-hooks-path.sh uses
+}
+[[ -n "$REPO" ]] || die "no repo given"
 
 # mirror_corpus <path> — the files the CI gates own: scripts/NN-*.sh (and NNx-) and bin/*.sh.
 mirror_corpus() {
@@ -68,6 +82,7 @@ sentinel_corpus() {
 }
 
 findings=0
+# report <check> <path> <detail> — one finding, and the running count the exit code reads.
 report() { printf '%s: %s: %s\n' "$1" "$2" "$3"; findings=$((findings + 1)); }
 
 # audit <path> — apply every rule that owns this path.
@@ -110,6 +125,7 @@ tree_paths()   { git -C "$REPO" ls-files -z 2>/dev/null; }
 case "$MODE" in
     staged) while IFS= read -r -d '' p; do audit "$p"; done < <(staged_paths) ;;
     tree)   while IFS= read -r -d '' p; do audit "$p"; done < <(tree_paths) ;;
+    *) die "unknown mode: $MODE" ;;
 esac
 
 (( findings == 0 )) || exit 1

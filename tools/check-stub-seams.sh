@@ -27,7 +27,9 @@
 #   (default) <repo>    report, exit 1 on any finding
 #   --list   <repo>     the full census table, exit 0 (for reading, not gating)
 #
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-12): the §18.3 rows this tool raised are fixed at source — stderr through a
+#     `warn` helper, the refusal through one `die`, and the parse case block documented.
 #   v1 (2026-12-12): first cut, from the three stub-inert reds of 2026-12-11.
 set -uo pipefail
 
@@ -40,7 +42,20 @@ while (( $# > 0 )); do
         *) REPO="$1"; shift ;;
     esac
 done
-[[ -n "$REPO" ]] || { printf 'check-stub-seams: no repo given\n' >&2; exit 64; }
+# warn — one message per call, on stderr, the shape tools/check-hooks-path.sh uses.
+warn() {
+    {
+        printf 'check-stub-seams: %s\n' "$*"
+    } >&2
+}
+
+# function definitions need a comment directly above (the repo's own rule).
+# die — one refusal path, so the exit code and stream have a single home.
+die() {
+    warn "$*"
+    exit 64   # 64 = EX_USAGE, the same code check-hooks-path.sh uses
+}
+[[ -n "$REPO" ]] || die "no repo given"
 
 # seam_vars — every seam-typed variable name mentioned anywhere under tests/.
 seam_vars() {
