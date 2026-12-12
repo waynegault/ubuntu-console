@@ -8,9 +8,15 @@
 # that fired first.  Both looked green until CI disagreed.
 #
 # FALSIFICATION: these cases pin the TOOL.  Case 2 is the STUB_CI_WORKERS shape and must be
-# a finding; case 1 is the legitimate one (a stub block reading its own parameter, `$VAR`
-# form) and must NOT be.  The first draft matched only `${VAR` and reported five false
-# findings on this repo's correct code — case 1 catches that regression.
+# a finding; case 1 is the legitimate one (a stub block reading its own parameter, the plain
+# `$VAR` form) and must NOT be.  The first matcher looked only for the braced form and
+# reported five false findings on this repo's correct code — case 1 catches that regression.
+#
+# The fixture's "@test" header is assembled at RUNTIME (write_fixture).  tests/test_bats_bridge
+# parses this file's text and registers one pytest item per header it sees, so a literal
+# header inside a heredoc registered phantom cases named "example" and the derived ids
+# collided — measured 2026-12-12: "duplicate generated test id
+# 'test_108_stub_seams_example'", which broke collection for the whole Python job.
 # ==============================================================================
 
 setup() {
@@ -22,14 +28,23 @@ setup() {
     printf '#!/usr/bin/env bash\necho hi\n\n# end of file\n' > "$SANDBOX/bin/x.sh"
 }
 
+# write_fixture <path> — a fixture .bats file whose body comes from stdin; the header and the
+# closing brace are added here, so this suite's own text never carries one.
+write_fixture() {
+    local _p="$1"
+    {
+        printf '%s "example" {\n' '@test'
+        cat
+        printf '}\n'
+    } > "$_p"
+}
+
 @test "seams: a stub block reading its own parameter is NOT a finding" {
-    cat > "$SANDBOX/tests/a.bats" <<'EOS'
-@test "example" {
+    write_fixture "$SANDBOX/tests/a.bats" <<'EOS'
     export STUB_CODE=403
     cat > "$BATS_TEST_TMPDIR/s" <<EOF
 printf '%s\n' "$STUB_CODE"
 EOF
-}
 EOS
     run "$TOOL" "$SANDBOX"
     [ "$status" -eq 0 ]
@@ -37,11 +52,9 @@ EOS
 }
 
 @test "seams: an exported seam read nowhere IS a finding (the STUB_CI_WORKERS shape)" {
-    cat > "$SANDBOX/tests/a.bats" <<'EOS'
-@test "example" {
+    write_fixture "$SANDBOX/tests/a.bats" <<'EOS'
     export STUB_ORPHAN_SEAM=1
     run true
-}
 EOS
     run "$TOOL" "$SANDBOX"
     [ "$status" -eq 1 ]
@@ -49,11 +62,9 @@ EOS
 }
 
 @test "seams: giving the seam a production reader clears it" {
-    cat > "$SANDBOX/tests/a.bats" <<'EOS'
-@test "example" {
+    write_fixture "$SANDBOX/tests/a.bats" <<'EOS'
     export STUB_ORPHAN_SEAM=1
     run true
-}
 EOS
     printf '[[ -n "${STUB_ORPHAN_SEAM:-}" ]] && :\n\n# end of file\n' >> "$SANDBOX/bin/x.sh"
     run "$TOOL" "$SANDBOX"
@@ -61,11 +72,9 @@ EOS
 }
 
 @test "seams: --list reports without gating" {
-    cat > "$SANDBOX/tests/a.bats" <<'EOS'
-@test "example" {
+    write_fixture "$SANDBOX/tests/a.bats" <<'EOS'
     export STUB_ORPHAN_SEAM=1
     run true
-}
 EOS
     run "$TOOL" --list "$SANDBOX"
     [ "$status" -eq 0 ]

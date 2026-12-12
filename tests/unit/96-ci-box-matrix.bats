@@ -124,9 +124,11 @@ profile() {
     # The ONE bare-label job is the producer; any other is a job that can land on the
     # wrong box, which is the defect this case exists to catch.
     [ "$(grep -c 'runs-on: \[self-hosted, wsl-console\]' "$ci")" -eq 1 ]
-    # A push supersedes its run, so a stale per-box job cannot hold the runner.
+    # A PULL-REQUEST push supersedes its run, so a stale per-box job cannot hold the runner;
+    # on MAIN a queued run waits, because cancelling cost four BATS verdicts in one evening
+    # (2026-12-12).  The literal `true` must not come back.
     grep -q '^concurrency:$' "$ci"
-    grep -q 'cancel-in-progress: true' "$ci"
+    grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci"
     # The literal must not come back.
     run grep -n 'box: \[ARM64, X64\]' "$ci"
     [ "$status" -ne 0 ]

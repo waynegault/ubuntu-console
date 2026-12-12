@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-12): the hold's pid loop does not defer to a cgroup under the hermetic
+#     umbrella.  Every CI job child inherits .../github-actions-runner*.service, so the
+#     fixtures suite 88 spawns were skipped as "systemd owns it" and the hold reported
+#     "runners: none running" ONLY on the runner.  The reason four earlier hypotheses
+#     (order-dependence, the in-flight refusal, the survey, the umbrella) were wrong.
 #   v8 (2026-12-12): the CI gate's `w` arm waits up to ONE HOUR, polling every 5 minutes
 #     (was 300 s / 15 s).  A GitHub run on this box routinely outlives five minutes, so the
 #     old bound expired mid-run and the gate refused a sweep that only had to wait.  The

@@ -33,6 +33,11 @@ setup() {
 
     cp "$REPO_ROOT/tools/lint.sh" "$SANDBOX/tools/lint.sh"
     chmod +x "$SANDBOX/tools/lint.sh"
+    # A SANDBOX COPY MUST CARRY THE TOOL'S OWN DEPENDENCIES (2026-12-12).  lint.sh v36 runs
+    # tools/check-staged-artefacts.sh on the commit path, so this copy needs it too — without
+    # it the stage reported 127 and this case read as a selection defect.
+    cp "$REPO_ROOT/tools/check-staged-artefacts.sh" "$SANDBOX/tools/check-staged-artefacts.sh"
+    chmod +x "$SANDBOX/tools/check-staged-artefacts.sh"
     # --staged invokes this guard by path, so the copy needs it: an absent tool is reported as
     # missing rather than passed, which is why the sandbox carries the real one.
     cp "$REPO_ROOT/tools/check-continuation-comments.sh" "$SANDBOX/tools/check-continuation-comments.sh"

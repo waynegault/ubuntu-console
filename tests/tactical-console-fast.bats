@@ -845,7 +845,10 @@ __require_population() {
             if (cmd == "") return
             t = cmd; gsub(/\\/, " ", t); sub(/^[[:space:]]+/, "", t)
             n = split(t, a, /[[:space:]]+/)
-            if (n >= 1 && a[1] == "bats")
+            # `tools/run-bats-bounded.sh` runs bats file-by-file (2026-12-12); its suite
+            # arguments are bats ARGUMENTS in every sense this guard cares about, and the
+            # awk already filters to tests/*.bats paths.
+            if (n >= 1 && (a[1] == "bats" || a[1] ~ /run-bats-bounded\.sh$/))
                 for (i = 2; i <= n; i++) if (a[i] ~ /^tests\/.*\.bats$/) print a[i]
             cmd = ""
         }
