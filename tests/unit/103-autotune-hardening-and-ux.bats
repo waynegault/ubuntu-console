@@ -416,9 +416,15 @@ EOS
 # These cases pin the three arms and the absence of a fourth.
 
 # _ci_gate <predicate-body> [env assignments...] — run the gate with the predicate stubbed.
+# Since v11 the gate also counts the queue on GitHub, so a case that does not name a gh
+# binary would read THIS BOX's live runs — a test asking the machine it runs on.  The default
+# answers "nothing queued"; a case that wants a queue passes its own TAC_GH_BIN later, and
+# `env` lets the last assignment win.
 _ci_gate() {
     local _pred="$1"; shift
-    run env "$@" bash -c '
+    local _quiet="$SANDBOX/gh-quiet"
+    [[ -x "$_quiet" ]] || { printf '#!/usr/bin/env bash\nexit 0\n' > "$_quiet"; chmod +x "$_quiet"; }
+    run env TAC_GH_BIN="$_quiet" "$@" bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         _tac_cleanroom_runners_in_flight() { '"$_pred"'; }
         _tac_ci_gate
@@ -515,6 +521,94 @@ STUB
     [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
     grep -q "cancelled 4242" "$CANCEL_LOG" || { echo "the queued run was not cancelled"; return 1; }
     [[ "$output" == *"run 4242 (CI)"* ]] || { echo "out: $output"; return 1; }
+}
+
+@test "ci gate: 'c' is REFUSED while another run is queued, and cancels nothing" {
+    # WAYNE'S INSTRUCTION, 2026-12-12 ("Do c + a, and d as the default"), after measuring
+    # that day at 21:16-21:19 GMT: he cancelled run 49019242359 and GitHub handed the freed
+    # runner to run 49027286739 — created three minutes earlier.  Cancelling one run cannot
+    # clear a box that has another waiting, so the arm is refused BEFORE anything is
+    # cancelled, and the refusal names the run that would have taken over.
+    # What this case would catch: a cancel that melts the queue one run at a time, and a
+    # refusal that leaves the operator without the queued run's id.
+    # The companion property — a run whose JOB is in_progress here reads `queued` at run
+    # level and is NOT counted as waiting — is pinned by the case above: it still cancels.
+    local _gh="$SANDBOX/stub-gh-queue"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "run list")   printf 'in_progress|4242|CI\nqueued|5151|CI\n'; exit 0 ;;
+    "run cancel") printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0 ;;
+esac
+if [[ "$1" == "api" ]]; then
+    case "$*" in
+        *4242*) printf 'Running job|wsl-console-arm64\n' ;;
+    esac
+    exit 0
+fi
+exit 0
+STUB
+    chmod +x "$_gh"
+    export CANCEL_LOG="$BATS_TEST_TMPDIR/cancelled-queue.txt"
+    : > "$CANCEL_LOG"
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c TAC_HOST_CI_BOX=ARM64 \
+        TAC_CI_CANCEL_ALL_BOXES=1 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runners_in_flight() { return 0; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 7 ] || { echo "out: $output"; return 1; }
+    [[ ! -s "$CANCEL_LOG" ]] || { echo "a queued box was cancelled anyway: $(cat "$CANCEL_LOG")"; return 1; }
+    [[ "$output" == *"REFUSING the cancel"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"queued: run 5151"* ]] || { echo "out: $output"; return 1; }
+}
+
+@test "ci gate: after a cancel, the run that takes the runner is NAMED, at once" {
+    # WAYNE'S (a), 2026-12-12: the 180 s drain reported only a timeout, never that run
+    # 49027286739 had taken the runner at 21:19:43.  A different run on the runner is not a
+    # slow cancel — no waiting can help, so it must be named and returned from immediately.
+    # What this case would catch: a settle that drains its whole bound and reports a bare
+    # timeout while a named run is executing, and one that mistakes the run it just
+    # cancelled for a newcomer (the id is excluded, so `4242` must not be named).
+    local _gh="$SANDBOX/stub-gh-takeover"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+# Before the cancel this box runs 4242; after it, 7777 has the runner (the measured shape).
+if [[ "$1 $2" == "run list" ]]; then
+    if [[ -s "${CANCEL_LOG:-/nonexistent}" ]]; then printf 'in_progress|7777|CI\n'
+    else printf 'in_progress|4242|CI\n'; fi
+    exit 0
+fi
+case "$1 $2" in
+    "run cancel") printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0 ;;
+esac
+if [[ "$1" == "api" ]]; then
+    case "$*" in
+        *4242*) printf 'First job|wsl-console-arm64\n' ;;
+        *7777*) printf 'Takeover job|wsl-console-arm64\n' ;;
+    esac
+    exit 0
+fi
+exit 0
+STUB
+    chmod +x "$_gh"
+    export CANCEL_LOG="$BATS_TEST_TMPDIR/cancelled-takeover.txt"
+    : > "$CANCEL_LOG"
+    SECONDS=0
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c TAC_HOST_CI_BOX=ARM64 \
+        TAC_CI_CANCEL_ALL_BOXES=1 TAC_CI_CANCEL_WAIT_SECONDS=30 TAC_CI_CANCEL_POLL_SECONDS=1 \
+        bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runners_in_flight() { return 0; }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    local _elapsed=$SECONDS
+    [ "$status" -eq 7 ] || { echo "out: $output"; return 1; }
+    grep -q "cancelled 4242" "$CANCEL_LOG" || { echo "nothing was cancelled: $output"; return 1; }
+    [[ "$output" == *"a DIFFERENT run took the runner: run 7777"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"Takeover job"* ]] || { echo "out: $output"; return 1; }
+    # The bound was 30 s; naming the takeover must not have cost more than a couple of polls.
+    (( _elapsed < 10 )) || { echo "drained ${_elapsed}s before naming the takeover: $output"; return 1; }
 }
 
 @test "ci gate: an unnameable refusal names the local runner and the cancel command" {
@@ -655,7 +749,14 @@ EOS
         || { echo "a collapse now reboots the box, which the field evidence does not support"; return 1; }
 }
 
-@test "ci gate: 'c' waits boundedly for fresh Worker log to cool before proceeding (F6)" {
+@test "ci gate: 'c' settles once the cancelled job's Worker log cools, and refuses when it never does (F6)" {
+    # The cancelled job's own Worker log keeps the local census busy for two minutes
+    # (_tac_cleanroom_runner_busy_dir), and the clean-room hold reads that same window one
+    # line later — so `[c]` must wait it out, not refuse blind.  Its own run id is EXCLUDED
+    # from the takeover test, or every cancel would name itself as a newcomer.
+    # What this case would catch: a settle that proceeds while the census still reads busy
+    # (the hold then refuses 7 having measured nothing), one that waits forever, and one
+    # that reports the run it just cancelled as a different run on the runner.
     local _gh="$SANDBOX/stub-gh-f6" _rdir="$SANDBOX/runner-f6"
     mkdir -p "$_rdir/_diag"
     cat > "$_gh" <<'STUB'
@@ -693,7 +794,9 @@ STUB
 
     [ "$status" -eq 0 ]
     grep -q "cancelled 5151" "$CANCEL_LOG"
-    [[ "$output" == *"waiting up to 5s for CI to finish"* ]]
+    [[ "$output" == *"cancel landed; waiting up to 5s"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"CI runner idle"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" != *"a DIFFERENT run took the runner"* ]] || { echo "the cancelled run named itself: $output"; return 1; }
 
     touch "$_wlog"
     run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c \
@@ -707,12 +810,57 @@ STUB
         _tac_ci_gate
     ' _ "$REPO_ROOT"
     [ "$status" -eq 7 ]
-    [[ "$output" == *"STILL in flight"* ]]
+    [[ "$output" == *"STILL in flight 2s after the cancel"* ]] || { echo "out: $output"; return 1; }
+}
+
+@test "ci gate: a prompt timeout with runs queued defaults to WAIT, not REFUSE" {
+    # WAYNE'S (d), 2026-12-12: "w as the default".  With runs queued a cancel could not clear
+    # the box, so the arm that is safe AND wanted is the wait — and a wait never measures
+    # beside CI, so defaulting to it cannot produce a contended row.
+    # What this case would catch: a timeout that still refuses while a queue exists, and one
+    # that defaults to `c` (which would cancel somebody's job without being asked).
+    local _gh="$SANDBOX/stub-gh-default" _fifo="$SANDBOX/prompt-default.fifo"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "run list")   printf 'in_progress|4242|CI\nqueued|5151|CI\n'; exit 0 ;;
+esac
+if [[ "$1" == "api" ]]; then
+    case "$*" in *4242*) printf 'Running job|wsl-console-arm64\n' ;; esac
+    exit 0
+fi
+exit 0
+STUB
+    chmod +x "$_gh"
+    mkfifo "$_fifo"
+    # A writer that opens the FIFO and never sends a newline, so the timed read expires.
+    (sleep 6) > "$_fifo" &
+    local _writer=$!
+    run env TAC_GH_BIN="$_gh" TAC_HOST_CI_BOX=ARM64 \
+        TAC_CI_PROMPT_FD="$_fifo" TAC_CI_PROMPT_TIMEOUT=1 \
+        TAC_CI_WAIT_SECONDS=3 TAC_CI_POLL_SECONDS=1 timeout 20 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _n=0
+        _tac_cleanroom_runners_in_flight() { _n=$((_n + 1)); (( _n <= 2 )); }
+        _tac_ci_gate
+    ' _ "$REPO_ROOT"
+    kill "$_writer" 2>/dev/null || true
+    wait "$_writer" 2>/dev/null || true
+
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"defaulting to WAIT"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" != *"defaulting to REFUSE"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"[c] REFUSED while runs are queued"* ]] || { echo "the banner still offers c: $output"; return 1; }
 }
 
 @test "ci gate: interactive prompt times out cleanly to REFUSE (rc=7)" {
-    local _fifo="$SANDBOX/prompt.fifo"
+    local _fifo="$SANDBOX/prompt.fifo" _quiet="$SANDBOX/gh-quiet"
     mkfifo "$_fifo"
+    # This case does not go through _ci_gate, so the quiet gh it needs is written here: a
+    # missing binary would also leave the queue unknown, and the case would then pass
+    # without ever exercising "gh answered, and there was nothing queued".
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$_quiet"
+    chmod +x "$_quiet"
     # Hold the FIFO writer open briefly with no newline so read -t fires deterministically.
     (sleep 3) > "$_fifo" &
     local _writer=$!
@@ -724,8 +872,9 @@ STUB
     # rendezvous FAIL (status 124) in seconds instead of consuming a CI run.
     # The gate must decide from the TERMINAL and the supplied prompt fd, so nothing about
     # the CI provider is unset here.  If a provider variable is ever trusted again, this
-    # case goes red — which is the point.
-    run env TAC_CI_PROMPT_TIMEOUT=1 TAC_CI_PROMPT_FD="$_fifo" timeout 5 bash -c '
+    # case goes red — which is the point.  TAC_GH_BIN is the one exception (v11): the gate
+    # now counts the queue, and this case must not read the live repo to decide a default.
+    run env TAC_GH_BIN="$_quiet" TAC_CI_PROMPT_TIMEOUT=1 TAC_CI_PROMPT_FD="$_fifo" timeout 5 bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         _tac_cleanroom_runners_in_flight() { return 0; }
         _tac_ci_gate

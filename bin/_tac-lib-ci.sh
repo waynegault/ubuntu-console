@@ -6,7 +6,19 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 10
+# Module Version: 11
+#   v11 (2026-12-12): the gate counts the QUEUE behind the running job.  Measured that day at
+#     21:16-21:19 GMT in Wayne's `model autotune 1`: `[c]` cancelled run 49019242359, and at
+#     21:19:43 the freed runner picked up run 49027286739 — a run created at 21:16:23, BEFORE
+#     the cancel.  The 180 s drain then watched a different job execute and refused rc=7
+#     having measured nothing, without ever naming that run.  Three changes, his instruction
+#     ("Do c + a, and d as the default"): (1) `_tac_ci_queue_behind` counts the runs WAITING
+#     for a runner, and `[c]` is REFUSED while any is waiting, because a cancel would be
+#     undone by the next one; (2) the post-cancel wait stopped being a blind drain —
+#     `_tac_ci_cancel_settle` names the run that took the runner and returns at once, and
+#     otherwise says it is waiting out the two-minute Worker-log window rather than refusing
+#     blind; (3) `[w]` is the DEFAULT when runs are queued (it stays `[r]` when none are, and
+#     the no-terminal path still refuses).
 #   v10 (2026-12-12): the hold's cgroup check honours the hermetic umbrella.  v9 CHANGED this
 #     block in a worktree that was never committed — the edit did not reach the tree, so the
 #     runner kept skipping fixture pids as "systemd owns it" and printed "runners: none
@@ -474,6 +486,40 @@ _tac_ci_runs_running_jobs() {
     return 0
 }
 
+# _tac_ci_queue_behind [gh] — "<run_id>|<workflow>" per run WAITING for a runner, excluding
+# the job this box is already executing.  Returns 1 when nothing is waiting.
+#
+# MEASURED 2026-12-12 21:16-21:19 GMT (Wayne's `model autotune 1`): `[c]` cancelled run
+# 49019242359 and, 3 min later, the freed runner picked up run 49027286739 — created at
+# 21:16:23, i.e. BEFORE the cancel.  Cancelling one run does not clear the box while another
+# is queued; it hands the runner straight to the next one.  This count is what lets the gate
+# say that BEFORE the cancel instead of discovering it after a 180 s drain.
+#
+# A run whose JOB is in_progress here is not waiting behind, even when GitHub calls the RUN
+# `queued` (measured 2026-12-11 01:09 GMT): it is the one executing, so it is excluded.
+_tac_ci_queue_behind() {
+    local _gh="${1:-${TAC_GH_BIN:-gh}}"
+    local _sel _rows="" _running="" _skip=" " _status _id _name _found=0
+    _sel='.[] | select(.status=="queued" or .status=="in_progress") | "\(.status)|\(.databaseId)|\(.workflowName)"'
+    if _running="$(_tac_ci_runs_running_jobs "$_gh")"
+    then
+        _skip="$(printf '%s\n' "$_running" | cut -d'|' -f1 | tr '\n' ' ')"
+        _skip=" $_skip "
+    fi
+    # swallow-ok: gh may be unauthenticated or offline; an empty answer is "none known"
+    _rows="$("$_gh" run list --limit 20 --json databaseId,workflowName,status --jq "$_sel" 2>/dev/null)" || _rows=""
+    [[ -n "$_rows" ]] || return 1
+    while IFS='|' read -r _status _id _name
+    do
+        [[ "$_status" == "queued" && -n "$_id" ]] || continue
+        [[ "$_skip" == *" $_id "* ]] && continue
+        printf '%s|%s\n' "$_id" "${_name:-unknown workflow}"
+        _found=1
+    done <<< "$_rows"
+    (( _found == 0 )) && return 1
+    return 0
+}
+
 # _tac_ci_busy_runner_detail — the LOCAL evidence for an in-flight CI job, one line each:
 # the busy runner unit, or the unit-less listener pid with its _diag directory, the Worker
 # log, and the run id that log carries.  Printed only when gh named no run, so a refusal
@@ -518,6 +564,10 @@ _tac_ci_busy_runner_detail() {
     fi
 }
 
+# The run ids _tac_ci_cancel_in_flight cancelled on this call (v11).  Declared at the top
+# level so a sourcing caller under `set -u` reads an empty array before the first cancel.
+_TAC_CI_CANCELLED_RUNS=()
+
 # _tac_ci_cancel_in_flight — cancel the CI runs in flight on this repo/box, and say which.
 #
 # Only ever reached from _tac_ci_gate's explicit "c" choice: cancelling a peer's job is a
@@ -527,6 +577,9 @@ _tac_ci_busy_runner_detail() {
 _tac_ci_cancel_in_flight() {
     local _gh="${TAC_GH_BIN:-gh}"
     local _ids="" _id="" _name="" _job="" _runner="" _cancelled=0
+    # The ids that WERE cancelled, so the settle below can tell "the job we just cancelled is
+    # still winding down" from "a different run took the runner" (v11).
+    _TAC_CI_CANCELLED_RUNS=()
     if ! command -v "$_gh" >/dev/null 2>&1
     then
         _tac_cleanroom_warn \
@@ -560,6 +613,7 @@ _tac_ci_cancel_in_flight() {
         then
             _tac_cleanroom_msg \
                 "=== CI cancelled on your choice: run $_id ($_name) — job '${_job}' was in_progress on ${_runner}"
+            _TAC_CI_CANCELLED_RUNS+=("$_id")
             _cancelled=$(( _cancelled + 1 ))
         else
             _tac_cleanroom_warn \
@@ -571,6 +625,75 @@ _tac_ci_cancel_in_flight() {
         "=== CI reads in flight on this box but no matching run was cancelled — REFUSING;" \
         "the run(s) holding it were named above; stop one with: gh run cancel <run-id>"
     return 1
+}
+
+# _tac_ci_queue_lines <backlog> — one "queued: run <id> (<workflow>)" warning per waiting run.
+# Split out so the gate can name the queue in three places (the no-terminal refusal, the
+# prompt, and the refused cancel) without repeating the read loop.
+_tac_ci_queue_lines() {
+    local _qid="" _qwf=""
+    while IFS='|' read -r _qid _qwf
+    do
+        [[ -n "$_qid" ]] || continue
+        _tac_cleanroom_warn "      queued: run $_qid ($_qwf)"
+    done <<< "$1"
+}
+
+# _tac_ci_cancel_settle — after a cancel landed, wait out the runner's OWN busy window, but
+# stop the moment ANOTHER run takes the runner and name it.
+#
+# WHY THIS REPLACES A BLIND 180 s DRAIN (v11, 2026-12-12).  Wayne's `model autotune 1` spent
+# 180 s here and ended with "CI is STILL in flight after the cancel — REFUSING", never
+# saying that run 49027286739 had taken the runner at 21:19:43.  Two different situations
+# were collapsed into one timeout:
+#   * a DIFFERENT run is executing here — no waiting can help, so this returns 2 at once and
+#     names the run, its job and its runner;
+#   * the job WE cancelled has finished but its Worker log is younger than two minutes
+#     (_tac_cleanroom_runner_busy_dir), which is the window the clean-room hold reads one
+#     line later.  Refusing blind here would be dishonest, so it is waited out and SAID.
+# The bound is the window plus slack: TAC_CI_CANCEL_WAIT_SECONDS (150 s default).
+#
+# Returns 0 clear, 1 still busy when the bound ran out, 2 a different run took the runner.
+_tac_ci_cancel_settle() {
+    local _gh="${TAC_GH_BIN:-gh}"
+    local _max="${TAC_CI_CANCEL_WAIT_SECONDS:-150}" _poll="${TAC_CI_CANCEL_POLL_SECONDS:-10}"
+    local _waited=0 _step=0 _ids="" _id="" _name="" _job="" _runner=""
+    local _ours=" ${_TAC_CI_CANCELLED_RUNS[*]:-} "
+    [[ "$_max" =~ ^[0-9]+$ ]] || _max=150
+    [[ "$_poll" =~ ^[0-9]+$ ]] || _poll=10
+    (( _poll > 0 )) || _poll=10
+    _tac_cleanroom_msg \
+        "=== cancel landed; waiting up to ${_max}s (poll ${_poll}s) for the runner to fall idle" \
+        "— a cancelled job's Worker log keeps the local census busy for 2 min, and that window" \
+        "is waited out rather than refused blind"
+    while _tac_cleanroom_runners_in_flight
+    do
+        if _ids="$(_tac_ci_runs_running_jobs "$_gh")"
+        then
+            while IFS='|' read -r _id _name _job _runner
+            do
+                [[ -n "$_id" ]] || continue
+                [[ "$_ours" == *" $_id "* ]] && continue
+                _tac_cleanroom_warn \
+                    "=== a DIFFERENT run took the runner: run $_id ($_name) — job '${_job}' is" \
+                    "in_progress on ${_runner}.  The cancel freed the runner for THAT run, not for" \
+                    "you; nothing was measured."
+                return 2   # 2 = a different run took the runner; nothing was measured
+            done <<< "$_ids"
+        fi
+        if (( _waited >= _max ))
+        then
+            _tac_cleanroom_warn \
+                "=== CI is STILL in flight ${_waited}s after the cancel — REFUSING; nothing was measured"
+            return 1
+        fi
+        _step=$_poll
+        (( _step > _max - _waited )) && _step=$(( _max - _waited ))
+        sleep "$_step"
+        _waited=$(( _waited + _step ))
+    done
+    _tac_cleanroom_msg "=== CI runner idle ${_waited}s after the cancel — proceeding"
+    return 0
 }
 
 # _tac_ci_wait_idle — poll the ONE in-flight predicate until CI clears, or give up.
@@ -599,6 +722,85 @@ _tac_ci_wait_idle() {
     return 0
 }
 
+# _tac_ci_gate_ask <backlog> <queued-count> — ask the operator which arm to take.
+#
+# Prints the answer (c/w/r, possibly empty) on STDOUT and nothing else, so the caller captures
+# it; every message goes to stderr or /dev/tty.  Returns 7 when there is no terminal to ask on.
+# Split out of _tac_ci_gate in v11: the queue banner and the WAIT default pushed the gate past
+# the 100-code-line counter (§18.3 10.4), and the prompt is the part with no decision in it.
+_tac_ci_gate_ask() {
+    local _backlog="$1" _qcount="$2"
+    local _prompt_tty="${TAC_CI_PROMPT_FD:-/dev/tty}"
+    local _prompt_timeout="${TAC_CI_PROMPT_TIMEOUT:-60}"
+    local _choice="" _read_rc=0
+    if [[ -z "${TAC_CI_PROMPT_FD:-}" ]] && [[ ! -t 0 && ! -t 2 ]]
+    then
+        _tac_cleanroom_warn \
+            "=== CI is IN FLIGHT on this box — REFUSING.  A bench or a sweep beside a CI" \
+            "job is CONTENDED (measured 8-15x) and its rows cannot certify; nothing was" \
+            "measured.  Re-run when CI is idle, or answer with TAC_CI_GATE_CHOICE=c|w."
+        if (( _qcount > 0 ))
+        then
+            _tac_cleanroom_warn \
+                "    ${_qcount} run(s) are QUEUED behind it: cancelling the running job does" \
+                "not clear the box — GitHub starts the next one on the freed runner."
+            _tac_ci_queue_lines "$_backlog"
+        fi
+        _tac_cleanroom_warn \
+            "    name it:  gh run list --limit 20 --json databaseId,workflowName,status" \
+            "    stop it:  gh run view <run-id> --json jobs ; gh run cancel <run-id>"
+        return 7   # 7 = no terminal to ask on; nothing was measured
+    fi
+    [[ "$_prompt_timeout" =~ ^[0-9]+$ ]] || _prompt_timeout=60
+    _tac_cleanroom_warn "=== CI is IN FLIGHT on this box.  A row taken beside it is CONTENDED (8-15x)."
+    if (( _qcount > 0 ))
+    then
+        _tac_cleanroom_warn \
+            "    ${_qcount} more run(s) are QUEUED: cancelling the running job does NOT clear" \
+            "the box — GitHub hands the freed runner to the next queued run."
+        _tac_ci_queue_lines "$_backlog"
+        _tac_cleanroom_warn \
+            "    [c] REFUSED while runs are queued — a cancel would be undone by the next one"
+        _tac_cleanroom_warn \
+            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-3600}s for CI to fall idle," \
+            "polling every ${TAC_CI_POLL_SECONDS:-300}s (DEFAULT)"
+        _tac_cleanroom_warn "    [r] refuse — nothing measured, nothing changed"
+    else
+        _tac_cleanroom_warn "    [c] cancel the running CI job(s) and continue"
+        _tac_cleanroom_warn \
+            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-3600}s for CI to finish," \
+            "polling every ${TAC_CI_POLL_SECONDS:-300}s"
+        _tac_cleanroom_warn "    [r] refuse — nothing measured, nothing changed (DEFAULT)"
+    fi
+    if [[ "$_prompt_tty" == "/dev/tty" ]]; then
+        printf '    choice: ' > /dev/tty
+    else
+        printf '    choice: ' >&2
+    fi
+    if [[ -r "$_prompt_tty" ]]; then
+        IFS= read -t "$_prompt_timeout" -r _choice < "$_prompt_tty" || _read_rc=$?
+    else
+        _read_rc=1
+        _choice=""
+    fi
+    if (( _read_rc != 0 )) && [[ -z "$_choice" ]]; then
+        if (( _qcount > 0 ))
+        then
+            # (d) Wayne, 2026-12-12: "w as the default".  A timeout with runs queued asks for
+            # the wait, because a cancel could not clear the box — and a wait never measures
+            # beside CI, so the default is safe as well as wanted.
+            _tac_cleanroom_warn \
+                "=== CI gate prompt timed out after ${_prompt_timeout}s — defaulting to WAIT" \
+                "(runs are queued, so cancelling could not clear the box)"
+            _choice="w"
+        else
+            _tac_cleanroom_warn \
+                "=== CI gate prompt timed out after ${_prompt_timeout}s — defaulting to REFUSE (rc=7)"
+        fi
+    fi
+    printf '%s' "$_choice"
+}
+
 # _tac_ci_gate — the card must be OURS before a bench or a sweep: refuse, cancel, or wait.
 #
 # Wayne, 2026-12-10: "keep refuse-by-default ... give the option to either cancel the ci and
@@ -609,9 +811,13 @@ _tac_ci_wait_idle() {
 # runner (measured 18:18-18:24, `model autotune 3`) — a promise the run never kept.
 #
 # Returns 0 when the card is ours (CI idle, cancelled on request, or a wait that cleared);
-# 7 to refuse: the default, the answer "r", no controlling terminal, or a spent wait.
-# The choice is ASKED, never taken — cancelling someone's job is theirs to say.
-# TAC_CI_GATE_CHOICE=c|w|r answers without a terminal (scripted use and the suite).
+# 7 to refuse: no controlling terminal, the answer "r", a spent wait, a cancel that could not
+# clear the box, or — with runs QUEUED behind the running job — the answer "c", because the
+# next queued run takes the runner (v11).
+# The choice is ASKED, never taken — cancelling someone's job is theirs to say.  The DEFAULT
+# when the prompt times out is "r", and "w" when runs are queued (v11), which never measures
+# beside CI either way.  TAC_CI_GATE_CHOICE=c|w|r answers without a terminal (scripted use
+# and the suite).
 _tac_ci_gate() {
     # A HERMETIC RUN IS NOT A MEASUREMENT (2026-12-11).  `scripts/11g-llm-bench.sh` v5
     # already honours TAC_BENCH_HERMETIC=1, but this gate did not, so the suite's declared
@@ -629,45 +835,28 @@ _tac_ci_gate() {
         return 0
     fi
     _tac_cleanroom_runners_in_flight || return 0
+    # THE QUEUE BEHIND THE RUNNING JOB (v11, 2026-12-12).  Asked once, before the prompt, so
+    # the banner can make `[w]` the default and `[c]` the arm that is refused.  Measured that
+    # day: cancelling the one running job handed the runner to a run queued three minutes
+    # earlier, and the 180 s drain that followed watched the WRONG job while reporting only
+    # a timeout.  A count of 0 leaves every existing behaviour exactly as it was.
+    local _gh="${TAC_GH_BIN:-gh}" _backlog="" _qcount=0
+    if command -v "$_gh" >/dev/null 2>&1
+    then
+        # swallow-ok: gh unauthenticated or offline leaves the queue unknown (0), which only
+        # withholds the [w] default and the [c] refusal — never the base refusal
+        _backlog="$(_tac_ci_queue_behind "$_gh")" || _backlog=""
+    fi
+    if [[ -n "$_backlog" ]]
+    then
+        _qcount="$(printf '%s\n' "$_backlog" | wc -l)"
+        _qcount="${_qcount//[[:space:]]/}"
+    fi
     local _choice="${TAC_CI_GATE_CHOICE:-}"
     if [[ -z "$_choice" ]]
     then
-        local _prompt_tty="${TAC_CI_PROMPT_FD:-/dev/tty}"
-        local _prompt_timeout="${TAC_CI_PROMPT_TIMEOUT:-60}"
-        if [[ -z "${TAC_CI_PROMPT_FD:-}" ]] && [[ ! -t 0 && ! -t 2 ]]
-        then
-            _tac_cleanroom_warn \
-                "=== CI is IN FLIGHT on this box — REFUSING.  A bench or a sweep beside a CI" \
-                "job is CONTENDED (measured 8-15x) and its rows cannot certify; nothing was" \
-                "measured.  Re-run when CI is idle, or answer with TAC_CI_GATE_CHOICE=c|w."
-            _tac_cleanroom_warn \
-                "    name it:  gh run list --limit 20 --json databaseId,workflowName,status" \
-                "    stop it:  gh run view <run-id> --json jobs ; gh run cancel <run-id>"
-            return 7   # 7 = CI in flight; nothing was measured
-        fi
-        [[ "$_prompt_timeout" =~ ^[0-9]+$ ]] || _prompt_timeout=60
-        _tac_cleanroom_warn "=== CI is IN FLIGHT on this box.  A row taken beside it is CONTENDED (8-15x)."
-        _tac_cleanroom_warn "    [c] cancel the running CI job(s) and continue"
-        _tac_cleanroom_warn \
-            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-3600}s (1 h) for CI to finish," \
-            "polling every ${TAC_CI_POLL_SECONDS:-300}s"
-        _tac_cleanroom_warn "    [r] refuse — nothing measured, nothing changed (DEFAULT)"
-        if [[ "$_prompt_tty" == "/dev/tty" ]]; then
-            printf '    choice: ' > /dev/tty
-        else
-            printf '    choice: ' >&2
-        fi
-        local _read_rc=0
-        if [[ -r "$_prompt_tty" ]]; then
-            IFS= read -t "$_prompt_timeout" -r _choice < "$_prompt_tty" || _read_rc=$?
-        else
-            _read_rc=1
-            _choice=""
-        fi
-        if (( _read_rc != 0 )) && [[ -z "$_choice" ]]; then
-            _tac_cleanroom_warn \
-                "=== CI gate prompt timed out after ${_prompt_timeout}s — defaulting to REFUSE (rc=7)"
-        fi
+        # 7 = the prompt refused: no terminal to ask on (it printed the reason)
+        _choice="$(_tac_ci_gate_ask "$_backlog" "$_qcount")" || return 7
     fi
     # A TERMINAL CAN DELIVER CONTROL SEQUENCES AROUND THE KEYSTROKE (measured 2026-12-11:
     # the prompt read "^[[28~c" and the intended 'c' fell through to REFUSE).  Strip CSI
@@ -682,13 +871,34 @@ _tac_ci_gate() {
     _choice="${_choice//[[:cntrl:]]/}"
     case "$_choice" in
         c|C)
+            # (c) A QUEUED RUN UNDOES THE CANCEL (v11, 2026-12-12).  Refused here rather than
+            # discovered after a drain: the measurement would have to wait for the whole queue
+            # anyway, which is what `[w]` is for, and it says nothing was measured.
+            if (( _qcount > 0 ))
+            then
+                _tac_cleanroom_warn \
+                    "=== REFUSING the cancel: ${_qcount} run(s) are QUEUED for this repo, so" \
+                    "cancelling the running job only hands the runner to the next one."
+                _tac_ci_queue_lines "$_backlog"
+                _tac_cleanroom_warn \
+                    "    (measured 2026-12-12 21:16-21:19 GMT: run 49019242359 was cancelled and" \
+                    "run 49027286739 — created at 21:16:23, before the cancel — took the runner)"
+                _tac_cleanroom_warn \
+                    "    [w] waits for CI to fall idle; to stop the runner by hand:" \
+                    "systemctl --user stop github-actions-runner-ubuntu-console.service"
+                return 7   # 7 = a cancel cannot clear the box; nothing was measured
+            fi
             _tac_ci_cancel_in_flight || return 7   # 7 = the cancel failed; refuse
             _tac_cleanroom_runners_in_flight || return 0
-            # Async `gh run cancel` plus the 2-minute Worker-log window needs a bounded drain.
-            TAC_CI_WAIT_SECONDS="${TAC_CI_CANCEL_WAIT_SECONDS:-180}" \
-                TAC_CI_POLL_SECONDS="${TAC_CI_CANCEL_POLL_SECONDS:-10}" \
-                _tac_ci_wait_idle && return 0
-            _tac_cleanroom_warn "=== CI still reads in flight after the cancel — REFUSING"
+            # (a) The settle NAMES a run that took the runner and returns at once; it does not
+            # drain blind, and it says why it is waiting when the cancelled job's own Worker
+            # log keeps the local census busy.  `|| _rc=` rather than a bare call: a caller
+            # under `set -e` must reach the refusal below, not die inside it.
+            local _settle_rc=0
+            _tac_ci_cancel_settle || _settle_rc=$?
+            (( _settle_rc == 0 )) && return 0
+            # The settle named the reason (a takeover run, or the bound spent) and said nothing
+            # was measured; one verdict line here would only repeat it.
             return 7   # 7 = CI still in flight after the cancel; nothing was measured
             ;;
         w|W)
