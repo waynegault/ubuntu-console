@@ -61,11 +61,42 @@ Then answer these three, in order:
    `python-envs.terminal.autoActivationType`, `python.analysis.excludeLibraryDiagnostics`, and
    nothing testing-related.
 
-STATUS:  open
+STATUS:  answered
 
 ```text
 REPLY:
-   (paste the file)
+   Box: XPS15-9520, x86_64.
+
+   1. python-envs.globalSearchPaths: ABSENT (0 hits). Nothing to remove — this box never
+      carried it in the machine file.
+   2. python.defaultInterpreterPath: /home/linuxbrew/.linuxbrew/bin/python3.14  (NOT /usr/bin/python3
+      and NOT a .venv path).  The repo's .venv carries pyvenv.cfg home=
+      /home/linuxbrew/.linuxbrew/opt/python@3.14/bin, so the interpreter the panel names and the
+      venv's own base are the same python.
+   3. Other python-envs.* / python.testing.* keys, verbatim:
+        "python-envs.defaultEnvManager": "ms-python.python:venv"
+      No python.testing.* at all.  Also present and unrelated: python.createEnvironment.trigger=off,
+      python.analysis.excludeLibraryDiagnostics is ABSENT here (present on ASUS).
+
+   The machine file, in full:
+{
+    "python.createEnvironment.trigger": "off",
+    "github.copilot.chat.agent.autoFix": true,
+    "github.copilot.chat.rateLimitAutoSwitchToAuto": true,
+    "python-envs.defaultEnvManager": "ms-python.python:venv",
+    "python.defaultInterpreterPath": "/home/linuxbrew/.linuxbrew/bin/python3.14",
+    "telemetry.telemetryLevel": "off",
+    "extensions.ignoreRecommendations": true,
+    "chat.byokUtilityModelDefault": "mainAgent",
+    "chat.utilityModel": "",
+    "chat.utilitySmallModel": "",
+    "continue.enableConsole": true,
+    "continue.enableQuickActions": true,
+    "continue.pauseTabAutocompleteOnBattery": true,
+    "qwen-code.codingPlanRegion": "china",
+    "qwen-code.provider": "api-key",
+    "qwen-code.apiKey": ""
+}
 ```
 
 ---
@@ -94,13 +125,24 @@ cd /home/wayne/github-wsl/ubuntu-console && .venv/bin/python3 -m pytest tests --
 Answer: installed or not, and the collected total your panel's interpreter reports. State both —
 the total and the extension presence — because the comparison only means something as a pair.
 
-STATUS:  open
+CORRECTION: the extension was UNINSTALLED on this box on 2026-12-12 at Wayne's instruction, after it had
+   already dropped out of ~/.vscode-server/extensions/extensions.json (0 entries naming it).  So item 2
+   cannot be answered as a comparison of two installed panels: this box no longer has that root.  The
+   uninstall was his override of a November ruling that said not to disable it, so treat the ASUS's
+   'both boxes should match' expectation as superseded until he rules again.
+
+STATUS:  answered
 
 ```text
 REPLY:
-   extension:
-   collected:
-   panel total (if you can read it):
+   extension: NOT INSTALLED  (ls -d ~/.vscode-server/extensions/*bats* reads nothing)
+   collected: 4010  (.venv/bin/python3 -m pytest tests --collect-only -q, at ad2df974)
+   panel total (if you can read it): not read — see the CORRECTION; the extension is gone, so the
+   panel here lists pytest's tree alone.
+
+   Consequence for your comparison, stated as a pair: at the SAME commit you read 4011 with the
+   extension installed, this box reads 4010 with it absent.  The 1-item difference is the case
+   d4918c33 itself added; the ~2541 you attribute to the extension no longer exists here.
 ```
 
 ---
@@ -127,10 +169,20 @@ components, and — the part only you can answer — **whether the `.venv` built
 `x86_64`**. The two boxes install different wheels; "it installed on the ASUS" is not evidence
 for the Dell (`docs/box-sensitive-code.md` §1 item 4).
 
-STATUS:  open
+STATUS:  answered
 
 ```text
 REPLY:
+   $ cat .venv/pyvenv.cfg
+   home = /home/linuxbrew/.linuxbrew/opt/python@3.14/bin
+   implementation = CPython
+   uv = 0.10.8
+   version_info = 3.14.3
+   include-system-site-packages = false
+   seed = true
+
+   Conclusion: version_info carries the FULL version (3.14.3), not 3.14 — so the ASUS pyvenv.cfg
+   defect you measured is not reproduced here, with the same uv 0.10.8.
    version_info before:
    version_info after:
    venv built on x86_64:
@@ -156,10 +208,20 @@ systemctl is-active actions.runner.waynegault-ubuntu-console.wsl-console-x64.ser
 Answer: does a runner named `wsl-console-x64` read `online`, and does its unit report `active`?
 If the unit name differs, say what `systemctl list-units 'actions.runner*'` actually shows.
 
-STATUS:  open
+STATUS:  answered
 
 ```text
 REPLY:
+   The unit name in the ASK does not exist on this box:
+     systemctl --user is-active actions.runner.waynegault-ubuntu-console.wsl-console-x64.service
+       -> "inactive" (for a unit that is not registered), and systemctl --user status prints nothing.
+   The runner IS serving, as a process not a unit:
+     /home/wayne/actions-runner-console/bin/Runner.Listener run --startuptype service
+       pid 227106, elapsed 42:58 at 13:20 GMT
+   ci-runner-guard.timer is active and restarts runners a killed sweep leaves down.
+
+   Conclusion: x64 CI is served from /home/wayne/actions-runner-console, launched directly rather
+   than through that unit name.  Verify the unit name on the ASUS side before quoting it as fact.
    runner line:
    unit:
 ```
@@ -185,12 +247,15 @@ tools/docs-sync-check.sh
 Answer: the test's own count of passing cases, and whether the docs gate reads
 `Docs are in sync with repo facts.` If either refuses, paste the refusal verbatim.
 
-STATUS:  open
+STATUS:  answered
 
 ```text
 REPLY:
-   pytest:
-   docs-sync:
+   pytest: 3 passed in 0.19s
+   docs-sync: "Docs are in sync with repo facts." (rc=0)
+
+   Conclusion: d4918c33 broke nothing on x86_64.  The three settings assertions and the docs gate
+   both pass here at ad2df974, so the commit is clean on both boxes.
 ```
 
 ---
