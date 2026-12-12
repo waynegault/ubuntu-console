@@ -150,6 +150,14 @@ _enter_with_runners() {
         _tac_cleanroom_runner_pids()   { printf "%s\n" "${STUB_RUNNERS:-}"; }
         _tac_cleanroom_runner_busy_dir() { return "${STUB_BUSY_RC:-1}"; }
         _tac_cleanroom_runner_ctl() { return 0; }
+        # THE IN-FLIGHT SURVEY IS A SEPARATE LAYER (2026-12-11).  _tac_cleanroom_enter asks
+        # _tac_cleanroom_runners_in_flight BEFORE it ever reaches the hold, and on a CI
+        # runner the job itself makes that answer "in flight" — so enter refused (rc 7) and
+        # the case never exercised the hold.  Measured: the same call chain prints
+        # "held runner pid ... (SIGSTOP, no unit)" with this declared idle, and
+        # "REFUSING - a CI runner has a job IN FLIGHT" without it.  The cases that WANT the
+        # refusal (a busy runner, rc 7) get it from STUB_BUSY_RC below, not from here.
+        export STUB_CI_WORKERS=0
         AUTOTUNE_CLEAN_ROOM_REAP_UNSUPERVISED=0
         _tac_cleanroom_enter "$1" "" "$SYS_LOG" ""
         printf "EXIT=%s HELD=%s\n" "$?" "${_TAC_CLEANROOM_RUNNERS_HELD[*]-}"
