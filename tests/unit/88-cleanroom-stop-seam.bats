@@ -589,3 +589,77 @@ STUB
     ! grep -q 'MUST_NOT_ENTER' "$_trace"
     ! grep -q 'MUST_NOT_RESTORE' "$_trace"
 }
+
+# ==============================================================================
+# THE SURVEY ITSELF (2026-12-11) — an idle listener with NO unit must be seen.
+# ==============================================================================
+# WHY: _tac_cleanroom_runner_pids reads /proc for an exe named Runner.Listener, and this
+# box runs its runners as BARE processes — /home/wayne/actions-runner-ubuntu-console/bin/
+# Runner.Listener with no actions.runner.* unit (its unit is
+# github-actions-runner-ubuntu-console.service, which the actions.runner.* glob never
+# matches).  A runner WITH a job is still caught by the [R]unner.Worker grep, but an IDLE
+# one was invisible, so a sweep could measure beside it.  Measured 2026-12-11: the case
+# below is the first to drive the real survey — the older v49 case stubs the survey away,
+# so nothing asserted what it actually reports.
+#
+# FALSIFICATION: drop the `Runner.Listener` exe test from _tac_cleanroom_runner_pids and
+# case "the survey sees" goes red; return a pid unconditionally and the control goes red.
+@test "survey: an idle Runner.Listener with no unit is REPORTED, and a control is not" {
+    local _fake="$SANDBOX/fake-runner/bin"
+    mkdir -p "$_fake"
+    # A real ELF whose NAME is Runner.Listener.  `cp sleep Runner.Listener` CANNOT be used:
+    # this box's binary policy refuses it ("Requested utility Runner does not match
+    # executable name", measured 2026-12-11), so the fixture is compiled.  The survey reads
+    # /proc/<pid>/exe and compares the basename of the link target.
+    printf '#include <unistd.h>\nint main(void){ sleep(60); return 0; }\n' > "$SANDBOX/runner.c"
+    (cc "$SANDBOX/runner.c" -o "$_fake/Runner.Listener" 2>/dev/null \
+        || gcc "$SANDBOX/runner.c" -o "$_fake/Runner.Listener" 2>/dev/null) \
+        || skip "no C compiler to build the Runner.Listener fixture"
+    "$_fake/Runner.Listener" &
+    local _rp=$!
+    # No Runner.Worker child: this is an IDLE listener, the case the Worker grep misses.
+    sleep 0.2
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runner_pids
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$_rp|"* ]] || {
+        echo "the survey did not report idle listener pid $_rp:"
+        echo "output=${output:-<none>}"
+        kill "$_rp" 2>/dev/null || true
+        return 1
+    }
+
+    kill "$_rp" 2>/dev/null || true
+    wait "$_rp" 2>/dev/null || true
+    sleep 0.2
+    # The CONTROL: with that listener gone, the same survey must not report its pid.
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runner_pids
+    ' _ "$REPO_ROOT"
+    [[ "$output" != *"$_rp|"* ]]
+}
+
+@test "survey: a Runner.Worker is NOT reported as a runner (one runner, counted once)" {
+    # The exe test separates a listener from the worker a job spawns; without it the hold
+    # would count one runner twice and SIGSTOP a worker instead of the listener.
+    local _fake="$SANDBOX/fake-worker/bin"
+    mkdir -p "$_fake"
+    printf '#include <unistd.h>\nint main(void){ sleep(60); return 0; }\n' > "$SANDBOX/worker.c"
+    (cc "$SANDBOX/worker.c" -o "$_fake/Runner.Worker" 2>/dev/null \
+        || gcc "$SANDBOX/worker.c" -o "$_fake/Runner.Worker" 2>/dev/null) \
+        || skip "no C compiler to build the Runner.Worker fixture"
+    "$_fake/Runner.Worker" &
+    local _wp=$!
+    sleep 0.2
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runner_pids
+    ' _ "$REPO_ROOT"
+    kill "$_wp" 2>/dev/null || true
+    wait "$_wp" 2>/dev/null || true
+    [[ "$output" != *"$_wp|"* ]]
+}
