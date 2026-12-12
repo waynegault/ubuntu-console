@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-12): the BOOT check runs before the client check.  Found while scrutinising this tool:
+#     an unchanged boot with no qwen on PATH reported "no qwen client found" — the wrong reason, and
+#     it sends the reader after a missing binary instead of a missing reboot.
 # qwen-session-resume.sh - continue a Qwen session's work after a WSL restart, headless, in two stages.
 #
 # WHY THIS EXISTS. A restart returns the conversation but not the work: the panel resumes the session
@@ -103,14 +106,18 @@ if [[ "$mode" == status || "$mode" == verify ]]; then
     exit 0
 fi
 
-[[ -n "$QWEN" && -x "$QWEN" ]] || _die "no qwen client found (set TAC_QWEN_BIN)"
-
+# ORDER: the BOOT CHECK COMES FIRST (2026-12-12).  Measured while scrutinising this tool: with no
+# `qwen` on PATH and an unchanged boot, the run said "no qwen client found" — true, but the wrong
+# reason, because nothing was there to resume in the first place.  A guard reporting a symptom of the
+# wrong problem sends the reader after a missing binary instead of a missing reboot.
 recorded=$(sed -n 's/^boot_id=//p' "$STATE")
 current=$(_boot)
 if [[ -z "$recorded" || "$recorded" == "$current" ]]; then
     _say "boot unchanged ($current): the restart has not happened, nothing to resume"
     exit 1
 fi
+
+[[ -n "$QWEN" && -x "$QWEN" ]] || _die "no qwen client found (set TAC_QWEN_BIN)"
 
 # _guard - "finished", "running" or "fresh" for THIS boot. A finished boot never repeats; a resume that
 # died mid-way leaves state=running and may be retried, which is the point of recording the state.
