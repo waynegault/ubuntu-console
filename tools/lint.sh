@@ -14,7 +14,10 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 37
+# Module Version: 38
+#   v38 (2026-12-12): the census stage reads the TOOL's status instead of a pipeline's last
+#     element (`| tail -1` masks the verdict — the trap that let a red pass elsewhere), and
+#     its swallows are classified at their site.
 #   v37 (2026-12-12): the Stub Seam Census joins the whole-tree run — a seam a test exports
 #     must have a reader, which is the class that made STUB_CI_WORKERS inert and left the
 #     v49 hold case green over a stub the entry refused in front of.
@@ -893,12 +896,20 @@ echo "=== Stub Seam Census ==="
 if [[ "${1:-}" == "--staged" ]]
 then
     echo "  SKIP  staged run — the census reads the whole tests/ tree; CI enforces it"
-elif "$REPO_ROOT/tools/check-stub-seams.sh" "$REPO_ROOT" | grep -v '^VAR ' | tail -1
-then
-    echo "  PASS  stub seam census"
 else
-    echo "  FAIL  stub seam census — run tools/check-stub-seams.sh . for the table"
-    rc=1
+    # The tool's OWN status decides, never a pipeline's last element: `| tail -1` masks it
+    # (the same trap that let a red pass in this repo before), so its output is captured and
+    # only the summary line is echoed.
+    if _seam_out=$("$REPO_ROOT/tools/check-stub-seams.sh" "$REPO_ROOT"); then
+        printf '%s\n' "$_seam_out" | tail -1
+        echo "  PASS  stub seam census"
+    else
+        # swallow-ok: an informational echo; the failure is already named two lines down
+        printf '%s\n' "$_seam_out" | grep -E 'FINDING|WARN' || true
+        echo "  FAIL  stub seam census — run tools/check-stub-seams.sh . for the table"
+        rc=1
+    fi
+    unset _seam_out
 fi
 
 echo ""
