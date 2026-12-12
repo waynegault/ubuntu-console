@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-12): the default REFUSE arm names how to stop the CI again.  v13's queue work
+#     (1fb3f420, 7e046ad3) rewrote the refusal and dropped `gh run cancel <run-id>`, so the
+#     operator was refused without being told how to identify or stop the job holding the box —
+#     measured in this repo's own case "ci gate: CI in flight REFUSES by default and measures
+#     nothing", which is red against v13 and green again here.
 #   v13 (2026-12-12): the refused-cancel hint stops naming THIS box's runner unit.  It said
 #     `systemctl --user stop github-actions-runner-ubuntu-console.service`, and the Dell serves
 #     CI with no unit at all — a single-box literal in shared code, which is the thing
@@ -926,7 +931,9 @@ _tac_ci_gate() {
         *)
             _tac_cleanroom_warn \
                 "=== REFUSING — CI is in flight and the choice was '${_choice:-no answer}'." \
-                "Nothing was measured and nothing was changed."
+                "Nothing was measured and nothing was changed." \
+                "  name it:  gh run list --limit 5 ; gh run view <run-id> --json jobs" \
+                "  stop it:  gh run cancel <run-id>"
             return 7   # 7 = the operator refused, or gave no answer
             ;;
     esac
