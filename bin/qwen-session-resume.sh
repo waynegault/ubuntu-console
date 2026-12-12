@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 1
 # qwen-session-resume.sh - continue a Qwen session's work after a WSL restart, headless, in two stages.
 #
 # WHY THIS EXISTS. A restart returns the conversation but not the work: the panel resumes the session
@@ -259,3 +261,5 @@ if [[ -r "$STATE_DIR/pending.txt" ]]; then
     _say "retired pending.txt -> pending.done.txt"
 fi
 exit 0
+
+# end of file

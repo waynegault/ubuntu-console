@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 1
 # bash-session-resume.sh - bring a BASH session back after a WSL restart, and continue it.
 #
 # WHAT "CONTINUE" CAN MEAN FOR A TERMINAL. tmux dies with the VM - it cannot survive it - so the session
@@ -165,3 +167,5 @@ case "$mode" in
     --verify) verify ;;
     *)        _die "unhandled mode: $mode" ;;   # unreachable: the parser refuses anything else
 esac
+
+# end of file
