@@ -2,7 +2,13 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 72
+# Module Version: 73
+#   v73 (2026-12-12): the build-version badge resolves LLAMA_SRC as `${LLAMA_SRC:-$LLAMA_ROOT}`
+#     through a local, never exported.  v72's header said "it defaults to LLAMA_ROOT" but the
+#     code read `$LLAMA_SRC` unguarded, and the intel-xe-cuda profile declares no LLAMA_SRC
+#     (the checkout IS $HOME/llama.cpp there) — so under `set -u` EVERY script that sourced
+#     this module died on `LLAMA_SRC: unbound variable`.  Measured 19:02: the autotune
+#     wrapper refused before its first row, and the whole console shell path was dead.
 #   v72 (2026-12-12): LLAMA_SRC names the CHECKOUT that `llm-build` pulls and compiles,
 #     separately from LLAMA_ROOT (the tree's parent).  It defaults to LLAMA_ROOT, so a box
 #     with the checkout in the tree's parent is unchanged; the arm64 box declares it in its
@@ -456,11 +462,21 @@ export LLAMA_CUDA_SERVER_BIN="${LLAMA_CUDA_SERVER_BIN:-$LLAMA_SERVER_BIN}"
 export LLAMA_XE_SERVER_BIN="${LLAMA_XE_SERVER_BIN:-${LLAMA_OPENCL_DIR:-$LLAMA_ROOT/build-opencl}/bin/llama-server}"
 export LLAMA_CPU_SERVER_BIN="${LLAMA_CPU_SERVER_BIN:-$LLAMA_ROOT/build-cpu/bin/llama-server}"
 export LLAMA_BUILD_VERSION
-if [[ -d "$LLAMA_SRC" ]]; then
-    LLAMA_BUILD_VERSION=$(git -C "$LLAMA_SRC" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+# The badge reads the CHECKOUT, and an unset LLAMA_SRC means "the same tree as
+# LLAMA_ROOT" (the v72 contract, and `llm-build` resolves it the same way).  Reading
+# `$LLAMA_SRC` directly made that contract a crash instead: the intel-xe-cuda profile
+# deliberately declares no LLAMA_SRC because the checkout IS $HOME/llama.cpp here, so
+# under `set -u` every script that sources this module died at line 459 with
+# `LLAMA_SRC: unbound variable` — measured 2026-12-12 19:02, the autotune wrapper
+# refusing before its first row.  The effective path is resolved locally and never
+# exported, so nothing freezes a caller's LLAMA_ROOT.
+_llama_src_eff="${LLAMA_SRC:-$LLAMA_ROOT}"
+if [[ -d "$_llama_src_eff" ]]; then
+    LLAMA_BUILD_VERSION=$(git -C "$_llama_src_eff" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 else
     LLAMA_BUILD_VERSION="unknown"
 fi
+unset _llama_src_eff
 
 # ---- LLM Registry (models.conf) Schema ----
 # Format: pipe-delimited fields, one model per line
