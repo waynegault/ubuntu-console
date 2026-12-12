@@ -365,12 +365,18 @@ decoration — each exists because of a measured incident on that box:
   set) means a stop kills `run.sh` and leaves `Runner.Listener` **parentless but still holding the
   GitHub session**, and the restart then asks for a runner that is already taken.
 
-> **Caveat, checked 2026-12-12 — and it changes the ask.** `92-stop-signal.conf` and
-> `91-stop-budget.conf` exist **only** in the ASUS box's `~/.config/systemd/user/…service.d/`.
-> `systemd/` in this repo carries `runner-cpu-isolation.conf` and **nothing for the other two**,
-> so there is no tracked file to copy and nothing for `install.sh` to place. That is a gap on the
-> **ASUS** side, not an instruction to you: the fix belongs in the repo first (three versioned
-> drop-ins plus installer entries), and I will land it before asking any box to install them.
+> **UPDATE, 2026-12-12 — the gap this caveat found is now closed.** Both missing drop-ins are
+> versioned in `systemd/`: `runner-stop-budget.conf` and `runner-stop-signal.conf`, each carrying
+> five `# install-dropin:` destinations (the three X64 SYSTEM units on your box, the two USER units
+> here). `install.sh` writes a runner drop-in **only where its unit exists** and names what it
+> skipped — verified on the ASUS box: the three `actions.runner.*` destinations were skipped and
+> named, and both `github-actions-runner*.service` drop-ins were placed. Effective settings after
+> install are identical to the hand-written files (`TimeoutStopUSec=5s`,
+> `RUNNER_MANUALLY_TRAP_SIG=1`), and the live unit stayed `active`.
+>
+> You can now install a **tracked** copy rather than copying from this box:
+> `git pull && bash install.sh` — then `systemctl daemon-reload` (or `sudo systemctl daemon-reload`
+> for the system scope) and, on a runner that is already up, let the next restart apply it.
 
 ### The ask — measure first, then decide
 
