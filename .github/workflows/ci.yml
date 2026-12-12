@@ -21,13 +21,23 @@ permissions:
   contents: read   # actions/checkout
   actions: read    # the CI verdict gate's actions/runs query
 
-# A push SUPERSEDES its run.  Without this, a queued per-box job from an older run holds
-# the only runner that serves that box, and the tip's job sits behind it (measured
-# 2026-12-09: the ARM64 runner executed an older run's Behavioral BATS while the tip's
-# job read `queued`).  Cancelling the superseded run frees the runner for the tip.
+# A PULL-REQUEST push supersedes its run; a MAIN push does NOT (2026-12-12).
+#
+# The intent is unchanged: a queued per-box job from an older run must not hold the only
+# runner that serves that box (measured 2026-12-09: the ARM64 runner executed an older run's
+# Behavioral BATS while the tip's job read `queued`).  Cancelling a superseded PR run frees
+# the runner and costs nothing, because a PR's verdict is replaced anyway.
+#
+# On MAIN the same rule cost FOUR verdicts in one evening (runs 48838822946, 48894704065,
+# 48904199543, 48906042970): three lanes push to main, Behavioral BATS takes ~21 minutes on
+# one serial runner, so a peer landing mid-suite cancelled the job — and a cancelled job is
+# not a not-run, it is a verdict nobody can read.  A queued run on main WAITS instead: the
+# runner is serial, so the newer tip's run starts after the older one finishes, and every
+# commit keeps its verdict.  The alternative — cancelling — guaranteed that no tip with
+# concurrent pushes was ever judged.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON.  `pytest.ini` puts `. scripts tools
 # nas/butler/scripts` on sys.path for the TEST process, but a subprocess it starts inherits
