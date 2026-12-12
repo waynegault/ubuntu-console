@@ -633,6 +633,28 @@ EOS
     [[ "$output" == *"REFUSE cls=adapter_degraded rc=3 reason=vram_drift"* ]]
 }
 
+@test "vram_drift: a drift halt returns the budget code, so the restart arms (v44)" {
+    # SOURCE-SHAPE GUARD, named as one: the branch's exit code is data, read from the file.
+    # The behaviour it protects is the wrapper's single arm, `(( rc == 4 ))` in
+    # bin/autotune-rows.sh — a drift halt that returned 3 could never reach it, and that is
+    # exactly what happened on 2026-12-12 19:47: 1104 MiB of unattributable drift on a 4096 MiB
+    # card, a 2684 MiB model, a 108 MiB KV budget, and nothing armed.
+    local f="$REPO_ROOT/scripts/run-autotune-batch.sh" drift collapse
+    # Anchored to the assignment at the start of a line: the branch's own comment NAMES the
+    # variable, so a /start/,/end/ range closes inside the comment (measured here, first try).
+    drift=$(awk '/_e3_reason" == "vram_drift"/{f=1} f{print} f&&/^[[:space:]]*HALT_NEEDS_WSL_RESTART=/{exit}' "$f")
+    [[ "$drift" == *'HALT_EXIT="$EXIT_BUDGET"'* ]] \
+        || { echo "a VRAM-drift halt does not return the code the restart arms on"; return 1; }
+    # The premise, so this guard cannot pass while protecting nothing.
+    grep -q '(( rc == 4 ))' "$REPO_ROOT/bin/autotune-rows.sh" \
+        || { echo "the wrapper no longer arms on rc 4"; return 1; }
+    # And the deliberate exception: a collapse keeps 3, because the field evidence of
+    # 2026-12-12 is three collapses, zero dxg lines, and row 4 certifying 49.16 tps after them.
+    collapse=$(awk '/_e3_reason" == "tps_collapse"/{f=1} f{print} f&&/^[[:space:]]*HALT_NEEDS_WSL_RESTART=/{exit}' "$f")
+    [[ "$collapse" == *'HALT_EXIT="$EXIT_ADAPTER"'* ]] \
+        || { echo "a collapse now reboots the box, which the field evidence does not support"; return 1; }
+}
+
 @test "ci gate: 'c' waits boundedly for fresh Worker log to cool before proceeding (F6)" {
     local _gh="$SANDBOX/stub-gh-f6" _rdir="$SANDBOX/runner-f6"
     mkdir -p "$_rdir/_diag"

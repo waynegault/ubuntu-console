@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 43
+# Module Version: 44
+#   v44 (2026-12-12): a VRAM-drift halt exits EXIT_BUDGET (4), so the restart arms.  The branch
+#     already said "restart WSL" (HALT_NEEDS_WSL_RESTART=1) and returned EXIT_ADAPTER (3), which
+#     `bin/autotune-rows.sh` never arms on — so post-boot dxgkrnl drift, whose only remedy is the
+#     next boot, could never reach the restart machinery built for it.  Measured 19:47: 1104 MiB
+#     unattributable drift of 4096 MiB, 2684 MiB model, 108 MiB KV budget, nothing armed.
+#     Wayne's ruling: "the drift arm should be able to restart by itself. i can always click
+#     cancel on the dialogue box if needed."  A tps collapse keeps exit 3 (same flag, different
+#     fact: three collapses that day, zero dxg lines, row 4 certified 49.16 tps minutes later).
 #   v43 (2026-12-08): freeze the harness before the batch — see bin/_tac-freeze.sh.  Bash
 #     reads this script and the per-row autotune-model.sh lazily for hours, so a peer
 #     lane's in-place edit mid-run shifts the byte offsets (measured 2026-12-08, filed
@@ -553,7 +561,21 @@ for ((i = 0; i < TOTAL; i++)); do
             elif [[ "$_e3_reason" == "vram_drift" ]]; then
                 HALT_REASON="model #${m} halted (exit 3) at ${_cyc_now:-?}/${CUDA_CYCLE_BUDGET}"
                 HALT_REASON+=": VRAM drift${_e3_detail:+ — $_e3_detail}"
-                HALT_EXIT="$EXIT_ADAPTER"
+                # DRIFT EXITS THE BUDGET CODE, SO THE RESTART ARMS (v44, Wayne 2026-12-12).
+                # This branch already set HALT_NEEDS_WSL_RESTART=1 — the batch printed
+                # "resume: wsl --shutdown" — and then returned EXIT_ADAPTER (3), the code that
+                # means "look, do NOT reboot", while `bin/autotune-rows.sh` arms on 4 alone.  So
+                # the one condition a reboot provably clears (measured 2026-12-10/12: a fresh
+                # boot returns the card's free MiB) could never reach the machinery built for
+                # it.  Wayne, 2026-12-12: "the drift arm should be able to restart by itself. i
+                # can always click cancel on the dialogue box if needed."  Measured 19:47 on
+                # this box: 1104 MiB unattributable drift of a 4096 MiB card, and a 2684 MiB
+                # model left a 108 MiB KV budget.
+                #
+                # A COLLAPSE STAYS AT 3 ON PURPOSE.  It is the same flag but not the same fact:
+                # on 2026-12-12 three collapses produced zero critical dxg lines, VRAM held
+                # steady at 3422-3462 MiB, and row 4 certified 49.16 tps minutes later.
+                HALT_EXIT="$EXIT_BUDGET"
                 HALT_NEEDS_WSL_RESTART=1
             else
                 HALT_REASON="model #${m} exited 3 with budget UNSPENT"
