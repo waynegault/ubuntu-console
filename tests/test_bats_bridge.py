@@ -89,6 +89,31 @@ def _decode_bash_double_quoted(name: str) -> str:
     return _BASH_DQ_ESCAPE.sub(lambda m: "" if m.group(1) == "\n" else m.group(1), name)
 
 
+# A heredoc body is DATA, not code: an `@test "name" {` line INSIDE one is fixture text written into
+# a sandbox file, and scanning it fabricates a case that never runs. Measured 2026-12-12:
+# tests/unit/108-stub-seams.bats writes `@test "example" {` into $SANDBOX/tests/a.bats four times, and
+# the extractor reported four cases all named "example" - the generated ids collided and collection
+# aborted for the whole suite ("duplicate generated test id ..._example").
+_HEREDOC_OPEN = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def _strip_heredocs(text: str) -> str:
+    """Return *text* with every heredoc body blanked out, preserving the line count."""
+    out: list[str] = []
+    tag: str | None = None
+    for line in text.splitlines():
+        if tag is not None:
+            if line.strip() == tag:
+                tag = None
+            out.append("")
+            continue
+        out.append(line)
+        m = _HEREDOC_OPEN.search(line)
+        if m:
+            tag = m.group(2)
+    return "\n".join(out)
+
+
 def _parse_bats_tests(bats_file: Path, *, raw: bool = False) -> list[str]:
     """Extract individual @test names from a .bats file.
 
@@ -115,7 +140,7 @@ def _parse_bats_tests(bats_file: Path, *, raw: bool = False) -> list[str]:
     added the digest moved with it and VS Code went on asking for the old id — the names
     here are otherwise identical, so no editor should see the difference.
     """
-    text = bats_file.read_text(encoding="utf-8")
+    text = _strip_heredocs(bats_file.read_text(encoding="utf-8"))
     names: list[str] = []
     for m in re.finditer(r'^[ \t]*@test[ \t]+(["\'])(.*?)\1[ \t]*\{', text, re.MULTILINE):
         name = m.group(2)
@@ -1026,3 +1051,32 @@ def test_a_dropped_bridged_id_is_printed_and_an_unreadable_bridge_drops_nothing(
     untouched = _ConfigureStub([f"tests/test_bats_bridge.py::{stale}"])
     conftest.pytest_configure(untouched)
     assert untouched.args == [f"tests/test_bats_bridge.py::{stale}"], untouched.args
+
+
+def test_an_at_test_inside_a_heredoc_is_not_a_case(tmp_path: Path) -> None:
+    """A heredoc body is fixture DATA: an `@test` line inside one must not become a pytest case.
+
+    Measured 2026-12-12: tests/unit/108-stub-seams.bats writes `@test "example" {` into a sandbox file
+    four times, and scanning those bodies produced four cases all named "example" — the generated ids
+    collided and collection aborted for the whole suite. This fails if the extractor ever reads
+    heredoc bodies again.
+    """
+    bats = tmp_path / "fixture.bats"
+    bats.write_text(
+        "#!/usr/bin/env bats\n"
+        "\n"
+        '@test "a real case" {\n'
+        "    cat > \"$BATS_TEST_TMPDIR/x\" <<'EOS'\n"
+        '@test "fixture only" {\n'
+        "    run true\n"
+        "}\n"
+        "EOS\n"
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "another real case" {\n'
+        "    run true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert _parse_bats_tests(bats) == ["a real case", "another real case"]
