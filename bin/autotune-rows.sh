@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 46
+#   v46 (2026-12-12): a spent ledger ALWAYS arms the restart, interactive TTY or not (Wayne's
+#     option 2). v32's "default AUTOTUNE_AUTO_RESTART=0 on interactive TTYs" cost a whole night of
+#     measurement: a hand-run `model autotune 3 … 18` halted at 60/60 on row 6 at 05:23, printed
+#     "restart NOT armed: interactive terminal", wrote a 13-row resume plan, and rows 6-18 went
+#     undone because nothing claimed it. The wrapper's 10 s operator popup is the human stop, so
+#     the TTY default duplicated it badly. AUTOTUNE_AUTO_RESTART=0 still opts out, explicitly;
+#     the CI-in-flight refusal is unchanged.
 # Module Version: 45
 #   v45 (2026-12-10): use `_tac_cleanroom_runners_in_flight` at the auto-restart CI guard
 #     instead of bare `pgrep -cf '[R]unner.Worker'` so the restart gate shares the exact
@@ -713,13 +721,15 @@ fi   # end: _autotune_preflight_ok (a pre-flight refusal skips the batch, not th
 # first or the lanes would come up under a stale hold.
 if (( rc == 4 )); then
     _auto_restart_def=1
-    if [[ -z "${AUTOTUNE_AUTO_RESTART+x}" && -t 0 && -t 1 ]]; then
-        _auto_restart_def=0
-    fi
-    if [[ -z "${AUTOTUNE_AUTO_RESTART+x}" && "$_auto_restart_def" == "0" ]]; then
-        echo "=== restart NOT armed: interactive terminal" \
-             "(pass AUTOTUNE_AUTO_RESTART=1 to auto-restart)" | tee -a "$LOG"
-    elif [[ "${AUTOTUNE_AUTO_RESTART:-$_auto_restart_def}" != "1" ]]; then
+    # A SPENT LEDGER ALWAYS ARMS (v33, Wayne 2026-12-12). Until v32 an interactive TTY defaulted
+    # this to 0, so a hand-run sweep that was left unattended halted at the budget and NOTHING
+    # rebooted: measured 2026-12-12, `model autotune 3 … 18` spent 60/60 at row 6 at 05:23, printed
+    # "restart NOT armed: interactive terminal", wrote a 13-row resume plan, and the box sat idle
+    # until morning with rows 6-18 undone.  The guard was right about the risk and wrong about the
+    # remedy: the wrapper already offers a 10 s cancel popup, so the human has a stop, and a TTY
+    # default cannot know whether anyone is still sitting at it.  Opting OUT stays available and
+    # explicit (AUTOTUNE_AUTO_RESTART=0), and the CI refusal below is untouched.
+    if [[ "${AUTOTUNE_AUTO_RESTART:-$_auto_restart_def}" != "1" ]]; then
         echo "=== restart NOT armed: AUTOTUNE_AUTO_RESTART=0 (spent ledger; restart by hand)" | tee -a "$LOG"
     # -x is the right test for an absolute path; `command -v` only finds things on PATH,
     # and this is a full path by default — requiring BOTH failed the arm even when the

@@ -281,3 +281,34 @@ EOF
     [[ "$output" != *"draft-LiLiCorr.gguf"* ]] \
         || { echo "the draft head was offered for a sweep"; return 1; }
 }
+
+@test "ledger: an INTERACTIVE terminal still arms a spent ledger (v33)" {
+    # Measured 2026-12-12: `model autotune 3 … 18` was launched by hand in a terminal and left
+    # unattended. It spent its 60 cycles on row 6 at 05:23, printed
+    #   "=== restart NOT armed: interactive terminal"
+    # wrote a 13-row resume plan, and the box sat idle all night with rows 6-18 undone. v32 had
+    # deliberately defaulted AUTOTUNE_AUTO_RESTART=0 when stdin and stdout were TTYs, to protect a
+    # watcher - but a TTY cannot know whether anyone is still sitting at it, and the wrapper
+    # already offers a 10 s cancel popup as the human stop.
+    #
+    # script(1) gives the wrapper a REAL tty, which is the condition the old default keyed on.
+    # It must go through run_wrapper's seams: the first version called the wrapper directly, so it
+    # had no HEAVY_JOB_HELD and queued on the box-wide GPU lock until the suite timed out.
+    command -v script >/dev/null || skip "script(1) not available"
+    export -f run_wrapper 2>/dev/null || true
+    local ledger_file="$SANDBOX/ledger"
+    printf '63\n' > "$ledger_file"
+    run script -qec "env STUB_CI_WORKERS=0 PATH='$SANDBOX/bin:$PATH' HEAVY_JOB_HELD=1 \
+        TAC_BENCH_HERMETIC=1 LLM_STATE_DIR='$SANDBOX/.llm' TAC_STATE_DIR='$SANDBOX/tac-state' \
+        RESTART_CALLS='$CALLS' TAC_RESUME_RESTART_TOOL='$RECORDER' CUDA_CYCLE_FILE='$ledger_file' \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE='$SANDBOX/suspend' \
+        INVESTIGATOR_GPU_LOCK='$SANDBOX/nonexistent-gpu.lock' AUTOTUNE_RESTART_DELAY=3 \
+        bash '$REPO_ROOT/bin/autotune-rows.sh' --force-live-fleet 999 < /dev/null" /dev/null
+    [[ "$output" != *"interactive terminal"* ]] \
+        || { echo "a spent ledger must not stand down on a TTY"; return 1; }
+    # If the wrapper never reached the ledger, $CALLS is empty and a bare grep would "pass" by
+    # absence - so require the recorder to exist before judging the arm.
+    [ -e "$CALLS" ] || { echo "the wrapper never armed anything under a TTY (no recorder)"; return 1; }
+    grep -q -- '--restart' "$CALLS" \
+        || { echo "an interactive spent ledger must ARM; calls: $(cat "$CALLS")"; return 1; }
+}
