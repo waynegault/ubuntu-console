@@ -9,9 +9,6 @@
     "tests"
   ],
   "python-envs.defaultEnvManager": "ms-python.python:venv",
-  "python-envs.globalSearchPaths": [
-    "${workspaceFolder}/.venv"
-  ],
   "python.analysis.typeCheckingMode": "basic",
   "python.analysis.autoImportCompletions": true,
   "ruff.lineLength": 120,

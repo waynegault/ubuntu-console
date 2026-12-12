@@ -579,7 +579,7 @@ Each network/package step has a cooldown in `~/.openclaw/maintenance_cooldowns.t
 
 ## Testing
 
-The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3600 total tests: 2526 BATS + 1074 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`.
+The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3603 total tests: 2526 BATS + 1077 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`.
 
 ### Running Tests
 
@@ -603,6 +603,33 @@ duplicated BATS half (measured 2026-11-05: the view read 4,3xx against a pytest 
 and moved whenever either half changed). That extension finds `@test` with a regex, so it also invents
 cases from `@test` inside comments and `printf` strings. pytest counts each test once, because the
 bridge makes every BATS case a pytest item.
+
+**Measured on the ASUS ProArt P16 at `d3c96b23` (2026-12-12)** — the same repo, the same tree, two
+numbers, both correct for what they count:
+
+```bash
+.venv/bin/python3 -m pytest tests --collect-only -q   # 4011 collected
+#   = 1470 non-bridge items + 2541 bridge items (the BATS population)
+tools/test-count.sh                                   # 3600 = 2526 BATS + 1074 Python
+```
+
+The panel figure is **pytest's collection plus the BATS extension's own tree**, so 4011 is neither
+pytest's count nor the repo's; `tools/test-count.sh` is the figure the docs gate and CI count. The two
+must not be compared, and a panel total that moves by ~2,500 has gained or lost the extension, not tests.
+
+**The testing stack differs per repo, deliberately — not per box.** Both boxes read the same
+`.vscode/settings.json` (all three files are tracked), so anything that must differ between machines
+belongs in the *machine* scope (`~/.vscode-server/data/Machine/settings.json`), never here:
+
+| Repo | Interpreter manager | Testing providers |
+|---|---|---|
+| `ubuntu-console` | `python-envs.defaultEnvManager: ms-python.python:venv` | pytest (`python.testing.pytestEnabled`) **+** `kherring.bats-test-runner` |
+| `investigator` | `python.useEnvironmentsExtension: false`, `python.venvPath` | pytest only |
+
+So a contributor moving between the two sees different interpreter resolution and a different panel
+total — by design. When changing this file, remember `python-envs.globalSearchPaths` is **`scope:
+machine`** and its default already covers `.venv`: a `${workspaceFolder}` value placed there cannot
+resolve, and was removed from this box's machine settings on 2026-12-12 (`# CE-VSCODE-SCOPE`).
 
 **Per-box bootstrap — the venv is not tracked, so a NEW box has none.** Every command above
 named `.venv/bin/python3`, and nothing in this repo created that venv: measured 2026-10-30 on
@@ -658,8 +685,8 @@ Counts are enforced by `tools/docs-sync-check.sh`; the suite list and its per-ca
 | Function availability | `tactical-console-function-availability.bats` | 2 | 60s | 300s |
 | Unit | `tests/unit/*.bats` | 1880 | 300s | 1200s |
 | Integration | `tests/integration/*.bats` | 173 | 300s | 1200s |
-| Python | `tests/test_*.py` | 1074 | 1000s (`pytest.ini`) | — |
-| **Total** | | **3600** | | |
+| Python | `tests/test_*.py` | 1077 | 1000s (`pytest.ini`) | — |
+| **Total** | | **3603** | | |
 
 **Run pytest from the virtualenv:** `.venv/bin/python3 -m pytest …`. Every pytest on this box is **9.1.1** (checked 2026-09-23, `pytest-timeout` 2.4.0 throughout) and CI pins those two versions. A bare `pytest` is safe here too: `~/.local/bin/pytest` is a **wrapper** that execs the *enclosing project's* `.venv/bin/pytest` (nearest ancestor wins, falling back to the investigator venv outside any project). It used to always exec the investigator venv, so a bare run in this directory used python 3.12.3 with the investigator's site-packages instead of this venv's python 3.14.3 — fixed 2026-09-23, though naming the interpreter remains the unambiguous form. The apt `python3-pytest` (7.4.4) was removed the same day, so the **system python3.12 has no pytest** (and PEP 668 blocks a pip replacement) — nothing here needs it, since CI, VS Code (`python.testing.pytestPath`) and these docs all resolve a virtualenv. `pytest.ini` carries `--strict-markers --strict-config` so a misspelled marker or ini key fails loudly instead of silently filtering nothing, and every marker the BATS bridge applies dynamically (`bats`, `bats_unit`, `bats_fast`, `bats_full`, `bats_integration`, `slow`) is registered there. There is deliberately no `bats_default`: each suite's marker now comes by name from `tests/bats-suites.tsv`, so a name the table gets wrong fails collection instead of quietly filing the suite under a marker no `-m` selection asks for. **Do not add `-n`/`pytest-xdist`**: `tests/conftest.py` serialises each BATS file with an `flock` so two suites never run one file at once, and parallelism fights that. A run that selects BATS suites also takes the box's `bin/heavy-job` lock at collection, so it never competes with an autotune or bench: `bin/heavy-job --status` names the holder, and the wait is bounded — `TAC_HEAVY_JOB_WAIT_S` (default 3600) before the session exits 3 without running anything. A **VS Code Testing panel** run gets a short bound instead (`TAC_HEAVY_JOB_WAIT_S_PANEL`, default 120s): the panel streams nothing while a collection-time wait runs, so an hour-long queue there is indistinguishable from a hung run (measured 2026-12-07 — a live `model bench` held the lock and every BATS selection sat silent), and it now fails within two minutes naming the holder. Wait for the lock rather than killing the run — the earlier behaviour, starting beside a heavy job, made suites 8-15x slower and reported failures that pass in isolation (measured 2026-11-04 at load average 181). Note also that the full run is ~30 min because it bridges all 397 BATS cases, and one of them restarts the **live gateway** — prefer targeted files.
 
