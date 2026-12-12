@@ -17,7 +17,7 @@ Where this box's facts live:
 | What | Where |
 |---|---|
 | `LLAMA_SRC`, `LLAMA_BUILD_DIR`, CUDA arch, FA quants | `ubuntu-console/config/hosts.d/<box>.conf` |
-| Editor test adapter, this file, the local `pyproject.toml` edits | installed by `ubuntu-console/tools/llama-box/install.sh` |
+| Editor test adapter, this file, the root `pytest.ini` | installed by `ubuntu-console/tools/llama-box/install.sh` |
 | The build recipe | `llm-build` in ubuntu-console, driven by `LLAMA_SRC` and `LLAMA_BUILD_DIR` |
 
 Installed by `tools/llama-box/install.sh`; kept out of `git status` by `.git/info/exclude`, so a

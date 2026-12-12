@@ -15,14 +15,19 @@
 #   tools/llama-box/install.sh --check         # report what would change, write nothing
 #   tools/llama-box/install.sh /path/to/repo   # an explicit checkout
 #
-# WHAT IT INSTALLS, all inside the checkout:
+# WHAT IT INSTALLS, all inside the checkout and all UNTRACKED there:
 #   .vscode/settings.json   this box's editor test adapter (rendered from the profile)
 #   .vscode/test.env        the served binary and model store, from the profile
 #   BOX-RULES.md            a pointer to docs/box-sensitive-code.md, this repo's canonical text
-#   pyproject.toml          the local-only edits, applied by apply-pyproject.py
+#   pytest.ini              upstream's three markers, for a run started at the repo root
 #   .git/info/exclude       those paths, so `git status` stays silent about them
 # and it RETIRES tools/build-box.sh, the duplicate build recipe that `llm-build` now covers
 # through LLAMA_SRC.
+#
+# NOTHING TRACKED IS MODIFIED.  An earlier revision edited pyproject.toml (to drop the undeclared
+# `source = "pypi"` and to declare the markers); that left a permanent modification in a repo whose
+# whole point is to stay a mirror, and a pull silently reverted it.  The markers now go in the
+# untracked pytest.ini, and the pypi defect is upstream's to fix.
 # ==============================================================================
 set -euo pipefail
 
@@ -119,23 +124,23 @@ fi
 
 render "$checkout/BOX-RULES.md" 0644 < "$REPO/tools/llama-box/BOX-RULES.md"
 
-if (( check == 1 )); then
-    "$REPO/tools/llama-box/apply-pyproject.py" --check "$checkout/pyproject.toml"
-else
-    "$REPO/tools/llama-box/apply-pyproject.py" "$checkout/pyproject.toml"
-fi
-
-# pyproject.toml is TRACKED upstream and carries the local edits above, so its modification makes
-# `git pull --rebase` refuse with "You have unstaged changes" (measured 2026-12-12).  autostash is
-# the answer, set repo-locally: it stashes the tracked edit, replays, and reapplies it.
-if [[ "$(git -C "$checkout" config --get rebase.autoStash)" == "true" ]]; then
-    say "unchanged: rebase.autoStash=true in $checkout"
-elif (( check == 1 )); then
-    say "would set: rebase.autoStash=true in $checkout"
-else
-    git -C "$checkout" config rebase.autoStash true
-    say "set: rebase.autoStash=true in $checkout"
-fi
+# The markers a root-level pytest run needs.  Upstream declares them in
+# tools/server/tests/pytest.ini, which pytest does not read when the run starts at the repo root,
+# and the editor's adapter rejects both `-c` (it loses test ids) and `-o markers=` ("Unknown
+# command line option").  A root pytest.ini is the shape that works - and it is UNTRACKED, unlike
+# the pyproject.toml edit this replaces: a tracked upstream file carrying a local change shows as a
+# modification, and a pull reverts it silently (measured 2026-12-12, twice).
+render "$checkout/pytest.ini" 0644 <<'EOF'
+# Rendered by ubuntu-console tools/llama-box/install.sh.  Untracked in this checkout on purpose.
+# pytest reads the config nearest its rootdir, so a run started at the repo root never sees
+# tools/server/tests/pytest.ini.  These are upstream's own three markers, repeated so that a root
+# run and the editor's discovery understand -m heavy/slow/serial.
+[pytest]
+markers =
+    heavy: requires a dedicated runner and large model downloads
+    slow: marks tests as slow (deselect with '-m "not slow"')
+    serial
+EOF
 
 # The checkout is a pure upstream mirror, so everything above is untracked there.  Excluding it
 # in .git/info/exclude (never in a tracked .gitignore) keeps `git status` honest without adding
@@ -146,7 +151,7 @@ if (( check == 1 )); then
 else
     mkdir -p "$(dirname -- "$exclude")"
     touch "$exclude"
-    for path in BOX-RULES.md .vscode/; do
+    for path in BOX-RULES.md .vscode/ pytest.ini; do
         if ! grep -qxF -- "/$path" "$exclude"; then
             printf '/%s\n' "$path" >> "$exclude"
             say "excluded: /$path in .git/info/exclude"
@@ -167,7 +172,8 @@ if [[ -e "$retired" ]]; then
 fi
 
 say ""
-say "note: pyproject.toml is TRACKED upstream, so its local edits still show as a modification."
-say "      That one path cannot be excluded; it goes away when the pypi-source fix lands upstream."
+say "note: nothing tracked is modified - 'git status' in the checkout stays empty."
+say "      upstream still names an undeclared source = \"pypi\", so a manual 'poetry check' there"
+say "      exits 1; that is their file to fix, not a local edit to carry."
 
 # end of file

@@ -20,8 +20,14 @@ ubuntu-console/tools/llama-box/install.sh            # into this box's LLAMA_SRC
 | `.vscode/settings.json` | this box's pytest adapter | `.vscode/` is upstream-gitignored |
 | `.vscode/test.env` | rendered from the profile: the served binary, the model store | same |
 | `BOX-RULES.md` | a pointer to `docs/box-sensitive-code.md` | box rules are this repo's standard |
-| `pyproject.toml` | `apply-pyproject.py`: drops the undeclared `source = "pypi"`, registers markers | tracked upstream, so a local edit is a modification that a pull cannot reconcile |
+| `pytest.ini` | the three upstream markers (`heavy`, `slow`, `serial`), so a run started at the repo root knows them | upstream declares them only in `tools/server/tests/pytest.ini`, which a root run does not read |
 | `.git/info/exclude` | the paths above | keeps `git status` silent without a tracked `.gitignore` entry |
+
+**Nothing tracked is modified.** An earlier revision of this directory edited `pyproject.toml`
+itself - to drop the undeclared `source = "pypi"` and to declare the markers. That left a permanent
+modification in a repo whose whole point is to stay a mirror, and a pull reverted it silently
+(measured twice on 2026-12-12). The markers now go in the untracked `pytest.ini`; the `pypi` defect
+is upstream's to fix, and a manual `poetry check` there exits 1 until they do.
 
 It also **retires `tools/build-box.sh`** from the checkout. That script existed only because
 `llm-build` required the build tree to sit inside the checkout it pulled; `LLAMA_SRC` supplies

@@ -70,12 +70,18 @@ worktree. `llm-build` then needed a second, hand-maintained build recipe (`tools
 purely because it could not be pointed at a checkout away from the tree root.
 
 - **Where it lives.** The checkout's box content — this box's editor test adapter, the rules
-  pointer, the local `pyproject.toml` edits — is versioned **in this repo**, under
-  `tools/llama-box/`, and placed into whichever checkout by `llama-box` (or
-  `tools/llama-box/install.sh`, which has `--check`).
-- **The checkout stays a mirror.** Its `git status` shows only the one tracked file the local edit
-  lives in, and `git pull` is a fast-forward instead of a replay. `tools/build-box.sh` is retired:
-  `llm-build` takes `LLAMA_SRC` for the checkout and `LLAMA_BUILD_DIR` for the tree.
+  pointer, a root `pytest.ini` — is versioned **in this repo**, under `tools/llama-box/`, and
+  placed into whichever checkout by `llama-box` (or `tools/llama-box/install.sh`, which has
+  `--check`).
+- **Nothing tracked is modified, at all.** A local change to an upstream file is not box content
+  kept somewhere safe; it is a permanent modification that `git status` reports forever and that a
+  pull silently reverts. The first version of this directory did exactly that to
+  `pyproject.toml`, and `poetry check` was back to its upstream failure twice in one day. If a
+  tracked file seems to need a local edit, the answer is an untracked file that the tool reads
+  (a root `pytest.ini`, a `.vscode` adapter) or an upstream fix — never a working-copy edit.
+- **The checkout stays a mirror.** `git status` is empty and `git pull` is a fast-forward instead
+  of a replay. `tools/build-box.sh` is retired: `llm-build` takes `LLAMA_SRC` for the checkout and
+  `LLAMA_BUILD_DIR` for the tree.
 - **Its history must hold none of it, reflog included.** After the 2026-12-12 move,
   `git reflog expire --expire=now --all && git gc --prune=now` removed the last reachable copies
   and `git fsck --unreachable` reports 0. A rewrite that leaves the box commits in the reflog has
