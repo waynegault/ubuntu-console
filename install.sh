@@ -3,6 +3,10 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.31 (2026-12-12, venv version metadata): deps_install normalises .venv/pyvenv.cfg to the
+#   FULL interpreter version.  uv writes 3.14, and the VS Code Python extension logs
+#   "Invalid version ... micro: -1" and refuses the environment, so the whole suite reads as
+#   absent (measured on this box at 11:09).
 # v1.30 (2026-12-12, restart-resume panel reveal): installs tools/vscode-extensions/qwen-autofocus into
 #   ~/.vscode-server/extensions as local.qwen-autofocus-0.0.1, because the chat view can only be revealed
 #   from inside the extension host - a background palette drive was measured unable to reach the editor.
@@ -321,6 +325,12 @@ deps_install() {
         echo "  no .venv/bin/python3 — dependencies are skipped (create the venv, then re-run)"
         return 0
     fi
+    # uv writes `version_info = 3.14` (major.minor); the VS Code Python extension needs the
+    # FULL version or it logs "Invalid version ... micro: -1" and refuses the environment,
+    # which makes the whole suite look absent (measured 2026-12-12).  Idempotent and silent
+    # when already correct.
+    "$repo/tools/venv-version-info.sh" "$repo/.venv" >/dev/null 2>&1 \
+        || echo "  WARNING: could not normalise .venv/pyvenv.cfg (VS Code may label it 3.x)"
     if "$py" -c 'import numpy, scipy' >/dev/null 2>&1
     then
         echo "  $py — kgraph runtime deps present (numpy, scipy; skipped)"
