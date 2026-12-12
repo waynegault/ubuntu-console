@@ -593,16 +593,19 @@ The project uses two test frameworks: **BATS** (bash automated testing) for shel
 | `bats tests/tactical-console-fast.bats --timing` | Single BATS file directly | ~2 min |
 | `.venv/bin/python3 -m mypy` | Type checks (mypy; config in `pyproject.toml`) | ~30s |
 | `.venv/bin/pyright` | Type checks (pyright; config in `pyproject.toml`) | ~30s |
-| VS Code Testing panel (flask icon) | pytest tree plus a native BATS tree (`kherring.bats-test-runner`, recommended in `.vscode/extensions.json`) — click ► on any test; the two trees overlap, see below | Varies |
+| VS Code Testing panel (flask icon) | pytest tree alone — click ► on any test | Varies |
 | `tools/test-count.sh` | The accurate test count, with the BATS/Python split | ~1 s |
 
 **Counting tests: use `tools/test-count.sh`, not the Testing view's headline number.** The view sums
-every registered provider, and the `kherring.bats-test-runner` extension lists each `.bats` file and
-each `@test` a *second* time beside the pytest bridge — so its total is pytest's count plus a
-duplicated BATS half (measured 2026-11-05: the view read 4,3xx against a pytest collection of 2,577,
-and moved whenever either half changed). That extension finds `@test` with a regex, so it also invents
-cases from `@test` inside comments and `printf` strings. pytest counts each test once, because the
-bridge makes every BATS case a pytest item.
+every registered provider, and it used to sum two here: pytest plus `kherring.bats-test-runner`,
+which listed each `.bats` file and each `@test` a *second* time beside the pytest bridge (measured
+2026-11-05: the view read 4,3xx against a pytest collection of 2,577, and moved whenever either half
+changed). That extension also finds `@test` with a regex, so it invents cases from `@test` text in
+comments and `printf` strings. **It was removed from both boxes and from
+`.vscode/extensions.json` on 2026-12-12**, so the view now lists pytest alone — and
+`tools/test-count.sh` prints the panel's figure with the providers it sums, so neither headline is
+mistaken for a count. pytest counts each test once, because the bridge makes every BATS case a
+pytest item.
 
 **Measured on the ASUS ProArt P16 at `d3c96b23` (2026-12-12)** — the same repo, the same tree, two
 numbers, both correct for what they count:
@@ -623,7 +626,7 @@ belongs in the *machine* scope (`~/.vscode-server/data/Machine/settings.json`), 
 
 | Repo | Interpreter manager | Testing providers |
 |---|---|---|
-| `ubuntu-console` | `python-envs.defaultEnvManager: ms-python.python:venv` | pytest (`python.testing.pytestEnabled`) **+** `kherring.bats-test-runner` |
+| `ubuntu-console` | `python-envs.defaultEnvManager: ms-python.python:venv` | pytest (`python.testing.pytestEnabled`) — the BATS tree comes from `tests/test_bats_bridge.py`, one item per case |
 | `investigator` | `python.useEnvironmentsExtension: false`, `python.venvPath` | pytest only |
 
 So a contributor moving between the two sees different interpreter resolution and a different panel

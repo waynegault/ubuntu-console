@@ -5,12 +5,17 @@
 # ==============================================================================
 # Why this exists (measured 2026-11-05): the VS Code Testing view's headline
 # number is NOT a count of tests.  It sums every registered test provider, and
-# this workspace has two — ms-python.python (pytest) and kherring.bats-test-runner,
-# which lists every .bats file and every @test a SECOND time beside the pytest
+# this workspace had two — ms-python.python (pytest) and kherring.bats-test-runner,
+# which listed every .bats file and every @test a SECOND time beside the pytest
 # bridge that already exposes each case.  The view read 4,3xx while pytest
 # collected 2,577, and moved whenever either half changed; the BATS half of its
-# total is also parsed by regex, so it even invents cases from @test text inside
+# total was also parsed by regex, so it even invented cases from @test text inside
 # comments and printf strings.
+#
+# The extension was removed on both boxes on 2026-12-12, so the panel now lists
+# pytest alone.  The panel figure is still printed, computed from whatever
+# providers ARE installed, because an extension can return and the question
+# "is this headline a count?" recurs the moment it does.
 #
 # pytest is the count of record because tests/test_bats_bridge.py makes every
 # BATS @test a pytest item, so pytest reports each test exactly once.
@@ -18,7 +23,10 @@
 # Usage:
 #   tools/test-count.sh
 # ==============================================================================
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-12): the panel figure reads VS Code's extension REGISTRY, not the extension
+#     directory — an uninstalled extension leaves its directory on disk until the window
+#     reloads, so the glob reported 6557 for a panel listing 4015 (measured).
 #   v2 (2026-12-12): prints the VS Code panel's figure beside the repo's, computed from the
 #     provider set installed on this box and labelled with which providers it sums, so
 #     neither box's headline is mistaken for a count.
@@ -96,16 +104,19 @@ printf '  full suite (pytest.ini + nas/)      %6s\n' "$full_total"
 # measured 2026-12-12, the ASUS box read 4011 with it and the Dell read 4010 without, at
 # commits one case apart — so the panel figure names the providers it sums, never a bare
 # total.
+# THE REGISTRY IS THE ORACLE, NOT THE DIRECTORY (measured 2026-12-12).  Uninstalling leaves the
+# extension's directory on disk until the window reloads, so a directory glob reported the BATS
+# tree as installed while VS Code's own registry had already dropped it — the figure would have
+# said 6557 for a panel that lists 4015.  Read `extensions/extensions.json`, which is what the
+# editor loads.
 panel_total="$tests_total"
 panel_note="pytest alone"
-for _ext in "$HOME"/.vscode-server/extensions/kherring.bats-test-runner-* \
-            "$HOME"/.vscode/extensions/kherring.bats-test-runner-*; do
-    # swallow-ok: no extension directory IS the "not installed" answer, handled below
-    [[ -d "$_ext" ]] || continue
+_ext_json="$HOME/.vscode-server/extensions/extensions.json"
+[[ -f "$_ext_json" ]] || _ext_json="$HOME/.vscode/extensions/extensions.json"
+if [[ -f "$_ext_json" ]] && grep -q 'kherring.bats-test-runner' "$_ext_json"; then
     panel_total=$((panel_total + bridge_total))
     panel_note="pytest + BATS tree; BATS counted twice"
-    break
-done
+fi
 
 printf '\n'
 printf '  VS Code panel (pytest + BATS tree)  %6s   (%s)\n' "$panel_total" "$panel_note"

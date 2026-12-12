@@ -269,7 +269,7 @@ Recorded 2026-12-12 at `d4918c33`, on `ProArtH7607` / `aarch64`:
 | `.vscode/` tracked? | yes — all three files, so your workspace settings are byte-identical |
 | `pytest tests --collect-only -q` | **4011** = 1470 non-bridge + 2541 bridge |
 | `tools/test-count.sh` | **3600** = 2526 BATS + 1077 Python |
-| `kherring.bats-test-runner` | installed (`0.1.3`) |
+| `kherring.bats-test-runner` | **removed 2026-12-12** at Wayne's instruction (was `0.1.3`) |
 | `pyvenv.cfg` `version_info` | `3.14.10` (after the fix) |
 | testing stack | `python-envs` manager + pytest + BATS tree |
 | `investigator` (different repo) | `useEnvironmentsExtension: false`, pytest only |
@@ -305,13 +305,17 @@ REPLY:
    key now present:
 ```
 
-**B. The BATS extension — a decision for the Dell, not an instruction.** You removed
-`kherring.bats-test-runner`; the ASUS box still has it, and the numbers now make the case plainly:
+**B. The BATS extension — settled, for both boxes.** You removed `kherring.bats-test-runner`;
+**the ASUS box removed it too on 2026-12-12**, and `.vscode/extensions.json` no longer recommends it,
+so neither box carries a stale "recommended but not installed" nudge.
 
-| | ASUS (installed) | Dell (removed) |
+| | ASUS (removed 2026-12-12) | Dell (removed) |
 |---|---|---|
 | pytest's collection | 4015 | 4010 |
-| **VS Code panel headline** | **6557** | **~4010** |
+| **VS Code panel headline** | **~4015** | **~4010** |
+
+The pair that decided it, kept as evidence: **6557 with the extension / 4010 without**, at commits
+one case apart — that gap is the duplicate tree, not tests.
 
 `tools/test-count.sh` (v2, 2026-12-12) prints both figures and labels which providers it sums, so
 neither headline is a trap any more. The question is only whether you use the **native BATS tree**
@@ -329,6 +333,83 @@ STATUS:  open
 ```text
 REPLY:
    I use the native BATS tree:  yes / no
+```
+
+---
+
+## 7. (Follow-up, 2026-12-12) The runner supervisor, and the one drop-in that is a defect anywhere
+
+This is **not** a request that the Dell copy the ASUS box. The two boxes serve CI by different
+mechanisms and, after comparison, **same is not the optimum** — but one of the three differences
+is a live defect on a bare listener, whichever box carries it.
+
+### What differs, measured
+
+| | ASUS (`ProArtH7607`) | Dell, from your item-4 reply |
+|---|---|---|
+| Process | bare `Runner.Listener` (pid 449) from `actions-runner-ubuntu-console/` | bare `Runner.Listener` (pid 227106) from `actions-runner-console/` |
+| Supervisor | **inside** a user unit | **launched directly** |
+| Unit | `github-actions-runner-ubuntu-console.service` (Restart=always) | the name my item 4 quoted does **not** exist there |
+| Drop-ins | **three**, in `…service.d/` | none |
+
+So the process shape is already the same. The ASUS box **wraps** it, and its three drop-ins are not
+decoration — each exists because of a measured incident on that box:
+
+- `90-cpu-isolation` — keeps CI off the CPUs an autotune is measuring. Measured without it: a chunk
+  ran at **0.9 cycles/min against 3.05** on a clear box, which demotes rows to `indicative`.
+  **Likely irrelevant to a 4 GB-card box that does not run autotune** — yours to judge, not mine.
+- `91-stop-budget` — bounds the stop wait so a deliberate poweroff reaches `poweroff.target` before
+  WSL tears the instance down 10 s later.
+- `92-stop-signal` — makes `systemctl --user stop` **actually stop the listener**. Without it,
+  `KillMode=process` + no signal trap (runners install none unless `RUNNER_MANUALLY_TRAP_SIG` is
+  set) means a stop kills `run.sh` and leaves `Runner.Listener` **parentless but still holding the
+  GitHub session**, and the restart then asks for a runner that is already taken.
+
+> **Caveat, checked 2026-12-12 — and it changes the ask.** `92-stop-signal.conf` and
+> `91-stop-budget.conf` exist **only** in the ASUS box's `~/.config/systemd/user/…service.d/`.
+> `systemd/` in this repo carries `runner-cpu-isolation.conf` and **nothing for the other two**,
+> so there is no tracked file to copy and nothing for `install.sh` to place. That is a gap on the
+> **ASUS** side, not an instruction to you: the fix belongs in the repo first (three versioned
+> drop-ins plus installer entries), and I will land it before asking any box to install them.
+
+### The ask — measure first, then decide
+
+I will not name your drop-in path: your unit does not exist under the name the repo's docs record,
+so any path I wrote would be a guess. Run these and paste the output:
+
+```bash
+cd /home/wayne/github-wsl/ubuntu-console
+systemctl --user list-units 'github-actions-runner*' 'actions.runner*' --all --no-legend
+systemctl --user show "$(systemctl --user list-units 'github-actions-runner*' --all --no-legend | awk '{print $1}' | head -1)" \
+  -p Id -p FragmentPath -p DropInPaths -p Restart -p KillMode -p KillSignal -p ExecStart
+ls -d ~/.config/systemd/user/*.service.d 2>/dev/null
+```
+
+Then answer three things:
+
+1. **Is there a unit at all?** If `FragmentPath` is empty, the listener is unsupervised, and a
+   reboot or crash leaves CI offline until someone starts it by hand (`ci-runner-guard.timer` covers
+   a killed *sweep*, not a dead *boot*).
+2. **Does `systemctl --user stop <unit>` actually stop the listener?** Run it, then
+   `pgrep -af '[R]unner\.Listener'`. A surviving listener is the `92-stop-signal` defect; the ASUS
+   box's drop-in is `systemd/runner-*-stop-signal.conf` in the *repo* (`d467e12e` landed the guard
+   reading both scopes), so check whether it is installed on your box before copying anything.
+3. **Which drop-ins, if any, does your box need?** Answer by incident: does an autotune ever run
+   there (→ CPU isolation), and does a deliberate poweroff ever fail to reach `poweroff.target`
+   (→ stop budget)?
+
+**What I will not do:** ask ASUS to drop its wrapper to "match" the Dell. The wrapper is what
+survives a reboot and what the clean-room hold can stop, and this box measures on the shared card —
+so the ASUS keeps it. The Dell's answer may legitimately be "no wrapper, no drop-ins"; it must just
+be an answer, not an omission.
+
+STATUS:  open
+
+```text
+REPLY:
+   unit (Id / FragmentPath):
+   stop stops the listener?  yes / no
+   drop-ins needed:
 ```
 
 ---
