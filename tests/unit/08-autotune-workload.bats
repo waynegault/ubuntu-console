@@ -1549,16 +1549,33 @@ EOF
     local src joined guard_line save_line
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
     # The condition is wrapped across lines, so match a copy whose continuations are
-    # joined: that pins the RULE (which flag reaches the guard), not the line's shape.
+    # joined: that pins the RULE (which signals reach the guard), not the line's shape.
     joined=$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$REPO_ROOT/scripts/autotune-model.sh" \
         | tr -s '[:space:]' ' ')
-    [[ "$joined" == *'[[ "${_meas_collapse:-0}" == "1" ]] || __autotune_collapse_verdict'* ]]
+    # THREE SIGNALS REACH THE GUARD (f74b4d15, 2026-12-12): the sticky flag, the row's OWN
+    # quick-vs-certified comparison, and the registry comparison.  The middle term replaced
+    # a bare `__autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}"`
+    # because pitting a cold quick probe against a filled certification is EXPECTED on a
+    # discrete card, not a collapse — it discarded row 3's best certifying figure (10.93
+    # tps at SM 1837 MHz, against a 34.46 tps cold probe).  Suite 08 is nightly-only, so
+    # this case went red when the guard changed and no push CI saw it: pin the three.
+    [[ "$joined" == *'[[ "${_meas_collapse:-0}" == "1" ]] || __autotune_row_quick_collapsed'* ]] \
+        || { echo "the sticky collapse flag must still reach the guard"; return 1; }
+    [[ "$joined" == *'|| __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"'* ]] \
+        || { echo "the REGISTRY comparison must still reach the guard"; return 1; }
     [[ "$src" == *'NOT SAVING this row'* ]]
-    guard_line=$(grep -nF 'NOT SAVING this row' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    # THE GUARD IS THE ECHO, NOT THE FIRST MENTION OF IT (2026-12-12): the phrase also
+    # appears in `__autotune_row_quick_collapsed`'s docstring, so `head -1` anchored the
+    # line number to a COMMENT ~3000 lines above the branch and the window below it held no
+    # `exit 3`.  The emitted text names the rule; the comment only describes it.
+    guard_line=$(grep -nF 'NOT SAVING this row: a collapsed measurement' \
+        "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
     save_line=$(grep -nF '__llm_autotune_profile_save "$MODEL_FILE"' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
     [[ -n "$guard_line" && -n "$save_line" && "$guard_line" -lt "$save_line" ]] \
         || { echo "the collapse guard must run before the profile save (guard=$guard_line save=$save_line)"; return 1; }
-    sed -n "${guard_line},$((guard_line + 4))p" "$REPO_ROOT/scripts/autotune-model.sh" | grep -qF 'exit 3' \
+    # The guard's own block is echo, two _COLLAPSE_DETAIL assignments, a comment, `exit 3`;
+    # six lines of headroom keeps that shape pinnable without reaching the next branch.
+    sed -n "${guard_line},$((guard_line + 6))p" "$REPO_ROOT/scripts/autotune-model.sh" | grep -qF 'exit 3' \
         || { echo "the collapse guard must exit 3, the adapter backstop"; return 1; }
 }
 
