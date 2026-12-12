@@ -6,7 +6,18 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 11
+# Module Version: 13
+#   v13 (2026-12-12): the refused-cancel hint stops naming THIS box's runner unit.  It said
+#     `systemctl --user stop github-actions-runner-ubuntu-console.service`, and the Dell serves
+#     CI with no unit at all — a single-box literal in shared code, which is the thing
+#     docs/box-sensitive-code.md §1 item 3 forbids.  The instruction is now what actually
+#     clears a queued box on either box: cancel the QUEUED runs first, then the running one.
+#   v12 (2026-12-12): `_tac_ci_queue_behind` counts FOUR waiting statuses, not one.  Measured
+#     at 21:49 GMT, minutes after v11 landed: this box's own CI run for that push read
+#     `pending`, and the `queued`-only filter named only the Secret Scan run beside it — the
+#     count that decides `[c]` was short by the run that mattered.  `gh run list --json
+#     status` reports queued, pending, requested and waiting for runs no runner has started;
+#     all four now count, and the refusal prints which spelling each run carries.
 #   v11 (2026-12-12): the gate counts the QUEUE behind the running job.  Measured that day at
 #     21:16-21:19 GMT in Wayne's `model autotune 1`: `[c]` cancelled run 49019242359, and at
 #     21:19:43 the freed runner picked up run 49027286739 — a run created at 21:16:23, BEFORE
@@ -486,8 +497,8 @@ _tac_ci_runs_running_jobs() {
     return 0
 }
 
-# _tac_ci_queue_behind [gh] — "<run_id>|<workflow>" per run WAITING for a runner, excluding
-# the job this box is already executing.  Returns 1 when nothing is waiting.
+# _tac_ci_queue_behind [gh] — "<run_id>|<workflow>|<status>" per run WAITING for a runner,
+# excluding the job this box is already executing.  Returns 1 when nothing is waiting.
 #
 # MEASURED 2026-12-12 21:16-21:19 GMT (Wayne's `model autotune 1`): `[c]` cancelled run
 # 49019242359 and, 3 min later, the freed runner picked up run 49027286739 — created at
@@ -500,7 +511,14 @@ _tac_ci_runs_running_jobs() {
 _tac_ci_queue_behind() {
     local _gh="${1:-${TAC_GH_BIN:-gh}}"
     local _sel _rows="" _running="" _skip=" " _status _id _name _found=0
-    _sel='.[] | select(.status=="queued" or .status=="in_progress") | "\(.status)|\(.databaseId)|\(.workflowName)"'
+    # FOUR SPELLINGS OF "WAITING", not one (measured 2026-12-12 21:49 GMT, minutes after
+    # v11 landed): this box's own CI run for the push read `pending`, and a `queued`-only
+    # filter named only the Secret Scan run beside it — so the count that decides `[c]` was
+    # short by the run that mattered.  `gh run list --json status` reports queued, pending,
+    # requested and waiting for runs no runner has started; all four are counted, and a
+    # status this box has not seen is left out (the settle's takeover arm is the backstop).
+    _sel='.[] | select(.status=="queued" or .status=="pending" or .status=="requested" or .status=="waiting")'
+    _sel="$_sel"' | "\(.status)|\(.databaseId)|\(.workflowName)"'
     if _running="$(_tac_ci_runs_running_jobs "$_gh")"
     then
         _skip="$(printf '%s\n' "$_running" | cut -d'|' -f1 | tr '\n' ' ')"
@@ -511,9 +529,9 @@ _tac_ci_queue_behind() {
     [[ -n "$_rows" ]] || return 1
     while IFS='|' read -r _status _id _name
     do
-        [[ "$_status" == "queued" && -n "$_id" ]] || continue
+        [[ -n "$_id" ]] || continue
         [[ "$_skip" == *" $_id "* ]] && continue
-        printf '%s|%s\n' "$_id" "${_name:-unknown workflow}"
+        printf '%s|%s|%s\n' "$_id" "${_name:-unknown workflow}" "$_status"
         _found=1
     done <<< "$_rows"
     (( _found == 0 )) && return 1
@@ -627,15 +645,15 @@ _tac_ci_cancel_in_flight() {
     return 1
 }
 
-# _tac_ci_queue_lines <backlog> — one "queued: run <id> (<workflow>)" warning per waiting run.
-# Split out so the gate can name the queue in three places (the no-terminal refusal, the
-# prompt, and the refused cancel) without repeating the read loop.
+# _tac_ci_queue_lines <backlog> — one "queued: run <id> (<workflow>, <status>)" warning per
+# waiting run.  Split out so the gate can name the queue in three places (the no-terminal
+# refusal, the prompt, and the refused cancel) without repeating the read loop.
 _tac_ci_queue_lines() {
-    local _qid="" _qwf=""
-    while IFS='|' read -r _qid _qwf
+    local _qid="" _qwf="" _qst=""
+    while IFS='|' read -r _qid _qwf _qst
     do
         [[ -n "$_qid" ]] || continue
-        _tac_cleanroom_warn "      queued: run $_qid ($_qwf)"
+        _tac_cleanroom_warn "      queued: run $_qid ($_qwf, ${_qst:-queued})"
     done <<< "$1"
 }
 
@@ -884,8 +902,8 @@ _tac_ci_gate() {
                     "    (measured 2026-12-12 21:16-21:19 GMT: run 49019242359 was cancelled and" \
                     "run 49027286739 — created at 21:16:23, before the cancel — took the runner)"
                 _tac_cleanroom_warn \
-                    "    [w] waits for CI to fall idle; to stop the runner by hand:" \
-                    "systemctl --user stop github-actions-runner-ubuntu-console.service"
+                    "    [w] waits for CI to fall idle.  To clear a queued box by hand, cancel" \
+                    "the QUEUED runs first (gh run cancel <id>), then the running one."
                 return 7   # 7 = a cancel cannot clear the box; nothing was measured
             fi
             _tac_ci_cancel_in_flight || return 7   # 7 = the cancel failed; refuse

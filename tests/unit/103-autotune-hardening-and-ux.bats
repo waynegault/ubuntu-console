@@ -529,15 +529,19 @@ STUB
     # runner to run 49027286739 — created three minutes earlier.  Cancelling one run cannot
     # clear a box that has another waiting, so the arm is refused BEFORE anything is
     # cancelled, and the refusal names the run that would have taken over.
-    # What this case would catch: a cancel that melts the queue one run at a time, and a
-    # refusal that leaves the operator without the queued run's id.
+    # TWO SPELLINGS OF WAITING are in the fixture on purpose: at 21:49 GMT this box's own run
+    # read `pending` while its neighbour read `queued`, and a `queued`-only filter was short
+    # by the run that mattered.
+    # What this case would catch: a cancel that melts the queue one run at a time, a refusal
+    # that leaves the operator without the queued run's id, and a counter that misses
+    # `pending`/`requested`/`waiting` because it only knows `queued`.
     # The companion property — a run whose JOB is in_progress here reads `queued` at run
     # level and is NOT counted as waiting — is pinned by the case above: it still cancels.
     local _gh="$SANDBOX/stub-gh-queue"
     cat > "$_gh" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
-    "run list")   printf 'in_progress|4242|CI\nqueued|5151|CI\n'; exit 0 ;;
+    "run list")   printf 'in_progress|4242|CI\nqueued|5151|CI\npending|6161|CI\n'; exit 0 ;;
     "run cancel") printf 'cancelled %s\n' "$3" >> "$CANCEL_LOG"; exit 0 ;;
 esac
 if [[ "$1" == "api" ]]; then
@@ -560,7 +564,9 @@ STUB
     [ "$status" -eq 7 ] || { echo "out: $output"; return 1; }
     [[ ! -s "$CANCEL_LOG" ]] || { echo "a queued box was cancelled anyway: $(cat "$CANCEL_LOG")"; return 1; }
     [[ "$output" == *"REFUSING the cancel"* ]] || { echo "out: $output"; return 1; }
-    [[ "$output" == *"queued: run 5151"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"2 run(s) are QUEUED"* ]] || { echo "the count missed a waiting run: $output"; return 1; }
+    [[ "$output" == *"queued: run 5151 (CI, queued)"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"queued: run 6161 (CI, pending)"* ]] || { echo "the pending spelling was not counted: $output"; return 1; }
 }
 
 @test "ci gate: after a cancel, the run that takes the runner is NAMED, at once" {
