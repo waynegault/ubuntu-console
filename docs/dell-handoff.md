@@ -276,6 +276,63 @@ Recorded 2026-12-12 at `d4918c33`, on `ProArtH7607` / `aarch64`:
 
 ---
 
+## 6. (Follow-up, 2026-12-12) One analysis key to add, and one extension question
+
+Your item 1 reply listed `python.analysis.excludeLibraryDiagnostics` as **ABSENT** here and noted
+it is *present on ASUS*. Your box reads third-party library diagnostics in the Problems panel; this
+box does not. It is a `scope: machine` key, so it cannot be shared through the tracked workspace
+file — only you can set it.
+
+**A. Add it (decided).**
+
+```bash
+python3 - <<'EOF'
+import json, pathlib
+p = pathlib.Path.home() / ".vscode-server/data/Machine/settings.json"
+d = json.loads(p.read_text() or "{}")
+d["python.analysis.excludeLibraryDiagnostics"] = True
+p.write_text(json.dumps(d, indent=2) + "\n")
+print(json.dumps(d, indent=2, sort_keys=True))
+EOF
+```
+
+Then **reload the window** (`Developer: Reload Window`) so Pylance re-reads the machine scope.
+
+STATUS:  answered
+
+```text
+REPLY:
+   key now present:
+```
+
+**B. The BATS extension — a decision for the Dell, not an instruction.** You removed
+`kherring.bats-test-runner`; the ASUS box still has it, and the numbers now make the case plainly:
+
+| | ASUS (installed) | Dell (removed) |
+|---|---|---|
+| pytest's collection | 4015 | 4010 |
+| **VS Code panel headline** | **6557** | **~4010** |
+
+`tools/test-count.sh` (v2, 2026-12-12) prints both figures and labels which providers it sums, so
+neither headline is a trap any more. The question is only whether you use the **native BATS tree**
+— runnable with `bats` directly rather than through pytest. If you do not, removing it was the
+better call: the extended tree double-counts the BATS half, regex-scrapes `@test` (it once invented
+cases from comments and `printf` strings), and spawns one `bats` per file.
+
+**Do not ask ASUS to match you, or you to match ASUS, for symmetry's sake.** The workspace
+`.vscode/settings.json` is tracked, so both boxes already *run* the same command
+(`.venv/bin/pytest tests`); only the panel's headline differs. Say which you use, and the other
+box takes that answer.
+
+STATUS:  open
+
+```text
+REPLY:
+   I use the native BATS tree:  yes / no
+```
+
+---
+
 ## Returning the answers
 
 Leave the replies in this file and commit them under your own identity, so the git history names

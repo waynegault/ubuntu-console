@@ -18,7 +18,11 @@
 # Usage:
 #   tools/test-count.sh
 # ==============================================================================
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-12): prints the VS Code panel's figure beside the repo's, computed from the
+#     provider set installed on this box and labelled with which providers it sums, so
+#     neither box's headline is mistaken for a count.
+#   v1 (2026-11-05): the pytest/BATS split.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -82,9 +86,32 @@ printf '    via the BATS bridge               %6s   (%s cases + %s meta-cases)\n
     "$bridge_total" "$bats_total" "$meta_total"
 printf '    plain Python items                %6s\n' "$python_total"
 printf '  full suite (pytest.ini + nas/)      %6s\n' "$full_total"
+# THE PANEL FIGURE, MEASURED RATHER THAN DESCRIBED (2026-12-12).  The total below used to
+# be a sentence telling the reader the view "counts the BATS half twice"; both boxes then
+# had to work out by hand whether it applied.  It is now the number itself, computed from
+# the provider set actually installed on THIS box, so neither headline can be mistaken
+# for a count.
+#
+# The BATS tree is a second provider only while kherring.bats-test-runner is installed:
+# measured 2026-12-12, the ASUS box read 4011 with it and the Dell read 4010 without, at
+# commits one case apart — so the panel figure names the providers it sums, never a bare
+# total.
+panel_total="$tests_total"
+panel_note="pytest alone"
+for _ext in "$HOME"/.vscode-server/extensions/kherring.bats-test-runner-* \
+            "$HOME"/.vscode/extensions/kherring.bats-test-runner-*; do
+    # swallow-ok: no extension directory IS the "not installed" answer, handled below
+    [[ -d "$_ext" ]] || continue
+    panel_total=$((panel_total + bridge_total))
+    panel_note="pytest + BATS tree; BATS counted twice"
+    break
+done
+
 printf '\n'
-printf 'The VS Code Testing view total is not one of these numbers: BATS Test\n'
-printf 'Runner lists every .bats file and @test beside the pytest bridge, so it\n'
-printf 'counts the BATS half twice.\n'
+printf '  VS Code panel (pytest + BATS tree)  %6s   (%s)\n' "$panel_total" "$panel_note"
+printf '\n'
+printf 'The panel figure is not a test count: it sums the registered providers, so with\n'
+printf 'kherring.bats-test-runner installed the BATS half appears twice.  Compare the\n'
+printf 'panel with a panel, and a count with "BATS @test cases" + "plain Python items".\n'
 
 # end of file
