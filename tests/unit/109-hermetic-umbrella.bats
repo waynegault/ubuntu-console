@@ -75,4 +75,41 @@ setup() {
     [[ "$output" == *"CENSUS_END"* ]]
 }
 
+
+
+@test "umbrella: the hold does not defer to the runner's cgroup" {
+    # MEASURED 2026-12-12: every process a CI job spawns carries
+    # .../github-actions-runner.service in its cgroup, so the hold's "systemd owns it, leave it
+    # alone" branch skipped the fixture pid and printed "runners: none running" ONLY on the
+    # runner.  Reproduced here by stubbing `ps` to report that cgroup line — no process is
+    # moved, and the code reads exactly the input it would see there.
+    #
+    # FALSIFICATION: drop the TAC_TEST_HERMETIC guard around the cgroup lookup in
+    # _tac_cleanroom_hold_runners and this case reads "none running" with HELD empty.
+    local _stub="$BATS_TEST_TMPDIR/bin"
+    mkdir -p "$_stub"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "0::/user.slice/user-1000.slice/user@1000.service/app.slice/github-actions-runner.service"\n' > "$_stub/ps"
+    chmod +x "$_stub/ps"
+    sleep 60 &
+    local _rp=$!
+    run env PATH="$_stub:$PATH" TAC_TEST_HERMETIC=1 STUB_RUNNERS="$_rp|$SANDBOX/idle-runner" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() { return 0; }
+        _tac_cleanroom_runner_units() { :; }
+        _tac_cleanroom_runner_pids()   { printf "%s\n" "${STUB_RUNNERS:-}"; }
+        _tac_cleanroom_runner_busy_dir() { return 1; }
+        _tac_cleanroom_runner_ctl() { return 0; }
+        AUTOTUNE_CLEAN_ROOM_REAP_UNSUPERVISED=0
+        _tac_cleanroom_enter "$1" "" "" ""
+        printf "HELD=%s\n" "${_TAC_CLEANROOM_RUNNERS_HELD[*]-}"
+    ' _ "$REPO_ROOT"
+    kill -CONT "$_rp" 2>/dev/null || true
+    kill "$_rp" 2>/dev/null || true
+    [[ "$output" == *"HELD=$_rp|"* ]] || {
+        echo "$output"
+        echo "the hold deferred to the runner cgroup: fixture pid $_rp was skipped"
+        return 1
+    }
+}
+
 # end of file

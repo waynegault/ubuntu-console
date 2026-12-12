@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 9
+# Module Version: 10
+#   v10 (2026-12-12): the hold's cgroup check honours the hermetic umbrella.  v9 CHANGED this
+#     block in a worktree that was never committed — the edit did not reach the tree, so the
+#     runner kept skipping fixture pids as "systemd owns it" and printed "runners: none
+#     running" while every local run passed.  Reproduced by stubbing `ps` with the runner's
+#     own cgroup line (EXIT=0 HELD=), fixed, and pinned by case 6 of suite 109.
 #   v9 (2026-12-12): the hold's pid loop does not defer to a cgroup under the hermetic
 #     umbrella.  Every CI job child inherits .../github-actions-runner*.service, so the
 #     fixtures suite 88 spawns were skipped as "systemd owns it" and the hold reported
@@ -212,9 +217,23 @@ _tac_cleanroom_hold_runners() {
     while IFS='|' read -r _pid _dir
     do
         [[ "${_pid:-}" =~ ^[0-9]+$ ]] || continue
-        # swallow-ok: an exited pid has no cgroup; treat as unit-less
-        _pcg="$(ps -o cgroup= -p "$_pid" 2>/dev/null)" || _pcg=""
-        _punit="$(_tac_cgroup_unit "$_pcg")"
+        # THE CGROUP TEST IS THE CI TRAP (2026-12-12).  Every process a CI job spawns inherits
+        # the job's cgroup — measured on this box: the listener sits in
+        # user@1000.service/app.slice/github-actions-runner.service, and a child of it keeps
+        # that path — so a fixture pid is classified "systemd owns it, leave it alone" and the
+        # hold reports "runners: none running" ONLY on the runner, where the shell's own
+        # cgroup is non-systemd (locally 0::/non-systemd, which is why it passed here every
+        # time).  A hermetic run's pids are fixtures with no service lifecycle, so the
+        # umbrella skips the lookup.  MEASURED 2026-12-12: with `ps` stubbed to report the
+        # runner's cgroup, the hold printed "runners: none running" and EXIT=0 HELD= — the
+        # exact CI output — and this branch is why.
+        if [[ "${TAC_TEST_HERMETIC:-0}" == "1" ]]; then
+            _punit=""
+        else
+            # swallow-ok: an exited pid has no cgroup; treat as unit-less
+            _pcg="$(ps -o cgroup= -p "$_pid" 2>/dev/null)" || _pcg=""
+            _punit="$(_tac_cgroup_unit "$_pcg")"
+        fi
         if [[ "$_punit" == actions.runner.* || "$_punit" == github-actions-runner*.service ]]; then
             continue
         fi
