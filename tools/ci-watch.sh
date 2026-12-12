@@ -19,7 +19,9 @@
 # With no <sha> the tip of origin/main is used.  Exit: 0 the run concluded success; 1 the run
 # concluded anything else; 2 no run appeared within the timeout (a NOT-RUN, never a pass).
 #
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-12): stderr through one `warn` helper and every non-0/1 exit explained, so the
+#     tool adds no §18.3 row of its own.
 #   v1 (2026-12-12): first cut, from the three watching failures above.
 set -uo pipefail
 
@@ -38,8 +40,15 @@ while (( $# > 0 )); do
     esac
 done
 
+# warn — one message per call, on stderr, the shape tools/check-hooks-path.sh uses.
+warn() {
+    {
+        printf 'ci-watch: %s\n' "$*"
+    } >&2
+}
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT" || exit 64
+cd "$REPO_ROOT" || exit 64   # 64 = EX_USAGE (not run from the repo)
 
 if [[ -z "$SHA" ]]; then
     # swallow-ok: an offline box keeps the local ref, which is still a valid sha to watch
@@ -72,9 +81,8 @@ while (( SECONDS < deadline )); do
     sleep "$POLL"
 done
 if [[ -z "$RUN" ]]; then
-    printf 'ci-watch: NO RUN for %s on workflow %s within %s min — a NOT-RUN, not a pass\n' \
-        "$SHORT" "$WORKFLOW" "$TIMEOUT_MIN" >&2
-    exit 2
+    warn "NO RUN for $SHORT on workflow $WORKFLOW within $TIMEOUT_MIN min — a NOT-RUN, not a pass"
+    exit 2   # 2 = NO RUN appeared; never a pass
 fi
 printf 'ci-watch: run %s judges %s (%s)\n' "$RUN" "$SHORT" "$WORKFLOW"
 
@@ -85,8 +93,8 @@ while (( SECONDS < deadline )); do
     sleep "$POLL"
 done
 if [[ "$status" != "completed" ]]; then
-    printf 'ci-watch: run %s still %s after %s min — no verdict\n' "$RUN" "$status" "$TIMEOUT_MIN" >&2
-    exit 2
+    warn "run $RUN still $status after $TIMEOUT_MIN min — no verdict"
+    exit 2   # 2 = the run never completed; never a pass
 fi
 
 # swallow-ok: a failed read leaves it empty, reported as "unknown" three lines down

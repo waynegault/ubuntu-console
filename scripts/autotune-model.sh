@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 205
+# Module Version: 206
+#   v206 (2026-12-12): the runner park honours the hermetic UMBRELLA (TAC_TEST_HERMETIC), so a
+#     suite can declare "nothing is measured" once rather than per probe.
 #   v205 (2026-12-11): a HERMETIC run parks NOTHING.  v204 skipped the gate for
 #     TAC_BENCH_HERMETIC but still called _tac_cleanroom_hold_runners, whose process scan
 #     reads /proc directly — so on the CI runner it found that runner's own Runner.Listener,
@@ -4185,7 +4187,7 @@ probe_upward() {
 # that already entered the clean-room (autotune-rows.sh) owns the hold, so this is
 # standalone-only and its release is guarded the same way.
 if (( ${_TAC_CLEANROOM_ENTERED:-0} != 1 )) \
-    && [[ "${TAC_BENCH_HERMETIC:-0}" != "1" ]] \
+    && [[ "${TAC_TEST_HERMETIC:-0}" != "1" ]] && [[ "${TAC_BENCH_HERMETIC:-0}" != "1" ]] \
     && declare -f _tac_ci_gate >/dev/null 2>&1; then
     if ! _tac_ci_gate; then
         _fail "CI is in flight - refusing; a row taken beside it cannot certify"

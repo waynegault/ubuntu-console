@@ -16,9 +16,17 @@
 #
 # Exit: 0 all files passed; 1 a file failed; 2 a file hit its bound (a WEDGE, named).
 #
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-12): stderr through one `warn` helper and every non-0/1 exit explained.
 #   v1 (2026-12-12): first cut, from the two wedges of 2026-12-11/12.
 set -uo pipefail
+
+# warn — one message per call, on stderr, the shape tools/check-hooks-path.sh uses.
+warn() {
+    {
+        printf 'run-bats-bounded: %s\n' "$*"
+    } >&2
+}
 
 PER_FILE=900
 FORMATTER="tap"
@@ -32,7 +40,7 @@ while (( $# > 0 )); do
         *) FILES+=("$1"); shift ;;
     esac
 done
-(( ${#FILES[@]} > 0 )) || { printf 'run-bats-bounded: no test files given\n' >&2; exit 64; }
+(( ${#FILES[@]} > 0 )) || { warn "no test files given"; exit 64; }   # 64 = EX_USAGE
 
 wedged=0
 failed=0
@@ -45,17 +53,17 @@ for f in "${FILES[@]}"; do
     case "$rc" in
         0)  printf '# file ok      %5ss  %s\n' "$took" "$f" ;;
         124|137)
-            printf '# WEDGED       %5ss  %s  (hit the %ss per-file bound; the rest of the suite still runs)\n' \
-                "$took" "$f" "$PER_FILE" >&2
+            warn "$(printf '# WEDGED       %5ss  %s  (hit the %ss per-file bound; the rest of the suite still runs)' \
+                "$took" "$f" "$PER_FILE")"
             wedged=$((wedged + 1)) ;;
         *)
-            printf '# file FAILED  %5ss  %s  (rc=%s)\n' "$took" "$f" "$rc" >&2
+            warn "$(printf '# file FAILED  %5ss  %s  (rc=%s)' "$took" "$f" "$rc")"
             failed=$((failed + 1)) ;;
     esac
 done
 
-printf '# summary: %d file(s), %d failed, %d wedged\n' "${#FILES[@]}" "$failed" "$wedged" >&2
-(( wedged == 0 )) || exit 2
+warn "$(printf '# summary: %d file(s), %d failed, %d wedged' "${#FILES[@]}" "$failed" "$wedged")"
+(( wedged == 0 )) || exit 2   # 2 = a file wedged; named above
 (( failed == 0 )) || exit 1
 exit 0
 

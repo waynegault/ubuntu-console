@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-12): the CI-gate skip honours the hermetic UMBRELLA (TAC_TEST_HERMETIC) beside
+#     TAC_BENCH_HERMETIC.
 #   v6 (2026-12-11): the watchdog hold is a FUNCTION, `__bench_watchdog_hold`.  The 2026-12-11
 #     split (0dd7ef3b) put the "No on-disk models" exit ahead of the timer block, so F3's
 #     "empty registry still addresses the timer" premise became unreachable and the case went
@@ -716,7 +718,7 @@ function __model_bench() {
     # contends.  The gate asks about THIS BOX, and inside a CI job the answer is always
     # yes — the job itself is the CI.  Measured 2026-12-11: two suite cases returned 7 on
     # the runner while passing locally, where no runner was live.
-    if [[ "${TAC_BENCH_HERMETIC:-0}" != "1" ]] \
+    if [[ "${TAC_TEST_HERMETIC:-0}" != "1" && "${TAC_BENCH_HERMETIC:-0}" != "1" ]] \
         && declare -f _tac_ci_gate &>/dev/null && ! _tac_ci_gate
     then
         __bench_cleanup

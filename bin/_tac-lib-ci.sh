@@ -6,7 +6,10 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-12): TAC_TEST_HERMETIC is the UMBRELLA.  One declaration now covers the gate,
+#     the runner survey and the /proc census, instead of a suite learning each probe's own
+#     variable after a red.  TAC_BENCH_HERMETIC and STUB_CI_WORKERS keep working unchanged.
 #   v6 (2026-12-11): `_tac_cleanroom_runners_in_flight` honours STUB_CI_WORKERS (1 = in
 #     flight, 0 = idle).  tests/unit/92's deferral case already set it, but no code read
 #     it, so that case was green only while the box was busy and its ARM case went red on
@@ -101,6 +104,9 @@ _tac_cleanroom_runner_units() {
 # A systemctl FUNCTION is a test's stub (tests/unit/88-cleanroom-stop-seam.bats): the
 # census yields nothing rather than reading the real /proc under a stub.
 _tac_cleanroom_runner_pids() {
+    # A stub, or the UMBRELLA, means the caller supplies the census: reading /proc here would
+    # report this box's runners into a test that declared itself hermetic (2026-12-12).
+    [[ "${TAC_TEST_HERMETIC:-0}" == "1" ]] && return 0
     declare -F systemctl >/dev/null && return 0
     local _d _exe
     for _d in /proc/[0-9]*
@@ -311,6 +317,11 @@ _tac_cleanroom_runners_in_flight() {
     if [[ -n "${STUB_CI_WORKERS:-}" ]]; then
         [[ "$STUB_CI_WORKERS" == "1" ]]
         return
+    fi
+    # The UMBRELLA (2026-12-12): a run that declares itself hermetic has nothing to contend
+    # with, so the survey answers IDLE rather than reading this box's runner.
+    if [[ "${TAC_TEST_HERMETIC:-0}" == "1" ]]; then
+        return 1
     fi
     # A live Worker process is a job running, whatever the logs say.  This is the arm the
     # pre-flight used to ask on its own; it stays as one SIGNAL, never the whole answer.
@@ -581,7 +592,10 @@ _tac_ci_gate() {
     # on the runner alone.  A hermetic run touches no card, so there is nothing to contend
     # with; skipping the gate here cannot let a real measurement through, because a
     # hermetic invocation never produces one.
-    if [[ "${TAC_BENCH_HERMETIC:-0}" == "1" ]]
+    # TAC_TEST_HERMETIC is the UMBRELLA (2026-12-12): one declaration a suite can make
+    # instead of learning each probe's own variable.  TAC_BENCH_HERMETIC stays for the
+    # bench/autotune callers that predate it.
+    if [[ "${TAC_TEST_HERMETIC:-0}" == "1" || "${TAC_BENCH_HERMETIC:-0}" == "1" ]]
     then
         return 0
     fi

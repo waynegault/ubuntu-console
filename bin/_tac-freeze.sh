@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-freeze ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-12): the hermetic UMBRELLA (TAC_TEST_HERMETIC) also declines the freeze, so
+#     one declaration covers the re-exec as well as the gate.
 #   v7 (2026-12-11): a hermetic run (TAC_BENCH_HERMETIC=1) declines the freeze.  It measures
 #     nothing, so there is no offset to protect — and the re-exec moved PWD into the /tmp
 #     snapshot, which broke the worktree-wrapper test that sets the seam.  Same declaration
@@ -131,7 +133,7 @@ function __tac_freeze_reexec() {
     # on (tests/test_bench_autotune_safety.py read `repo=/tmp/llm-harness-snap.*`, not its own
     # worktree).  Declining here keeps the seam consistent with `_tac_ci_gate` and
     # `11g-llm-bench.sh`, both of which now skip their machine checks for the same declaration.
-    if [[ "${TAC_BENCH_HERMETIC:-0}" == "1" ]]
+    if [[ "${TAC_TEST_HERMETIC:-0}" == "1" || "${TAC_BENCH_HERMETIC:-0}" == "1" ]]
     then
         return 0
     fi
