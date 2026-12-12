@@ -94,7 +94,12 @@ def _decode_bash_double_quoted(name: str) -> str:
 # tests/unit/108-stub-seams.bats writes `@test "example" {` into $SANDBOX/tests/a.bats four times, and
 # the extractor reported four cases all named "example" - the generated ids collided and collection
 # aborted for the whole suite ("duplicate generated test id ..._example").
-_HEREDOC_OPEN = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+# A HEREDOC, NOT A HERESTRING (2026-12-12).  The pattern used to read `<<-?`, which also
+# matches the `<<<` of `__model_archive 4 <<< "y"` — measured in
+# tests/unit/14-registry-identity.bats, where that herestring opened a "heredoc" tagged `y`
+# that never closed, blanking nine @test declarations (parsed 33 against bats' 42).  A
+# herestring is not a heredoc: its operand is a line of shell, not a body.
+_HEREDOC_OPEN = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
 def _strip_heredocs(text: str) -> str:
@@ -108,6 +113,14 @@ def _strip_heredocs(text: str) -> str:
             out.append("")
             continue
         out.append(line)
+        # A SHELL COMMENT IS NOT A HEREDOC OPENER (2026-12-12).  Measured in this suite:
+        # tests/unit/08-autotune-workload.bats:1936 documents the probe as "between
+        # `parsed=$(...<< 'PYEOF'` and its PYEOF", so the opener inside that comment was
+        # taken as real, no closing line ever appeared, and every @test from 1992 to EOF
+        # was blanked — parsed 74 against bats' 81.  The oracle below caught it, which is
+        # what it is for; this line is what stops it recurring.
+        if line.lstrip().startswith("#"):
+            continue
         m = _HEREDOC_OPEN.search(line)
         if m:
             tag = m.group(2)
@@ -1080,3 +1093,36 @@ def test_an_at_test_inside_a_heredoc_is_not_a_case(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert _parse_bats_tests(bats) == ["a real case", "another real case"]
+
+
+def test_neither_a_commented_opener_nor_a_herestring_hides_real_cases(tmp_path: Path) -> None:
+    """Two ways a NON-heredoc opened a phantom heredoc and blanked real declarations.
+
+    Measured 2026-12-12, both caught by test_bridge_parse_matches_bats_count and by nothing
+    else, so the parser's own cases must pin them:
+
+    * tests/unit/08-autotune-workload.bats:1936 documents a probe as "between
+      `parsed=$(...<< 'PYEOF'` and its PYEOF" — the opener inside that COMMENT was taken as
+      real, never closed, and seven @test declarations below it vanished (74 vs bats' 81).
+    * tests/unit/14-registry-identity.bats prints `__model_archive 4 <<< "y"` — a HERESTRING,
+      whose `<<<` the old `<<-?` pattern matched, tagging a heredoc `y` that never closed and
+      blanking nine declarations (33 vs 42).
+
+    Fails if the stripper reads a comment as an opener, or a herestring as a heredoc.
+    """
+    bats = tmp_path / "fixture.bats"
+    bats.write_text(
+        "#!/usr/bin/env bats\n"
+        "\n"
+        "# the probe runs between `parsed=$(...<< 'PYEOF'` and its PYEOF\n"
+        '@test "after a commented opener" {\n'
+        '    __model_archive 4 <<< "y"\n'
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "after a herestring" {\n'
+        "    run true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert _parse_bats_tests(bats) == ["after a commented opener", "after a herestring"]
