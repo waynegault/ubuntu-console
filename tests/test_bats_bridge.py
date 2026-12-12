@@ -101,6 +101,19 @@ def _decode_bash_double_quoted(name: str) -> str:
 # herestring is not a heredoc: its operand is a line of shell, not a body.
 _HEREDOC_OPEN = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
+# WHERE THE OPENER ENDS (2026-12-12).  A `<<` is a heredoc only when its tag is the last
+# thing on the line, or is followed by a command separator or a redirection.  Measured over
+# every suite: 518 of 518 real openers end their line and two are backgrounded (` &`).  The
+# bare pattern also matched two NON-openers, one of which blanked real cases:
+#   * `(( x << n ))` — a bitshift, whose operand `n` opened a phantom heredoc that never
+#     closed and hid every @test below it (the shape of the 14-registry-identity defect,
+#     one level deeper);
+#   * `awk "/<<'PS1'/{f=1;next} ..."` in tests/unit/60-wsl-restart.bats — a quoted awk
+#     program whose text parsed as an opener tagged PS1.
+# `)` is deliberately NOT allowed after the tag: it is arithmetic, never a heredoc, because
+# a command substitution's own `)` sits on the line AFTER the terminator.
+_HEREDOC_TAIL = re.compile(r"[ \t]*(?:[|&;<>].*)?$")
+
 
 def _strip_heredocs(text: str) -> str:
     """Return *text* with every heredoc body blanked out, preserving the line count."""
@@ -122,7 +135,7 @@ def _strip_heredocs(text: str) -> str:
         if line.lstrip().startswith("#"):
             continue
         m = _HEREDOC_OPEN.search(line)
-        if m:
+        if m and _HEREDOC_TAIL.match(line[m.end() :]):
             tag = m.group(2)
     return "\n".join(out)
 
@@ -242,12 +255,16 @@ def _run_bats(
     if filter_pattern is not None:
         cmd += ["--filter", filter_pattern]
 
-    timeout_bin = "/usr/bin/timeout" if os.path.exists("/usr/bin/timeout") else None
-    if timeout_bin is None and os.path.exists("/bin/timeout"):
-        timeout_bin = "/bin/timeout"
-    if timeout_bin is not None:
-        cmd = [timeout_bin, "-k", "5", str(timeout_s + 15)] + cmd
-
+    # ONE BOUND, AND IT IS THE PYTHON ONE (2026-12-12).  This used to wrap the command in
+    # `timeout -k 5 (timeout_s + 15)` while waiting only `timeout_s`, so the wrapper could
+    # never expire: its SIGTERM and its `-k 5` escalation were dead code, and the
+    # `returncode == 124` translation could only fire for a suite that exited 124 itself —
+    # which it would then have misreported as a timeout.  The escalation that DOES work is
+    # _kill_process_group: SIGTERM to the whole session, up to the grace period, then
+    # SIGKILL, which is the same graceful-then-hard sequence the wrapper was there to give
+    # bats (it gets its grace period to run the EXIT trap and clean up its run directory).
+    # With no wrapper, 124 can only mean bats or a case exited 124, so it is reported as
+    # that process's own status — never rewritten as a timeout.
     with (
         tempfile.NamedTemporaryFile(mode="w+", suffix=".bats-stdout", delete=False) as tf_out,
         tempfile.NamedTemporaryFile(mode="w+", suffix=".bats-stderr", delete=False) as tf_err,
@@ -279,10 +296,7 @@ def _run_bats(
                 except OSError:
                     pass
 
-    returncode = proc.returncode
-    if returncode == 124:
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s, output=stdout_data, stderr=stderr_data)
-    return subprocess.CompletedProcess(cmd, returncode, stdout_data, stderr_data)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout_data, stderr_data)
 
 
 # TAP line shapes bats 1.11.1 emits under `--timing`, taken from real output:
@@ -818,6 +832,34 @@ def test_a_bridged_cases_duration_is_judged_by_its_tap_time_not_the_files_run(mo
     assert conftest._record_duration(noisy, 0.009) is None
 
 
+def test_a_nonzero_suite_exit_is_returned_not_raised_as_a_timeout(tmp_path: Path, monkeypatch) -> None:
+    """Only OUR bound makes a timeout; a suite's own 124 is its status.
+
+    `_run_bats` used to wrap the command in `timeout -k 5 (timeout_s + 15)` and wait only
+    `timeout_s`, so the wrapper never fired and `returncode == 124` could only come from
+    bats itself — which was then rewritten as a TimeoutExpired and reported as a hung file.
+    The bound is now the Python wait alone, so a 124 is returned with whatever TAP the run
+    produced.  A stub runner is used because a real suite cannot be made to exit 124
+    honestly: bats converts a case's own `exit 124` into a normal failure report.
+
+    Fails on the wrapped code, where this raises TimeoutExpired for a run that finished.
+    """
+    stub = tmp_path / "bats"
+    stub.write_text(
+        "#!/usr/bin/env bash\nprintf '1..1\\nok 1 a case in 1ms\\n'\nexit 124\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    probe = tmp_path / "probe.bats"
+    probe.write_text('@test "a case" {\n    true\n}\n', encoding="utf-8")
+
+    monkeypatch.setattr("test_bats_bridge.BATS_EXECUTABLE", str(stub))
+    result = _run_bats(probe, 60)
+
+    assert result.returncode == 124
+    assert "ok 1 a case" in result.stdout
+
+
 def test_bridge_parse_decodes_a_quoted_name_the_way_bats_reports_it(tmp_path) -> None:
     """An escaped quote in a name must still match bats' own TAP line.
 
@@ -1093,6 +1135,44 @@ def test_an_at_test_inside_a_heredoc_is_not_a_case(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert _parse_bats_tests(bats) == ["a real case", "another real case"]
+
+
+def test_a_shift_or_a_quoted_awk_program_is_not_a_heredoc(tmp_path: Path) -> None:
+    """A `<<` inside arithmetic, or inside a quoted string, carries no heredoc body.
+
+    Measured 2026-12-12 over every suite: 518 real openers end their line and two are
+    backgrounded (` &`), while the bare pattern also matched `(( x << n ))` and the quoted
+    awk program `"/<<'PS1'/{f=1;...}"` in tests/unit/60-wsl-restart.bats.  A phantom opener
+    never closes, so every @test below it vanishes from the generated suite: the count
+    oracle reports it, but only after those cases are already gone.
+
+    Fails if a shift, or a `<<` inside a quoted string, is read as an opener again — and
+    fails the other way too, since the fixture's last case is behind a REAL opener whose
+    body must still be blanked.
+    """
+    bats = tmp_path / "fixture.bats"
+    bats.write_text(
+        "#!/usr/bin/env bats\n"
+        "\n"
+        '@test "after a shift" {\n'
+        "    local x=1 n=3\n"
+        "    (( x = x << n ))\n"
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "after a quoted awk program" {\n'
+        "    awk \"/<<'PS1'/{f=1;next} /^PS1$/{f=0} f\" /dev/null\n"
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "after a real opener" {\n'
+        "    cat <<'EOS'\n"
+        "body\n"
+        "EOS\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert _parse_bats_tests(bats) == ["after a shift", "after a quoted awk program", "after a real opener"]
 
 
 def test_neither_a_commented_opener_nor_a_herestring_hides_real_cases(tmp_path: Path) -> None:
