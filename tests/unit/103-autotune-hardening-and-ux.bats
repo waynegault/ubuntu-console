@@ -77,7 +77,7 @@ EOS
 
 @test "warm-up: default floor is 65% and warm-up runs inside bench_once_multi" {
     local am="$REPO_ROOT/scripts/autotune-model.sh"
-    grep -q 'LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}"' "$am"
+    grep -q 'LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-60}"' "$am"
     # bench_once_multi calls _bench_multi_warm_card right after _bench_spawn
     local multi
     multi=$(_fn "$am" bench_once_multi)

@@ -1675,7 +1675,7 @@ EOS
         LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MAX_SECONDS=0 \
         bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p2"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"warm-up p2: SM clock 650/3003 MHz (21%) after 0s"* ]] || { echo "a floor that is never reached must be named (got '$output')"; return 1; }
+    [[ "$output" == *"warm-up p2: SM clock 650/3003 MHz (21%), peak 650/3003 MHz (21%)"* ]] || { echo "a floor that is never reached must be named, with the peak it reached (got '$output')"; return 1; }
     [[ "$output" != *"was measured below the clock floor"* ]] || { echo "the warm-up must not pre-empt the in-window verdict (got '$output')"; return 1; }
 
     # An unreadable clock must not block the measurement (a box that cannot report clocks is not
@@ -1684,6 +1684,33 @@ EOS
         bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p1"
     [ "$status" -eq 0 ]
     [[ "$output" == *"clocks unreadable"* ]] || { echo "an unreadable clock must be named (got '$output')"; return 1; }
+
+    # A card that is HOT ONLY WHILE THE DECODE RUNS.  This is the shape that made every
+    # warm-up read 37% on 2026-12-12: the decode reaches boost, the response returns, and a
+    # dedicated card is back at idle by the time a post-hoc sample is taken, while an
+    # identical probe on a busy lane read 64%.  The stub reports the hot level only while the
+    # request is in flight, so the OLD single post-request read can never see it (measured: it
+    # answered 780/2100 and returned 1); the concurrent sampler sees the peak.
+    rm -f "$dir/count" "$dir/curl" "$dir/inflight"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+if [[ -f "$WARM_INFLIGHT" ]]; then echo "1900, 2100"; else echo "780, 2100"; fi
+EOS
+    cat > "$bin/curl" <<'EOS'
+#!/usr/bin/env bash
+touch "$WARM_INFLIGHT"
+sleep 1
+rm -f "$WARM_INFLIGHT"
+printf 'warm\n' >> "$WARM_CURL"
+exit 0
+EOS
+    chmod +x "$bin/nvidia-smi" "$bin/curl"
+    run env PATH="$bin:$PATH" WARM_CURL="$dir/curl" WARM_INFLIGHT="$dir/inflight" \
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=60 LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
+        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p1"
+    [ "$status" -eq 0 ] || { echo "a card hot only during the decode must pass the floor (got '$output')"; return 1; }
+    [[ "$output" == *"(90%)"* ]] || { echo "the peak found during the decode must be reported (got '$output')"; return 1; }
+    [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "one request is enough once the peak clears the floor"; return 1; }
 }
 
 @test "1a: the certification measures a SECOND position and stamps indicative above 25%" {

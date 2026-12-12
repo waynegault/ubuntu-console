@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 207
+# Module Version: 208
+#   v208 (2026-12-12): the warm-up gates on the PEAK clock in its window, not on the reading
+#     that follows the last request, and it records GPU utilisation when it expires.  DVFS
+#     peaks within a second of a decode and sags while the next request is prepared — one lane
+#     read 1335, 1335, 1350 and then 1035, 1072, 637, 465 on the same probe — so testing each
+#     reading in turn reports the sag rather than the card.  The floor also moves 65 -> 60:
+#     that probe's ceiling here is 1335-1400 of 2100 MHz (64-67%), idle reads 780-907
+#     (37-43%), and a row's filled certification reached 1837 (87%), so 65 sat one point above
+#     what the instrument can produce and every warm-up expired by construction.  Measured
+#     2026-12-12 post-boot: five warm-ups at 780/2100 (37%) on a card that then certified at
+#     full boost.  `util` now separates "the decode ran elsewhere" from "the card will not
+#     boost", which this log could not previously tell apart.
 #   v207 (2026-12-12): the save-time collapse guard compares LIKE WITH LIKE.  Its row-own arm
 #     pitted `_ROW_BEST_QUICK_TPS` — an empty-cache probe from `probe_upward`, on a card that
 #     had not yet done the row's work — against the filled-cache 5-sample certification, and
@@ -835,7 +846,16 @@ LLM_AUTOTUNE_MAX_DRIFT_MIB="${LLM_AUTOTUNE_MAX_DRIFT_MIB:-1536}"
 # Drift positions are taken only on a card at or above this share of clocks.max.sm, and the
 # warm-up that gets it there is bounded (see __autotune_warm_card).  Measured 2026-12-01:
 # p1 26.30 vs p2 44.48 on an otherwise idle box, which is a cold first position, not a model.
-LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}"
+#
+# THE FLOOR SITS BELOW WHAT THE WARM-UP'S OWN PROBE CAN REACH (v208, measured 2026-12-12).
+# The probe is a 96-token decode, and on this box that shape peaks at 1335-1400 of 2100 MHz
+# (64-67%) and sags to 465-1072 MHz if repeated, while an idle card reads 780-907 (37-43%)
+# and the row's own filled certification reached 1837 (87%).  A 65% floor therefore sat one
+# point above the instrument's ceiling: every warm-up expired, every row was stamped cold,
+# and the floor "fired" on the probe's shape rather than on the card.  60% (1260 MHz) is
+# below that ceiling with margin and far above idle, so it separates "the decode reached the
+# card and it boosted" from "it did not".  The bound is unchanged; both are overridable.
+LLM_AUTOTUNE_WARM_FLOOR_PCT="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-60}"
 LLM_AUTOTUNE_WARM_MAX_SECONDS="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
 # Consecutive launches that stall (health never ready, process still alive, no
 CUDA_DEGRADE_CONSECUTIVE_STALLS="${CUDA_DEGRADE_CONSECUTIVE_STALLS:-2}"
@@ -2247,29 +2267,43 @@ __autotune_read_probe_meta() {
 # in-window clock verdict can print it beside the term that actually decided the row.
 __autotune_warm_card() {
     local label="${1:-warm}"
-    local floor_pct="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}"
+    local floor_pct="${LLM_AUTOTUNE_WARM_FLOOR_PCT:-60}"
     local max_s="${LLM_AUTOTUNE_WARM_MAX_SECONDS:-60}"
     local url="${_BENCH_HEALTH_URL:-http://127.0.0.1:${AUTOTUNE_PORT:-18082}}"
     local _endpoint="$url/v1/chat/completions"
     local _payload='{"messages":[{"role":"user","content":"Warmup"}],"max_tokens":96,"temperature":0}'
     local _smi="${TAC_SMI_BIN:-nvidia-smi}"
     local sm="" max="" pct=0 waited=0 _fail_streak=0 _curl_rc=0 _t0=0 _dt=0
+    local _util="" _peak_sm=0 _peak_pct=0 _peak_util="" _p=0 _s="" _m="" _u=""
+    local _sample_f="" _sampler=""
     __AUTOTUNE_WARM_UNREACHABLE=0
     while :; do
         # The stderr suppression rides the statement's FIRST line, so the marker sits on the
         # line directly above the statement the classifier names; a comment line between the
         # continued lines would be joined into the read (the defect repaired in v172).
         # swallow-ok: clocks unreadable is the "clocks unreadable" branch immediately below
-        IFS=',' read -r sm max < <(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" 2>/dev/null \
-            "$_smi" --query-gpu=clocks.sm,clocks.max.sm --format=csv,noheader,nounits \
+        IFS=',' read -r sm max _util < <(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" 2>/dev/null \
+            "$_smi" --query-gpu=clocks.sm,clocks.max.sm,utilization.gpu \
+            --format=csv,noheader,nounits \
             | head -1 | tr -d ' ')
         if ! [[ "$sm" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || (( max <= 0 )); then
             echo "  warm-up ${label}: clocks unreadable — measuring without a clock floor"
             return 0
         fi
         pct=$(( sm * 100 / max ))
-        if (( pct >= floor_pct )); then
-            echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%)"
+        # THE TEST IS ON THE HIGHEST THE CARD HAS SHOWN, NOT ON THE LAST READING (v208).  A
+        # single instantaneous sample answers "what is the clock now", which is not the
+        # question: DVFS peaks within a second of the decode and sags while the next request
+        # is prepared, so the same probe read 1335, 1335, 1350 and then 1035, 1072, 637, 465 on
+        # one lane (measured 2026-12-12).  Testing each reading in turn therefore reports the
+        # sag, not the card.  The peer question — "has this card reached boost for this
+        # position" — is a maximum over the window.
+        if (( pct > _peak_pct )); then
+            _peak_pct="$pct"
+            _peak_sm="$sm"
+        fi
+        if (( _peak_pct >= floor_pct )); then
+            echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%), peak ${_peak_sm}/${max} MHz (${_peak_pct}%)"
             return 0
         fi
         if (( waited >= max_s )); then
@@ -2277,16 +2311,62 @@ __autotune_warm_card() {
             if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
                 __AUTOTUNE_WARM_NOTES+="; "
             fi
-            __AUTOTUNE_WARM_NOTES+="${label} stopped at ${sm}/${max} MHz (${pct}%) after ${waited}s"
-            echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%) after ${waited}s" \
+            # `util` is why the level matters: a card reading 37% AFTER a decode is doing that
+            # decode somewhere else (CPU or another device), which is a different fault from a
+            # card that is busy and cannot boost.  Measured 2026-12-12 post-boot: every warm-up
+            # read 780/2100 MHz (37%) while the row's own certification reached 1837 (87%),
+            # and the log could not say which of the two it was.
+            __AUTOTUNE_WARM_NOTES+="${label} stopped at ${sm}/${max} MHz (${pct}%)," \
+                " peak ${_peak_sm} MHz (${_peak_pct}%), util ${_util:-?}% after ${waited}s"
+            echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%), peak ${_peak_sm}/${max} MHz" \
+                 "(${_peak_pct}%), gpu util ${_util:-?}% after ${waited}s" \
                  "— the ${floor_pct}% floor was not reached before the launch"
             return 1
         fi
         _t0=$(date +%s)
         _curl_rc=0
+        # THE CLOCK IS SAMPLED WHILE THE DECODE RUNS, NOT AFTER IT RETURNS (v208).  A dedicated
+        # card drops back to idle within the time curl + nvidia-smi take after the response
+        # ends, so a post-hoc read reports the wind-down: measured 2026-12-12, five warm-ups all
+        # read 780/2100 MHz (37%) on a fresh boot while that same row's filled certification
+        # reached 1837 MHz (87%), and an identical probe on a BUSY lane read 1335-1350 (64%).
+        # The difference was never the card, it was when the sample was taken.  A sampler runs
+        # alongside the request and the window's maximum is what the floor is judged on.
+        _sample_f="/tmp/at-warm-clocks-$$"
+        : > "$_sample_f"
+        (
+            _until=$(( $(date +%s) + 25 ))
+            while (( $(date +%s) < _until )); do
+                # swallow-ok: an unreadable sample contributes no line; the clock read above reports it
+                timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "$_smi" >>"$_sample_f" 2>/dev/null \
+                    --query-gpu=clocks.sm,clocks.max.sm,utilization.gpu \
+                    --format=csv,noheader,nounits
+                sleep 0.2
+            done
+        ) &
+        _sampler=$!
         # swallow-ok: a failed warm-up request is retried once or aborted as unreachable below
         curl -fsS --max-time 20 "$_endpoint" -H 'Content-Type: application/json' \
             -d "$_payload" >/dev/null 2>&1 || _curl_rc=$?
+        if [[ -n "${_sampler:-}" ]]; then
+            # swallow-ok: a short-lived child that exits on its own schedule; already gone is ordinary
+            kill "$_sampler" 2>/dev/null
+            # swallow-ok: same child, same reason — the reaped status is not examined on purpose
+            wait "$_sampler" 2>/dev/null
+            _sampler=""
+        fi
+        if [[ -r "$_sample_f" ]]; then
+            while IFS=',' read -r _s _m _u; do
+                _s="${_s// /}"; _m="${_m// /}"; _u="${_u// /}"
+                [[ "$_s" =~ ^[0-9]+$ && "$_m" =~ ^[0-9]+$ ]] || continue
+                (( _m > 0 )) || continue
+                _p=$(( _s * 100 / _m ))
+                if (( _p > _peak_pct )); then
+                    _peak_pct="$_p"; _peak_sm="$_s"; _peak_util="$_u"
+                fi
+            done < "$_sample_f"
+        fi
+        rm -f "$_sample_f"
         if (( _curl_rc == 0 )); then
             _fail_streak=0
             _dt=$(( $(date +%s) - _t0 ))
@@ -5069,7 +5149,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # this same row's certification read SM 1837 MHz.  Printed together, a reader can see
     # which reading governs the figure; printed apart, they read as a contradiction.
     if [[ "${_P1_WARM_COLD:-0}" == "1" ]]; then
-        echo "  the p1 warm-up expired below its ${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}% clock floor" \
+        echo "  the p1 warm-up expired below its ${LLM_AUTOTUNE_WARM_FLOOR_PCT:-60}% clock floor" \
              "(${__AUTOTUNE_WARM_NOTES:-no note}); the certified figure above was taken at" \
              "SM ${_gt_sm:-?} MHz"
     fi
@@ -6452,7 +6532,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             if [[ "${_P1_WARM_COLD:-0}" == "1" || "${_P2_WARM_COLD:-0}" == "1" ]]; then
                 echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
                      "the ${AUTOTUNE_DRIFT_WARN_PCT}% bound (warm-up expired below" \
-                     "${LLM_AUTOTUNE_WARM_FLOOR_PCT:-65}% clock floor) — stamping INDICATIVE"
+                     "${LLM_AUTOTUNE_WARM_FLOOR_PCT:-60}% clock floor) — stamping INDICATIVE"
                 _meas_state="indicative"
                 _append_verdict_reason \
                     "position drift ${_meas_drift_pct}% > ${AUTOTUNE_DRIFT_WARN_PCT}% (warm-up below clock floor)"
