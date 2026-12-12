@@ -3,6 +3,10 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.30 (2026-12-12, restart-resume panel reveal): installs tools/vscode-extensions/qwen-autofocus into
+#   ~/.vscode-server/extensions as local.qwen-autofocus-0.0.1, because the chat view can only be revealed
+#   from inside the extension host - a background palette drive was measured unable to reach the editor.
+#   The copy is printed, and skipped where no remote extension directory exists.
 # v1.29 (2026-12-11, lane autostart follows the box profile): the installer linked
 #   profile-owned lane units but never reconciled which of them are ENABLED, so a lane
 #   armed by hand or on a previous profile kept autostarting beside the new primary.
@@ -716,6 +720,21 @@ do
     link "systemd/$_bn" "$HOME/.config/systemd/user/$_bn"
 done
 unset _unit_profile
+
+# ── Restart-resume panel reveal (tools/vscode-extensions/qwen-autofocus) ────
+# The reveal has to run INSIDE VS Code's extension host: a background process cannot drive the command
+# palette (measured 2026-12-11, two palette commands "sent" to a live window handle and neither reached
+# the editor). This copies the repo's own source into the remote extension directory and says so — it
+# never edits an extension this repo did not put there.
+_resume_ext_src="$REPO/tools/vscode-extensions/qwen-autofocus"
+_resume_ext_dir="$HOME/.vscode-server/extensions/local.qwen-autofocus-0.0.1"
+if [[ -f "$_resume_ext_src/package.json" && -d "$HOME/.vscode-server/extensions" ]]; then
+    mkdir -p "$_resume_ext_dir"
+    cp "$_resume_ext_src/package.json" "$_resume_ext_src/extension.js" "$_resume_ext_dir/"
+    echo "  local.qwen-autofocus - installed into $_resume_ext_dir (reveals the chat after a restart)"
+else
+    echo "  local.qwen-autofocus - skipped (no remote VS Code extension directory on this box)"
+fi
 
 # ── Stale links for a DIFFERENT profile ─────────────────────────────────────
 # Skipping a unit is not enough on a box that was installed before this layer, or

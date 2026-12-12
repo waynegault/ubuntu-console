@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the bash session resume 60s after boot
+Documentation=file:/home/wayne/github-wsl/ubuntu-console/bin/bash-session-resume.sh
+
+[Timer]
+OnBootSec=60s
+Unit=bash-session-resume.service
+
+[Install]
+WantedBy=timers.target

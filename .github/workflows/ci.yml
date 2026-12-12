@@ -434,6 +434,7 @@ jobs:
                tests/unit/59-gpu-busy-test-runner-resident.bats \
                tests/unit/60-gpu-busy-sanctioned-tree.bats \
                tests/unit/60-wsl-restart.bats \
+               tests/unit/61-session-resume.bats \
                tests/unit/61-autotune-resume.bats \
                tests/unit/61-gpu-busy-test-harness-not-a-tenant.bats \
                tests/unit/62-vscode-companion-state-trim.bats \

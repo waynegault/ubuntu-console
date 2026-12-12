@@ -1,0 +1,12 @@
+{
+  "name": "qwen-autofocus",
+  "displayName": "Qwen Autofocus (restart resume)",
+  "description": "Reveals the Qwen chat view once after a WSL restart, when bin/qwen-session-resume.sh armed a marker.",
+  "publisher": "local",
+  "version": "0.0.1",
+  "engines": { "vscode": "^1.60.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "license": "UNLICENSED",
+  "private": true
+}

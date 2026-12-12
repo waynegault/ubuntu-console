@@ -27,7 +27,6 @@ set -uo pipefail
 
 WORKSPACE="${1:-/home/wayne/github-wsl/ubuntu-console}"
 WAIT_SECONDS="${QWEN_NUDGE_WAIT_S:-60}"
-RETRY_SECONDS="${QWEN_NUDGE_RETRY_S:-45}"
 PALETTE='Qwen Code: Focus Chat View'
 PALETTE_FALLBACK='Qwen Code: Open'
 POWERSHELL=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
@@ -91,24 +90,50 @@ wait_for_daemon() {
     return 1
 }
 
-_say "waiting up to ${WAIT_SECONDS}s for a qwen daemon in $WORKSPACE"
+# _ext_host_ready — has the relaunched window's WSL extension host answered yet?
+# A palette command sent before it answers is silently dropped. Measured 2026-12-11 23:27:22:
+# the window had opened ONE SECOND earlier, both palette commands were "sent" to a live window
+# handle, and neither reached the editor - no daemon appeared until the panel was opened by hand
+# 17 minutes later. So the nudge waits for the host before it starts asking.
+_ext_host_ready() {
+    pgrep -f 'vscode-server.*(server-main|extensionHost|remoteExtensionHost|bootstrap-fork)' \
+        >/dev/null 2>&1
+}
+
+HOST_WAIT_S="${QWEN_NUDGE_HOST_WAIT_S:-90}"
+ATTEMPTS="${QWEN_NUDGE_ATTEMPTS:-5}"
+PER_TRY_WAIT="${QWEN_NUDGE_PER_TRY_S:-20}"
+
+_say "waiting up to ${WAIT_SECONDS}s for a daemon in $WORKSPACE (the view may spawn one alone)"
 if wait_for_daemon "$WAIT_SECONDS"; then
     exit 0
 fi
 
-_say "no daemon on the first view resolve - asking for the chat view (the second connect)"
-_palette "$PALETTE" || _say "WARN: the palette nudge returned non-zero"
-if wait_for_daemon "$RETRY_SECONDS"; then
-    exit 0
+_say "no daemon yet — waiting up to ${HOST_WAIT_S}s for the extension host to answer"
+host_waited=0
+while (( host_waited < HOST_WAIT_S )) && ! _ext_host_ready; do
+    sleep 5; host_waited=$((host_waited + 5))
+done
+if _ext_host_ready; then
+    _say "extension host is up after ${host_waited}s"
+else
+    _say "WARN: the extension host has not appeared after ${host_waited}s — nudging anyway"
 fi
 
-_say "still no daemon - falling back to '$PALETTE_FALLBACK'"
-_palette "$PALETTE_FALLBACK" || _say "WARN: the fallback nudge returned non-zero"
-if wait_for_daemon 20; then
-    exit 0
-fi
+attempt=1
+while (( attempt <= ATTEMPTS )); do
+    title="$PALETTE"
+    (( attempt > 1 )) && title="$PALETTE_FALLBACK"
+    _say "nudge attempt ${attempt}/${ATTEMPTS}: asking for '$title'"
+    _palette "$title" || _say "WARN: the palette call returned non-zero"
+    if wait_for_daemon "$PER_TRY_WAIT"; then
+        _say "daemon started on attempt ${attempt} — the panel is attaching"
+        exit 0
+    fi
+    attempt=$((attempt + 1))
+done
 
-_say "WARN: no qwen daemon after both nudges; the panel needs a hand open"
+_say "WARN: no qwen daemon after ${ATTEMPTS} attempts; the panel needs a hand open"
 exit 0
 
 # end of file
