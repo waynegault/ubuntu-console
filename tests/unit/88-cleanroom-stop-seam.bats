@@ -218,6 +218,13 @@ _enter_with_runners() {
     export STUB_RUNNERS="$_rp|$SANDBOX/idle-runner"
     unset STUB_BUSY_RC
     run _enter_with_runners
+    # DIAGNOSE FIRST (2026-12-12).  This case reds on the runner with the hold's
+    # "runners: none running" while passing locally under the same CI=1 and a real
+    # Runner.Worker, so the next red must say WHICH premise failed: the enter status,
+    # the stub the child saw, or the hold's own output — not one `!` after a compound test.
+    echo "enter status=$status"
+    echo "stub line: $(printf "%s\n" "${STUB_RUNNERS:-<unset>}")"
+    echo "hold output: $output"
     [ "$status" -eq 0 ]
     [[ "$output" == *"EXIT=0 HELD=$_rp|"* ]]
     # The hold landed on the real process: its state is T (stopped by a signal).  Read
