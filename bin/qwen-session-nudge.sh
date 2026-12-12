@@ -16,6 +16,13 @@
 # restart: it always exits 0 and only reports.
 #
 # Exit: always 0. A nudge that cannot run is a WARN in the wrapper's log, never a failed fire.
+#
+# AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 1
+#   v1 (2026-12-11): first header.  b855a537 landed this script without an AI INSTRUCTION,
+#     a Module Version, or the trailing `# end of file` sentinel, so the Module Integrity
+#     job and three fast-test cases went red on every tip carrying it (measured run
+#     48904199543).  Content is otherwise unchanged.
 set -uo pipefail
 
 WORKSPACE="${1:-/home/wayne/github-wsl/ubuntu-console}"
@@ -103,3 +110,5 @@ fi
 
 _say "WARN: no qwen daemon after both nudges; the panel needs a hand open"
 exit 0
+
+# end of file
