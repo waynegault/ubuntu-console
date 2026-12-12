@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-12): the CI gate's `w` arm waits up to ONE HOUR, polling every 5 minutes
+#     (was 300 s / 15 s).  A GitHub run on this box routinely outlives five minutes, so the
+#     old bound expired mid-run and the gate refused a sweep that only had to wait.  The
+#     cancel path keeps its own shorter drain (180 s / 10 s) because a cancelled run settles
+#     far faster.  Wayne's instruction, 2026-12-12.
 #   v7 (2026-12-12): TAC_TEST_HERMETIC is the UMBRELLA.  One declaration now covers the gate,
 #     the runner survey and the /proc census, instead of a suite learning each probe's own
 #     variable after a red.  TAC_BENCH_HERMETIC and STUB_CI_WORKERS keep working unchanged.
@@ -547,7 +552,7 @@ _tac_ci_cancel_in_flight() {
 # _tac_ci_wait_idle — poll the ONE in-flight predicate until CI clears, or give up.
 # Returns 0 cleared, 1 still busy when the budget ran out (nothing was measured).
 _tac_ci_wait_idle() {
-    local _max="${TAC_CI_WAIT_SECONDS:-300}" _poll="${TAC_CI_POLL_SECONDS:-15}"
+    local _max="${TAC_CI_WAIT_SECONDS:-3600}" _poll="${TAC_CI_POLL_SECONDS:-300}"
     local _waited=0 _step=0
     [[ "$_max" =~ ^[0-9]+$ ]] || _max=300
     [[ "$_poll" =~ ^[0-9]+$ ]] || _poll=15
@@ -619,7 +624,9 @@ _tac_ci_gate() {
         [[ "$_prompt_timeout" =~ ^[0-9]+$ ]] || _prompt_timeout=60
         _tac_cleanroom_warn "=== CI is IN FLIGHT on this box.  A row taken beside it is CONTENDED (8-15x)."
         _tac_cleanroom_warn "    [c] cancel the running CI job(s) and continue"
-        _tac_cleanroom_warn "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-300}s for CI to finish"
+        _tac_cleanroom_warn \
+            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-3600}s (1 h) for CI to finish," \
+            "polling every ${TAC_CI_POLL_SECONDS:-300}s"
         _tac_cleanroom_warn "    [r] refuse — nothing measured, nothing changed (DEFAULT)"
         if [[ "$_prompt_tty" == "/dev/tty" ]]; then
             printf '    choice: ' > /dev/tty
