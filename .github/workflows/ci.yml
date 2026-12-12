@@ -369,7 +369,12 @@ jobs:
           # red whose output only exists on the runner is unrecoverable once the next run takes
           # the job.  `set -o pipefail` keeps bats' exit status through the tee.
           set -o pipefail
-          bats --print-output-on-failure tests/unit/01-refresh-keys.bats \
+          # EACH FILE UNDER ITS OWN BOUND (2026-12-12).  Bats 1.11 has no per-test timeout,
+          # and one wedged case cost two whole runs (a 45-min job cap at 1,651/1,681, then a
+          # 57-min freeze) — the cap discards every verdict after the wedge.  The bounded
+          # runner names the file that wedged and lets the rest of the suite run and report.
+          tools/run-bats-bounded.sh --per-file-seconds 900 --formatter tap \
+               tests/unit/01-refresh-keys.bats \
                tests/unit/02-so-startup.bats \
                tests/unit/04-llama-cpp-tools.bats \
                tests/unit/09-check-agent-use.bats \
