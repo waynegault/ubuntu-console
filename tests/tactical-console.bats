@@ -3712,8 +3712,14 @@ STUB
     local src
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
     [[ "$src" == *"gen_fill_payload"* ]]
-    [[ "$src" == *"predicted_per_second"* ]]
-    [[ "$src" == *"prompt_per_second"* ]]
+    # The timings parse moved into the typed package (v213, 2026-12-13); the script delegates
+    # it, so the two keys are asserted where the code that reads them lives.  Read from the
+    # MODULE, not the script: this case stayed red on the runner for a day because it pinned
+    # the old location (measured 2026-12-13, integration case [G1]).
+    local probe
+    probe=$(< "$REPO_ROOT/tools/autotune/http_probe.py")
+    [[ "$probe" == *"predicted_per_second"* ]]
+    [[ "$probe" == *"prompt_per_second"* ]]
     [[ "$src" == *"Phase 4: filled-cache TPS floor recovery"* ]]
     [[ "$src" == *"LLM_MIN_TPS"* ]]
 }
