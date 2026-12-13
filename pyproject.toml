@@ -1,4 +1,4 @@
-# Repository-wide tool configuration for mypy and pyright.
+# Repository-wide tool configuration for mypy and pyright, and the `kgraph` distribution.
 # Checked Python sources are the ones the `files` list below names: the kgraph package
 # and helpers under scripts/, the gates' own checkers and box tools under tools/, the
 # suite under tests/ and the NAS/butler collectors under nas/.  bin/ is absent because
@@ -7,6 +7,56 @@
 # Type-check everything with:
 #   .venv/bin/python3 -m mypy            (or: mypy)
 #   .venv/bin/pyright
+
+# WHY A [project] TABLE EXISTS AT ALL (2026-12-13). This file carried only `[tool.*]` tables, so
+# this repo was NOT a distribution: no name, no version, no package mapping for a consumer to
+# resolve. Anything outside that wanted `kgraph` had to reach into `scripts/` with a sys.path insert
+# — measured in `~/.openclaw`, whose kgraph probes could not import the package that reads the file.
+# The metadata below is taken from `kgraph-pyproject.toml`, a lane's draft of the same manifest,
+# including both traps it measured: `kgraph` imports `tools.fsutil` (repo root, not under scripts/),
+# and `kgraph.constants` loads `config/concept-aliases.json` at import time and RAISES when it is
+# absent, so a wheel without the package data imports `kgraph` and then dies on `kgraph.cli`.
+#
+# Consumers declare it the ordinary way — no PYTHONPATH, no sys.path surgery:
+#   [dependency-groups] dev = ["kgraph-linux @ file:///home/wayne/github-wsl/ubuntu-console"]
+#   uv pip install -e /home/wayne/github-wsl/ubuntu-console      (live checkout)
+#
+# The wheel ships TWO packages on purpose: `kgraph` from scripts/ and `tools` from the repo root,
+# because the first imports the second.
+[project]
+name = "kgraph-linux"
+version = "2.0.0"
+description = "Knowledge graph — AST extraction, community detection, wiring and dead-code analysis"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.0.0",
+    "tree_sitter>=0.21",
+    "tree_sitter_bash>=0.21",
+    "tree_sitter_python>=0.21",
+    # networkx — added 2026-12-13, and it is the SILENT kind of missing dependency. community.py
+    # calls it "optional" and its absence only logs a warning:
+    #   `networkx is unavailable (No module named 'networkx') — community detection and centrality
+    #    will return the graph unchanged / an empty mapping`
+    # so every caller still gets a result, and the result is the input. `kgraph communities` on a
+    # fresh install therefore reported one community per node and nothing failed. A distribution
+    # declares what the code needs to do its job, not what it can survive without, so this is a
+    # requirement: the module's own docstring calls it "the graph engine under the hood".
+    "networkx>=3.0",
+]
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "" = "scripts", "tools" = "tools" }
+packages = ["kgraph", "tools"]
+
+[tool.setuptools.package-data]
+# `config/concept-aliases.json` is NOT optional data: kgraph.constants loads it at import time and
+# raises ConceptConfigError when it is absent. Measured 2026-12-13 in a clean venv: a wheel built
+# without it imported `kgraph`, then failed on `import kgraph.cli`.
+kgraph = ["*.md", "config/*.json"]
 
 [tool.mypy]
 python_version = "3.14"
