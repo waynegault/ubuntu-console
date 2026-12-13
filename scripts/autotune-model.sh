@@ -1,5 +1,18 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 216
+#   v216 (2026-12-13): three of the seven weaknesses published in docs/autotune-explained.md.
+#     (2) The ngram sweep is gated on the PROMPT TEXT: __prompt_has_repeat decides whether the
+#     workload's prompt carries a repeated 4-word span, and only then is ngram swept.  Measured
+#     13:50 on the chat prompt — blocks 4 and 8 both returned `accept len 0, rate 0` and were
+#     rejected: two launches to learn what the text says outright.  legal/agentic prompts repeat
+#     clauses, so the sweep still runs there.  (5) The batch/ubatch grid is a declared PAIR
+#     (LLM_AUTOTUNE_BATCHES/UBATCHES), so a box states its own grid without unbalancing the two
+#     axes.  (6) Every row now logs `thresholds:` — floor, spread, spec gain, kv quants and clock
+#     bounds in force — so a figure is never read against another box's tolerances.
+#     NOT done, and named so they are not mistaken for done: conditional second-position
+#     verification, a modelled search, and a measured noise floor (the sweep logs carry the
+#     per-sample data to compute the last retrospectively).
 # Module Version: 215
 #   v215 (2026-12-13): classify all 123 remaining swallow sites across scripts/autotune-model.sh
 #     with explicit reasons and flatten multiline subshells/continuations cleanly.
@@ -1754,6 +1767,16 @@ else
     warn "  pools: gpu ${VRAM_TOTAL} MiB (free ${FREE_VRAM}) | host avail UNREADABLE | model ${MODEL_MB} MiB"
 fi
 
+# WHICH THRESHOLDS THIS BOX MEASURED WITH (v216).  Recorded in every row's log so a figure is
+# never read against another box's tolerances: the floor, the spread and the spec-gain bound
+# are all overridable per host conf (LLM_MIN_TPS, LLM_AUTOTUNE_SPREAD_WARN_PCT,
+# LLM_AUTOTUNE_SPEC_MIN_GAIN_PCT), and the grids likewise (LLM_AUTOTUNE_KV_QUANTS,
+# LLM_AUTOTUNE_BATCHES/UBATCHES).  A row that certified under one box's thresholds is not
+# evidence for the other box, and this line is what makes that visible in the log.
+echo "  thresholds: floor ${MIN_TPS:-10} tps | spread ${AUTOTUNE_SPREAD_WARN_PCT:-25}%" \
+     "| spec gain ${LLM_AUTOTUNE_SPEC_MIN_GAIN_PCT:-5}% | kv quants ${KV_QUANTS:-?}" \
+     "| clock floor ${AUTOTUNE_CLOCK_FLOOR_PCT:-60}% trend ${AUTOTUNE_PLATEAU_TOL_PCT:-10}%"
+
 # SPLIT-GGUF STAGING PREFLIGHT (2026-11-04).  A split model is loaded by staging one
 if declare -f __autotune_staged_shard_bytes &>/dev/null \
    && declare -f __autotune_staging_fits &>/dev/null; then
@@ -2912,6 +2935,28 @@ print(json.dumps(payload))
 PYEOF
 }
 # __workload_prompt_text <chat|legal|agentic|mix> — @stdout the plain prompt
+# ngram speculative decoding drafts by copying a span that ALREADY appears in the context, so a
+# prompt with no repetition cannot accept a draft at all.  Measured 2026-12-13 on the chat prompt:
+# blocks 4 and 8 both returned `accept len 0, rate 0` and were rejected — two launches to learn
+# what the prompt text says outright.  Word-normalised (punctuation split, case folded) so a
+# repeated clause still counts when its punctuation differs.
+# __prompt_has_repeat <text> — 0 when the text contains a repeated 4-word span, else 1.
+__prompt_has_repeat() {
+    printf '%s\n' "${1:-}" | tr -cs '[:alnum:]' '\n' | awk '
+        NF { w[++n] = tolower($1) }
+        END {
+            if (n < 8) exit 1
+            for (i = 1; i + 3 <= n; i++) {
+                k = w[i] " " w[i+1] " " w[i+2] " " w[i+3]
+                if (k in seen) { found = 1; break }
+                seen[k] = 1
+            }
+            exit(found ? 0 : 1)
+        }'
+}
+
+# __workload_prompt_text <chat|legal|agentic|mix> — @stdout the plain prompt text of a workload,
+# which is both the scoring payload's source and what __prompt_has_repeat examines.
 __workload_prompt_text() {
     case "$1" in
         legal)   printf '%s\n' "${PROMPTS_LEGAL[0]:-}" ;;
@@ -4613,6 +4658,21 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
     # index arithmetic in beam_neighbors is unchanged.
     mapfile -t ANCHORS < <(__autotune_anchors "$MODEL_MB" "${_HOST_AVAIL_MB:-0}" \
         "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}")
+    # A BOX MAY DECLARE ITS OWN GRID (v216).  The two axes are read as a PAIR, because batch
+    # and ubatch are not independent — ubatch is the compute chunk inside a batch, and a grid
+    # that pairs the large batch with the small ubatch measures a configuration the serving
+    # lane would never use.  Declared in config/hosts.d/<box>.conf:
+    #   LLM_AUTOTUNE_BATCHES="512 1024 2048"   LLM_AUTOTUNE_UBATCHES="128 256 512"
+    if [[ -n "${LLM_AUTOTUNE_BATCHES:-}" && -n "${LLM_AUTOTUNE_UBATCHES:-}" ]]; then
+        read -r -a BATCHES <<< "${LLM_AUTOTUNE_BATCHES}"
+        read -r -a UBATCHES <<< "${LLM_AUTOTUNE_UBATCHES}"
+        if (( ${#BATCHES[@]} != ${#UBATCHES[@]} )); then
+            echo "  grid: LLM_AUTOTUNE_BATCHES and LLM_AUTOTUNE_UBATCHES differ in length" \
+                 "(${#BATCHES[@]} vs ${#UBATCHES[@]}) — falling back to the built-in grid"
+            BATCHES=(); UBATCHES=()
+        fi
+    fi
+    if (( ${#BATCHES[@]} == 0 )); then
     if [[ $MODEL_MB -lt 1000 ]]; then
         BATCHES=(1024 2048 4096); UBATCHES=(256 512 1024)
     else
@@ -4623,6 +4683,7 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
             && (( ${_HOST_AVAIL_MB:-0} > 65536 )); then
             BATCHES+=(4096); UBATCHES+=(1024)
         fi
+    fi
     fi
 
     # Candidate space, gated by ctx (big batches need big compute buffers) — built HIGHEST
@@ -5391,13 +5452,26 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # first; draft-mtp is offered only when the file carries the nextn head or a sidecar
     # mtp-*.gguf draft file (HAS_MTP), so a launch is never a guess.
     _sb_types="ngram"
-    [[ "${HAS_MTP:-0}" == "1" ]] && _sb_types="ngram draft-mtp"
+    # NGRAM CANNOT HIT WITHOUT REPETITION IN THE CONTEXT (v216, measured 2026-12-13 13:50).
+    # ngram spec-decode drafts by copying a span that already appears in the context; the chat
+    # prompt is one paragraph with no repeated 4-word span, so block 4 and block 8 both came
+    # back `accept len 0, rate 0` and were rejected — two launches to learn what the prompt
+    # text says outright.  `legal` and `agentic` prompts carry repeated clauses, so the sweep
+    # still runs there.  Tested on the prompt TEXT, not on a launch: no cycles.
+    if __prompt_has_repeat "$(__workload_prompt_text "$WORKLOAD")"; then
+        :
+    else
+        _sb_types=""
+        echo "  ngram: no repeated 4-word span in the ${WORKLOAD} prompt — a draft would have"
+        echo "  nothing to copy, so this type is not swept (measured twice at accept 0, 2026-12-13)"
+    fi
+    [[ "${HAS_MTP:-0}" == "1" ]] && _sb_types="${_sb_types:+$_sb_types }draft-mtp"
     # dflash is a DECLARED row's own draft, so when one is present it is compared against
     # the ngram baseline (and draft-mtp where the row also has that head) rather than
     # assumed.  Cross-seam gap measured 2026-11-23: the argv branch alone was unreachable
     # because this list never named the type.
-    [[ "${HAS_DFLASH:-0}" == "1" ]] && _sb_types="${_sb_types} draft-dflash"
-    echo "  ── Phase 5a: spec-decode sweep (${_sb_types// /, }) ──"
+    [[ "${HAS_DFLASH:-0}" == "1" ]] && _sb_types="${_sb_types:+$_sb_types }draft-dflash"
+    echo "  ── Phase 5a: spec-decode sweep (${_sb_types:-none viable}) ──"
     echo "  -------------------------------------"
     _sb_best_tps=$(awk -v b="${BEST_TPS:-0}" -v g="${SPEC_MIN_GAIN_PCT:-5}" 'BEGIN{
         if (b + 0 > 0) printf "%.4f", b * (1.0 + g / 100.0); else print "0"
@@ -5408,6 +5482,9 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     if [[ "${AUTOTUNE_SPEC_SWEEP:-1}" == "0" ]]; then
         _sb_skip=1; _sb_skip_why="AUTOTUNE_SPEC_SWEEP=0"
         echo "  (AUTOTUNE_SPEC_SWEEP=0 — skipping the sweep to conserve CUDA cycles)"
+    elif [[ -z "$_sb_types" ]]; then
+        _sb_skip=1; _sb_skip_why="no viable type"
+        echo "  (no speculative type is viable for this row and prompt — nothing to sweep)"
     elif ! _cuda_budget_has_headroom "$_POST_CERT_RESERVE"; then
         _sb_skip=1; _sb_skip_why="cycle budget"
         echo "  (budget tight ($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}) —" \

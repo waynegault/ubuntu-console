@@ -92,25 +92,31 @@ at current cost.
 
 ## Where we think this is weak — please tell us
 
-1. **Cost per row is high: ~15–20 launches.** One boot's budget covers about four rows. A single
-   `model bench` (one launch) answers "how fast is this model" for a tenth of the price, so we are
-   probably over-investing in exhaustive search for models we will never serve at that context.
-2. **Phases discover what the file already knows.** The spec-decode grid spends launches finding
-   "this model has no useful drafts" and "no nextn head" — both readable from GGUF metadata. Same for
-   a thread probe that is skipped because the ceiling equals the base.
-3. **The verification protocol doubles the cost** (two positions, each with warm-up retries) to detect
-   *position drift* — which is an artefact of the box warming up, not a property of the model. It
-   catches real problems, but it may be the wrong tool for that job.
-4. **The search is greedy, not modelled.** A ladder plus a grid, no surrogate, no Bayesian
-   optimisation, no transfer between similar architectures. Every row starts from scratch.
-5. **Hand-chosen grids.** Two KV quants, three batch sizes, a fixed context ladder, an offload
-   threshold at 55% of the pool. These were picked on one box; they may not be right on the other.
-6. **Thresholds are box-local.** A 10 tps floor, a 25% spread tolerance, clock floors — calibrated on
-   the XPS. Portability is untested.
-7. **Run-to-run variance is real.** The same configuration has opened 1.8× apart on successive runs.
-   We handle it by demoting to `indicative`; we do not know the true noise floor per box.
-8. **No quality axis beyond "it runs".** Speculative decoding and KV quantisation are accepted on
-   throughput alone; a quality regression would not be caught here.
+Status is stated per point, because "we know" and "we fixed" are different claims.
+
+| # | weakness | status |
+|---|---|---|
+| 1 | **Cost per row is high: ~15-20 launches**, one boot covers ~4 rows (measured: 22 cycles, 26m22s for one 3 B row). `model bench` answers "how fast is this" in one launch. | **Partly addressed.** The ngram gate below removes two launches per row; the rest is dominated by two-position verification (row 3). |
+| 2 | **Phases discover what the file already says.** | **Fixed for spec decoding.** The sweep tests the prompt text for a repeated 4-word span before sweeping ngram at all — no repetition means no possible draft hit, and two launches were spent proving it twice (`accept len 0`). A missing nextn head was already a metadata check; the thread probe is already a no-op when the ceiling equals the base. |
+| 3 | **Two-position verification doubles the cost** to catch *position drift*, a box artefact rather than a model property. | **Open — proposal below.** |
+| 4 | **Greedy ladder, not a modelled search** — no surrogate, no Bayesian optimisation, no transfer between similar architectures. | **Open — proposal below.** |
+| 5 | **Hand-chosen grids** (two KV quants, three batch sizes, fixed context ladder, 55% offload threshold). | **Partly addressed.** The batch/ubatch grid is a *declared pair* per box, so a box states its own grid without unbalancing the two axes. The context ladder and the KV-quant pair are still fixed. |
+| 6 | **Thresholds are box-local** (10 tps floor, 25% spread, clock bounds), calibrated on one machine. | **Made visible, not portable.** Every row logs the thresholds in force, so a figure is never read against another box's tolerances. Calibrating the other box is unmeasured work, not a code change. |
+| 7 | **Run-to-run variance is real** (1.8x between runs at identical coordinates); we demote to `indicative` instead of knowing the noise floor. | **Open.** The data to measure it is already written per row — five sample values, their spread and the clock state — so the noise floor can be computed retrospectively rather than guessed. |
+| 8 | **No quality axis** — speculative decoding and KV quantisation are accepted on throughput alone. | **Open, and the first thing we would fix if a quality regression were suspected.** |
+
+### The two proposals we have not implemented
+
+**Conditional second position.** Re-measure from a second position only when the first is *not*
+comfortable: certified with a trimmed spread above ~10%, or within ~20% of the tps floor, or with a
+clock state that did not judge `ok`. A row that certifies cleanly on a steady card would keep the
+single position and a later spot-check. Not done because it trades a known cost for an unknown blind
+spot, and we would rather measure how often the second position *disagrees* first — the logs already
+contain both positions.
+
+**Warm start.** Begin the context ladder at the configuration a *similar* row already certified (same
+architecture family, comparable size) instead of the box default. Cheap to implement, easy to test,
+and it addresses "every row starts from scratch" without a surrogate model we cannot validate.
 
 ### Questions we would ask a reviewer
 

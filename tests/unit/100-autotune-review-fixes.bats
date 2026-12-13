@@ -462,6 +462,32 @@ EOF
     [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
 }
 
+@test "ngram: a prompt with no repeated span cannot accept a draft, so it is not swept (v213)" {
+    local fn="$SANDBOX/repeat.sh"
+    sed -n '/^__prompt_has_repeat()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+
+    # The chat prompt that produced `ngram block 4: accept len 0` and `block 8: accept len 0`
+    # on 2026-12-13 — two launches to learn what the text says outright.  Criterion: ngram
+    # drafts copy a span already in the context, so no repeated span means no possible hit.
+    if __prompt_has_repeat "Explain special relativity: time dilation, length contraction, mass-energy equivalence."; then
+        echo "the chat prompt was reported as carrying a repeat, so the sweep would run twice more"
+        return 1
+    fi
+
+    # A prompt that DOES repeat a clause must keep the sweep — legal and agentic workloads are
+    # where ngram pays, and this is the direction that would silently lose the win.
+    __prompt_has_repeat "The seller shall indemnify the buyer; the seller shall indemnify the buyer again." \
+        || { echo "a repeated clause was not detected, so a real ngram win would be skipped"; return 1; }
+
+    # Too short to contain a 4-word span twice: no claim either way, and no crash.
+    if __prompt_has_repeat "hello there"; then
+        echo "a 2-word prompt cannot contain a repeated 4-gram"
+        return 1
+    fi
+}
+
 @test "clock-trend: an SM wander on a steady memory bus is not a trend (v212)" {
     local fn="$SANDBOX/verdict.sh"
     sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
