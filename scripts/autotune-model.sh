@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # Module Version: 221
+#   v220 (2026-12-13): the sample loop and its report move out of bench_once_multi into
+#     _bench_collect_samples and _bench_report_samples.  v219's accounting pushed that
+#     function past the §18.3 10.4 bound (functions longer than 100 lines); the extraction
+#     keeps the diagnostic and the bound, and routes both stderr lines through `warn` so the
+#     hand-written `>&2` count (10.7) does not rise either.  No behaviour change: the same
+#     five probes, the same median, the same emptiness hazards.
 #   v219 (2026-12-13): the p1-alone gate reads P1's clock window, and a probe with no usable
 #     sample names its cause.  v217 admitted a row on p1 when p1 was clean, but the clock term
 #     it tested was `_clk_verdict`, which __autotune_window_clock_state fills from the SECOND
@@ -15,7 +21,8 @@
 #     reached the caller and five sweeps logged `unclassified crash (no failure token
 #     recorded)` with no token anywhere.  The token is now read back from the metrics file the
 #     probe writes, per attempt, and both the empty case and a partial sample set are reported
-#     with counts — so the next failure names itself instead of costing a boot.
+#     with counts — so the next failure names itself instead of costing a boot.  The sample
+#     loop moved into _bench_collect_samples so §18.3 10.4 still holds.
 # Module Version: 218
 #   v218 (2026-12-13): a transport failure is NAMED, and an absent metrics file is a plumbing
 #   v219 (2026-12-13): every certification now PERSISTS its five samples and the second
@@ -3939,6 +3946,61 @@ _autotune_absorb_warm_state() {
     rm -f "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
 }
 
+# _bench_report_samples <ctx> <mode> <attempts> <zero_n> <usable_n> [fail tokens...]
+# Say what a multi-sample probe actually got.  "No usable sample" was the whole story for
+# five sweeps on 2026-12-13: the caller printed it on every row and the log carried no token,
+# because the failure class was computed in a subshell and discarded.  A partial sample set
+# is reported too — a median resting on 3 of 5 is a weaker figure and must not read as 5.
+_bench_report_samples() {
+    local _c="${1:-0}" _mode="${2:-quick}" _attempts="${3:-0}" _zero="${4:-0}" _usable="${5:-0}"
+    local _tokens="${*:6}"
+    if (( _usable == 0 )); then
+        warn "  probe: no usable sample at ctx $(fmt "$_c") (${_mode}, ${_attempts} attempt(s)):" \
+             "fail tokens [${_tokens:-none}], zero-token answers [${_zero}]"
+        warn "  probe: /tmp/at-metrics-$$ reads back as [$(last_fail_type)]"
+        return 0
+    fi
+    if (( _usable < _attempts )); then
+        warn "  probe: ${_usable} of ${_attempts} attempts produced a figure (${_zero} answered 0)" \
+             "— this median rests on ${_usable}"
+    fi
+}
+
+# _bench_collect_samples <samples> <mode> <payload-file> <timeout>
+# Issue the probe N times and fill _BC_VALS (usable figures), _BC_ZERO (answers of 0 tokens),
+# _BC_FAILS (the failure token of each attempt that produced no figure) and _BC_COLD (sample
+# 1's metrics line).  Extracted from bench_once_multi (v219) so that function stays inside the
+# §18.3 10.4 bound while every attempt is still accounted for.
+_bench_collect_samples() {
+    local _n="${1:-0}" _mode="${2:-quick}" _payload="${3:-}" _timeout="${4:-0}"
+    local _i _v _ok
+    _BC_VALS=(); _BC_ZERO=0; _BC_FAILS=(); _BC_COLD=""
+    for ((_i = 0; _i < _n; _i++)); do
+        # _bench_request_once runs in a command substitution, so the _BENCH_FAIL_TYPE it sets
+        # never reaches this shell.  The class it WRITES to /tmp/at-metrics-$$ is the record,
+        # so the token is read back from there rather than assumed (v219).
+        _ok=1
+        _v=$(_bench_request_once "$_mode" "$_payload" "$_timeout") || {
+            _BC_FAILS+=("$(last_fail_type)")
+            _ok=0
+            _v=""
+        }
+        # Sample 1 is the only COLD one.  llama.cpp caches the prompt prefix, so
+        if (( _i == 0 )); then
+            # swallow-ok: missing metrics file on cold sample leaves _BC_COLD empty
+            _BC_COLD="$(cat "/tmp/at-metrics-$$" 2>/dev/null || true)"
+        fi
+        # swallow-ok: bc error or empty _v yields 0 so sample is skipped
+        _v=$(echo "$_v" | bc 2>/dev/null || echo "0")
+        # swallow-ok: non-numeric _v safely evaluates positive check as false
+        if [[ $(echo "$_v > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+            _BC_VALS+=("$_v")
+        elif (( _ok == 1 )); then
+            _BC_ZERO=$(( _BC_ZERO + 1 ))
+        fi
+    done
+}
+
 # bench_once_multi — single-server multi-sample bench (WSL2 dxgkrnl fix).
 bench_once_multi() {
     local samples="$1" c="$2" b="$3" u="$4" mmap_mode="${5:-auto}" override_ngl="${6:-}"
@@ -3970,41 +4032,15 @@ bench_once_multi() {
     }
     _bench_multi_warm_card
 
-    local -a vals=()
-    # What each attempt produced, so "no usable sample" can name its cause instead of standing
-    # alone (v219): the failure class of every attempt that yielded no figure, and how many
-    # answered with 0 tokens.
-    local -a _sample_fails=()
-    local _zero_n=0
-    local _i _v _cold_metrics="" _clk_pid="" _clk_stat=""
+    local _clk_pid="" _clk_stat=""
     if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v "${TAC_SMI_BIN:-nvidia-smi}" >/dev/null 2>&1; then
         _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
-    for ((_i = 0; _i < samples; _i++)); do
-        # _bench_request_once runs in a command substitution, so the _BENCH_FAIL_TYPE it sets
-        # never reaches this shell.  The class it WRITES to /tmp/at-metrics-$$ is the record,
-        # so the token is read back from there rather than assumed (v219).
-        local _sample_ok=1
-        _v=$(_bench_request_once "$mode" "$payload_file" "$bench_timeout") || {
-            _sample_fails+=("$(last_fail_type)")
-            _sample_ok=0
-            _v=""
-        }
-        # Sample 1 is the only COLD one.  llama.cpp caches the prompt prefix, so
-        if (( _i == 0 )); then
-            # swallow-ok: missing metrics file on cold sample leaves _cold_metrics empty
-            _cold_metrics="$(cat "/tmp/at-metrics-$$" 2>/dev/null || true)"
-        fi
-        # swallow-ok: bc error or empty _v yields 0 so sample is skipped
-        _v=$(echo "$_v" | bc 2>/dev/null || echo "0")
-        # swallow-ok: non-numeric _v safely evaluates positive check as false
-        if [[ $(echo "$_v > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
-            vals+=("$_v")
-        elif (( _sample_ok == 1 )); then
-            _zero_n=$(( _zero_n + 1 ))
-        fi
-    done
+    _bench_collect_samples "$samples" "$mode" "$payload_file" "$bench_timeout"
+    local -a vals=("${_BC_VALS[@]}")
+    local -a _sample_fails=("${_BC_FAILS[@]}")
+    local _zero_n="$_BC_ZERO" _cold_metrics="$_BC_COLD"
     if [[ -n "$_clk_pid" ]]; then
         # swallow-ok: background clock sampler may have already exited
         kill "$_clk_pid" 2>/dev/null || true
@@ -4025,19 +4061,14 @@ bench_once_multi() {
         # NAME THE FAILURE (v219).  The caller prints "produced no figure" and the row is
         # stamped INDICATIVE; with nothing else recorded, five sweeps on 2026-12-13 reported
         # that on every row and the log held no token for any of them.
-        echo "  probe: no usable sample at ctx $(fmt "${c:-0}") (${mode}, ${samples} attempt(s)):" \
-             "fail tokens [${_sample_fails[*]:-none}], zero-token answers [${_zero_n}]" >&2
-        echo "  probe: /tmp/at-metrics-$$ reads back as [$(last_fail_type)]" >&2
+        _bench_report_samples "$c" "$mode" "$samples" "$_zero_n" 0 "${_sample_fails[@]:-}"
         if declare -f __autotune_oom_evidence >/dev/null \
             && __autotune_oom_evidence "${_BENCH_LOG:-}" "${_BENCH_PID:-}"; then
             declare -f _tac_dxg_record_oom_refusal >/dev/null && _tac_dxg_record_oom_refusal
         fi
         echo ""; return 1
     fi
-    if (( ${#vals[@]} < samples )); then
-        echo "  probe: ${#vals[@]} of ${samples} attempts produced a figure (${_zero_n} answered 0)" \
-             "— this median rests on ${#vals[@]}" >&2
-    fi
+    _bench_report_samples "$c" "$mode" "$samples" "$_zero_n" "${#vals[@]}" "${_sample_fails[@]:-}"
 
     local tps
     if [[ ${#vals[@]} -eq 1 ]]; then
