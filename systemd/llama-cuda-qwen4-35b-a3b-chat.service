@@ -72,7 +72,7 @@ Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
 # would be charged against the same pool the weights need.
 # --metrics (SWITCH-CONSOLE-METRICS-001): Prometheus counters on the SAME listener as
 # the model API.  --host 127.0.0.1 is the only bind, so /metrics is loopback-only.
-ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/qwen4-35b-a3b/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --alias qwen4-35b-a3b --port 18091 --host 127.0.0.1 --ctx-size 1048576 --batch-size 4096 --ubatch-size 1024 --threads 16 --parallel 1 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --jinja --metrics -ngl 999 --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-model %h/models/active/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-draft-backend-sampling --spec-draft-ngl 999 -ot per_layer_token_embd=CPU --lazy-mode on
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/qwen4-35b-a3b/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --alias qwen4-35b-a3b --port 18091 --host 127.0.0.1 --ctx-size 1048576 --batch-size 4096 --ubatch-size 1024 --threads 16 --parallel 1 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --jinja --metrics -ngl 999 --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-model %h/models/active/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-draft-backend-sampling --spec-draft-ngl 999 -ot per_layer_token_embd=CPU --lazy-mode on --reasoning-budget 0
 
 # A 59 GiB weight load plus a 17 GiB KV allocation is a long cold start: the autotune's
 # own launches needed the 660 s poll window and reported progress at 60 s intervals.
