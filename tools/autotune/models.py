@@ -134,6 +134,66 @@ class HttpProbeMetrics(BaseModel):
         return _reject_bool_float(value)
 
 
+class ConfirmationCandidateResult(BaseModel):
+    """One finalist's interleaved re-measurement record in top-k confirmation.
+
+    ``median_tps`` is ``None`` when every probe failed: unmeasured is a
+    distinct state from zero performance, and the two must never merge.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    samples: list[float]
+    failures: int = Field(ge=0)
+    median_tps: float | None = Field(default=None, gt=0.0)
+    trimmed_spread_pct: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("failures", mode="before")
+    @classmethod
+    def _no_bool_int(cls, value: Any) -> Any:
+        return _reject_bool_int(value)
+
+    @field_validator("median_tps", "trimmed_spread_pct", mode="before")
+    @classmethod
+    def _no_bool_float(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_float(value)
+
+
+class ConfirmationResult(BaseModel):
+    """Top-k confirmation outcome: winner, runner-up, and margin honesty.
+
+    ``margin_pct`` is the winner's lead over the runner-up as a percentage
+    of the runner-up median, ``None`` when fewer than two candidates
+    measured. ``margin_exceeds_noise`` is a heuristic screen against the
+    observed trimmed spreads, not a significance test.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    winner: str | None = None
+    runner_up: str | None = None
+    margin_pct: float | None = Field(default=None, ge=0.0)
+    margin_exceeds_noise: bool
+    rounds: int = Field(ge=1)
+    probe_order: list[str]
+    candidates: list[ConfirmationCandidateResult]
+
+    @field_validator("rounds", mode="before")
+    @classmethod
+    def _no_bool_int(cls, value: Any) -> Any:
+        return _reject_bool_int(value)
+
+    @field_validator("margin_pct", mode="before")
+    @classmethod
+    def _no_bool_float(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_float(value)
+
+
 class TtftStreamResult(BaseModel):
     """Streaming TTFT measurement requiring at least one content or reasoning token."""
 
@@ -147,3 +207,67 @@ class TtftStreamResult(BaseModel):
     @classmethod
     def _no_bool_int(cls, value: Any) -> Any:
         return _reject_bool_int(value)
+
+
+class RecipeRequest(BaseModel):
+    """The recipe identity the caller asked an external source for."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1)
+    hardware: str = Field(min_length=1)
+    os: str = Field(min_length=1)
+    backend: str = Field(min_length=1)
+    memory_gb: int = Field(ge=1)
+    precision: str = Field(min_length=1)
+    variant: str = Field(min_length=1)
+
+    @field_validator("memory_gb", mode="before")
+    @classmethod
+    def _no_bool_int(cls, value: Any) -> Any:
+        return _reject_bool_int(value)
+
+
+class RecipeRecord(BaseModel):
+    """One external recipe as actually rendered/parsed, with provenance.
+
+    ``source_url`` and ``retrieved`` are mandatory: an external prior
+    without provenance cannot be audited or retired, so it is not admitted.
+    Flags and measured figures are carried as claims, never as truth.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    recipe_id: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    hardware: str = Field(min_length=1)
+    os: str = Field(min_length=1)
+    backend: str = Field(min_length=1)
+    backend_version: str = ""
+    memory_gb: int = Field(ge=1)
+    precision: str = Field(min_length=1)
+    variant: str = Field(min_length=1)
+    flags: dict[str, str] = Field(default_factory=dict)
+    source_url: str = Field(min_length=1)
+    retrieved: str = Field(min_length=1)
+
+    @field_validator("memory_gb", mode="before")
+    @classmethod
+    def _no_bool_int(cls, value: Any) -> Any:
+        return _reject_bool_int(value)
+
+
+class RecipePriorAssessment(BaseModel):
+    """Identity validation and similarity weight for an external recipe prior."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    usable: bool
+    similarity_weight: float = Field(ge=0.0, le=1.0)
+    mismatches: list[str]
+    reason: str = Field(min_length=1)
+
+    @field_validator("similarity_weight", mode="before")
+    @classmethod
+    def _no_bool_float(cls, value: Any) -> Any:
+        return _reject_bool_float(value)
