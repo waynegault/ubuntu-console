@@ -1661,11 +1661,12 @@ EOF
     [[ -z "$output" ]] || { echo "a non-numeric figure must yield no drift (got '$output')"; return 1; }
 }
 
-@test "1a: each drift position waits for the card to reach the clock floor" {
-    # Catches: a position taken on a COLD card.  Measured 2026-12-01 — Calme p1 26.30 against
-    # p2 44.48 (40.87% drift) on a box at load 2.04 with the CI runner quiet, which stamped
-    # INDICATIVE for a warm-up defect rather than for the model.  The 8/64-token warm-up in the
-    # launch path ends long before the certification sample is taken.
+@test "1a: each drift position waits for the decode to reach the card (bus, not SM)" {
+    # Catches: a position taken before the decode is actually running on the card.  Measured
+    # 2026-12-01 — Calme p1 26.30 against p2 44.48 (40.87% drift) — and 2026-12-13, where a
+    # 60% SM floor expired on 9 of 13 rows while memory read 5501/5501 (100%), util.gpu 94%,
+    # util.mem 62%: the workload is bandwidth-bound, so the SM never boosts and the SM floor
+    # was measuring the wrong axis.  Readiness is now utilization.memory.
     local dir="$BATS_TEST_TMPDIR/warm" bin="$BATS_TEST_TMPDIR/warm/bin"
     mkdir -p "$bin"
     cat > "$bin/nvidia-smi" <<'EOS'
@@ -1673,7 +1674,10 @@ EOF
 n=0; [[ -f "$WARM_COUNT" ]] && n=$(cat "$WARM_COUNT")
 n=$((n + 1)); printf '%s\n' "$n" > "$WARM_COUNT"
 if [[ "${WARM_UNREADABLE:-0}" == 1 ]]; then echo "N/A, N/A"; exit 0; fi
-if (( n == 1 )); then echo "650, 3003"; else echo "2700, 3003"; fi
+# SM, SM-max, gpu util, MEMORY util.  The SM stays at 21% on purpose — that is the measured
+# shape on this card — while the first read is idle (bus 5%) and every later read shows the
+# bus carrying the work (70%).
+if (( n == 1 )); then echo "650, 3003, 0, 5"; else echo "650, 3003, 30, 70"; fi
 EOS
     cat > "$bin/curl" <<'EOS'
 #!/usr/bin/env bash
@@ -1681,47 +1685,69 @@ printf 'warm\n' >> "$WARM_CURL"
 exit 0
 EOS
     chmod +x "$bin/nvidia-smi" "$bin/curl"
-    eval "$(sed -n '/^__autotune_warm_card()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    # The warm-up is four functions since v212 (sampler, fold, expiry reporter, card), so the
+    # case extracts all four — a single-function extraction would leave the subshell calling an
+    # undefined helper and the red would look like a behaviour change.
+    eval "$(for _f in __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired \
+                       __autotune_warm_card; do
+                sed -n "/^${_f}()/,/^}/p" "$REPO_ROOT/scripts/autotune-model.sh"
+            done)"
     declare -f __autotune_warm_card >/dev/null
 
-    # A cold first read must be followed by a warm-up request and a second read at the floor.
+    # An idle first read must be followed by a warm-up request and a second read whose BUS
+    # shows the decode running — with the SM still far below any clock floor.
     run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
-        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
-        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p1"
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
+        LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p1"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"SM clock 2700/3003 MHz (89%)"* ]] || { echo "must report the level it reached (got '$output')"; return 1; }
+    [[ "$output" == *"memory bus 70% busy"* ]] || { echo "must report the bus level it reached (got '$output')"; return 1; }
+    [[ "$output" == *"SM stayed under the 80% clock floor"* ]] || { echo "must say the SM was below the clock floor while the bus was busy (got '$output')"; return 1; }
     [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "must send one warm-up request before the second read"; return 1; }
 
-    # A card that never reaches the floor is reported as such, and the helper answers 1.  The
-    # sentence is a WARM-UP note, not a verdict on the position: v172 of the script stopped
-    # claiming the position "was measured below the clock floor" before it was measured, and the
-    # in-window sample now decides (re-measured 2026-12-03 against a log where the probe expired
-    # at 656 MHz and the row certified at 2421 MHz).
+    # A decode that never reaches the bus is reported as such, and the helper answers 1.  The
+    # sentence is a WARM-UP note, not a verdict on the position: v172 stopped claiming the
+    # position "was measured below the clock floor" before it was measured.
     rm -f "$dir/count" "$dir/curl"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+echo "650, 3003, 2, 5"
+EOS
+    chmod +x "$bin/nvidia-smi"
     run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
-        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MAX_SECONDS=0 \
-        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p2"
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
+        LLM_AUTOTUNE_WARM_MAX_SECONDS=0 \
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p2"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"warm-up p2: SM clock 650/3003 MHz (21%), peak 650/3003 MHz (21%)"* ]] || { echo "a floor that is never reached must be named, with the peak it reached (got '$output')"; return 1; }
+    [[ "$output" == *"warm-up p2: decoder never reached"* || "$output" == *"the decode did not reach 50% memory-bus utilisation"* ]] \
+        || { echo "a bus that is never reached must be named (got '$output')"; return 1; }
     [[ "$output" != *"was measured below the clock floor"* ]] || { echo "the warm-up must not pre-empt the in-window verdict (got '$output')"; return 1; }
 
     # An unreadable clock must not block the measurement (a box that cannot report clocks is not
     # made worse), and must say so rather than silently sampling a cold card.
+    rm -f "$dir/count"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+n=0; [[ -f "$WARM_COUNT" ]] && n=$(cat "$WARM_COUNT")
+n=$((n + 1)); printf '%s\n' "$n" > "$WARM_COUNT"
+if [[ "${WARM_UNREADABLE:-0}" == 1 ]]; then echo "N/A, N/A"; exit 0; fi
+if (( n == 1 )); then echo "650, 3003, 0, 5"; else echo "650, 3003, 30, 70"; fi
+EOS
+    chmod +x "$bin/nvidia-smi"
     run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" WARM_UNREADABLE=1 \
-        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p1"
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p1"
     [ "$status" -eq 0 ]
     [[ "$output" == *"clocks unreadable"* ]] || { echo "an unreadable clock must be named (got '$output')"; return 1; }
 
-    # A card that is HOT ONLY WHILE THE DECODE RUNS.  This is the shape that made every
-    # warm-up read 37% on 2026-12-12: the decode reaches boost, the response returns, and a
-    # dedicated card is back at idle by the time a post-hoc sample is taken, while an
-    # identical probe on a busy lane read 64%.  The stub reports the hot level only while the
-    # request is in flight, so the OLD single post-request read can never see it (measured: it
-    # answered 780/2100 and returned 1); the concurrent sampler sees the peak.
+    # A card that is BUSY ONLY WHILE THE DECODE RUNS.  This is the shape measured on
+    # 2026-12-12: the decode runs, the response returns, and a dedicated card is back at idle
+    # by the time a post-hoc sample is taken.  The stub reports the busy level only while the
+    # request is in flight, so a single post-request read answers 780/2100 with bus 5% and
+    # returns 1; the concurrent sampler sees the peak.
     rm -f "$dir/count" "$dir/curl" "$dir/inflight"
     cat > "$bin/nvidia-smi" <<'EOS'
 #!/usr/bin/env bash
-if [[ -f "$WARM_INFLIGHT" ]]; then echo "1900, 2100"; else echo "780, 2100"; fi
+if [[ -f "$WARM_INFLIGHT" ]]; then echo "1900, 2100, 97, 80"; else echo "780, 2100, 0, 5"; fi
 EOS
     cat > "$bin/curl" <<'EOS'
 #!/usr/bin/env bash
@@ -1733,11 +1759,12 @@ exit 0
 EOS
     chmod +x "$bin/nvidia-smi" "$bin/curl"
     run env PATH="$bin:$PATH" WARM_CURL="$dir/curl" WARM_INFLIGHT="$dir/inflight" \
-        LLM_AUTOTUNE_WARM_FLOOR_PCT=60 LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
-        bash -c "$(declare -f __autotune_warm_card); __autotune_warm_card p1"
-    [ "$status" -eq 0 ] || { echo "a card hot only during the decode must pass the floor (got '$output')"; return 1; }
-    [[ "$output" == *"(90%)"* ]] || { echo "the peak found during the decode must be reported (got '$output')"; return 1; }
-    [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "one request is enough once the peak clears the floor"; return 1; }
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=60 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
+        LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p1"
+    [ "$status" -eq 0 ] || { echo "a decode that reaches the bus must pass (got '$output')"; return 1; }
+    [[ "$output" == *"memory bus 80% busy"* ]] || { echo "the bus peak found during the decode must be reported (got '$output')"; return 1; }
+    [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "one request is enough once the bus clears the floor"; return 1; }
 }
 
 @test "1a: the certification measures a SECOND position and stamps indicative above 25%" {

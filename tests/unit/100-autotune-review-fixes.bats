@@ -462,6 +462,33 @@ EOF
     [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
 }
 
+@test "clock-trend: an SM wander on a steady memory bus is not a trend (v212)" {
+    local fn="$SANDBOX/verdict.sh"
+    sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+    AUTOTUNE_PLATEAU_TOL_PCT=10 AUTOTUNE_CLOCK_FLOOR_PCT=60
+
+    # The row measured at 2026-12-13 05:43: SM half-medians 47% apart while the memory bus held
+    # within a few percent (util.mem 62%, clocks.mem at 100% of max, throttle 0x0).  Criterion:
+    # a demotion must be evidence that the WORK changed, and a steady bus says it did not.
+    [[ "$(__autotune_clock_verdict 47 82 0 5)" == "ok" ]] \
+        || { echo "a steady bus must not demote on an SM wander"; return 1; }
+
+    # A bus that itself moved is the work changing, and that still demotes.
+    [[ "$(__autotune_clock_verdict 47 82 0 40)" == "trend" ]] \
+        || { echo "a trending bus must still demote the row"; return 1; }
+
+    # No bus reading (an older log, an unreadable card) keeps the strict refuse, exactly as the
+    # clamp argument does — an unreadable signal can never promote a row.
+    [[ "$(__autotune_clock_verdict 47 82 0)" == "trend" ]] \
+        || { echo "an absent bus reading must keep the strict refuse"; return 1; }
+
+    # And the clamp arm is untouched: a low clock WITH clamp evidence is still a floor.
+    [[ "$(__autotune_clock_verdict 5 30 1 3)" == "floor" ]] \
+        || { echo "clamp evidence must still outrank the trend arm"; return 1; }
+}
+
 @test "sample-spread: one stray sample does not decide a row (v209)" {
     local fn="$SANDBOX/spread.sh"
     sed -n '/^__autotune_sample_spread()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
