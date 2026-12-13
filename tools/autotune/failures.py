@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
 from tools.autotune.models import FailureClassificationResult
+
+logger = logging.getLogger(__name__)
 
 _RE_VINTAGE = re.compile(
     r"key not found in model:|"
@@ -121,6 +124,9 @@ def classify_failure(log_path: Path) -> str:
     try:
         text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
+        # No launch log is an ordinary outcome (the launcher may die before writing one); the
+        # caller records "unclassified".  Debug-level so an unreadable PATH is traceable.
+        logger.debug("launch log unreadable, classification withheld: %s", log_path, exc_info=True)
         return "unclassified"
 
     if _RE_VINTAGE.search(text):

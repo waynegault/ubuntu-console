@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 import time
@@ -15,6 +16,8 @@ from tools.autotune.models import HttpProbeMetrics, TtftStreamResult
 from tools.fsutil import atomic_write_text
 from tools.llm_client import USER_AGENT, LLMClientError, get_url, post_url
 from tools.llm_task_quality import check_response
+
+logger = logging.getLogger(__name__)
 
 _DECISION_ERR_RE = re.compile(r"without text generation|decision model|use /v1/systemone", re.IGNORECASE)
 
@@ -112,6 +115,9 @@ def bench_request_once(
                 served_ctx = raw_ctx
                 atomic_write_text(served_ctx_path, f"{served_ctx}\n")
     except LLMClientError:
+        # `/props` is optional: an older server does not answer it, and the caller records the
+        # served window as unknown rather than inventing one.
+        logger.debug("served context unavailable from /props", exc_info=True)
         served_ctx = None
 
     served_ctx_str = str(served_ctx) if served_ctx is not None else ""
@@ -165,6 +171,9 @@ def ttft_preflight(health_url: str, *, timeout_s: float = 5.0) -> bool:
     try:
         resp = post_url(f"{health_url.rstrip('/')}/v1/chat/completions", payload, timeout=timeout_s)
     except LLMClientError:
+        # A refused probe is the answer this helper exists to give (False), not an error, but the
+        # cause belongs in the log so a dead server is distinguishable from a rejected payload.
+        logger.debug("chat-completion probe refused", exc_info=True)
         return False
     usage = resp.get("usage")
     if not isinstance(usage, dict):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,6 +13,8 @@ from tools.autotune.models import (
     ClockVerdictResult,
     SampleSpreadResult,
 )
+
+logger = logging.getLogger(__name__)
 
 _INT_RE = re.compile(r"^[0-9]+$")
 _FLOAT_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
@@ -47,6 +50,9 @@ def _read_lines(path: Path) -> list[str] | None:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             return handle.read().splitlines()
     except OSError:
+        # An absent sample file is the normal first-run case, and the caller answers None.
+        # Logged at debug so a genuinely unreadable path is still traceable.
+        logger.debug("clock samples unreadable: %s", path, exc_info=True)
         return None
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import re
 import sys
 from collections.abc import Sequence
@@ -44,6 +45,8 @@ from tools.autotune.verdicts import (
     spec_monotonic_stop,
 )
 from tools.llm_client import LLMClientError
+
+logger = logging.getLogger(__name__)
 
 _FLOAT_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 _INT_RE = re.compile(r"^[0-9]+$")
@@ -285,7 +288,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 try:
                     nums.append(float(item))
                 except ValueError:
-                    pass
+                    # A non-numeric sample is dropped rather than defaulted to 0, which would
+                    # silently widen the spread; said at debug so a caller can see the drop.
+                    logger.debug("sample-spread dropped a non-numeric sample: %r", item, exc_info=True)
         sp = sample_spread(nums)
         print(f"{sp.full_pct:.2f} {sp.trimmed_pct:.2f}", end="")
         return 0

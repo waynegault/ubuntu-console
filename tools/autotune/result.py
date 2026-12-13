@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from tools.autotune.failures import failure_label
 from tools.autotune.models import _reject_bool_int
 from tools.fsutil import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 class AutotuneResult(BaseModel):
@@ -65,6 +68,9 @@ def _parse_fail_file(fail_file: Path | None) -> tuple[str, str, str, tuple[str, 
     try:
         raw = fail_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
+        # The launcher may die before writing its fail file; "unclassified" is then the honest
+        # answer, and the debug line keeps an unreadable path traceable.
+        logger.debug("fail file unreadable, classification withheld: %s", fail_file, exc_info=True)
         return "unclassified", "", "", ()
 
     classification = ""
