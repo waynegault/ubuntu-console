@@ -18,6 +18,15 @@ from tools.autotune.clocks import (
     position_drift,
     sample_spread,
 )
+from tools.autotune.estimate import (
+    RowReading,
+    calibrate_bandwidth,
+    classify,
+    decode_ceiling,
+    gb_per_s_to_bytes_per_s,
+    gib_to_bytes,
+    kv_ceiling_tokens,
+)
 from tools.autotune.failures import classify_failure, failure_label
 from tools.autotune.http_probe import (
     bench_preflight_step,
@@ -27,6 +36,8 @@ from tools.autotune.http_probe import (
     ttft_preflight,
     ttft_stream_probe,
 )
+from tools.autotune.history import SecondPosition, append_record, build_record
+from tools.autotune.ledger import aggregate, log_paths, parse_log, render
 from tools.autotune.sizing import (
     anchors,
     combos,
@@ -132,6 +143,47 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_kv = sub.add_parser("kv-bytes", help="Return bytes per KV cache element")
     p_kv.add_argument("cache_type", nargs="?", default="q8_0", help="KV cache dtype")
+
+    p_rl = sub.add_parser("roofline", help="Memory-bound decode ceiling for one row (no GPU)")
+    p_rl.add_argument("--model-gib", type=float, required=True, help="GGUF file size, GiB (registry size_gb)")
+    p_rl.add_argument("--active-gib", type=float, default=None, help="Weights read per token, GiB; omit for dense")
+    p_rl.add_argument("--certified-tps", type=float, default=None, help="Certified figure to place on the ceiling")
+    p_rl.add_argument("--bandwidth-gb-s", type=float, default=None, help="Bus figure, decimal GB/s")
+    p_rl.add_argument("--pool-mib", type=int, default=None, help="Memory available to model + KV, MiB")
+    p_rl.add_argument("--kv-bytes-per-token", type=float, default=None, help="KV bytes per token of context")
+    p_rl.add_argument("--label", default="", help="Row label carried into the output")
+
+    p_rc = sub.add_parser("roofline-calibrate", help="Lowest bus figure that makes every reading possible")
+    p_rc.add_argument(
+        "--reading",
+        action="append",
+        required=True,
+        metavar="MODEL_GIB[::ACTIVE_GIB]::TPS",
+        help="Repeatable: file GiB, optional active GiB, certified tps",
+    )
+
+    p_lg = sub.add_parser("ledger", help="Per-phase launch cost from retained autotune sweep logs")
+    p_lg.add_argument("--dir", default="", help="Directory of sweep logs (default: none)")
+    p_lg.add_argument("--log", action="append", default=[], help="A single sweep log (repeatable)")
+
+    p_ha = sub.add_parser("history-append", help="Append one certification record to the measurement history")
+    p_ha.add_argument("--file", required=True, help="History JSONL path")
+    p_ha.add_argument("--model", required=True)
+    p_ha.add_argument("--box", default="")
+    p_ha.add_argument("--ctx", type=int, required=True)
+    p_ha.add_argument("--batch", type=int, required=True)
+    p_ha.add_argument("--ubatch", type=int, required=True)
+    p_ha.add_argument("--kv", default="")
+    p_ha.add_argument("--ngl", default="")
+    p_ha.add_argument("--samples", required=True, help="Space-separated decode TPS samples")
+    p_ha.add_argument("--spread-pct", default="", help="Trimmed spread pct as recorded by the sweep")
+    p_ha.add_argument("--clock-verdict", default="")
+    p_ha.add_argument("--clock-pct-of-max", default="")
+    p_ha.add_argument("--p2-state", required=True, choices=["measured", "no-figure", "skipped-budget", "not-run"])
+    p_ha.add_argument("--p2-tps", default="")
+    p_ha.add_argument("--drift-pct", default="")
+    p_ha.add_argument("--meas-state", required=True, choices=["certified", "indicative"])
+    p_ha.add_argument("--workload", default="")
 
     p_ef = sub.add_parser("engram-fits", help="Check whether Engram off-arm fits pool")
     p_ef.add_argument("dev_mib", nargs="?", default="", help="Device weights MiB")
@@ -440,6 +492,107 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not transport_ok:
             return 3
         return 0 if contract_ok else 1
+
+    if cmd == "roofline":
+        reading = RowReading(
+            label=args.label,
+            model_bytes=gib_to_bytes(args.model_gib),
+            active_bytes=gib_to_bytes(args.active_gib) if args.active_gib is not None else None,
+            certified_tps=args.certified_tps,
+        )
+        if args.bandwidth_gb_s is None:
+            print("roofline needs --bandwidth-gb-s (calibrate it from certified rows first)", file=sys.stderr)
+            return 2
+        ceiling = decode_ceiling(reading, gb_per_s_to_bytes_per_s(args.bandwidth_gb_s))
+        print(f"bytes_per_token={ceiling.bytes_per_token}")
+        print(f"active_source={ceiling.active_source}")
+        print(f"decode_tps_ceiling={ceiling.decode_tps_ceiling}")
+        if ceiling.certified_tps is not None:
+            print(f"certified_tps={ceiling.certified_tps}")
+            print(f"pct_of_ceiling={ceiling.pct_of_ceiling}")
+            print(f"verdict={classify(ceiling).verdict}")
+        if args.pool_mib is not None and args.kv_bytes_per_token is not None:
+            tokens = kv_ceiling_tokens(
+                args.pool_mib * 1024 * 1024,
+                reading.model_bytes,
+                args.kv_bytes_per_token,
+            )
+            print(f"kv_ceiling_tokens={tokens}")
+        return 0
+
+    if cmd == "roofline-calibrate":
+        readings: list[RowReading] = []
+        for spec in args.reading:
+            parts = spec.split("::")
+            if len(parts) not in (2, 3):
+                print(f"bad --reading {spec!r}: expected MODEL_GIB[::ACTIVE_GIB]::TPS", file=sys.stderr)
+                return 2
+            try:
+                model_gib = float(parts[0])
+                active_gib = float(parts[1]) if len(parts) == 3 else None
+                certified = float(parts[-1])
+            except ValueError:
+                print(f"bad --reading {spec!r}: numbers required", file=sys.stderr)
+                return 2
+            readings.append(
+                RowReading(
+                    label=spec,
+                    model_bytes=gib_to_bytes(model_gib),
+                    active_bytes=gib_to_bytes(active_gib) if active_gib is not None else None,
+                    certified_tps=certified,
+                )
+            )
+        bandwidth = calibrate_bandwidth(readings)
+        print(f"bandwidth_bytes_per_s={bandwidth:.1f}")
+        print(f"bandwidth_gb_s={bandwidth / 1_000_000_000.0:.2f}")
+        return 0
+
+    if cmd == "ledger":
+        explicit = [Path(item) for item in args.log]
+        if not explicit and not args.dir:
+            print("ledger needs --dir <sweep log dir> or --log <file>", file=sys.stderr)
+            return 2
+        paths = log_paths(Path(args.dir), explicit)
+        if not paths:
+            print(f"no sweep logs found under {args.dir}", file=sys.stderr)
+            return 2
+        ledgers = [parse_log(path) for path in paths]
+        for ledger in ledgers:
+            print(render(ledger))
+            print("")
+        print(render(aggregate(ledgers)))
+        return 0
+
+    if cmd == "history-append":
+        try:
+            samples = [float(value) for value in args.samples.split()]
+        except ValueError:
+            print("--samples must be space-separated numbers", file=sys.stderr)
+            return 2
+        second = SecondPosition(
+            state=args.p2_state,
+            tps=float(args.p2_tps) if args.p2_tps else None,
+            drift_pct=float(args.drift_pct) if args.drift_pct else None,
+        )
+        record = build_record(
+            model=args.model,
+            box=args.box,
+            ctx=args.ctx,
+            batch=args.batch,
+            ubatch=args.ubatch,
+            kv=args.kv,
+            ngl=args.ngl,
+            workload=args.workload,
+            samples=samples,
+            spread_pct=float(args.spread_pct) if args.spread_pct else None,
+            clock_verdict=args.clock_verdict,
+            clock_pct_of_max=int(args.clock_pct_of_max) if args.clock_pct_of_max else None,
+            second_position=second,
+            meas_state=args.meas_state,
+        )
+        append_record(args.file, record)
+        print(f"history: appended {args.file} (median {record.median} tps, p2 {second.state})")
+        return 0
 
     if cmd == "write-result":
         result = build_autotune_result(
