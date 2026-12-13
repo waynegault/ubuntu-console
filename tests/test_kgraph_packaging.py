@@ -50,6 +50,9 @@ def _run(*args: str, cwd: pathlib.Path | None = None) -> subprocess.CompletedPro
 
 @pytest.mark.skipif(UV is None, reason="uv is the repo's package manager; without it the wheel cannot be built")
 def test_the_wheel_carries_the_data_and_imports_in_a_clean_venv() -> None:
+    # The decorator refuses the run when uv is absent; mypy cannot read a skipif as proof,
+    # so this states the narrowing the three _run calls below depend on.
+    assert UV is not None
     with tempfile.TemporaryDirectory() as raw:
         stage = _stage(pathlib.Path(raw) / "src")
         built = _run(UV, "build", "--wheel", cwd=stage)
