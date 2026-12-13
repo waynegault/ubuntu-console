@@ -6,7 +6,18 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-13): v14's record corrected at the owner's instruction (Wayne, 2026-12-13).
+#     v14 claimed "v13's queue work rewrote the refusal and dropped `gh run cancel <run-id>`",
+#     and that the case "ci gate: CI in flight REFUSES by default and measures nothing" was red
+#     against v13.  Neither is true, and the record must not say otherwise: the `*)` arm is
+#     byte-identical at v10 (ebb9f47b), v11 (1fb3f420) and v13 (7e046ad3) — checked out and
+#     compared — and that case never reads it, because with no terminal it is served by the
+#     no-terminal refusal, which has always printed `stop it: gh run view <run-id> --json jobs ;
+#     gh run cancel <run-id>`.  The case passed 27/27 locally and 1721 ok / 0 red on the runner
+#     at 1fb3f420.  v14's CODE change stands and is an improvement: the DEFAULT REFUSE arm — the
+#     one an unusable answer reaches — now names how to identify and stop the job, which it had
+#     never done.  Only the premise is corrected; the added lines are untouched.
 #   v16 (2026-12-12): ONE box-tag derivation.  v15 added `_tac_ci_this_box_tag` and left the
 #     same arch→tag `case` in `_tac_ci_runs_running_jobs` and `_tac_ci_run_on_other_box`, so the
 #     library carried three copies of the fact that aarch64 is ARM64 and x86_64 is X64 — the
@@ -20,11 +31,12 @@
 #     "... (${{ matrix.box }})" from config/hosts.d, so the suffix is the box.  Without this a
 #     push's ARM64 backlog refused every sweep on the X64 box: measured 23:49 with ZERO
 #     Runner.Worker processes here.  Our own queued run is still counted (the converse case).
-#   v14 (2026-12-12): the default REFUSE arm names how to stop the CI again.  v13's queue work
-#     (1fb3f420, 7e046ad3) rewrote the refusal and dropped `gh run cancel <run-id>`, so the
-#     operator was refused without being told how to identify or stop the job holding the box —
-#     measured in this repo's own case "ci gate: CI in flight REFUSES by default and measures
-#     nothing", which is red against v13 and green again here.
+#   v14 (2026-12-12): the default REFUSE arm names how to stop the CI.  The arm an unusable
+#     answer reaches used to say only "Nothing was measured and nothing was changed", so an
+#     operator was refused without being told how to identify or stop the job holding the box;
+#     it now prints `gh run list` and `gh run cancel <run-id>`.  The commit that landed this
+#     attributed it to a regression from v13 and cited the repo's own "REFUSES by default" case —
+#     see v17: nothing had been dropped, and that case was green.
 #   v13 (2026-12-12): the refused-cancel hint stops naming THIS box's runner unit.  It said
 #     `systemctl --user stop github-actions-runner-ubuntu-console.service`, and the Dell serves
 #     CI with no unit at all — a single-box literal in shared code, which is the thing
