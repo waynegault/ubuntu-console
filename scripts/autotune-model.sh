@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 223
+# Module Version: 224
+#   v224 (2026-12-13): the thermal verdict is a SHARE, not a single sample.  The SW-thermal bit
+#     was tested with "seen in ANY sample" over the ~130 samples a bench takes, so one flicker
+#     stamped a row INDICATIVE — measured 21:19 on a row that had cleared the floor at ctx 27,648
+#     (trimmed spread 2.59%) while the card read 63 C and `sw_thermal_slowdown: Not Active`
+#     minutes later.  `clock-throttle-share` now reports throttled|total|pct and the row demotes
+#     only when the flagged share reaches LLM_AUTOTUNE_THERMAL_FRACTION_PCT (default 50), printing
+#     the share either way.  A sustained cap still demotes; a blip is recorded, not a verdict.
 #   v223 (2026-12-13): the metrics reset names itself.  bench_ctx writes a transient class file
 #     before every probe, and it wrote an EMPTY line — so a caller reading the class before a
 #     probe had written one saw "" and printed `unclassified crash (no failure token recorded)`,
@@ -2366,8 +2373,16 @@ __autotune_capture_cert_spread() {
     _P1_CLOCK_STATE=""
     if [[ -r "/tmp/at-clock-$$" ]]; then _P1_CLOCK_STATE=$(< "/tmp/at-clock-$$"); fi
     _P1_THROTTLE_SW=0
-    if [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; then
-        _P1_THROTTLE_SW=1
+    _P1_THROTTLE_SHARE=""
+    if [[ -r "/tmp/at-throttle-$$" ]]; then
+        _p1t_n=0; _p1t_d=0; _p1t_pct=0
+        # swallow-ok: an unreadable share leaves 0|0|0, below every bound by construction
+        IFS='|' read -r _p1t_n _p1t_d _p1t_pct < "/tmp/at-throttle-$$" || true
+        _P1_THROTTLE_SHARE="${_p1t_n:-0}/${_p1t_d:-0} samples (${_p1t_pct:-0}%)"
+        if [[ "${_p1t_pct:-0}" =~ ^[0-9]+$ ]] \
+            && (( _p1t_pct >= ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50} )); then
+            _P1_THROTTLE_SW=1
+        fi
     fi
 }
 
@@ -2404,8 +2419,14 @@ __autotune_read_probe_meta() {
     if [[ -r "/tmp/at-spread-$$" ]]; then __rpm_sp=$(< "/tmp/at-spread-$$"); fi
     if [[ -r "/tmp/at-spread-vals-$$" ]]; then __rpm_sv=$(< "/tmp/at-spread-vals-$$"); fi
     if [[ -r "/tmp/at-clock-$$" ]]; then __rpm_clk=$(< "/tmp/at-clock-$$"); fi
-    if [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; then
-        __rpm_th=1
+    if [[ -r "/tmp/at-throttle-$$" ]]; then
+        _rpm_n=0; _rpm_d=0; _rpm_pct=0
+        # swallow-ok: an unreadable share leaves 0|0|0, below every bound by construction
+        IFS='|' read -r _rpm_n _rpm_d _rpm_pct < "/tmp/at-throttle-$$" || true
+        if [[ "${_rpm_pct:-0}" =~ ^[0-9]+$ ]] \
+            && (( _rpm_pct >= ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50} )); then
+            __rpm_th=1
+        fi
     fi
     printf -v "$1" '%s' "$__rpm_n"
     printf -v "$2" '%s' "$__rpm_sp"
@@ -2834,7 +2855,10 @@ __autotune_clock_throttle_from_samples() {
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
     [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
-    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-throttle -- "${1:-}"
+    # THE SHARE, NOT A BOOLEAN (v224): "throttled|total|pct".  A single flicker of the driver's
+    # SW-thermal bit across ~130 samples used to condemn a whole row; the caller compares the
+    # percentage against its own bound and can print the share it judged.
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-throttle-share -- "${1:-}"
 }
 
 # __autotune_clamp_evidence <raw-samples-file> — did the CARD report a clamp?
@@ -6713,11 +6737,17 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # discarded measurement — the exact defect that made a clamped p2 look like instability.
         # v85: a thermally throttled card is NOT a comparable measurement.  The SW Thermal
         if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
-            if [[ "${_P1_THROTTLE_SW:-0}" == "1" ]] \
-                || { [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; }; then
-                echo "  SW Thermal Slowdown was ACTIVE during measurement — stamping this row INDICATIVE"
+            if [[ "${_P1_THROTTLE_SW:-0}" == "1" ]]; then
+                # A SUSTAINED cap, not a blip (v224): the flag is set only when the share of
+                # flagged samples reached LLM_AUTOTUNE_THERMAL_FRACTION_PCT, and the share is
+                # printed so the reader can see what was judged.
+                echo "  SW Thermal Slowdown held for ${_P1_THROTTLE_SHARE:-an unknown share} of the measurement" \
+                     "— above the ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound; stamping this row INDICATIVE"
                 _meas_state="indicative"
-                _append_verdict_reason "SW Thermal Slowdown active"
+                _append_verdict_reason "SW Thermal Slowdown active for ${_P1_THROTTLE_SHARE:-an unknown share}"
+            elif [[ -n "${_P1_THROTTLE_SHARE:-}" ]]; then
+                echo "  SW Thermal Slowdown was seen in ${_P1_THROTTLE_SHARE} — below the" \
+                     "${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound, so it is recorded, not a verdict"
             elif [[ ! -r "/tmp/at-throttle-$$" ]]; then
                 _tr_cmd=(
                     timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}"

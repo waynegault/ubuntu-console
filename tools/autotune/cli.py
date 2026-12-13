@@ -13,7 +13,9 @@ from tools.autotune.clocks import (
     bus_trend,
     clamp_evidence,
     clock_state_from_samples,
+    clock_throttle_counts_from_samples,
     clock_throttle_from_samples,
+    clock_throttle_pct_from_samples,
     clock_verdict,
     position_drift,
     sample_spread,
@@ -85,6 +87,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ct = sub.add_parser("clock-throttle", help="Detect SW thermal slowdown bit 0x20 in CSV samples")
     p_ct.add_argument("file", nargs="?", default="", help="Sample CSV path")
+
+    p_cts = sub.add_parser(
+        "clock-throttle-share",
+        help="Share of samples carrying SW thermal slowdown bit 0x20: prints throttled|total|pct",
+    )
+    p_cts.add_argument("file", nargs="?", default="", help="Sample CSV path")
 
     p_ce = sub.add_parser("clamp-evidence", help="Detect hardware clamp evidence in low-clock samples")
     p_ce.add_argument("--floor", default="60", help="SM clock floor percentage")
@@ -313,6 +321,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd == "clock-throttle":
         hit = bool(args.file) and clock_throttle_from_samples(Path(args.file))
         print("1" if hit else "0")
+        return 0
+
+    if cmd == "clock-throttle-share":
+        if not args.file:
+            return 2
+        throttled, total = clock_throttle_counts_from_samples(Path(args.file))
+        pct = clock_throttle_pct_from_samples(Path(args.file))
+        print(f"{throttled}|{total}|{pct}")
         return 0
 
     if cmd == "clamp-evidence":
