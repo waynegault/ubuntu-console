@@ -6,7 +6,13 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-12): ONE box-tag derivation.  v15 added `_tac_ci_this_box_tag` and left the
+#     same arch→tag `case` in `_tac_ci_runs_running_jobs` and `_tac_ci_run_on_other_box`, so the
+#     library carried three copies of the fact that aarch64 is ARM64 and x86_64 is X64 — the
+#     shape where a correction to one silently misses the other two.  Both now call the one
+#     helper, which also drops an unused `_arch` local.  v15's queue filter still works: it is
+#     the same function, reached the same way.
 #   v15 (2026-12-12): the queue count is BOX-AWARE.  `_tac_ci_run_named_other_box` skips a run
 #     whose every box-tagged job name is the other box's, because a queued run carries no
 #     labels and no runner (measured 23:59 GMT: labels=null, runnerName=none for all six jobs
@@ -407,17 +413,11 @@ _tac_cleanroom_runners_in_flight() {
 # _tac_ci_run_on_other_box <gh_bin> <run_id> — 0 when a run's in-progress jobs belong ONLY
 # to another host's runner label (e.g. X64 vs ARM64), 1 when this box's or unknown.
 _tac_ci_run_on_other_box() {
-    local _gh="$1" _id="$2" _box="${TAC_HOST_CI_BOX:-}" _arch _jobs _py
+    local _gh="$1" _id="$2" _box _jobs _py
     [[ "${TAC_CI_CANCEL_ALL_BOXES:-0}" == "1" ]] && return 1
-    if [[ -z "$_box" ]]; then
-        # swallow-ok: uname fallback only maps known arches; unknown leaves _box empty
-        _arch="$(uname -m 2>/dev/null)" || _arch=""
-        case "$_arch" in
-            aarch64|arm64) _box="ARM64" ;;
-            x86_64|amd64)  _box="X64" ;;
-            *) ;; # unknown arch leaves _box empty
-        esac
-    fi
+    # One box-tag derivation for the whole library (v16): this function and
+    # _tac_ci_runs_running_jobs each carried their own copy of the arch→tag case.
+    _box="$(_tac_ci_this_box_tag)"
     [[ -n "$_box" ]] || return 1
     # swallow-ok: gh view may fail or be unstubbed in tests; empty returns 1 (allow cancel)
     _jobs="$("$_gh" run view "$_id" --json jobs 2>/dev/null)" || return 1
@@ -471,19 +471,14 @@ PY
 # /dev/null, which read exactly like "no run in flight" — the same silent failure twice.
 _tac_ci_runs_running_jobs() {
     local _gh="${1:-${TAC_GH_BIN:-gh}}"
-    local _box="${TAC_HOST_CI_BOX:-}" _arch="" _sel_all _sel_job
+    # ONE box-tag derivation for the whole library (v16).  This function,
+    # _tac_ci_run_on_other_box and _tac_ci_this_box_tag each carried their own copy of the
+    # arch→tag case, so a correction to one could silently miss the other two.
+    local _box _sel_all _sel_job
     local _rows="" _jobs="" _status="" _id="" _name="" _job="" _runner="" _found=0
+    _box="$(_tac_ci_this_box_tag)"
     _sel_all='.[] | select(.status=="queued" or .status=="in_progress") | "\(.status)|\(.databaseId)|\(.workflowName)"'
     _sel_job='.jobs[] | select(.status=="in_progress") | "\(.name)|\(.runner_name)"'
-    if [[ -z "$_box" ]]; then
-        # swallow-ok: uname fallback only maps known arches; unknown leaves _box empty
-        _arch="$(uname -m 2>/dev/null)" || _arch=""
-        case "$_arch" in
-            aarch64|arm64) _box="ARM64" ;;
-            x86_64|amd64)  _box="X64" ;;
-            *) ;; # unknown arch leaves _box empty
-        esac
-    fi
     # swallow-ok: gh may be unauthenticated or offline; an empty answer refuses by name above
     _rows="$("$_gh" run list --limit 20 --json databaseId,workflowName,status --jq "$_sel_all" 2>/dev/null)" || _rows=""
     [[ -n "$_rows" ]] || return 1
