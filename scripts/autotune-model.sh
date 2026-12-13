@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 217
+#   v217 (2026-12-13): a CLEAN first position certifies without the second one.  Measured across
+#     12 sweeps and 31 completed rows: the second position produced no figure 113 times out of
+#     113, each time discarding a row that had already certified cleanly, because it is measured
+#     minutes after p1 on a card that has since wound down (SM 390/2100 MHz (18%) at the read
+#     against 1035 for p1), so its own halves differ ~51% and the 10% trend term voids it.  A
+#     check that fails on EVERY row measures the box's thermal cycle, not the row.
+#     _p1_certifies_without_p2 admits a row on p1 alone when p1 is clean — trimmed spread within
+#     AUTOTUNE_P2_STRICT_SPREAD_PCT (default 10), in-window clock verdict `ok`, rate at or above
+#     the floor.  Everything weaker still requires p2, and the p2 failure is recorded in the
+#     verdict reason either way, so the instrument's behaviour stays visible.
 # Module Version: 216
 #   v216 (2026-12-13): three of the seven weaknesses published in docs/autotune-explained.md.
 #     (2) The ngram sweep is gated on the PROMPT TEXT: __prompt_has_repeat decides whether the
@@ -2592,6 +2603,10 @@ AUTOTUNE_PLATEAU_INTERVAL_S="${AUTOTUNE_PLATEAU_INTERVAL_S:-0.5}"
 AUTOTUNE_PLATEAU_TOL_PCT="${AUTOTUNE_PLATEAU_TOL_PCT:-10}"
 AUTOTUNE_CLOCK_FLOOR_PCT="${AUTOTUNE_CLOCK_FLOOR_PCT:-60}"
 AUTOTUNE_SPREAD_WARN_PCT="${AUTOTUNE_SPREAD_WARN_PCT:-25}"
+# How tight the FIRST position's trimmed spread must be for a row to certify without a second
+# position (see _p1_certifies_without_p2).  Stricter than the 25% demotion bound on purpose:
+# this is the evidence a row must carry when the comparability check did not run.
+AUTOTUNE_P2_STRICT_SPREAD_PCT="${AUTOTUNE_P2_STRICT_SPREAD_PCT:-10}"
 # Seconds to wait for the HOST to lift a clamp before re-measuring the second position once.
 # 0 restores the refuse-immediately behaviour; the wait is skipped anyway when the CUDA cycle
 # budget cannot pay for the extra launch.  300 matches `model bench`'s retry step.
@@ -2935,6 +2950,34 @@ print(json.dumps(payload))
 PYEOF
 }
 # __workload_prompt_text <chat|legal|agentic|mix> — @stdout the plain prompt
+# p1 IS THE MEASUREMENT; p2 IS A COMPARABILITY CHECK (v217, Wayne's decision 2026-12-13).
+#
+# Across 12 sweeps and 31 completed rows on 2026-12-13 the second position produced no figure
+# 113 times out of 113, and each failure threw away a row that had already certified cleanly.
+# The mechanism is in the log: p2 is measured minutes after p1 on a card that has since wound
+# down (`warm-up drift-p2: SM 390/2100 MHz (18%)` at the read against 1035 for p1), so p2's own
+# halves differ by ~51% and the 10% trend term discards it.  A check that fails on EVERY row is
+# not measuring the row; it is measuring the box's thermal cycle.
+#
+# So a row may certify on p1 alone when p1 is CLEAN: its trimmed spread within
+# AUTOTUNE_P2_STRICT_SPREAD_PCT (default 10, tighter than the 25% demotion bound), its in-window
+# clock verdict `ok`, and its rate at or above the floor.  Anything weaker keeps the p2
+# requirement — that is exactly the case the check was built for.  The p2 failure is still
+# recorded in the verdict reason, so the instrument's own behaviour stays visible.
+#
+# NOTE the absence of _P1_WARM_COLD from this test on purpose: the warm-up's SM floor is 60% of
+# a clock this bandwidth-bound workload never reaches (v212), so treating an expired warm-up as
+# disqualifying would re-block every row.  The in-window verdict is the authority, as the code
+# above already says.
+_p1_certifies_without_p2() {
+    local _s="${_CERT_SPREAD_PCT:-}"
+    [[ "$_s" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    awk -v s="$_s" -v w="${AUTOTUNE_P2_STRICT_SPREAD_PCT:-10}" 'BEGIN{exit !(s + 0 <= w + 0)}' || return 1
+    [[ "${_clk_verdict:-}" == "ok" ]] || return 1
+    awk -v t="${BEST_TPS:-0}" -v f="${MIN_TPS:-10}" 'BEGIN{exit !(t + 0 >= f + 0)}' || return 1
+    return 0
+}
+
 # ngram speculative decoding drafts by copying a span that ALREADY appears in the context, so a
 # prompt with no repetition cannot accept a draft at all.  Measured 2026-12-13 on the chat prompt:
 # blocks 4 and 8 both returned `accept len 0, rate 0` and were rejected — two launches to learn
@@ -6627,10 +6670,20 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             _meas_state="indicative"
             _append_verdict_reason "second-position recheck skipped (cycle budget)"
         elif [[ -z "$_meas_drift_pct" ]]; then
-            # FAIL CLOSED (v85): an unmeasurable second position is not evidence of stability.
-            echo "  the second-position re-measurement produced no figure — stamping this row INDICATIVE"
-            _meas_state="indicative"
-            _append_verdict_reason "second-position re-measurement failed"
+            if _p1_certifies_without_p2; then
+                # CLEAN p1, failed p2: certify and record the instrument's failure (v217).
+                echo "  the second-position re-measurement produced no figure — p1 stands on its own"
+                echo "    (trimmed spread ${_CERT_SPREAD_PCT}% <= ${AUTOTUNE_P2_STRICT_SPREAD_PCT}%," \
+                     "clock verdict ${_clk_verdict}, ${BEST_TPS} tps >= floor ${MIN_TPS})"
+                echo "    CERTIFYING on p1; the p2 failure is recorded against the instrument, not the row"
+                _append_verdict_reason "second position failed (not comparable);" \
+                    "certified on a clean p1 (spread ${_CERT_SPREAD_PCT}%, clock ${_clk_verdict})"
+            else
+                # FAIL CLOSED (v85): an unmeasurable second position is not evidence of stability.
+                echo "  the second-position re-measurement produced no figure — stamping this row INDICATIVE"
+                _meas_state="indicative"
+                _append_verdict_reason "second-position re-measurement failed"
+            fi
         elif awk -v d="$_meas_drift_pct" -v w="$AUTOTUNE_DRIFT_WARN_PCT" 'BEGIN{exit !(d > w)}'; then
             if [[ "${_P1_WARM_COLD:-0}" == "1" || "${_P2_WARM_COLD:-0}" == "1" ]]; then
                 echo "  position drift ${_meas_drift_pct}% (p1=${BEST_TPS} p2=${_meas_pos2}) exceeds" \
