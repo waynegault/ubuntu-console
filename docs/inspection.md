@@ -2537,6 +2537,11 @@ And something IS passed: every lane unit pins `--reasoning off` in its ExecStart
 live processes. That is the
 deliberate choice — thinking traces off for the served lanes.
 
+Update 2026-12-13: later upstream llama.cpp builds added `--reasoning-budget N` (`-1`
+unrestricted, `0` immediate end), wired across `systemd/llama-cuda-qwen4-35b-a3b-chat.service`
+(`e7096980`, `6965ef25`), `scripts/11e-llm-model.sh` (`v203`, `__model_launch_reasoning_flags`),
+and `scripts/autotune-model.sh` (`v214`) via `tools/autotune/sizing.py::reasoning_flags`.
+
 A 2026-09-16 audit pass reported "no `--reasoning*` flag is passed" and was WRONG: its
 grep covered `scripts/ bin/ tools/ .github/` and missed `systemd/`, which is where these
 flags live. Read the units, not only the scripts.

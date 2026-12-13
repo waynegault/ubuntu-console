@@ -7,6 +7,7 @@ import re
 from tools.autotune.models import SizingPlan
 
 _INT_RE = re.compile(r"^[0-9]+$")
+_REASONING_BUDGET_RE = re.compile(r"^(-1|[0-9]+)$")
 _MOE_LADDER: dict[str, int] = {"": 8, "8": 16, "16": 32, "32": 64, "64": 999}
 _KV_BYTES_PER_ELEMENT: dict[str, float] = {
     "f16": 2.0,
@@ -74,3 +75,15 @@ def engram_off_fits(dev_mib: str, kv_mib: str, pool_mib: str, margin_mib: str = 
         return 2
     margin = int(margin_mib) if _INT_RE.match(margin_mib) else 512
     return 1 if int(dev_mib) + int(kv_mib) + margin > int(pool_mib) else 0
+
+
+def reasoning_flags(row_file: str, row_arch: str = "", env_override: str = "") -> list[str]:
+    """Return bounded thinking-budget flags matching ``__model_launch_reasoning_flags``."""
+    budget = env_override.strip()
+    if not budget and (row_arch.lower().startswith("qwen4") or "qwen4" in row_file.lower()):
+        budget = "96"
+    if not budget or budget == "off":
+        return []
+    if _REASONING_BUDGET_RE.match(budget):
+        return ["--reasoning-budget", budget]
+    return []

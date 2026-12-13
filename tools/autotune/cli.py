@@ -19,12 +19,22 @@ from tools.autotune.clocks import (
 )
 from tools.autotune.failures import classify_failure, failure_label
 from tools.autotune.http_probe import (
+    bench_preflight_step,
     bench_request_once,
     build_ttft_payload,
+    task_quality_probe,
     ttft_preflight,
     ttft_stream_probe,
 )
-from tools.autotune.sizing import anchors, combos, engram_off_fits, kv_bytes_per_element, moe_descent_next, oom_remedy
+from tools.autotune.sizing import (
+    anchors,
+    combos,
+    engram_off_fits,
+    kv_bytes_per_element,
+    moe_descent_next,
+    oom_remedy,
+    reasoning_flags,
+)
 from tools.autotune.verdicts import (
     beam_anchors_flat,
     beam_round_improved,
@@ -166,6 +176,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ts.add_argument("--start-ns", type=int, required=True)
     p_ts.add_argument("--body", required=True)
     p_ts.add_argument("--timeout", type=float, default=1200.0)
+
+    p_rf = sub.add_parser("reasoning-flags", help="Print reasoning budget flags for model row/arch")
+    p_rf.add_argument("--override", default="", help="LLAMA_REASONING_BUDGET override value")
+    p_rf.add_argument("row_file", nargs="?", default="", help="Registry file name or path")
+    p_rf.add_argument("row_arch", nargs="?", default="", help="Detected model architecture")
+
+    p_bp = sub.add_parser("bench-preflight-step", help="Check completion readiness or decision-model rejection")
+    p_bp.add_argument("--url", required=True)
+    p_bp.add_argument("--log", default="", help="Optional llama-server log path")
+    p_bp.add_argument("--timeout", type=float, default=5.0)
+
+    p_tq = sub.add_parser("task-quality-probe", help="Run deterministic task-quality contract probe")
+    p_tq.add_argument("--url", required=True)
+    p_tq.add_argument("--workload", required=True, choices=("legal", "agentic"))
+    p_tq.add_argument("--prompt", required=True)
+    p_tq.add_argument("--timeout", type=float, required=True)
 
     return parser
 
@@ -356,5 +382,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(f"{st.ttft_ms}|{st.token_count}")
         return 0
+
+    if cmd == "reasoning-flags":
+        for flag in reasoning_flags(args.row_file, args.row_arch, args.override):
+            print(flag)
+        return 0
+
+    if cmd == "bench-preflight-step":
+        log_path = Path(args.log) if args.log else None
+        status = bench_preflight_step(args.url, log_path, timeout_s=args.timeout)
+        if status == "ready":
+            return 0
+        if status == "decision_err":
+            return 2
+        return 1
+
+    if cmd == "task-quality-probe":
+        transport_ok, contract_ok, message = task_quality_probe(
+            args.url,
+            args.workload,
+            args.prompt,
+            timeout_s=args.timeout,
+        )
+        print(message)
+        if not transport_ok:
+            return 3
+        return 0 if contract_ok else 1
 
     return 2

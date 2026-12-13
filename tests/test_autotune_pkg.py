@@ -24,6 +24,7 @@ from tools.autotune import (
     anchors,
     beam_anchors_flat,
     beam_round_improved,
+    bench_preflight_step,
     bench_request_once,
     build_ttft_payload,
     bus_trend,
@@ -42,8 +43,10 @@ from tools.autotune import (
     moe_descent_next,
     oom_remedy,
     position_drift,
+    reasoning_flags,
     sample_spread,
     spec_monotonic_stop,
+    task_quality_probe,
     ttft_preflight,
     ttft_stream_probe,
 )
@@ -337,6 +340,33 @@ def _start_mock_server() -> tuple[http.server.ThreadingHTTPServer, threading.Thr
                         "timings": {"predicted_per_second": 42.5, "prompt_per_second": 120.0, "predicted_ms": 376.0},
                     }
                 ).encode("utf-8")
+            elif self.path.startswith("/decision_json/"):
+                body = json.dumps({"error": "Model does not support text generation; use /v1/systemone"}).encode(
+                    "utf-8"
+                )
+            elif self.path.startswith("/empty_usage/"):
+                body = json.dumps({"usage": {"completion_tokens": 0, "prompt_tokens": 4}}).encode("utf-8")
+            elif self.path.startswith("/legal_pass/"):
+                body = json.dumps(
+                    {
+                        "choices": [{"message": {"role": "assistant", "content": "VERDICT: VALIDATED\nAll clear."}}],
+                        "usage": {"completion_tokens": 8, "prompt_tokens": 12},
+                    }
+                ).encode("utf-8")
+            elif self.path.startswith("/agentic_fenced/"):
+                body = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": '```json\n[{"tool":"summarize","arguments":{"text":"rent"}}]\n```',
+                                }
+                            }
+                        ],
+                        "usage": {"completion_tokens": 12, "prompt_tokens": 12},
+                    }
+                ).encode("utf-8")
             else:
                 time.sleep(0.01)
                 body = json.dumps(
@@ -494,3 +524,118 @@ def test_cli_help_and_dispatch(capsys: pytest.CaptureFixture[str]) -> None:
     rc_lbl = cli_main(["failure-label", "--floor", "bad", "--", "card_clamped"])
     assert rc_lbl == 0
     assert "60% clock floor" in capsys.readouterr().out
+
+
+def test_reasoning_flags_and_shell_parity() -> None:
+    assert reasoning_flags("Qwen4-35B-A3B.gguf", "qwen4exp", "") == ["--reasoning-budget", "96"]
+    assert reasoning_flags("model.gguf", "qwen4moe", "") == ["--reasoning-budget", "96"]
+    assert reasoning_flags("Qwen4-35B-A3B.gguf", "qwen3", "") == ["--reasoning-budget", "96"]
+    assert reasoning_flags("Llama-3-8B.gguf", "llama", "") == []
+    assert reasoning_flags("Qwen4-35B-A3B.gguf", "qwen4exp", "0") == ["--reasoning-budget", "0"]
+    assert reasoning_flags("Qwen4-35B-A3B.gguf", "qwen4exp", "-1") == ["--reasoning-budget", "-1"]
+    assert reasoning_flags("Qwen4-35B-A3B.gguf", "qwen4exp", "off") == []
+    assert reasoning_flags("Qwen4-35B-A3B.gguf", "qwen4exp", "bad-val") == []
+
+    # Verify autotune-model.sh wires reasoning_args into BOTH _launch_server and _launch_ttft_server
+    am_src = Path(__file__).resolve().parents[1] / "scripts" / "autotune-model.sh"
+    am_text = am_src.read_text(encoding="utf-8")
+    assert am_text.count("-m tools.autotune reasoning-flags") == 2
+    assert am_text.count('"${reasoning_args[@]}"') == 2
+
+    # Verify exact parity with scripts/11e-llm-model.sh:__model_launch_reasoning_flags
+    e11_src = Path(__file__).resolve().parents[1] / "scripts" / "11e-llm-model.sh"
+    cases = [
+        ("Qwen4-35B-A3B.gguf", "qwen4exp", ""),
+        ("Llama-3-8B.gguf", "llama", ""),
+        ("Qwen4-35B-A3B.gguf", "qwen4exp", "0"),
+        ("Qwen4-35B-A3B.gguf", "qwen4exp", "off"),
+    ]
+    for row_file, row_arch, override in cases:
+        script = f"""
+        eval "$(sed -n '/^function __model_launch_reasoning_flags()/,/^}}/p' '{e11_src}')"
+        LLAMA_REASONING_BUDGET='{override}' __model_launch_reasoning_flags '{row_file}' '{row_arch}'
+        """
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0
+        shell_out = [line for line in proc.stdout.splitlines() if line]
+        assert shell_out == reasoning_flags(row_file, row_arch, override)
+
+
+def test_bench_preflight_step_variants(tmp_path: Path) -> None:
+    server, thread, base_url = _start_mock_server()
+    try:
+        assert bench_preflight_step(base_url, timeout_s=5.0) == "ready"
+        assert bench_preflight_step(f"{base_url}/empty_usage", timeout_s=5.0) == "retry"
+        assert bench_preflight_step(f"{base_url}/decision_json", timeout_s=5.0) == "decision_err"
+
+        log_file = tmp_path / "bench.log"
+        log_file.write_text("error: this is a decision model without text generation\n", encoding="utf-8")
+        assert bench_preflight_step(f"{base_url}/empty_usage", log_file, timeout_s=5.0) == "decision_err"
+        assert bench_preflight_step(f"{base_url}/error", log_file, timeout_s=5.0) == "decision_err"
+
+        assert cli_main(["bench-preflight-step", "--url", base_url]) == 0
+        assert cli_main(["bench-preflight-step", "--url", f"{base_url}/empty_usage"]) == 1
+        assert cli_main(["bench-preflight-step", "--url", f"{base_url}/decision_json"]) == 2
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_task_quality_probe_variants(capsys: pytest.CaptureFixture[str]) -> None:
+    server, thread, base_url = _start_mock_server()
+    try:
+        t_ok, c_ok, msg = task_quality_probe(f"{base_url}/legal_pass", "legal", "Check doc", timeout_s=5.0)
+        assert t_ok is True and c_ok is True and "passed" in msg
+
+        t_ok2, c_ok2, msg2 = task_quality_probe(f"{base_url}/agentic_fenced", "agentic", "Call tool", timeout_s=5.0)
+        assert t_ok2 is True and c_ok2 is False and "fenced-json" in msg2
+
+        t_ok3, c_ok3, msg3 = task_quality_probe(f"{base_url}/error", "legal", "Check doc", timeout_s=5.0)
+        assert t_ok3 is False and c_ok3 is False and "no response" in msg3
+
+        assert (
+            cli_main(
+                [
+                    "task-quality-probe",
+                    "--url",
+                    f"{base_url}/legal_pass",
+                    "--workload",
+                    "legal",
+                    "--prompt",
+                    "Check doc",
+                    "--timeout",
+                    "5",
+                ]
+            )
+            == 0
+        )
+        assert "passed" in capsys.readouterr().out
+        assert (
+            cli_main(
+                [
+                    "task-quality-probe",
+                    "--url",
+                    f"{base_url}/error",
+                    "--workload",
+                    "legal",
+                    "--prompt",
+                    "Check doc",
+                    "--timeout",
+                    "5",
+                ]
+            )
+            == 3
+        )
+        capsys.readouterr()
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()

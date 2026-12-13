@@ -48,17 +48,17 @@ unclassified	scripts/09f-oc-misc.sh	15
 unclassified	scripts/11a-llm-registry.sh	6
 unclassified	scripts/11c-llm-server.sh	12
 unclassified	scripts/11d-llm-gpu.sh	85
-unclassified	scripts/11e-llm-model.sh	45
+unclassified	scripts/11e-llm-model.sh	44
 unclassified	scripts/11f-llm-runtime.sh	20
 unclassified	scripts/12-dashboard-help.sh	13
 unclassified	scripts/13-init.sh	7
 unclassified	scripts/14-wsl-extras.sh	9
 unclassified	scripts/_startup-env.sh	3
-# 2026-12-13: scripts/autotune-model.sh went 151 -> 130 — v213 migrated pure math,
-# clock/clamp/bus analysis, failure classification, and OpenAI HTTP/SSE probes into
-# tools/autotune/.  Lowered to the measured population.
+# 2026-12-13: scripts/autotune-model.sh went 130 -> 123 (v214 migrated preflight & task-quality
+# probes + classified _bench_spawn swallows); tools/clean-orphans.sh went 40 -> 0 (v7 removed
+# row); stale scripts/11e-llm-model.sh (45 -> 44) and tools/lint.sh (12 -> 11) tightened.
 #
-unclassified	scripts/autotune-model.sh	130
+unclassified	scripts/autotune-model.sh	123
 unclassified	scripts/load-vault-env.sh	9
 unclassified	bin/bench-timeout-runner.sh	9
 unclassified	bin/gpu-busy.sh	17
@@ -68,10 +68,9 @@ unclassified	bin/llama-watchdog.sh	37
 unclassified	bin/tac_hostmetrics.sh	9
 unclassified	tools/check-module-versions.sh	8
 unclassified	tools/check-repo-boundaries.sh	1
-unclassified	tools/clean-orphans.sh	40
 unclassified	tools/import-windows-env.sh	1
 unclassified	tools/install-shellcheck.sh	1
-unclassified	tools/lint.sh	12
+unclassified	tools/lint.sh	11
 unclassified	tools/mirror-vault.sh	2
 unclassified	tools/run-tests.sh	8
 unclassified	tools/hooks/post-commit	1

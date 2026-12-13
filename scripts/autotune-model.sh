@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 213
+# Module Version: 214
+#   v214 (2026-12-13): wire --reasoning-budget launch parity (qwen4* -> 96 unless overridden
+#     by LLAMA_REASONING_BUDGET) in both _launch_server and _launch_ttft_server via
+#     tools.autotune reasoning-flags; migrate _bench_preflight_ready and
+#     __autotune_task_quality_check to tools.autotune; make __autotune_write_result atomic;
+#     and classify remaining _bench_spawn stderr/kill-0 swallows.
 #   v213 (2026-12-13): migrate pure decision math, clock/clamp/bus-trend analysis, failure
 #     classification/labels, sizing/beam/spec predicates, and OpenAI HTTP/SSE probes from
 #     inline awk/bc/curl/python heredocs into the strict Pydantic v2 package tools/autotune/
@@ -993,6 +998,7 @@ __autotune_write_result() {
         _cls=$(sed -n 's/^classification=//p' "/tmp/at-fail-$$" | head -1)
         [[ -n "$_cls" ]] || _cls="unclassified"
     fi
+    local _tmp="${_out}.tmp.$$"
     {
         printf 'outcome=%s\n' "$_outcome"
         printf 'stage=%s\n' "$_stage"
@@ -1043,7 +1049,8 @@ __autotune_write_result() {
         if [[ -n "${_FINAL_REGISTRY_STATE:-}" ]]; then
             printf 'registry_state=%s\n' "$_FINAL_REGISTRY_STATE"
         fi
-    } > "$_out"
+    } > "$_tmp" && mv -f "$_tmp" "$_out"
+    rm -f "$_tmp"
     return 0
 }
 
@@ -3201,6 +3208,12 @@ _bench_spawn() {
             fi
             [[ -n "${BENCH_SPEC_N_MAX:-}" ]] && spec_args+=(--spec-draft-n-max "$BENCH_SPEC_N_MAX")
         fi
+        local -a reasoning_args=()
+        local _at_r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+        _at_r="${_at_r:-$PWD}"
+        mapfile -t reasoning_args < <(PYTHONPATH="${_at_r}${PYTHONPATH:+:${PYTHONPATH}}" \
+            "${TAC_PYTHON:-${_at_r}/.venv/bin/python3}" -m tools.autotune reasoning-flags \
+            --override "${LLAMA_REASONING_BUDGET:-}" -- "${MODEL_FILE:-$MODEL_PATH}" "${_arch:-}")
         # Size THIS launch's poll from the ready time the row has MEASURED (v176).  A
         # size-derived window is what turned a ~850 s load into a false stall at 960 s.
         __autotune_launch_prelude "$c" "$b" "$u" "$kv_k/$kv_v"
@@ -3210,7 +3223,7 @@ _bench_spawn() {
             "${BENCH_MOE_FLAG[@]}" "${BENCH_MMPROJ_FLAG[@]}" \
             --parallel "${BENCH_PARALLEL:-1}" --fit "$_fit_arg" "${fa_args[@]}" --kv-offload \
             --cache-type-k "$kv_k" --cache-type-v "$kv_v" "${mmap_flag[@]}" \
-            "${spec_args[@]}" "${sampler_args[@]}" "${engram_args[@]}" \
+            "${spec_args[@]}" "${sampler_args[@]}" "${engram_args[@]}" "${reasoning_args[@]}" \
             > "$_BENCH_LOG" 2>&1 &
         _BENCH_PID=$!
         _bump_cuda_cycle
@@ -3238,6 +3251,7 @@ _bench_spawn() {
     # _startup_witness <pattern> — print the log line that produced a load_fail verdict.  The server
     _startup_witness() {
         local _w
+        # swallow-ok: missing log yields empty witness line cleanly
         _w=$(grep -iE "$1" "$_BENCH_LOG" 2>/dev/null | tail -1)
         echo "  server log said: $_w" >&2
     }
@@ -3246,6 +3260,7 @@ _bench_spawn() {
         local _pat='unknown model architecture|failed to load model|error loading model|'
         _pat+='unsupported (model|architecture)|failed to open|no such file|'
         _pat+='requires ctx_other to be set'
+        # swallow-ok: unreadable log is treated as no load-failure signature
         grep -qiE "$_pat" "$_BENCH_LOG" 2>/dev/null || return 1
         [[ "${1:-}" == "quiet" ]] || _startup_witness "$_pat"
         return 0
@@ -3302,6 +3317,7 @@ _bench_spawn() {
             oom|loader_crash_unknown) _sft=window_timeout ;;
             *) ;;
         esac
+        # swallow-ok: dead server process falls into the reset arm below
         if kill -0 "$_BENCH_PID" 2>/dev/null && [[ "$_sft" != "load_fail" ]]; then
             # swallow-ok: an absent sig file is the first launch — "never loaded here" is the answer
             if [[ -n "${_bench_sig:-}" ]] && grep -qxF -- "$_bench_sig" "$_AT_LOADED_SIGS_FILE" 2>/dev/null; then
@@ -3327,6 +3343,7 @@ _bench_spawn() {
     _launch_or_record_failure() {
     _launch_server || {
         # Hand live AT_WINDOW_S expiry to the window_timeout path below, not loader_crash_unknown.
+        # swallow-ok: exited process should classify via _startup_fail_type below instead of timeout
         (( hw >= AT_WINDOW_S )) && kill -0 "${_BENCH_PID:-}" 2>/dev/null \
             && ! _startup_load_fail quiet && return 0
         # The REASON must be READ, never assumed: labelling every launch failure
@@ -3418,30 +3435,19 @@ _bench_spawn() {
 
     # _bench_preflight_ready — verify slot serves /v1/chat/completions before benchmarking.
     _bench_preflight_ready() {
-        local _pf_w=0
+        local _pf_w=0 _pf_step_rc=0
+        local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+        _r="${_r:-$PWD}"
         while [[ $_pf_w -lt 60 ]]; do
-            local _pf_resp=""
-            # swallow-ok: probe failures are expected until the slot is ready; non-zero curl is handled below
-            _pf_resp=$(curl -sS --max-time 5 "$health_url/v1/chat/completions" \
-                -H "Content-Type: application/json" \
-                -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0}' \
-                2>/dev/null) || _pf_resp=""
-            local _py_tok="import sys,json; d=json.load(sys.stdin); print(d.get('usage',{}).get('completion_tokens',0))"
-            if printf '%s' "$_pf_resp" | "$TAC_PYTHON" -c "$_py_tok" 2>/dev/null | grep -q '[1-9]'; then
+            _pf_step_rc=0
+            PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$TAC_PYTHON" -m tools.autotune \
+                bench-preflight-step --url "$health_url" --log "$_BENCH_LOG" --timeout 5 || _pf_step_rc=$?
+            if (( _pf_step_rc == 0 )); then
                 return 0
-            fi
-            # Check if the server explicitly rejected the endpoint as non-generative / unsupported
-            local _has_decision_err=0
-            if grep -qiE 'without text generation|decision model|use /v1/systemone' <<< "$_pf_resp"; then
-                _has_decision_err=1
-            elif [[ -r "$_BENCH_LOG" ]] \
-                && grep -qiE 'without text generation|decision model|use /v1/systemone' "$_BENCH_LOG"; then
-                _has_decision_err=1
-            fi
-            if (( _has_decision_err == 1 )); then
-                # Server rejected chat completions: non-generative/decision model cannot serve text
+            elif (( _pf_step_rc == 2 )); then
                 return 1
             fi
+            # swallow-ok: exited process aborts preflight wait and classifies startup failure
             kill -0 "$_BENCH_PID" 2>/dev/null || {
                 local _sft; _sft=$(_startup_fail_type)
                 # _sft is derived HERE from the log, so it is always set (no -u risk) and it is
@@ -3581,34 +3587,25 @@ __autotune_task_quality_check() {
         return 1
     fi
 
-    local _qworkload _qprompt _qpayload _quality_failed=0 _qresp="" _qout=""
+    local _qworkload _qprompt _quality_failed=0 _qout="" _qrc=0
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
     for _qworkload in "${probe_workloads[@]}"; do
         case "$_qworkload" in
             legal) _qprompt="${PROMPTS_LEGAL[1]}" ;;
             agentic) _qprompt="${PROMPTS_AGENTIC[0]}" ;;
             *) __autotune_quality_error "unknown task-quality probe workload: $_qworkload"; _quality_failed=1; break ;;
         esac
-        _qpayload=$("$TAC_PYTHON" - "$_qprompt" <<'PYEOF'
-import json, sys
-print(json.dumps({
-    "messages": [{"role": "user", "content": sys.argv[1]}],
-    "max_tokens": 256,
-    "temperature": 0,
-}))
-PYEOF
-        ) || { __autotune_quality_error "could not build $_qworkload task-quality request"; _quality_failed=1; break; }
-        # The checker's exit status is the verdict; its output carries a TYPED
-        _qresp=$(curl -fsS --max-time "$BENCH_TIMEOUT" \
-            "$_BENCH_HEALTH_URL/v1/chat/completions" \
-            -H "Content-Type: application/json" -d "$_qpayload") || _qresp=""
-        if [[ -z "$_qresp" ]]; then
+        _qrc=0
+        _qout=$(PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$TAC_PYTHON" -m tools.autotune \
+            task-quality-probe --url "$_BENCH_HEALTH_URL" --workload "$_qworkload" \
+            --prompt "$_qprompt" --timeout "$BENCH_TIMEOUT") || _qrc=$?
+        if (( _qrc == 3 )); then
             __autotune_quality_error \
                 "$_qworkload task-contract probe returned no response; refusing to save this profile"
             _quality_failed=1
             break
-        fi
-        if ! _qout=$(printf '%s' "$_qresp" \
-            | "$TAC_PYTHON" "$_quality_checker" --workload "$_qworkload" 2>&1); then
+        elif (( _qrc != 0 )); then
             __autotune_quality_error \
                 "$_qworkload task-contract probe failed: ${_qout:-no diagnostic}"
             __autotune_quality_error \
@@ -5947,6 +5944,12 @@ ttft_probe() {
                 spec_args+=(--spec-draft-ngl "${WIN_SPEC_NGL:-999}")
             fi
         fi
+        local -a reasoning_args=()
+        local _at_r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+        _at_r="${_at_r:-$PWD}"
+        mapfile -t reasoning_args < <(PYTHONPATH="${_at_r}${PYTHONPATH:+:${PYTHONPATH}}" \
+            "${TAC_PYTHON:-${_at_r}/.venv/bin/python3}" -m tools.autotune reasoning-flags \
+            --override "${LLAMA_REASONING_BUDGET:-}" -- "${MODEL_FILE:-$MODEL_PATH}" "${_arch:-}")
         # Same measured-window sizing as _bench_spawn (v176): a size-derived poll turns
         # a slow load at a larger ctx into a false timeout.
         __autotune_launch_prelude "$c" "$b" "$u" "$kv_k/$kv_v"
@@ -5956,7 +5959,7 @@ ttft_probe() {
             "${BENCH_MOE_FLAG[@]}" "${BENCH_MMPROJ_FLAG[@]}" \
             --parallel 1 --fit off "${fa_args[@]}" --kv-offload \
             --cache-type-k "$kv_k" --cache-type-v "$kv_v" "${mmap_flag[@]}" \
-            "${spec_args[@]}" "${sampler_args[@]}" "${engram_args[@]}" \
+            "${spec_args[@]}" "${sampler_args[@]}" "${engram_args[@]}" "${reasoning_args[@]}" \
             > "/tmp/at-ttft-${MODEL}-c${c}.log" 2>&1 &
         pid=$!
         _bump_cuda_cycle

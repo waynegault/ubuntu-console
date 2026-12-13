@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from tools.autotune.models import HttpProbeMetrics, TtftStreamResult
 from tools.fsutil import atomic_write_text
 from tools.llm_client import USER_AGENT, LLMClientError, get_url, post_url
+from tools.llm_task_quality import check_response
+
+_DECISION_ERR_RE = re.compile(r"without text generation|decision model|use /v1/systemone", re.IGNORECASE)
 
 
 def _coerce_nonneg_int(val: Any) -> int:
@@ -243,3 +247,69 @@ def ttft_stream_probe(
         )
 
     return TtftStreamResult(ttft_ms=ttft_ms, token_count=count, bytes_read=bytes_read)
+
+
+def bench_preflight_step(
+    health_url: str,
+    bench_log_path: Path | None = None,
+    *,
+    timeout_s: float = 5.0,
+) -> Literal["ready", "decision_err", "retry"]:
+    """Probe ``/v1/chat/completions`` once for readiness or non-generative rejection."""
+    payload = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "temperature": 0,
+    }
+    resp_text = ""
+    try:
+        resp = post_url(f"{health_url.rstrip('/')}/v1/chat/completions", payload, timeout=timeout_s)
+        raw_usage = resp.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        if _coerce_nonneg_int(usage.get("completion_tokens", 0)) >= 1:
+            return "ready"
+        resp_text = json.dumps(resp)
+    except LLMClientError as exc:
+        resp_text = str(exc)
+
+    if resp_text and _DECISION_ERR_RE.search(resp_text):
+        return "decision_err"
+    if bench_log_path is not None:
+        try:
+            log_text = bench_log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+        if log_text and _DECISION_ERR_RE.search(log_text):
+            return "decision_err"
+    return "retry"
+
+
+def task_quality_probe(
+    health_url: str,
+    workload: str,
+    prompt: str,
+    *,
+    timeout_s: float,
+) -> tuple[bool, bool, str]:
+    """Run one deterministic task-quality completion probe and validate against *workload*.
+
+    Returns ``(transport_ok, contract_ok, message)``.
+    """
+    payload = {
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 256,
+        "temperature": 0,
+    }
+    try:
+        resp = post_url(f"{health_url.rstrip('/')}/v1/chat/completions", payload, timeout=timeout_s)
+    except LLMClientError as exc:
+        return False, False, f"no response ({exc})"
+
+    verdict = check_response(workload, resp)
+    if verdict.ok:
+        return True, True, f"task-quality gate passed ({workload}, policy={verdict.policy}, code={verdict.code})"
+    return (
+        True,
+        False,
+        f"task-quality gate failed ({workload}, policy={verdict.policy}, code={verdict.code}): {verdict.detail}",
+    )

@@ -11,8 +11,10 @@ from tools.autotune.clocks import (
 )
 from tools.autotune.failures import classify_and_label, classify_failure, failure_label
 from tools.autotune.http_probe import (
+    bench_preflight_step,
     bench_request_once,
     build_ttft_payload,
+    task_quality_probe,
     ttft_preflight,
     ttft_stream_probe,
 )
@@ -35,6 +37,7 @@ from tools.autotune.sizing import (
     kv_bytes_per_element,
     moe_descent_next,
     oom_remedy,
+    reasoning_flags,
 )
 from tools.autotune.verdicts import (
     beam_anchors_flat,
@@ -57,6 +60,7 @@ __all__ = [
     "anchors",
     "beam_anchors_flat",
     "beam_round_improved",
+    "bench_preflight_step",
     "bench_request_once",
     "build_sizing_plan",
     "build_ttft_payload",
@@ -76,8 +80,10 @@ __all__ = [
     "moe_descent_next",
     "oom_remedy",
     "position_drift",
+    "reasoning_flags",
     "sample_spread",
     "spec_monotonic_stop",
+    "task_quality_probe",
     "ttft_preflight",
     "ttft_stream_probe",
 ]

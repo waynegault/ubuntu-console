@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-13): classify all 40 probe/read-only error suppressions with explicit
+#     `# swallow-ok:` annotations (kill -KILL and rm -f remain unredirected) and document
+#     add_orphan() per §18.3 9.5.
 #   v6 (2026-11-05): the "Stopped unit" line is reported ONLY when something else
 #   proves a kill — an orphan, a stale lock/PID, or a stale keeper file.  The step's
 #   own comment already said "enabled but inactive proves nothing on its own"; the
@@ -57,6 +60,7 @@ done
 # normalise the configured dir the same way — otherwise a trailing slash or a
 # symlinked path makes every comparison fail and the guards reap nothing.
 KEEPER_DIR="${LLM_KEEPER_DIR:-/tmp}"
+# swallow-ok: unreadable or missing keeper dir falls back to configured KEEPER_DIR literal
 KEEPER_DIR=$(realpath -m -- "$KEEPER_DIR" 2>/dev/null || printf '%s' "$KEEPER_DIR")
 
 # Safety guard: do not reap processes while an active autotune session owns the
@@ -65,7 +69,9 @@ AUTOTUNE_LOCK_FILE="${LLM_AUTOTUNE_LOCK_FILE:-/tmp/llm-autotune.lock}"
 AUTOTUNE_OWNER_PID=""
 AUTOTUNE_ACTIVE=0
 if [[ -f "$AUTOTUNE_LOCK_FILE" ]]; then
+    # swallow-ok: vanished or unreadable lock file yields empty owner and treats autotune as inactive
     AUTOTUNE_OWNER_PID=$(cat "$AUTOTUNE_LOCK_FILE" 2>/dev/null || true)
+    # swallow-ok: dead or non-owned PID yields inactive autotune lock state
     if [[ "$AUTOTUNE_OWNER_PID" =~ ^[0-9]+$ ]] && kill -0 "$AUTOTUNE_OWNER_PID" 2>/dev/null; then
         AUTOTUNE_ACTIVE=1
     fi
@@ -87,12 +93,14 @@ BENCH_PID_FILE="${LLM_BENCH_PID_FILE:-/tmp/llm-bench.pid}"
 BENCH_ACTIVE=0
 if [[ -f "$BENCH_LOCK_FILE" ]]; then
     _bench_lock_owner=$(< "$BENCH_LOCK_FILE")
+    # swallow-ok: dead bench lock PID falls through to inactive
     if [[ "$_bench_lock_owner" =~ ^[0-9]+$ ]] && kill -0 "$_bench_lock_owner" 2>/dev/null; then
         BENCH_ACTIVE=1
     fi
 fi
 if (( BENCH_ACTIVE == 0 )) && [[ -f "$BENCH_PID_FILE" ]]; then
     _bench_pid=$(< "$BENCH_PID_FILE")
+    # swallow-ok: dead bench PID falls through to inactive
     if [[ "$_bench_pid" =~ ^[0-9]+$ ]] && kill -0 "$_bench_pid" 2>/dev/null; then
         BENCH_ACTIVE=1
     fi
@@ -110,6 +118,7 @@ declare -a ORPHANS=()
 declare -A SEEN_PIDS=()
 declare -a LIVE_MODEL_SHELLS=()
 
+# Record a unique orphan PID and command description in ORPHANS.
 add_orphan() {
     local pid="$1"
     local cmd="$2"
@@ -124,6 +133,7 @@ for modelshell_file in /tmp/llm-modelshell.*.pid /tmp/llm-modelshell.pid; do
     [[ -f "$modelshell_file" ]] || continue
     modelshell_pid=$(< "$modelshell_file")
     [[ "$modelshell_pid" =~ ^[0-9]+$ ]] || continue
+    # swallow-ok: dead model-shell PID simply means no live wrapper owns a keeper
     if kill -0 "$modelshell_pid" 2>/dev/null; then
         LIVE_MODEL_SHELLS+=("$modelshell_pid")
     fi
@@ -137,6 +147,7 @@ is_self_or_ancestor() {
         if [[ "$cur" == "$pid" ]]; then
             return 0
         fi
+        # swallow-ok: vanished PID during proc walk returns empty cur and ends the walk safely
         cur=$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d '[:space:]') || cur=""
         if [[ -z "$cur" ]]; then
             return 1
@@ -157,6 +168,7 @@ is_live_owned() {
         if [[ " ${LIVE_MODEL_SHELLS[*]:-} " == *" ${pid} "* ]]; then
             return 0
         fi
+        # swallow-ok: vanished PID during ancestry check returns non-owned conservatively
         parent=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || parent=""
         if [[ -z "$parent" ]]; then
             return 1
@@ -178,7 +190,9 @@ while IFS= read -r fd_path; do
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     if is_self_or_ancestor "$pid"; then continue; fi
     if is_live_owned "$pid"; then continue; fi
+    # swallow-ok: process exiting between fd scan and ps yields blank cmd
     add_orphan "$pid" "$(ps -p "$pid" -o args= 2>/dev/null || true)"
+# swallow-ok: permission-denied /proc/<other>/fd entries are expected and ignored by find
 done < <(find /proc/[0-9]*/fd -lname '*llm-stdin*' 2>/dev/null || true)
 
 # 2. Keeper subshells named by a keeper PID file. The PID file holds the keeper
@@ -187,9 +201,12 @@ done < <(find /proc/[0-9]*/fd -lname '*llm-stdin*' 2>/dev/null || true)
 # ownership from its parent, which is the model-shell wrapper for a live run.
 for keeper_file in "$KEEPER_DIR"/llm-keeper.*.pid; do
     [[ -f "$keeper_file" ]] || continue
+    # swallow-ok: vanished keeper PID file is handled by the numeric check below
     keeper_pid=$(cat "$keeper_file" 2>/dev/null || true)
     [[ "$keeper_pid" =~ ^[0-9]+$ ]] || continue
+    # swallow-ok: dead keeper PID skips live-cwd probing
     kill -0 "$keeper_pid" 2>/dev/null || continue
+    # swallow-ok: unreadable /proc/<pid>/cwd yields empty string and skips the entry
     [[ "$(readlink "/proc/$keeper_pid/cwd" 2>/dev/null || true)" == "$KEEPER_DIR" ]] || continue
     if is_self_or_ancestor "$keeper_pid"; then continue; fi
     if is_live_owned "$keeper_pid"; then continue; fi
@@ -202,11 +219,13 @@ done
 while read -r pid cmd; do
     if [[ "$pid" =~ ^[0-9]+$ ]] && [[ "$cmd" == *"sleep 3600"* ]]; then
         # Only keepers whose cwd is THIS keeper dir (see LLM_KEEPER_DIR).
+        # swallow-ok: unreadable or exited /proc/<pid>/cwd simply skips this candidate
         [[ "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" == "$KEEPER_DIR" ]] || continue
         if is_self_or_ancestor "$pid"; then continue; fi
         if is_live_owned "$pid"; then continue; fi
         add_orphan "$pid" "$cmd"
     fi
+# swallow-ok: pgrep exit 1 when no sleep 3600 process exists is expected
 done < <(pgrep -af 'sleep 3600' 2>/dev/null || true)
 
 # 3. llama-server instances spawned by bench (have --no-mmap, no terminal).
@@ -219,6 +238,7 @@ LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-18081}"
 PORT_OWNERS=""
 if command -v ss >/dev/null 2>&1; then
     for _port in "$LLM_PORT" "$LLM_SERVICE_PORT"; do
+        # swallow-ok: empty ss listener match leaves PORT_OWNERS unchanged
         _o=$(ss -ltnpH "sport = :$_port" 2>/dev/null | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)
         if [[ -n "$_o" ]]; then
             PORT_OWNERS+=" $_o"
@@ -235,6 +255,7 @@ while read -r pid cmd; do
         [[ " $PORT_OWNERS " == *" $pid "* ]] && continue
         add_orphan "$pid" "$cmd"
     fi
+# swallow-ok: pgrep exit 1 when no matching llama-server exists is expected
 done < <(pgrep -af 'llama-server.*no-mmap' 2>/dev/null || true)
 
 # 4. Stale bench PID and lock files (honour the configurable paths — the same
@@ -249,7 +270,9 @@ STALE_PID=0
 STALE_KEEPERS=0
 for f in "$KEEPER_DIR"/llm-keeper.*.pid; do
     [[ -f "$f" ]] || continue
+    # swallow-ok: vanished keeper PID file reads empty and counts as stale
     _kp=$(cat "$f" 2>/dev/null || true)
+    # swallow-ok: dead keeper PID classifies the PID file as stale
     if [[ ! "$_kp" =~ ^[0-9]+$ ]] || ! kill -0 "$_kp" 2>/dev/null; then
         STALE_KEEPERS=1
         break
@@ -263,8 +286,10 @@ done
 WATCHDOG_TIMER="${LLAMA_WATCHDOG_TIMER_UNIT:-llama-watchdog.timer}"
 WATCHDOG_STOPPED=0
 if command -v systemctl >/dev/null 2>&1; then
+    # swallow-ok: inactive unit returns non-zero from systemctl is-active
     _wd_active=$(systemctl --user is-active "$WATCHDOG_TIMER" 2>/dev/null | tr -d ' \n' || true)
     if [[ "$_wd_active" != "active" ]]; then
+        # swallow-ok: disabled/missing timer returns non-zero from systemctl is-enabled
         _wd_enabled=$(systemctl --user is-enabled "$WATCHDOG_TIMER" 2>/dev/null | tr -d ' \n' || true)
         if [[ "$_wd_enabled" == "enabled" ]]; then
             WATCHDOG_STOPPED=1
@@ -322,6 +347,7 @@ fi
 # Kill processes
 for entry in "${ORPHANS[@]}"; do
     IFS='|' read -r pid cmd <<< "$entry"
+    # swallow-ok: TERM is followed by kill -KILL (unredirected) and verify check below
     if kill -TERM "$pid" 2>/dev/null; then
         echo "[clean-orphans] Sent TERM to PID $pid"
     fi
@@ -337,6 +363,7 @@ sleep 1
 _co_failed=0
 for entry in "${ORPHANS[@]}"; do
     IFS='|' read -r pid cmd <<< "$entry"
+    # swallow-ok: exited process after TERM means no SIGKILL needed
     if kill -0 "$pid" 2>/dev/null; then
         if kill -KILL "$pid"; then
             echo "[clean-orphans] Sent KILL to PID $pid"
@@ -344,6 +371,7 @@ for entry in "${ORPHANS[@]}"; do
             warn "WARNING: KILL failed for PID $pid — it may still be running: $cmd"
             (( _co_failed = _co_failed + 1 ))
         fi
+        # swallow-ok: exited PID after KILL is the verified goal state
         if kill -0 "$pid" 2>/dev/null; then
             # kill(2) said yes and the process is still there: a zombie, or a signal
             # that did not take.  Either way it is NOT gone, and saying "cleaned"
@@ -364,7 +392,9 @@ if (( BENCH_ACTIVE == 0 )); then
 fi
 for keeper_file in "$KEEPER_DIR"/llm-keeper.*.pid; do
     [[ -f "$keeper_file" ]] || continue
+    # swallow-ok: vanished keeper PID file reads empty and can be removed safely
     keeper_pid=$(cat "$keeper_file" 2>/dev/null || true)
+    # swallow-ok: dead keeper PID classifies the file as stale for removal below
     if [[ ! "$keeper_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$keeper_pid" 2>/dev/null; then
         if ! rm -f "$keeper_file"; then
             warn "WARNING: could not remove stale keeper file $keeper_file"
@@ -384,6 +414,7 @@ fi
 # Restore the watchdog a killed bench left stopped. Reached only when leftovers
 # were found above, so a deliberate `systemctl --user stop` is never overridden.
 if (( WATCHDOG_STOPPED == 1 )); then
+    # swallow-ok: failure of systemctl start is reported with manual restart instructions in else branch
     if systemctl --user start "$WATCHDOG_TIMER" 2>/dev/null; then
         echo "[clean-orphans] Restarted $WATCHDOG_TIMER (a kill had left it stopped)."
     else
