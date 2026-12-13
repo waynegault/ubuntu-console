@@ -417,3 +417,25 @@ report_with() {
     [ "$status" -ne 0 ]
     [ -z "$output" ]
 }
+
+@test "interpreter: a configured path that cannot run falls back to PATH python3" {
+    # Measured 2026-12-13, CI run 49132591299: the runner's checkout carries no .venv, and
+    # the extracted classifiers resolved "${TAC_PYTHON:-<repo>/.venv/bin/python3}" with no
+    # fallback, so twelve cases printed "No such file or directory" instead of a verdict —
+    # green here, red only where a venv is absent.  A case that cannot see that difference
+    # on this box is worthless, so the fallback is exercised directly: TAC_PYTHON names a
+    # path that cannot run, and PATH carries the interpreter the runner would have (a
+    # python3 with the repo's dependencies; on CI that is setup-python, here the venv).
+    local shim="$BATS_TEST_TMPDIR/shim" py="$REPO_ROOT/.venv/bin/python3"
+    [[ -x "$py" ]] || py="$(command -v python3)"
+    mkdir -p "$shim"
+    printf '#!/bin/sh\nexec %s "$@"\n' "$py" > "$shim/python3"
+    chmod +x "$shim/python3"
+    export TAC_PYTHON="$BATS_TEST_TMPDIR/no-such-python"
+    export PATH="$shim:$PATH"
+
+    : > "$LOG"
+    run classify_with "$(bash -c 'source "$1"; _bench_class_from_startup oom' _ "$HARNESS")"
+    [ "$status" -eq 0 ]
+    [ "$output" = "resource_exhausted" ]
+}
