@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 212
+# Module Version: 213
+#   v213 (2026-12-13): migrate pure decision math, clock/clamp/bus-trend analysis, failure
+#     classification/labels, sizing/beam/spec predicates, and OpenAI HTTP/SSE probes from
+#     inline awk/bc/curl/python heredocs into the strict Pydantic v2 package tools/autotune/
+#     while keeping all extracted shell entrypoints self-contained for BATS parity.
 #   v212 (2026-12-13): readiness and the trend term are judged on the MEMORY BUS, not the SM
 #     clock.  Measured 07:0x with the SM at 49%: memory 5501/5501 MHz (100% of max), util.gpu
 #     94%, util.mem 62%, 70.5 °C, 28 W, P0, throttle reasons 0x0 — decode of a 2 GB model on
@@ -951,47 +955,11 @@ _fail() {
 
 # __autotune_failure_label <token> — the operator-facing name of a classification.
 __autotune_failure_label() {
-    case "${1:-}" in
-        resource_exhausted) printf 'resource exhaustion (OOM / failed allocation)' ;;
-        unsupported_arch)   printf 'unsupported architecture / non-generative model' ;;
-        launch_error)       printf "launch or flag error, or a model the server could not load \
-(the server rejected its invocation)" ;;
-        # v164 (2026-11-24): the old text ended "if the installed build knows the name the file
-        # is incomplete or misnamed (re-convert or obtain a matching GGUF)".  A hash-perfect
-        # download reads as "incomplete" and sends the operator to re-fetch a repo that cannot
-        # ever work — measured on Calme-4x7B-MoE, whose sha256 equalled the Hub LFS oid and
-        # whose failure had already been recorded three times.  A LAYOUT mismatch and a
-        # TRUNCATED file are now named separately, with the check that tells them apart.
-        loader_vintage)     printf "the FILE and the LOADER disagree about a required GGUF key \
-or tensor (a key is absent or mistyped, or a tensor the loader names is absent; the weights are \
-not at fault).  Two causes, and the download is usually NOT one of them: (a) a LAYOUT mismatch \
-— the file was converted before llama.cpp renamed the tensor (an MoE converted before 2024 \
-writes blk.N.ffn_down.0.weight where the loader now names ffn_down_exps); (b) a STALE BUILD — \
-the file is newer than llama.cpp.  Identify your side first: compare the file's sha256 with the \
-repository's LFS oid (https://huggingface.co/api/models/<repo>/tree/main) — if they MATCH the \
-file is exactly what that repo publishes and re-downloading it can never help, so obtain a \
-differently-converted GGUF from another uploader, and range-read the candidate's header \
-(curl -r 0-1048575) to see its tensor names before pulling the whole file; if they DIFFER your \
-copy is stale or truncated and a re-fetch fixes it.  Then check the build: strings \
-<libllama.so> | grep <the name the error reported> — present means the loader is current and \
-the FILE's layout is the problem; absent means rebuild llama.cpp" ;;
-        insufficient_host_staging) printf "the largest shard cannot be staged in host memory \
-(split GGUFs stage one shard; guest RAM is the wall, not VRAM)" ;;
-        insufficient_host_ram) printf "the row's HOST footprint (weights not offloaded at this \
-ngl, plus any staged shard) exceeds MemAvailable — guest RAM is the wall, not the GPU pool" ;;
-        loader_crash_unknown) printf "the launch died with no OOM witness and no load signature \
-(unexplained — stopped without a descent, so nothing was measured)" ;;
-        window_timeout)     printf "the readiness window expired with no error signature \
-(a slow load or a degraded adapter, NOT an OOM)" ;;
-        adapter_degraded)   printf '%s%s\n' "WSL2 GPU adapter degraded (CUDA cycle budget, " \
-            "stalls, a tps collapse, or kernel dxgkrnl errors; restart WSL)" ;;
-        card_clamped)       printf '%s%s%s\n' "the card was CLAMPED (below the " \
-            "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}% clock floor) for the whole measurement — a clamp " \
-            "measures the HOST's power state, not the model; arm bin/standby-keeper.sh and re-run" ;;
-        missing_dependency) printf "missing required autotune components or shell functions" ;;
-        certified)          printf 'certified' ;;
-        *)                  printf 'unclassified (the launch output matched no known signature)' ;;
-    esac
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune failure-label \
+        --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" -- "${1:-}"
 }
 
 # warn is defined near the top of this file, ahead of the early refusals.
@@ -1633,45 +1601,22 @@ _detect_mmproj_flag
 # only the window differed.  4096:1024 leads ONLY where the host has room (>64 GiB, shared
 # memory); on a 4 GiB discrete card the same rule leaves this branch's own highest safe pair,
 # which is the 1024:256 it has always used.
+# __autotune_combos <model_mb> <host_avail_mb> <shared> — Phase 1 candidates, HIGHEST FIRST.
 __autotune_combos() {
-    local _mb="${1:-0}" _host="${2:-0}" _shared="${3:-0}"
-    # swallow-ok: a non-numeric size falls back to 0, which prints the smallest-model list
-    [[ "$_mb" =~ ^[0-9]+$ ]] || _mb=0
-    # swallow-ok: unknown host room reads as 0, which withholds 4096:1024 rather than admitting it
-    [[ "$_host" =~ ^[0-9]+$ ]] || _host=0
-    if (( _mb < 1000 )); then
-        printf '%s\n' "4096:1024" "2048:512" "1024:256"
-    elif (( _mb < 2000 )); then
-        printf '%s\n' "2048:512" "1024:256"
-    elif [[ "$_shared" == "1" ]] && (( _host > 65536 )); then
-        printf '%s\n' "4096:1024" "2048:512" "1024:256"
-    else
-        printf '%s\n' "1024:256"
-    fi
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune combos \
+        -- "${1:-0}" "${2:-0}" "${3:-0}"
 }
 
-# __autotune_anchors <model_mb> <host_avail_mb> <shared> — Phase 2's anchor pairs, HIGHEST
-# FIRST, for the same reason and from the same measurement: five low-end anchors read
-# 12.77-13.94 tps and only the sixth probe, 4096/512, reached 36.97.
+# __autotune_anchors <model_mb> <host_avail_mb> <shared> — Phase 2's anchor pairs, HIGHEST FIRST.
 __autotune_anchors() {
-    local _mb="${1:-0}" _host="${2:-0}" _shared="${3:-0}"
-    # swallow-ok: a non-numeric size falls back to 0, which prints the smallest-model anchors
-    [[ "$_mb" =~ ^[0-9]+$ ]] || _mb=0
-    # swallow-ok: unknown host room reads as 0, which withholds 4096:1024 rather than admitting it
-    [[ "$_host" =~ ^[0-9]+$ ]] || _host=0
-    if (( _mb < 1000 )); then
-        printf '%s\n' "4096:1024" "2048:512" "1024:256"
-    else
-        # On UNIFIED memory the batch buffer is host RAM, not a 4 GB card's VRAM, so the
-        # "guaranteed OOM" ceiling does not apply: the published tuning for this family on
-        # this memory class runs -b 16384 -ub 4096, and the 27B rows here certified at
-        # ubatch 128-512 only because this branch stopped at 2048:512.  Added where the host
-        # has room, and FIRST, because it is the pair a row is most likely to be certified at.
-        if [[ "$_shared" == "1" ]] && (( _host > 65536 )); then
-            printf '%s\n' "4096:1024"
-        fi
-        printf '%s\n' "2048:512" "1024:512" "1024:256" "512:128"
-    fi
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune anchors \
+        -- "${1:-0}" "${2:-0}" "${3:-0}"
 }
 
 # NAME BOTH POOLS (2026-11-03).  On a discrete card (TAC_HOST_PROFILE_SHARED_MEMORY=0)
@@ -2026,47 +1971,23 @@ if [[ "${_HOST_CTX_CLAMP:-0}" == "1" ]]; then
 fi
 
 # ── 3c: the certification's write gate ──────────────────────────────────────
+# __autotune_measurement_verdict <load> <cores> [allow] [force] [psi] [ci] — certification gate verdict.
 __autotune_measurement_verdict() {
-    local load="${1:-}" cores="${2:-}" allow="${3:-0}" force="${4:-0}"
-    local psi="${5:-}" ci="${6:-}"
-    # The reason travels with the verdict: a CI or pressure refusal happens on a box whose
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
     __AUTOTUNE_VERDICT=""
     __AUTOTUNE_VERDICT_REASON=""
-    # A FORCED run cannot certify at all.  `--allow-contended` on its own only widens the
-    if [[ "$force" == "1" && "$allow" == "1" ]]; then
-        __AUTOTUNE_VERDICT=indicative
-        echo "$__AUTOTUNE_VERDICT"
-        return 0
+    {
+        IFS= read -r __AUTOTUNE_VERDICT
+        IFS= read -r __AUTOTUNE_VERDICT_REASON
+    } < <(PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune measurement-verdict \
+        --psi-max "${LLM_AUTOTUNE_PSI_MAX_PCT:-10}" -- \
+        "${1:-}" "${2:-}" "${3:-0}" "${4:-0}" "${5:-}" "${6:-}")
+    if [[ -z "$__AUTOTUNE_VERDICT" ]]; then
+        __AUTOTUNE_VERDICT="refuse"
+        __AUTOTUNE_VERDICT_REASON="verdict helper unavailable"
     fi
-    # THE LOAD TERM IS NECESSARY, NOT SUFFICIENT (2026-11-08).  load<=cores certified two
-    local contended=""
-    # TERM 1 — CI, and only CI.  v85 of 11e-llm-model.sh already treats a runner worker as
-    if [[ "$ci" =~ ^[0-9]+$ ]] && (( ci > 0 )); then
-        contended="${ci} CI runner worker(s) active"
-    fi
-    # TERM 2 — CPU pressure at the START of the run.  Deliberately NOT the window average:
-    if [[ "$psi" =~ ^[0-9]+([.][0-9]+)?$ ]] \
-       && awk -v p="$psi" -v m="${LLM_AUTOTUNE_PSI_MAX_PCT:-10}" 'BEGIN{exit !(p > m)}'; then
-        contended="cpu pressure ${psi}% (some avg10, threshold ${LLM_AUTOTUNE_PSI_MAX_PCT:-10}%)"
-    fi
-    if [[ -n "$contended" ]]; then
-        __AUTOTUNE_VERDICT_REASON="$contended"
-        if [[ "$allow" == "1" ]]; then __AUTOTUNE_VERDICT=indicative; else __AUTOTUNE_VERDICT=refuse; fi
-        echo "$__AUTOTUNE_VERDICT"
-        return 0
-    fi
-    if [[ "$load" =~ ^[0-9]+([.][0-9]+)?$ && "$cores" =~ ^[0-9]+$ ]]; then
-        if awk -v l="$load" -v c="$cores" 'BEGIN{exit !(l > c)}'; then
-            __AUTOTUNE_VERDICT_REASON="load ${load} on ${cores} cores"
-            if [[ "$allow" == "1" ]]; then __AUTOTUNE_VERDICT=indicative; else __AUTOTUNE_VERDICT=refuse; fi
-        else
-            __AUTOTUNE_VERDICT=certified
-        fi
-        echo "$__AUTOTUNE_VERDICT"
-        return 0
-    fi
-    __AUTOTUNE_VERDICT_REASON="load unreadable (\"${load}\")"
-    if [[ "$allow" == "1" ]]; then __AUTOTUNE_VERDICT=indicative; else __AUTOTUNE_VERDICT=refuse; fi
     echo "$__AUTOTUNE_VERDICT"
     return 0
 }
@@ -2086,9 +2007,11 @@ __autotune_cpu_pressure_pct() {
 
 # __autotune_collapse_verdict <recorded> <measured> — the tps-collapse guard's predicate,
 __autotune_collapse_verdict() {
-    local recorded="${1:-}" measured="${2:-}"
-    [[ "$recorded" =~ ^[0-9]+([.][0-9]+)?$ && "$measured" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
-    awk -v r="$recorded" -v m="$measured" 'BEGIN{exit !(r > 0 && r < 1000 && r >= 2*m)}'
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune collapse-verdict \
+        -- "${1:-}" "${2:-}"
 }
 
 # __autotune_row_quick_collapsed <row quick probe> <certified> — the collapse guard's
@@ -2177,12 +2100,11 @@ AUTOTUNE_DRIFT_WARN_PCT=25
 
 # __autotune_position_drift <p1> <p2> — the probe's OWN formula (cache-ram-probe.sh:512,
 __autotune_position_drift() {
-    local p1="${1:-}" p2="${2:-}"
-    if [[ "$p1" =~ ^[0-9]+([.][0-9]+)?$ && "$p2" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-        awk -v a="$p1" -v b="$p2" 'BEGIN{
-            if (a > 0 && b > 0) { m = (a > b) ? a : b; printf "%.2f", (m - ((a < b) ? a : b)) / m * 100 }
-        }'
-    fi
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune position-drift \
+        -- "${1:-}" "${2:-}"
     return 0
 }
 
@@ -2359,20 +2281,12 @@ __autotune_read_probe_meta() {
 # The trimmed figure drops the single low and single high sample, which is what makes it agree
 # with the median.  A genuine decline moves two or more ADJACENT samples and survives the trim:
 # 85 89 40 42 84 reads 55.06% full and 50.59% trimmed, still far past any tolerance.
+# __autotune_sample_spread <values...> — full and 1-low/1-high trimmed spread %.
 __autotune_sample_spread() {
-    local full="" trimmed=""
-    (( $# >= 1 )) || { printf '0.00 0.00'; return 0; }
-    full=$(printf '%s\n' "$@" | LC_ALL=C sort -n \
-        | awk 'NR==1{min=$1} {max=$1} END{if (max>0) printf "%.2f", (max-min)*100/max}')
-    trimmed="$full"
-    if (( $# >= 4 )); then
-        trimmed=$(printf '%s\n' "$@" | LC_ALL=C sort -n \
-            | awk '{v[++m]=$1}
-                   END{ if (m >= 4) { min=v[2]; max=v[m-1]
-                                       if (max > 0) printf "%.2f", (max-min)*100/max } }')
-        [[ -n "$trimmed" ]] || trimmed="$full"
-    fi
-    printf '%s %s' "${full:-0.00}" "${trimmed:-0.00}"
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune sample-spread -- "$@"
 }
 
 # __autotune_warm_sampler <smi> <outfile> — sample the card for 25 s, one row every 0.2 s.
@@ -2692,16 +2606,14 @@ __autotune_clock_state() {
 # steady bus means the SM wander is this workload's own DVFS response and the figure stands;
 # a bus that itself trends means the work changed and the row is demoted.  An EMPTY/unknown
 # fourth arg keeps the strict refuse, on the same principle as the clamp arg.
+# __autotune_clock_verdict <drift> <pct_of_max> [clamp] [bus] — ok/floor/trend/unknown.
 __autotune_clock_verdict() {
-    local drift="${1:-}" ofmax="${2:-}" clamp="${3:-}" bus="${4:-}"
-    if [[ ! "$drift" =~ ^[0-9]+$ || ! "$ofmax" =~ ^[0-9]+$ ]]; then printf 'unknown'; return 0; fi
-    if (( ofmax < AUTOTUNE_CLOCK_FLOOR_PCT )) && [[ "$clamp" != "0" ]]; then
-        printf 'floor'; return 0
-    fi
-    if (( drift > AUTOTUNE_PLATEAU_TOL_PCT )) && { [[ -z "$bus" ]] || (( bus > AUTOTUNE_PLATEAU_TOL_PCT )); }; then
-        printf 'trend'; return 0
-    fi
-    printf 'ok'
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-verdict \
+        --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" --tol "${AUTOTUNE_PLATEAU_TOL_PCT:-10}" \
+        -- "${1:-}" "${2:-}" "${3:-}" "${4:-}"
 }
 
 # __autotune_window_clock_state — the LOADED clock state of the position just measured.
@@ -2758,71 +2670,18 @@ _bench_clock_sampler() {
 # __autotune_clock_state_from_samples <file> — compute drift,pct_of_max,temp_med,sm_med from CSV rows.
 # Prints "<drift>,<pct_of_max>,<temp_med>,<sm_med>" and exits 0 when >=2 valid rows exist, else 2.
 __autotune_clock_state_from_samples() {
-    local _file="${1:-}"
-    # 2 = unreadable sample log (distinct from clamped or trending)
-    [[ -r "$_file" ]] || return 2
-    awk -F',' '
-        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 + 0 > 0 {
-            n++; sm[n] = $1 + 0; mx[n] = $2 + 0
-            # The driver reports temperature.gpu as a DECIMAL (measured 2026-12-11 on
-            # XPS15-9520: 59.50), so an integer-only test rejected every sample and the
-            # row printed "temp unreadable" on a card that was reporting 59 °C.
-            if ($3 ~ /^[0-9]+(\.[0-9]+)?$/) { tn++; tp[tn] = int($3 + 0) }
-        }
-        END {
-            # 2 = fewer than 2 valid clock samples
-            if (n < 2) exit 2
-            half = int(n / 2)
-            for (i = 1; i <= half; i++) a1[i] = sm[i]
-            for (i = 1; i <= half; i++) for (j = i + 1; j <= half; j++) \
-                if (a1[j] < a1[i]) { t = a1[i]; a1[i] = a1[j]; a1[j] = t }
-            first = (half % 2) ? a1[int((half + 1) / 2)] : int((a1[half / 2] + a1[half / 2 + 1]) / 2)
-            n2 = n - half
-            for (i = 1; i <= n2; i++) a2[i] = sm[half + i]
-            for (i = 1; i <= n2; i++) for (j = i + 1; j <= n2; j++) \
-                if (a2[j] < a2[i]) { t = a2[i]; a2[i] = a2[j]; a2[j] = t }
-            second = (n2 % 2) ? a2[int((n2 + 1) / 2)] : int((a2[n2 / 2] + a2[n2 / 2 + 1]) / 2)
-            hi = (second > first) ? second : first
-            drift = (hi > 0) ? int(((first > second) ? (first - second) : (second - first)) * 100 / hi) : 0
-            for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) {
-                if (sm[j] < sm[i]) { t = sm[i]; sm[i] = sm[j]; sm[j] = t }
-                if (mx[j] < mx[i]) { t = mx[i]; mx[i] = mx[j]; mx[j] = t }
-            }
-            sm_med = (n % 2) ? sm[int((n + 1) / 2)] : int((sm[n / 2] + sm[n / 2 + 1]) / 2)
-            max_med = (n % 2) ? mx[int((n + 1) / 2)] : int((mx[n / 2] + mx[n / 2 + 1]) / 2)
-            pct = (max_med > 0) ? int(sm_med * 100 / max_med) : 0
-            temp_med = 0
-            if (tn > 0) {
-                for (i = 1; i <= tn; i++) for (j = i + 1; j <= tn; j++) \
-                    if (tp[j] < tp[i]) { t = tp[i]; tp[i] = tp[j]; tp[j] = t }
-                temp_med = (tn % 2) ? tp[int((tn + 1) / 2)] : int((tp[tn / 2] + tp[tn / 2 + 1]) / 2)
-            }
-            printf "%d,%d,%d,%d\n", drift, pct, temp_med, sm_med
-        }
-    ' "$_file"
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-state -- "${1:-}"
 }
 
 # __autotune_clock_throttle_from_samples <file> — print 1 if any sample reports SW thermal slowdown (0x20), else 0.
 __autotune_clock_throttle_from_samples() {
-    local _file="${1:-}"
-    if [[ ! -r "$_file" ]]; then
-        printf '0\n'
-        return 0
-    fi
-    awk -F',' '
-        BEGIN { found = 0 }
-        {
-            s = $4
-            gsub(/[[:space:]]/, "", s)
-            low = tolower(s)
-            sub(/^0x/, "", low)
-            if (length(low) >= 2 && substr(low, length(low) - 1, 1) ~ /[2367abef]/) {
-                found = 1
-                exit 0
-            }
-        }
-        END { printf "%d\n", found }
-    ' "$_file"
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-throttle -- "${1:-}"
 }
 
 # __autotune_clamp_evidence <raw-samples-file> — did the CARD report a clamp?
@@ -2854,43 +2713,15 @@ __autotune_clock_throttle_from_samples() {
 # describes a healthy boost, not the clamp being judged: measured 2026-12-11 in this box's
 # own keeper log, 0x400 appeared on every 1830-1837 MHz / 29-31 W sample (88% of max) and
 # on none of the 780 MHz ones.  Judging the whole window would refuse the row it belongs to.
+# __autotune_clamp_evidence <raw-samples-file> [floor_pct] — did the CARD report a clamp?
 __autotune_clamp_evidence() {
-    local _file="${1:-}" _floor="${2:-${AUTOTUNE_CLOCK_FLOOR_PCT:-60}}"
-    local _line="" _sm="" _mx="" _tp="" _mask="" _p="" _med=""
-    local _pw="${AUTOTUNE_CLAMP_POWER_W:-0}" _seen=0
-    local -a _pwv=()
-    [[ -r "$_file" ]] || return 2   # 2 = no sample file, so the caller keeps the strict verdict
-    while IFS= read -r _line; do
-        [[ "$_line" =~ ^[0-9]+ ]] || continue
-        _seen=1
-        IFS=',' read -r _sm _mx _tp _mask _p <<< "$_line"
-        [[ "$_sm" =~ ^[0-9]+$ && "$_mx" =~ ^[0-9]+$ ]] || continue
-        (( _mx > 0 )) || continue
-        (( _sm * 100 / _mx < _floor )) || continue
-        _mask="${_mask//[[:space:]]/}"
-        if [[ "$_mask" =~ ^0x[0-9a-fA-F]+$ ]]; then
-            # GpuIdle (0x1) and DisplayClockSetting (0x100) are the only benign reasons, so
-            # any other bit is the card naming a limit it is under at this clock.
-            if (( ( _mask & ~(0x1 | 0x100) ) != 0 )); then printf '1\n'; return 0; fi
-        fi
-        _p="${_p//[[:space:]]/}"
-        [[ "$_p" =~ ^[0-9]+(\.[0-9]+)?$ ]] && _pwv+=("$_p")
-    done < "$_file"
-    (( _seen == 1 )) || return 2    # 2 = the file held no sample row
-    if [[ "$_pw" =~ ^[0-9]+$ ]] && (( _pw > 0 )) && (( ${#_pwv[@]} >= 2 )); then
-        # The MEDIAN, so a single idle gap between requests cannot declare a clamp.
-        _med=$(printf '%s\n' "${_pwv[@]}" | sort -n | awk '
-            { a[NR] = $1 + 0 }
-            END {
-                n = NR
-                m = (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2
-                printf "%.2f\n", m
-            }')
-        if awk -v m="$_med" -v p="$_pw" 'BEGIN { exit !(m + 0 > 0 && m + 0 <= p + 0) }'; then
-            printf '1\n'; return 0
-        fi
-    fi
-    printf '0\n'
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clamp-evidence \
+        --floor "${2:-${AUTOTUNE_CLOCK_FLOOR_PCT:-60}}" \
+        --power-w "${AUTOTUNE_CLAMP_POWER_W:-0}" \
+        -- "${1:-}"
 }
 
 # __autotune_judge_clock <raw-samples-file> <drift pct> <pct of max> — judge one window and
@@ -2898,34 +2729,11 @@ __autotune_clamp_evidence() {
 # Sets _CLOCK_VERDICT (ok/trend/floor/unknown); prints one line to stdout for the log.
 # __autotune_bus_trend <raw sample file> — the half-median spread of utilization.memory over
 # the samples taken DURING the bench, as a percentage, or empty when the column is absent.
-#
-# The companion to the trend term (v212).  Same statistic, same samples, different column: the
-# SM clock oscillates on a bandwidth-bound row while the bus carries the work, so the bus is
-# what can say whether the WORK changed between the halves of the window.  Empty means "no
-# samples carry the column" (an older log, or an unreadable card) and the caller keeps the
-# strict refuse.
 __autotune_bus_trend() {
-    local _file="${1:-}"
-    [[ -r "$_file" ]] || return 0
-    awk -F',' '
-        $6 ~ /^[0-9]+$/ { v[++n] = $6 + 0 }
-        END {
-            if (n < 2) exit 0
-            half = int(n / 2)
-            for (i = 1; i <= half; i++) a[i] = v[i]
-            for (i = 1; i <= half; i++) for (j = i + 1; j <= half; j++) \
-                if (a[j] < a[i]) { t = a[i]; a[i] = a[j]; a[j] = t }
-            f = (half % 2) ? a[int((half + 1) / 2)] : int((a[half / 2] + a[half / 2 + 1]) / 2)
-            m = n - half
-            for (i = 1; i <= m; i++) b[i] = v[half + i]
-            for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) \
-                if (b[j] < b[i]) { t = b[i]; b[i] = b[j]; b[j] = t }
-            s = (m % 2) ? b[int((m + 1) / 2)] : int((b[m / 2] + b[m / 2 + 1]) / 2)
-            hi = (s > f) ? s : f
-            d = (hi > 0) ? int(((f > s) ? (f - s) : (s - f)) * 100 / hi) : 0
-            printf "%d\n", d
-        }
-    ' "$_file"
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune bus-trend -- "${1:-}"
 }
 
 # __autotune_judge_clock <raw samples> <sm drift> <pct of max> — set _CLOCK_VERDICT for the
@@ -3255,41 +3063,10 @@ _bench_log_tail() {
 
 # __autotune_classify_failure <log> — classify a failed launch FROM ITS OWN OUTPUT.
 __autotune_classify_failure() {
-    local _log="${1:-}" _text=""
-    [[ -n "$_log" && -r "$_log" ]] || { printf 'unclassified'; return 0; }
-    _text=$(<"$_log")
-    local _re_resource='out of memory|out-of-memory|cuda error: out of memory|cudamalloc|cudaerror(memoryallocation)?|'
-    _re_resource+='failed to allocate|unable to allocate|not enough (vram|memory|gpu memory)|insufficient (vram|'
-    _re_resource+='memory|gpu memory)|alloc_buffer: allocating|ggml_backend_(cuda|vulkan|metal)_buffer_type_alloc_buffer'
-    local _re_unsupported='unknown model architecture|unsupported model|unsupported architecture|architectures? (is|'
-    _re_unsupported+='are) not supported|is not supported by this|not supported by this (build|backend)|no (matching|'
-    _re_unsupported+='suitable|supported) backend|failed to find (a |the )?(matching |suitable )?backend|'
-    _re_unsupported+='requires ctx_other to be set|support for .* was not (built|compiled)|'
-    _re_unsupported+='model architecture .* (not supported|unknown)|'
-    _re_unsupported+='without text generation|decision model|classifier model|use /v1/systemone'
-    # A model the server could NOT LOAD was a shape this classifier was blind to.  _startup_fail_type
-    local _re_vintage='key not found in model:|has wrong type .* but expected type|'
-    _re_vintage+='error loading model hyperparameters|gguf version .* (not supported|unsupported)|'
-    _re_vintage+='unsupported gguf version|unknown gguf (key|value type)|'
-    # A TENSOR the loader names and the file lacks is the same disagreement one level deeper, and
-    _re_vintage+='tensor .* not found|check_tensor_dims|wrong shape'
-    local _re_load='failed to load model|error loading model|failed to open|cannot open model file|'
-    _re_load+='no such file'
-    local _re_launch='invalid argument|unknown argument|unrecognized (option|argument)|unexpected argument|'
-    _re_launch+='error while handling argument|invalid value for|failed to parse|usage: |address already in use|cannot open model'
-    if grep -qiE "$_re_vintage" <<< "$_text"; then
-        printf 'loader_vintage'
-    elif grep -qiE "$_re_resource" <<< "$_text"; then
-        printf 'resource_exhausted'
-    elif grep -qiE "$_re_unsupported" <<< "$_text"; then
-        printf 'unsupported_arch'
-    elif grep -qiE "$_re_load" <<< "$_text"; then
-        printf 'launch_error'
-    elif grep -qiE "$_re_launch" <<< "$_text"; then
-        printf 'launch_error'
-    else
-        printf 'unclassified'
-    fi
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune classify-failure -- "${1:-}"
     return 0
 }
 
@@ -3735,45 +3512,6 @@ _bench_resolve_payload() {
 _bench_request_once() {
     local mode="$1" payload_file="$2" bench_timeout="$3"
     local health_url="${_BENCH_HEALTH_URL:-http://127.0.0.1:${AUTOTUNE_PORT:-18082}}"
-    local start_ns; start_ns=$(date +%s%N)
-    local resp; resp=$(curl -sS --max-time "$bench_timeout" "$health_url/v1/chat/completions" \
-        -H "Content-Type: application/json" -d @"$payload_file" 2>/dev/null) || true
-    local end_ns; end_ns=$(date +%s%N)
-
-    local elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
-
-    # Parse usage + server timings in one pass. llama-server includes a
-    local parsed; parsed=$(echo "$resp" | "$TAC_PYTHON" -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-except Exception as exc:
-    print(f'[tac] warning: could not parse chat response JSON: {exc}', file=sys.stderr)
-    print('0|0|0|0|0'); sys.exit(0)
-u = d.get('usage', {}) or {}
-ct = u.get('completion_tokens', 0) or 0
-pt = u.get('prompt_tokens', 0) or 0
-t = d.get('timings', {}) or {}
-decode = t.get('predicted_per_second', 0) or 0
-prefill = t.get('prompt_per_second', 0) or 0
-pred_ms = t.get('predicted_ms', 0) or 0
-print('%s|%s|%s|%s|%s' % (ct, pt, decode, prefill, pred_ms))
-" 2>/dev/null) || parsed="0|0|0|0|0"
-    local tokens prompt_tokens decode_tps prefill_tps pred_ms
-    IFS='|' read -r tokens prompt_tokens decode_tps prefill_tps pred_ms <<< "$parsed"
-    [[ "$tokens" =~ ^[0-9]+$ ]] || tokens=0
-    [[ "$prompt_tokens" =~ ^[0-9]+$ ]] || prompt_tokens=0
-
-    # SPEC-DEC-003: counter-inflation guard — usage.completion_tokens can
-    local _req_max
-    _req_max=$(grep -oE '"max_tokens"[[:space:]]*:[[:space:]]*[0-9]+' "$payload_file" 2>/dev/null | head -1 | grep -oE '[0-9]+$')
-    [[ "$_req_max" =~ ^[0-9]+$ ]] || _req_max=0
-    local delivered_tokens="$tokens"
-    if (( _req_max > 0 && delivered_tokens > _req_max )); then
-        delivered_tokens="$_req_max"
-    fi
-
-    # SPEC-DEC-003: parse acceptance length + rate from this bench's server
     local _acc_len="0" _acc_rate="0"
     if declare -f __spec_decode_stats &>/dev/null; then
         IFS='|' read -r _acc_rate _acc_n _acc_g _acc_len _acc_present \
@@ -3781,45 +3519,24 @@ print('%s|%s|%s|%s|%s' % (ct, pt, decode, prefill, pred_ms))
     fi
     local _spec_block="${BENCH_SPEC_N_MAX:-0}"
     [[ "$_spec_block" =~ ^[0-9]+$ ]] || _spec_block=0
-
-    if [[ $tokens -gt 0 ]]; then
-        # Prefer the server's own decode timing; fall back to wall-clock.
-        if [[ $(echo "${decode_tps:-0} > 0" | bc 2>/dev/null || echo "0") != 1 ]]; then
-            if [[ $(echo "${pred_ms:-0} > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
-                decode_tps=$(echo "scale=2; $delivered_tokens * 1000 / $pred_ms" | bc 2>/dev/null || echo "0")
-            elif [[ $elapsed_ms -gt 0 ]]; then
-                decode_tps=$(echo "scale=2; $delivered_tokens * 1000 / $elapsed_ms" | bc 2>/dev/null || echo "0")
-            fi
-        fi
-        if [[ $(echo "${prefill_tps:-0} > 0" | bc 2>/dev/null || echo "0") != 1 ]] && [[ $prompt_tokens -gt 0 ]]; then
-            if [[ $(echo "${pred_ms:-0} > 0" | bc 2>/dev/null || echo "0") == 1 ]] \
-                && [[ $(echo "$elapsed_ms > $pred_ms" | bc 2>/dev/null || echo "0") == 1 ]]; then
-                prefill_tps=$(echo "scale=2; $prompt_tokens * 1000 / ($elapsed_ms - $pred_ms)" | bc -l 2>/dev/null || echo "0")
-            fi
-        fi
-    fi
-
-    # Persist decode|prefill|failtype|accept_len|accept_rate|block|served_ctx for
-    local _served_ctx=""
-    _served_ctx=$(curl -s --max-time 5 "http://127.0.0.1:${AUTOTUNE_PORT:-18082}/props" 2>/dev/null \
-        | jq -r '.default_generation_settings.n_ctx // empty' 2>/dev/null || true)
-    [[ "$_served_ctx" =~ ^[0-9]+$ ]] || _served_ctx=""
-    echo "${decode_tps:-0}|${prefill_tps:-0}||${_acc_len}|${_acc_rate}|${_spec_block}|${_served_ctx}" > "/tmp/at-metrics-$$"
-    # ...and to its OWN file, on a successful read only.  Every failure path below
-    [[ -n "$_served_ctx" ]] && echo "$_served_ctx" > "/tmp/at-served-ctx-$$"
-
-    # TPS sentinel guard: llama.cpp clamps t_gen_us to a 1 us floor, so a
-    if [[ $mode == filled ]] && [[ $(echo "${decode_tps:-0} >= 1000" | bc 2>/dev/null || echo "0") == 1 ]]; then
-        echo "0|0|oom" > "/tmp/at-metrics-$$"; echo ""; _BENCH_FAIL_TYPE="oom"
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    if ! PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune bench-request \
+        --url "$health_url" \
+        --payload "$payload_file" \
+        --timeout "$bench_timeout" \
+        --mode "$mode" \
+        --metrics "/tmp/at-metrics-$$" \
+        --served-ctx "/tmp/at-served-ctx-$$" \
+        --acc-len "${_acc_len:-0}" \
+        --acc-rate "${_acc_rate:-0}" \
+        --spec-block "${_spec_block}"; then
+        echo ""
+        _BENCH_FAIL_TYPE="oom"
         return 1
     fi
-
-    if [[ $elapsed_ms -gt 0 && $delivered_tokens -gt 0 ]] && [[ $(echo "${decode_tps:-0} > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
-        echo "scale=2; $decode_tps / 1" | bc 2>/dev/null || echo "0"
-        return 0
-    fi
-    echo "0|0|oom" > "/tmp/at-metrics-$$"; echo ""; _BENCH_FAIL_TYPE="oom"
-    return 1
+    return 0
 }
 
 # __autotune_task_quality_check — run one deterministic task-contract probe per
@@ -4458,27 +4175,12 @@ _log_sampler_policy_once() {
 
 # __autotune_beam_anchors_flat <flat_pct> <tps...> — return 0 when >=2 anchors lie within flat_pct%.
 __autotune_beam_anchors_flat() {
-    local _pct="${1:-5}"
-    shift
-    [[ "$_pct" =~ ^[0-9]+([.][0-9]+)?$ ]] || _pct=5
-    (( $# >= 2 )) || return 1
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
     local _res
-    _res=$(printf '%s\n' "$@" | awk -v pct="$_pct" '
-        /^[0-9]+([.][0-9]+)?$/ {
-            if ($1 > 0) {
-                if (n == 0 || $1 < min) min = $1
-                if (n == 0 || $1 > max) max = $1
-                n++
-            }
-        }
-        END {
-            if (n < 2) exit 1
-            if (max <= min * (1 + pct / 100.0)) {
-                printf "%s|%s\n", min, max
-                exit 0
-            }
-            exit 1
-        }') || return 1
+    _res=$(PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune beam-anchors-flat -- "$@") \
+        || return 1
     _BEAM_MIN_TPS="${_res%%|*}"
     _BEAM_MAX_TPS="${_res##*|}"
     return 0
@@ -4486,11 +4188,11 @@ __autotune_beam_anchors_flat() {
 
 # __autotune_beam_round_improved <before_tps> <after_tps> [min_gain_pct] — 0 when after beats before by > min_gain_pct%.
 __autotune_beam_round_improved() {
-    local _before="${1:-0}" _after="${2:-0}" _pct="${3:-2}"
-    [[ "$_pct" =~ ^[0-9]+([.][0-9]+)?$ ]] || _pct=2
-    awk -v b="$_before" -v a="$_after" -v p="$_pct" '
-        BEGIN { exit !(a + 0 > 0 && (b + 0 <= 0 || a + 0 > (b + 0) * (1 + p / 100.0))) }
-    '
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune beam-round-improved \
+        -- "${1:-0}" "${2:-0}" "${3:-2}"
 }
 
 # probe_upward — bounded ctx re-climb for a fixed config (quick benches).
@@ -5549,11 +5251,11 @@ _spec_sweep_note() {
 # __autotune_spec_monotonic_stop <best_tps> <best_rate> <cur_tps> <cur_rate> — 0 when a
 # larger draft block dropped >5% below the type's peak TPS AND lost acceptance rate.
 __autotune_spec_monotonic_stop() {
-    local bt="${1:-0}" br="${2:-0}" ct="${3:-0}" cr="${4:-0}"
-    awk -v bt="$bt" -v br="$br" -v ct="$ct" -v cr="$cr" 'BEGIN {
-        exit !(bt + 0 > 0 && br + 0 > 0 && ct + 0 > 0 &&
-               ct + 0 < (bt + 0) * 0.95 && cr + 0 < br + 0)
-    }'
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune spec-monotonic-stop \
+        -- "${1:-0}" "${2:-0}" "${3:-0}" "${4:-0}"
 }
 
 # _autotune_spec_untested <done_list> <planned_list> — return untested blocks space-prefixed.
@@ -6304,14 +6006,15 @@ ttft_probe() {
     fi
 
     # Pre-flight: one real completion confirms the slot is actually serving
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
     local pf_ok=0 pf_w=0
     while [[ $pf_w -lt 60 ]]; do
-        if curl -sS --max-time 5 "$health_url/v1/chat/completions" \
-            -H "Content-Type: application/json" \
-            -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0}' \
-            2>/dev/null | "$TAC_PYTHON" -c "import sys,json; d=json.load(sys.stdin); print(d.get('usage',{}).get('completion_tokens',0))" 2>/dev/null | grep -q '[1-9]'; then
+        if PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$TAC_PYTHON" -m tools.autotune ttft-preflight \
+            --url "$health_url" --timeout 5; then
             pf_ok=1; break
         fi
+        # swallow-ok: exited pid aborts pre-flight wait on server death
         kill -0 "$pid" 2>/dev/null \
             || { _ttft_witness "died during the pre-flight"; echo ""; return 1; }
         sleep 1; pf_w=$((pf_w + 1))
@@ -6334,88 +6037,19 @@ ttft_probe() {
     fi
     local _fill_source
     _fill_source="$(__workload_prompt_text "$WORKLOAD")"
-    "$TAC_PYTHON" - "$_fill_tokens" "$ttft_payload" "$_fill_source" << 'PYEOF'
-import json, sys
-tokens = int(sys.argv[1])
-out = sys.argv[2]
-source = sys.argv[3]
-count = tokens * 4 // max(1, len(source)) + 1
-content = (source * count)[: tokens * 5]
-payload = {
-    "messages": [{"role": "user", "content": content}],
-    "max_tokens": 64,
-    "temperature": 0,
-    "stream": True,
-}
-with open(out, "w") as f:
-    json.dump(payload, f)
-PYEOF
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$TAC_PYTHON" -m tools.autotune build-ttft-payload \
+        --tokens "$_fill_tokens" --out "$ttft_payload" --source "$_fill_source"
 
     local start_ns; start_ns=$(date +%s%N)
     local body="/tmp/at-ttft-body-$$"
     local parsed
     # AUTOTUNE-003: the stream probe must POST to the chat-completions
-    parsed=$("$TAC_PYTHON" - "$health_url/v1/chat/completions" "$ttft_payload" "$start_ns" "$body" << 'PYEOF'
-import json, sys, time, urllib.request
-url, payload_path, start_ns, body_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-with open(payload_path, "rb") as f:
-    data = f.read()
-req = urllib.request.Request(
-    url,
-    data=data,
-    headers={"Content-Type": "application/json"},
-    method="POST",
-)
-ttft_ms = -1
-count = 0
-bytes_read = 0
-buf = b""
-try:
-    with urllib.request.urlopen(req, timeout=1200) as resp:
-        with open(body_path, "wb") as out:
-            for raw in resp:
-                out.write(raw)
-                bytes_read += len(raw)
-                # SSE events are newline-delimited, but socket reads are NOT
-                buf += raw
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data: "):
-                        continue
-                    payload = line[6:]
-                    if payload == "[DONE]":
-                        break
-                    try:
-                        obj = json.loads(payload)
-                    except Exception as exc:
-                        print(f'[autotune] warning: skipping malformed SSE chunk: {exc}', file=sys.stderr)
-                        continue
-                    delta = (obj.get("choices") or [{}])[0].get("delta") or {}
-                    # AUTOTUNE-003: reasoning models (R1 distills,
-                    if delta.get("content") or delta.get("reasoning_content"):
-                        if ttft_ms < 0:
-                            ttft_ms = (time.time_ns() - start_ns) // 1_000_000
-                        count += 1
-                else:
-                    continue
-                break
-except Exception as exc:
-    print(f'[autotune] warning: ttft probe stream failed: {exc}', file=sys.stderr)
-    sys.exit(1)
-if count == 0 or ttft_ms < 0:
-    # A framed stream CAN close cleanly with no token: llama-server aborts the CUDA
-    # context mid-prefill (measured 2026-12-04: `CUDA error: unknown error`, 0-byte body)
-    # and the response ends without raising.  0 is this probe's unmeasured sentinel, so
-    # printing it saved the BEST POSSIBLE ttft for a probe that produced nothing (and a
-    # 0 ms/step beside a 36.30 tps row, which is 27.5 ms/step, contradicts itself).
-    # Refuse it here, where the byte count and the token count are both known.
-    print(f'[autotune] warning: ttft probe stream ended without a content token '
-          f'({bytes_read} bytes read, {count} tokens) — not a measurement', file=sys.stderr)
-    sys.exit(1)
-print("%s|%s" % (ttft_ms, count))
-PYEOF
-    )
+    parsed=$(PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$TAC_PYTHON" -m tools.autotune ttft-stream \
+        --url "$health_url/v1/chat/completions" \
+        --payload "$ttft_payload" \
+        --start-ns "$start_ns" \
+        --body "$body" \
+        --timeout 1200)
     local _tt_rc=$?
     local end_ns; end_ns=$(date +%s%N)
     _bench_stop "$pid"

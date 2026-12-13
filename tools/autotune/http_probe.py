@@ -1,0 +1,245 @@
+"""OpenAI-compatible HTTP completion, `/props`, and SSE TTFT probes built on `tools/llm_client`."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from tools.autotune.models import HttpProbeMetrics, TtftStreamResult
+from tools.fsutil import atomic_write_text
+from tools.llm_client import USER_AGENT, LLMClientError, get_url, post_url
+
+
+def _coerce_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def _coerce_nonneg_float(val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0.0
+    return max(0.0, float(val))
+
+
+def _format_num(value: float) -> str:
+    """Render floats cleanly matching llama-server JSON / bc output without unnecessary zeros."""
+    if value == 0.0:
+        return "0"
+    if value.is_integer():
+        return str(int(value))
+    return f"{value}"
+
+
+def bench_request_once(
+    *,
+    health_url: str,
+    payload_path: Path,
+    timeout_s: float,
+    mode: str,
+    acc_len: str,
+    acc_rate: str,
+    spec_block: int,
+    metrics_path: Path,
+    served_ctx_path: Path,
+) -> tuple[bool, HttpProbeMetrics]:
+    """Run one `/v1/chat/completions` probe, extract timings, read `/props`, and write metrics."""
+    try:
+        payload_raw = payload_path.read_text(encoding="utf-8", errors="replace")
+        payload_obj = json.loads(payload_raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[tac] warning: could not read chat payload JSON: {exc}", file=sys.stderr)
+        atomic_write_text(metrics_path, "0|0|oom\n")
+        return False, HttpProbeMetrics(
+            decode_tps=0.0,
+            prefill_tps=0.0,
+            fail_type="oom",
+            delivered_tokens=0,
+            prompt_tokens=0,
+            elapsed_ms=0,
+            served_ctx=None,
+        )
+
+    req_max = _coerce_nonneg_int(payload_obj.get("max_tokens", 0)) if isinstance(payload_obj, dict) else 0
+    resp_obj: dict[str, Any] = {}
+    start_ns = time.monotonic_ns()
+    try:
+        resp_obj = post_url(f"{health_url.rstrip('/')}/v1/chat/completions", payload_obj, timeout=timeout_s)
+    except LLMClientError as exc:
+        print(f"[tac] warning: chat completion probe failed: {exc}", file=sys.stderr)
+    end_ns = time.monotonic_ns()
+    elapsed_ms = max(1, (end_ns - start_ns) // 1_000_000) if resp_obj and end_ns > start_ns else 0
+
+    raw_usage = resp_obj.get("usage")
+    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+    raw_timings = resp_obj.get("timings")
+    timings: dict[str, Any] = raw_timings if isinstance(raw_timings, dict) else {}
+    tokens = _coerce_nonneg_int(usage.get("completion_tokens", 0))
+    prompt_tokens = _coerce_nonneg_int(usage.get("prompt_tokens", 0))
+    decode_tps = _coerce_nonneg_float(timings.get("predicted_per_second", 0))
+    prefill_tps = _coerce_nonneg_float(timings.get("prompt_per_second", 0))
+    pred_ms = _coerce_nonneg_float(timings.get("predicted_ms", 0))
+
+    delivered_tokens = tokens
+    if req_max > 0 and delivered_tokens > req_max:
+        delivered_tokens = req_max
+
+    if tokens > 0:
+        if decode_tps <= 0.0:
+            if pred_ms > 0.0:
+                decode_tps = round((delivered_tokens * 1000.0) / pred_ms, 2)
+            elif elapsed_ms > 0:
+                decode_tps = round((delivered_tokens * 1000.0) / elapsed_ms, 2)
+        if prefill_tps <= 0.0 and prompt_tokens > 0 and pred_ms > 0.0 and elapsed_ms > pred_ms:
+            prefill_tps = round((prompt_tokens * 1000.0) / (elapsed_ms - pred_ms), 2)
+
+    served_ctx: int | None = None
+    try:
+        props = get_url(f"{health_url.rstrip('/')}/props", timeout=5.0)
+        dgs = props.get("default_generation_settings")
+        if isinstance(dgs, dict):
+            raw_ctx = dgs.get("n_ctx")
+            if not isinstance(raw_ctx, bool) and isinstance(raw_ctx, int) and raw_ctx > 0:
+                served_ctx = raw_ctx
+                atomic_write_text(served_ctx_path, f"{served_ctx}\n")
+    except LLMClientError:
+        served_ctx = None
+
+    served_ctx_str = str(served_ctx) if served_ctx is not None else ""
+    metrics_line = (
+        f"{_format_num(decode_tps)}|{_format_num(prefill_tps)}||{acc_len}|{acc_rate}|{spec_block}|{served_ctx_str}\n"
+    )
+    atomic_write_text(metrics_path, metrics_line)
+
+    if mode == "filled" and decode_tps >= 1000.0:
+        atomic_write_text(metrics_path, "0|0|oom\n")
+        return False, HttpProbeMetrics(
+            decode_tps=0.0,
+            prefill_tps=0.0,
+            fail_type="oom",
+            delivered_tokens=delivered_tokens,
+            prompt_tokens=prompt_tokens,
+            elapsed_ms=elapsed_ms,
+            served_ctx=served_ctx,
+        )
+
+    if elapsed_ms > 0 and delivered_tokens > 0 and decode_tps > 0.0:
+        return True, HttpProbeMetrics(
+            decode_tps=round(decode_tps, 2),
+            prefill_tps=round(prefill_tps, 2),
+            fail_type="",
+            delivered_tokens=delivered_tokens,
+            prompt_tokens=prompt_tokens,
+            elapsed_ms=elapsed_ms,
+            served_ctx=served_ctx,
+        )
+
+    atomic_write_text(metrics_path, "0|0|oom\n")
+    return False, HttpProbeMetrics(
+        decode_tps=0.0,
+        prefill_tps=0.0,
+        fail_type="oom",
+        delivered_tokens=delivered_tokens,
+        prompt_tokens=prompt_tokens,
+        elapsed_ms=elapsed_ms,
+        served_ctx=served_ctx,
+    )
+
+
+def ttft_preflight(health_url: str, *, timeout_s: float = 5.0) -> bool:
+    """Run one 1-token chat completion preflight confirming the slot is serving."""
+    payload = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "temperature": 0,
+    }
+    try:
+        resp = post_url(f"{health_url.rstrip('/')}/v1/chat/completions", payload, timeout=timeout_s)
+    except LLMClientError:
+        return False
+    usage = resp.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    ct = _coerce_nonneg_int(usage.get("completion_tokens", 0))
+    return ct >= 1
+
+
+def build_ttft_payload(fill_tokens: int, out_path: Path, source_text: str) -> None:
+    """Build and atomically write the streaming TTFT fill prompt payload JSON."""
+    count = fill_tokens * 4 // max(1, len(source_text)) + 1
+    content = (source_text * count)[: fill_tokens * 5]
+    payload = {
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "stream": True,
+    }
+    atomic_write_text(out_path, json.dumps(payload))
+
+
+def ttft_stream_probe(
+    url: str,
+    payload_path: Path,
+    start_ns: int,
+    body_path: Path,
+    *,
+    timeout_s: float = 1200.0,
+) -> TtftStreamResult:
+    """Stream SSE chat completions from *url*, record first-token latency, and persist raw body."""
+    data = payload_path.read_bytes()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    ttft_ms = -1
+    count = 0
+    bytes_read = 0
+    buf = b""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with body_path.open("wb") as out:
+                for raw in resp:
+                    out.write(raw)
+                    bytes_read += len(raw)
+                    buf += raw
+                    while b"\n" in buf:
+                        line_b, buf = buf.split(b"\n", 1)
+                        line = line_b.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data: "):
+                            continue
+                        payload = line[6:]
+                        if payload == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(payload)
+                        except json.JSONDecodeError as exc:
+                            print(f"[autotune] warning: skipping malformed SSE chunk: {exc}", file=sys.stderr)
+                            continue
+                        choices = obj.get("choices") or [{}]
+                        delta = (choices[0] if isinstance(choices[0], dict) else {}).get("delta") or {}
+                        if isinstance(delta, dict) and (delta.get("content") or delta.get("reasoning_content")):
+                            if ttft_ms < 0:
+                                ttft_ms = max(0, (time.time_ns() - start_ns) // 1_000_000)
+                            count += 1
+                    else:
+                        continue
+                    break
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise LLMClientError(f"ttft probe stream failed: HTTP {exc.code} from {url}", status=exc.code) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise LLMClientError(f"ttft probe stream failed: {exc}") from exc
+
+    if count == 0 or ttft_ms < 0:
+        raise LLMClientError(
+            f"ttft probe stream ended without a content token ({bytes_read} bytes read, {count} tokens) — not a measurement"
+        )
+
+    return TtftStreamResult(ttft_ms=ttft_ms, token_count=count, bytes_read=bytes_read)

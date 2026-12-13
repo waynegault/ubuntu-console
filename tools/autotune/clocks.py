@@ -1,0 +1,219 @@
+"""Clock, throttle, clamp-evidence, memory-bus trend, spread, and drift math."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from pathlib import Path
+
+from tools.autotune.models import (
+    ClampEvidenceResult,
+    ClockSampleStats,
+    ClockVerdictResult,
+    SampleSpreadResult,
+)
+
+_INT_RE = re.compile(r"^[0-9]+$")
+_FLOAT_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+_HEX_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+_HEX_PLAIN_RE = re.compile(r"^[0-9a-fA-F]+$")
+_BENIGN_THROTTLE_BITS = 0x1 | 0x100
+
+
+def _int_median(values: Sequence[int]) -> int:
+    """Compute the integer median matching awk's floor-averaged midpoint."""
+    s = sorted(values)
+    n = len(s)
+    if n % 2 == 1:
+        return s[n // 2]
+    return (s[n // 2 - 1] + s[n // 2]) // 2
+
+
+def _half_median_spread_pct(values: Sequence[int]) -> int:
+    """Compute half-median relative difference percentage ``|m1 - m2| * 100 // max(m1, m2)``."""
+    n = len(values)
+    half = n // 2
+    first = _int_median(values[:half])
+    second = _int_median(values[half:])
+    hi = max(first, second)
+    if hi <= 0:
+        return 0
+    return (abs(first - second) * 100) // hi
+
+
+def _read_lines(path: Path) -> list[str] | None:
+    """Read lines from *path* with strict UTF-8 fallback replacement; return None if unreadable."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.read().splitlines()
+    except OSError:
+        return None
+
+
+def clock_state_from_samples(path: Path) -> ClockSampleStats | None:
+    """Summarize SM clock drift, pct-of-max, median GPU temp (C), and median SM MHz from CSV rows.
+
+    Returns ``None`` when *path* is unreadable or contains fewer than 2 valid rows.
+    """
+    lines = _read_lines(path)
+    if lines is None:
+        return None
+    sm_vals: list[int] = []
+    max_vals: list[int] = []
+    temp_vals: list[int] = []
+    for line in lines:
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        col1, col2 = parts[0], parts[1]
+        if not (_INT_RE.match(col1) and _INT_RE.match(col2)):
+            continue
+        sm = int(col1)
+        mx = int(col2)
+        if mx <= 0:
+            continue
+        sm_vals.append(sm)
+        max_vals.append(mx)
+        if len(parts) >= 3 and _FLOAT_RE.match(parts[2]):
+            temp_vals.append(int(float(parts[2])))
+
+    if len(sm_vals) < 2:
+        return None
+
+    drift = _half_median_spread_pct(sm_vals)
+    sm_med = _int_median(sm_vals)
+    max_med = _int_median(max_vals)
+    pct = (sm_med * 100) // max_med if max_med > 0 else 0
+    temp_med = _int_median(temp_vals) if temp_vals else 0
+    return ClockSampleStats(drift_pct=drift, pct_of_max=pct, temp_med_c=temp_med, sm_med_mhz=sm_med)
+
+
+def clock_throttle_from_samples(path: Path) -> bool:
+    """Return True if any sample reports SW thermal slowdown bit ``0x20`` in column 4."""
+    lines = _read_lines(path)
+    if lines is None:
+        return False
+    for line in lines:
+        parts = line.split(",")
+        if len(parts) < 4:
+            continue
+        raw = re.sub(r"\s+", "", parts[3]).lower()
+        if raw.startswith("0x"):
+            raw = raw[2:]
+        if _HEX_PLAIN_RE.match(raw) and (int(raw, 16) & 0x20) != 0:
+            return True
+    return False
+
+
+def clamp_evidence(path: Path, *, floor_pct: int = 60, clamp_power_w: int = 0) -> ClampEvidenceResult | None:
+    """Detect whether the GPU card reported a hardware/power clamp at low clock.
+
+    Returns ``None`` if *path* is unreadable or contains zero numeric sample rows.
+    """
+    lines = _read_lines(path)
+    if lines is None:
+        return None
+
+    seen = 0
+    power_vals: list[float] = []
+    for line in lines:
+        if not re.match(r"^[0-9]+", line):
+            continue
+        seen += 1
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        raw_sm, raw_mx = parts[0], parts[1]
+        if not (_INT_RE.match(raw_sm) and _INT_RE.match(raw_mx)):
+            continue
+        sm = int(raw_sm)
+        mx = int(raw_mx)
+        if mx <= 0 or (sm * 100) // mx >= floor_pct:
+            continue
+        if len(parts) >= 4:
+            mask = re.sub(r"\s+", "", parts[3])
+            if _HEX_RE.match(mask) and (int(mask, 16) & ~_BENIGN_THROTTLE_BITS) != 0:
+                return ClampEvidenceResult(clamped=True, sample_count=seen)
+        if len(parts) >= 5:
+            p_raw = re.sub(r"\s+", "", parts[4])
+            if _FLOAT_RE.match(p_raw):
+                power_vals.append(float(p_raw))
+
+    if seen == 0:
+        return None
+
+    if clamp_power_w > 0 and len(power_vals) >= 2:
+        sp = sorted(power_vals)
+        n = len(sp)
+        med = sp[n // 2] if n % 2 == 1 else (sp[n // 2 - 1] + sp[n // 2]) / 2.0
+        med_rounded = round(med, 2)
+        if med_rounded > 0.0 and med_rounded <= float(clamp_power_w):
+            return ClampEvidenceResult(clamped=True, sample_count=seen, low_clock_power_median_w=med_rounded)
+        return ClampEvidenceResult(clamped=False, sample_count=seen, low_clock_power_median_w=med_rounded)
+
+    return ClampEvidenceResult(clamped=False, sample_count=seen)
+
+
+def bus_trend(path: Path) -> int | None:
+    """Compute half-median spread (%) over ``utilization.memory`` (column 6) or ``None`` if absent."""
+    lines = _read_lines(path)
+    if lines is None:
+        return None
+    vals: list[int] = []
+    for line in lines:
+        parts = line.split(",")
+        if len(parts) >= 6 and _INT_RE.match(parts[5]):
+            vals.append(int(parts[5]))
+    if len(vals) < 2:
+        return None
+    return _half_median_spread_pct(vals)
+
+
+def clock_verdict(
+    drift: str,
+    ofmax: str,
+    clamp: str = "",
+    bus: str = "",
+    *,
+    floor_pct: int = 60,
+    tol_pct: int = 10,
+) -> ClockVerdictResult:
+    """Judge clock window stability: ``floor`` / ``trend`` / ``ok`` / ``unknown``."""
+    if not (_INT_RE.match(drift) and _INT_RE.match(ofmax)):
+        return ClockVerdictResult(verdict="unknown")
+    drift_i = int(drift)
+    ofmax_i = int(ofmax)
+    if ofmax_i < floor_pct and clamp != "0":
+        return ClockVerdictResult(verdict="floor")
+    if drift_i > tol_pct:
+        if bus == "" or not _INT_RE.match(bus) or int(bus) > tol_pct:
+            return ClockVerdictResult(verdict="trend")
+    return ClockVerdictResult(verdict="ok")
+
+
+def sample_spread(values: Sequence[float]) -> SampleSpreadResult:
+    """Return ``(full_pct, trimmed_pct)`` where trimmed drops 1 low and 1 high when ``n >= 4``."""
+    if not values:
+        return SampleSpreadResult(full_pct=0.0, trimmed_pct=0.0)
+    s = sorted(values)
+    full = ((s[-1] - s[0]) * 100.0 / s[-1]) if s[-1] > 0.0 else 0.0
+    full_r = round(full, 2)
+    trimmed_r = full_r
+    if len(s) >= 4:
+        lo, hi = s[1], s[-2]
+        if hi > 0.0:
+            trimmed_r = round((hi - lo) * 100.0 / hi, 2)
+    return SampleSpreadResult(full_pct=full_r, trimmed_pct=trimmed_r)
+
+
+def position_drift(p1: str, p2: str) -> str:
+    """Return formatted ``(max - min) / max * 100`` to 2 decimals, or ``""`` if invalid/non-positive."""
+    if not (_FLOAT_RE.match(p1) and _FLOAT_RE.match(p2)):
+        return ""
+    a = float(p1)
+    b = float(p2)
+    if a <= 0.0 or b <= 0.0:
+        return ""
+    hi = max(a, b)
+    lo = min(a, b)
+    return f"{((hi - lo) / hi) * 100.0:.2f}"

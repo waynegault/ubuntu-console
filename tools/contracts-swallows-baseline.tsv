@@ -54,7 +54,11 @@ unclassified	scripts/12-dashboard-help.sh	13
 unclassified	scripts/13-init.sh	7
 unclassified	scripts/14-wsl-extras.sh	9
 unclassified	scripts/_startup-env.sh	3
-unclassified	scripts/autotune-model.sh	151
+# 2026-12-13: scripts/autotune-model.sh went 151 -> 130 — v213 migrated pure math,
+# clock/clamp/bus analysis, failure classification, and OpenAI HTTP/SSE probes into
+# tools/autotune/.  Lowered to the measured population.
+#
+unclassified	scripts/autotune-model.sh	130
 unclassified	scripts/load-vault-env.sh	9
 unclassified	bin/bench-timeout-runner.sh	9
 unclassified	bin/gpu-busy.sh	17

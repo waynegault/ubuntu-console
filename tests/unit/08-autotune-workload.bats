@@ -343,11 +343,13 @@ EOF
 }
 
 @test "autotune-003: autotune-model.sh measures TTFT via a streaming probe" {
-    local src
+    local src py_probe
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    py_probe=$(< "$REPO_ROOT/tools/autotune/http_probe.py")
     [[ "$src" == *"ttft_probe"* ]]
-    [[ "$src" == *'"stream": True'* ]]
-    [[ "$src" == *"time_starttransfer"* ]] || [[ "$src" == *"delta.get(\"content\")"* ]]
+    [[ "$src" == *"tools.autotune ttft-stream"* ]]
+    [[ "$py_probe" == *'"stream": True'* ]]
+    [[ "$py_probe" == *'delta.get("content")'* ]]
     [[ "$src" == *"TTFT_MS"* ]]
     [[ "$src" == *"ttft_ms=%s"* ]]
 }
@@ -2060,14 +2062,6 @@ EOS
 # is the probe's unmeasured sentinel, so a crash read as the best possible latency.
 # ==============================================================================
 
-# _ttft_probe_src — the embedded probe exactly as autotune-model.sh runs it (the python
-# between `parsed=$(...<< 'PYEOF'` and its PYEOF).  Measured against the real file so the
-# case cannot pass on a copy that drifted.
-_ttft_probe_src() {
-    awk '/^    parsed=\$\(/{on=1; next} on && /^PYEOF$/{exit} on{print}' \
-        "$REPO_ROOT/scripts/autotune-model.sh"
-}
-
 # _ttft_server <portfile> — a local completions endpoint with two arms:
 #   /silent  a cleanly framed 200 text/event-stream with a zero-byte body (the crash)
 #   /token   one content delta then [DONE] (the control)
@@ -2120,16 +2114,19 @@ _ttft_port() {
 @test "autotune-003: a TTFT stream with NO content token is a failed probe, never 0 ms" {
     # CATCHES exactly the row-2 defect: a framed 200 whose body is empty.  The old probe
     # printed `0|0` and exited 0, so the caller stored ttft_ms=0.
-    local src="$TMPDIR_BATS/probe.py" payload="$TMPDIR_BATS/payload.json"
-    local portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
-    _ttft_probe_src > "$src"
+    local am payload="$TMPDIR_BATS/payload.json" portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
+    am=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$am" == *"tools.autotune ttft-stream"* ]]
     printf '%s\n' '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":true}' \
         > "$payload"
     _ttft_server "$portfile"
     local srv=$!
     local port; port=$(_ttft_port "$portfile")
-    run "$TAC_PYTHON" "$src" "http://127.0.0.1:${port:-1}/silent" "$payload" \
-        "$(date +%s%N)" "$body"
+    run env PYTHONPATH="$REPO_ROOT" "$TAC_PYTHON" -m tools.autotune ttft-stream \
+        --url "http://127.0.0.1:${port:-1}/silent" \
+        --payload "$payload" \
+        --start-ns "$(date +%s%N)" \
+        --body "$body"
     kill "$srv" 2>/dev/null
     wait "$srv" 2>/dev/null || true
     [[ -n "$port" ]]
@@ -2142,16 +2139,17 @@ _ttft_port() {
 @test "autotune-003 CONTROL: a stream WITH a content token still yields a figure" {
     # CATCHES a guard so blunt it refuses a healthy probe (the failure mode would be a
     # blank ttft column on every row).
-    local src="$TMPDIR_BATS/probe.py" payload="$TMPDIR_BATS/payload.json"
-    local portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
-    _ttft_probe_src > "$src"
+    local payload="$TMPDIR_BATS/payload.json" portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
     printf '%s\n' '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":true}' \
         > "$payload"
     _ttft_server "$portfile"
     local srv=$!
     local port; port=$(_ttft_port "$portfile")
-    run "$TAC_PYTHON" "$src" "http://127.0.0.1:${port:-1}/token" "$payload" \
-        "$(date +%s%N)" "$body"
+    run env PYTHONPATH="$REPO_ROOT" "$TAC_PYTHON" -m tools.autotune ttft-stream \
+        --url "http://127.0.0.1:${port:-1}/token" \
+        --payload "$payload" \
+        --start-ns "$(date +%s%N)" \
+        --body "$body"
     kill "$srv" 2>/dev/null
     wait "$srv" 2>/dev/null || true
     [[ -n "$port" ]]

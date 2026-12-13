@@ -1,0 +1,496 @@
+"""Hermetic unit tests for ``tools/autotune`` decision math, models, CLI, and HTTP probes."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from tools.autotune import (
+    ClampEvidenceResult,
+    ClockSampleStats,
+    ClockVerdictResult,
+    HttpProbeMetrics,
+    SampleSpreadResult,
+    TtftStreamResult,
+    anchors,
+    beam_anchors_flat,
+    beam_round_improved,
+    bench_request_once,
+    build_ttft_payload,
+    bus_trend,
+    clamp_evidence,
+    classify_and_label,
+    classify_failure,
+    clock_state_from_samples,
+    clock_throttle_from_samples,
+    clock_verdict,
+    collapse_verdict,
+    combos,
+    engram_off_fits,
+    failure_label,
+    kv_bytes_per_element,
+    measurement_verdict,
+    moe_descent_next,
+    oom_remedy,
+    position_drift,
+    sample_spread,
+    spec_monotonic_stop,
+    ttft_preflight,
+    ttft_stream_probe,
+)
+from tools.autotune.cli import main as cli_main
+from tools.llm_client import LLMClientError
+
+
+# ── Pydantic v2 strictness ──────────────────────────────────────────────────
+
+
+def test_models_reject_extra_fields_and_bool_numbers() -> None:
+    with pytest.raises(ValidationError):
+        ClockSampleStats.model_validate(
+            {"drift_pct": 0, "pct_of_max": 80, "temp_med_c": 60, "sm_med_mhz": 2400, "extra_field": 1}
+        )
+    with pytest.raises(ValidationError):
+        ClockSampleStats.model_validate({"drift_pct": True, "pct_of_max": 80, "temp_med_c": 60, "sm_med_mhz": 2400})
+    with pytest.raises(ValidationError):
+        ClampEvidenceResult.model_validate({"clamped": False, "sample_count": True})
+    with pytest.raises(ValidationError):
+        SampleSpreadResult.model_validate({"full_pct": True, "trimmed_pct": 0.0})
+    with pytest.raises(ValidationError):
+        ClockVerdictResult.model_validate({"verdict": "bogus"})
+    with pytest.raises(ValidationError):
+        HttpProbeMetrics.model_validate(
+            {
+                "decode_tps": 12.5,
+                "prefill_tps": 50.0,
+                "fail_type": "",
+                "delivered_tokens": True,
+                "prompt_tokens": 10,
+                "elapsed_ms": 100,
+            }
+        )
+    with pytest.raises(ValidationError):
+        TtftStreamResult.model_validate({"ttft_ms": 10, "token_count": 0, "bytes_read": 0})
+
+
+# ── clocks.py ───────────────────────────────────────────────────────────────
+
+
+def test_clock_state_from_samples_edge_cases(tmp_path: Path) -> None:
+    assert clock_state_from_samples(tmp_path / "missing.csv") is None
+
+    single = tmp_path / "single.csv"
+    single.write_text("2400,3003,62\n", encoding="utf-8")
+    assert clock_state_from_samples(single) is None
+
+    steady = tmp_path / "steady.csv"
+    steady.write_text("2400,3003,62\n2450,3003,63\n2420,3003,64\n2410,3003,64\n", encoding="utf-8")
+    assert clock_state_from_samples(steady) == ClockSampleStats(
+        drift_pct=0, pct_of_max=80, temp_med_c=63, sm_med_mhz=2415
+    )
+
+    decimal_temp = tmp_path / "decimal.csv"
+    decimal_temp.write_text("780,2100,59.50,0x1\n780,2100,60.40,0x1\n", encoding="utf-8")
+    assert clock_state_from_samples(decimal_temp) == ClockSampleStats(
+        drift_pct=0, pct_of_max=37, temp_med_c=59, sm_med_mhz=780
+    )
+
+    trend = tmp_path / "trend.csv"
+    trend.write_text("2700,3003,70\n2650,3003,72\n2250,3003,74\n2200,3003,75\n", encoding="utf-8")
+    st = clock_state_from_samples(trend)
+    assert st is not None
+    assert st.drift_pct > 10
+    assert st.pct_of_max == 81
+
+
+def test_clock_throttle_from_samples(tmp_path: Path) -> None:
+    assert clock_throttle_from_samples(tmp_path / "missing.csv") is False
+
+    clean = tmp_path / "clean.csv"
+    clean.write_text("2400,3003,65,0x0000000000000001\n2400,3003,66,0x0000000000000004\n", encoding="utf-8")
+    assert clock_throttle_from_samples(clean) is False
+
+    th = tmp_path / "th.csv"
+    th.write_text("2400,3003,70,0x0000000000000001\n2400,3003,72,0x0000000000000060\n", encoding="utf-8")
+    assert clock_throttle_from_samples(th) is True
+
+
+def test_clamp_evidence_bits_and_power(tmp_path: Path) -> None:
+    assert clamp_evidence(tmp_path / "absent.csv") is None
+    empty = tmp_path / "empty.csv"
+    empty.write_text("# comment only\n", encoding="utf-8")
+    assert clamp_evidence(empty) is None
+
+    benign = tmp_path / "benign.csv"
+    benign.write_text("780,2100,60,0x0000000000000101\n1830,2100,74,0x0000000000000400\n", encoding="utf-8")
+    ev = clamp_evidence(benign)
+    assert ev is not None and ev.clamped is False
+
+    low_cap = tmp_path / "low_cap.csv"
+    low_cap.write_text("780,2100,60,0x0000000000000400\n", encoding="utf-8")
+    ev2 = clamp_evidence(low_cap)
+    assert ev2 is not None and ev2.clamped is True
+
+    low_w = tmp_path / "low_w.csv"
+    low_w.write_text("780,2100,60,0x1,4.2,10\n780,2100,60,0x1,4.4,10\n", encoding="utf-8")
+    assert clamp_evidence(low_w, clamp_power_w=0) == ClampEvidenceResult(clamped=False, sample_count=2)
+    ev3 = clamp_evidence(low_w, clamp_power_w=5)
+    assert ev3 is not None and ev3.clamped is True and ev3.low_clock_power_median_w == 4.3
+
+
+def test_bus_trend_and_clock_verdict_v212(tmp_path: Path) -> None:
+    steady_bus = tmp_path / "steady_bus.csv"
+    steady_bus.write_text(
+        "1035,1800,70,0x0,28,62\n780,1800,70,0x0,28,63\n1035,1800,70,0x0,28,61\n780,1800,70,0x0,28,62\n",
+        encoding="utf-8",
+    )
+    tr = bus_trend(steady_bus)
+    assert tr is not None and tr <= 10
+    assert clock_verdict("47", "82", "0", str(tr)).verdict == "ok"
+
+    moving_bus = tmp_path / "moving_bus.csv"
+    moving_bus.write_text(
+        "1035,1800,70,0x0,28,80\n1035,1800,70,0x0,28,82\n780,1800,70,0x0,28,20\n780,1800,70,0x0,28,22\n",
+        encoding="utf-8",
+    )
+    tr2 = bus_trend(moving_bus)
+    assert tr2 is not None and tr2 > 10
+    assert clock_verdict("47", "82", "0", str(tr2)).verdict == "trend"
+    assert clock_verdict("47", "82", "0", "").verdict == "trend"
+    assert clock_verdict("5", "30", "1", "3").verdict == "floor"
+    assert clock_verdict("bad", "80").verdict == "unknown"
+
+
+def test_sample_spread_and_position_drift() -> None:
+    s1 = sample_spread([85.29, 89.62, 84.22, 59.08, 90.48])
+    assert s1.full_pct == pytest.approx(34.70, abs=0.01)
+    assert s1.trimmed_pct < 25.0
+
+    s2 = sample_spread([85.0, 89.0, 40.0, 42.0, 84.0])
+    assert s2.trimmed_pct > 25.0
+
+    s3 = sample_spread([80.0, 84.0])
+    assert s3.full_pct == s3.trimmed_pct
+
+    assert position_drift("22.66", "23.77") == "4.67"
+    assert position_drift("23.77", "22.66") == "4.67"
+    assert position_drift("10", "20") == "50.00"
+    assert position_drift("0", "20") == ""
+    assert position_drift("?", "20") == ""
+
+
+# ── failures.py ─────────────────────────────────────────────────────────────
+
+
+def test_classify_failure_priority_and_labels(tmp_path: Path) -> None:
+    assert classify_failure(tmp_path / "missing.log") == "unclassified"
+
+    vintage = tmp_path / "vintage.log"
+    vintage.write_text("key not found in model: blk.0.ffn_down_exps\nout of memory\n", encoding="utf-8")
+    res = classify_and_label(vintage)
+    assert res.classification == "loader_vintage"
+    assert "LAYOUT mismatch" in res.label and "sha256" in res.label
+
+    oom = tmp_path / "oom.log"
+    oom.write_text(
+        "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 61440 MiB: cudaMalloc failed\n", encoding="utf-8"
+    )
+    assert classify_failure(oom) == "resource_exhausted"
+
+    arch = tmp_path / "arch.log"
+    arch.write_text("llama_model_load: error loading model: unknown model architecture: 'gpt-oss'\n", encoding="utf-8")
+    assert classify_failure(arch) == "unsupported_arch"
+
+    launch = tmp_path / "launch.log"
+    launch.write_text('error while handling argument "--nonsense": invalid argument\n', encoding="utf-8")
+    assert classify_failure(launch) == "launch_error"
+
+    clamped_lbl = failure_label("card_clamped", clock_floor_pct=65)
+    assert "65% clock floor" in clamped_lbl and "standby-keeper" in clamped_lbl
+
+
+# ── verdicts.py & sizing.py ─────────────────────────────────────────────────
+
+
+def test_measurement_verdict_matrix() -> None:
+    assert measurement_verdict("1.77", "16", "0").verdict == "certified"
+    r1 = measurement_verdict("20.0", "16", "0")
+    assert r1.verdict == "refuse" and "load 20.0 on 16 cores" in r1.reason
+    assert measurement_verdict("20.0", "16", "1").verdict == "indicative"
+    r2 = measurement_verdict("1.0", "16", "0", "0", "", "2")
+    assert r2.verdict == "refuse" and "2 CI runner worker(s)" in r2.reason
+    r3 = measurement_verdict("1.0", "16", "0", "0", "15.2", "0")
+    assert r3.verdict == "refuse" and "cpu pressure 15.2%" in r3.reason
+    assert measurement_verdict("20.0", "16", "1", "1").verdict == "indicative"
+    assert measurement_verdict("?", "16", "0").verdict == "refuse"
+
+
+def test_collapse_beam_spec_and_sizing() -> None:
+    assert collapse_verdict("50.0", "20.0") is True
+    assert collapse_verdict("1200.0", "20.0") is False
+    assert collapse_verdict("50.0", "30.0") is False
+
+    assert beam_anchors_flat("5", ["40.0", "41.5", "30.0"]) is None
+    assert beam_anchors_flat("5", ["40.0", "41.5"]) == ("40.0", "41.5")
+
+    assert beam_round_improved("41.78", "41.78", "2") is False
+    assert beam_round_improved("41.78", "42.10", "2") is False
+    assert beam_round_improved("41.78", "43.00", "2") is True
+    assert beam_round_improved("0", "38.50", "2") is True
+
+    assert spec_monotonic_stop("40.0", "0.60", "37.0", "0.50") is True
+    assert spec_monotonic_stop("40.0", "0.60", "39.0", "0.50") is False
+
+    assert combos(58000, 110000, True) == ["4096:1024", "2048:512", "1024:256"]
+    assert combos(2500, 32000, False) == ["1024:256"]
+    assert anchors(58000, 110000, True)[0] == "4096:1024"
+    assert anchors(2500, 32000, False) == ["2048:512", "1024:512", "1024:256", "512:128"]
+
+    assert moe_descent_next("") == 8
+    assert moe_descent_next("64") == 999
+    assert moe_descent_next("999") is None
+    assert oom_remedy("24", 0, True, True) == "none"
+    assert oom_remedy("24", 0, True, False) == "release"
+    assert oom_remedy("auto", 0, True, False) == "experts"
+
+    assert kv_bytes_per_element("f16") == 2.0
+    assert kv_bytes_per_element("q8_0") == 1.06
+    assert engram_off_fits("3000", "500", "4096", "512") == 0
+    assert engram_off_fits("3500", "500", "4096", "512") == 1
+    assert engram_off_fits("", "500", "4096") == 2
+
+
+# ── http_probe.py + CLI ─────────────────────────────────────────────────────
+
+
+def _start_mock_server() -> tuple[http.server.ThreadingHTTPServer, threading.Thread, str]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/props":
+                body = json.dumps({"default_generation_settings": {"n_ctx": 8192}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path.startswith("/inflated/"):
+                time.sleep(0.01)
+                body = json.dumps(
+                    {
+                        "usage": {"completion_tokens": 200, "prompt_tokens": 100},
+                        "timings": {"predicted_per_second": 0, "prompt_per_second": 0, "predicted_ms": 500.0},
+                    }
+                ).encode("utf-8")
+            elif self.path.startswith("/sentinel/"):
+                time.sleep(0.01)
+                body = json.dumps(
+                    {
+                        "usage": {"completion_tokens": 10, "prompt_tokens": 10},
+                        "timings": {"predicted_per_second": 1500.0, "prompt_per_second": 200.0, "predicted_ms": 5.0},
+                    }
+                ).encode("utf-8")
+            elif self.path.startswith("/error/"):
+                self.send_response(500)
+                self.end_headers()
+                return
+            elif self.path == "/stream_silent":
+                body = b""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            elif self.path == "/stream_reasoning":
+                body = (
+                    b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n\n'
+                    b'data: {"choices":[{"delta":{"content":"ans"}}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            elif self.path.startswith("/fast/"):
+                body = json.dumps(
+                    {
+                        "usage": {"completion_tokens": 16, "prompt_tokens": 32},
+                        "timings": {"predicted_per_second": 42.5, "prompt_per_second": 120.0, "predicted_ms": 376.0},
+                    }
+                ).encode("utf-8")
+            else:
+                time.sleep(0.01)
+                body = json.dumps(
+                    {
+                        "usage": {"completion_tokens": 16, "prompt_tokens": 32},
+                        "timings": {"predicted_per_second": 42.5, "prompt_per_second": 120.0, "predicted_ms": 376.0},
+                    }
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host_raw, port = server.server_address[:2]
+    host = host_raw.decode("ascii") if isinstance(host_raw, bytes) else host_raw
+    return server, thread, f"http://{host}:{port}"
+
+
+def test_http_probes_and_stream(tmp_path: Path) -> None:
+    server, thread, base_url = _start_mock_server()
+    try:
+        payload_file = tmp_path / "payload.json"
+        payload_file.write_text(
+            json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}), encoding="utf-8"
+        )
+        metrics_file = tmp_path / "metrics"
+        served_ctx_file = tmp_path / "served_ctx"
+
+        ok, res = bench_request_once(
+            health_url=base_url,
+            payload_path=payload_file,
+            timeout_s=5.0,
+            mode="quick",
+            acc_len="1.2",
+            acc_rate="0.5",
+            spec_block=8,
+            metrics_path=metrics_file,
+            served_ctx_path=served_ctx_file,
+        )
+        assert ok is True
+        assert res.decode_tps == 42.5
+        assert res.served_ctx == 8192
+        assert served_ctx_file.read_text(encoding="utf-8").strip() == "8192"
+        assert "42.5|120||1.2|0.5|8|8192" in metrics_file.read_text(encoding="utf-8")
+
+        # Counter-inflation clamp: max_tokens=64 caps completion_tokens=200 -> 64*1000/500 = 128.0
+        ok_inf, res_inf = bench_request_once(
+            health_url=f"{base_url}/inflated",
+            payload_path=payload_file,
+            timeout_s=5.0,
+            mode="quick",
+            acc_len="0",
+            acc_rate="0",
+            spec_block=0,
+            metrics_path=metrics_file,
+            served_ctx_path=served_ctx_file,
+        )
+        assert ok_inf is True
+        assert res_inf.delivered_tokens == 64
+        assert res_inf.decode_tps == 128.0
+
+        # Sentinel in filled mode rejects >= 1000 tps as oom
+        ok_sent, res_sent = bench_request_once(
+            health_url=f"{base_url}/sentinel",
+            payload_path=payload_file,
+            timeout_s=5.0,
+            mode="filled",
+            acc_len="0",
+            acc_rate="0",
+            spec_block=0,
+            metrics_path=metrics_file,
+            served_ctx_path=served_ctx_file,
+        )
+        assert ok_sent is False
+        assert res_sent.fail_type == "oom"
+        assert metrics_file.read_text(encoding="utf-8").strip() == "0|0|oom"
+
+        # HTTP 500 cleanly closes HTTPError without ResourceWarning
+        ok_err, _ = bench_request_once(
+            health_url=f"{base_url}/error",
+            payload_path=payload_file,
+            timeout_s=5.0,
+            mode="quick",
+            acc_len="0",
+            acc_rate="0",
+            spec_block=0,
+            metrics_path=metrics_file,
+            served_ctx_path=served_ctx_file,
+        )
+        assert ok_err is False
+
+        assert ttft_preflight(base_url, timeout_s=5.0) is True
+        assert ttft_preflight(f"{base_url}/error", timeout_s=5.0) is False
+
+        stream_payload = tmp_path / "ttft.json"
+        build_ttft_payload(128, stream_payload, "hello world ")
+        built = json.loads(stream_payload.read_text(encoding="utf-8"))
+        assert built["stream"] is True and built["max_tokens"] == 64
+
+        body_file = tmp_path / "body"
+        with pytest.raises(LLMClientError, match="without a content token"):
+            ttft_stream_probe(f"{base_url}/stream_silent", stream_payload, time.time_ns(), body_file)
+
+        st = ttft_stream_probe(f"{base_url}/stream_reasoning", stream_payload, time.time_ns(), body_file)
+        assert st.token_count == 2
+        assert st.ttft_ms >= 0
+
+        # Sub-millisecond mock response still records elapsed_ms >= 1 and succeeds
+        ok_fast, res_fast = bench_request_once(
+            health_url=f"{base_url}/fast",
+            payload_path=payload_file,
+            timeout_s=5.0,
+            mode="quick",
+            acc_len="0",
+            acc_rate="0",
+            spec_block=0,
+            metrics_path=metrics_file,
+            served_ctx_path=served_ctx_file,
+        )
+        assert ok_fast is True
+        assert res_fast.elapsed_ms >= 1
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def test_cli_help_and_dispatch(capsys: pytest.CaptureFixture[str]) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "tools.autotune", "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "clock-verdict" in proc.stdout
+
+    rc = cli_main(["clock-verdict", "--floor", "60", "--tol", "10", "--", "47", "82", "0", "5"])
+    assert rc == 0
+    assert capsys.readouterr().out == "ok"
+
+    # Malformed env-derived integer flags fall back cleanly instead of aborting argparse
+    rc_bad = cli_main(["clock-verdict", "--floor", "bad", "--tol", "nope", "--", "47", "82", "0", "5"])
+    assert rc_bad == 0
+    assert capsys.readouterr().out == "ok"
+    rc_lbl = cli_main(["failure-label", "--floor", "bad", "--", "card_clamped"])
+    assert rc_lbl == 0
+    assert "60% clock floor" in capsys.readouterr().out

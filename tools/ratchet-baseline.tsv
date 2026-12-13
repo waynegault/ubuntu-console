@@ -291,11 +291,14 @@
 # Its absolute-path `case` states why it has no `*)` arm.  The rises are NOT drift: the
 # two files this change also edited FELL (tools/run-tests.sh 9.7 2 -> 1, 10.7 3 -> 2;
 # tools/test-state-sandbox.sh's own 9.7 4 -> 0, 10.7 3 -> 1).  Hand-edited, not --update.
+# 2026-12-13: 8.1.8 291 -> 284 — tightened after scripts/autotune-model.sh v213
+# migrated pure decision math, failure regexes, and HTTP/SSE probes to tools/autotune/.
+# Hand-edited, not --update.
 4.2.4	24
 4.2.6	8
 4.3.6	31
 6.7	106
-8.1.8	291
+8.1.8	284
 9.5	119
 9.7	85
 10.4	43
