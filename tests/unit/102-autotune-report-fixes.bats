@@ -191,8 +191,17 @@ printf '656, 3003\n'
 EOS
     chmod +x "$SANDBOX/smi"
     {
+        # THE FIXTURE CARRIES THE CALLED HELPER TOO (v212, 2026-12-13).  `__autotune_warm_card`
+        # now hands the expiry to `__autotune_warm_expired`, so extracting only the caller left
+        # the fixture calling a function it did not have: "command not found", NOTES empty, and
+        # a red that named the wrong cause.  Same class as the sandbox-copy fixtures that must
+        # carry the tool's own dependencies.
         _fn __autotune_warm_card
+        _fn __autotune_warm_expired
         echo "LLM_AUTOTUNE_WARM_FLOOR_PCT=80"
+        # Explicit, because v212's readiness signal is the BUS, not the clock: the stub reports no
+        # util.memory, so the floor is never reached and the window expires on its first read.
+        echo "LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50"
         echo "LLM_AUTOTUNE_WARM_MAX_SECONDS=0"
         echo '__AUTOTUNE_WARM_NOTES=""'
         echo "_BENCH_HEALTH_URL=http://127.0.0.1:9"
@@ -203,21 +212,21 @@ EOS
     } > "$SANDBOX/warm.sh"
     run bash "$SANDBOX/warm.sh"
     [ "$status" -eq 0 ]
-    # v208 widened the line deliberately: the window's PEAK and the card's utilisation are the
-    # facts that separate "busy and cannot boost" from "doing the decode elsewhere".  The
-    # criterion is unchanged — the expiry is a note, and the note names the levels — so the
-    # expectation follows the requirement, not the old wording.
-    [[ "$output" == *"SM clock 656/3003 MHz (21%), peak 656/3003 MHz (21%), gpu util ?% after 0s"* ]] \
+    # v212's contract, quoted from the function's own docstring: readiness is the memory bus, and
+    # an expiring note names BOTH utilisations because "gpu idle, bus idle" (the decode ran
+    # elsewhere) is a different fault from "gpu busy, bus busy" (the card cannot go faster).
+    [[ "$output" == *"SM clock 656/3003 MHz (21%), peak 656/3003 MHz (21%), gpu util ?%, bus util 0% after 0s"* ]] \
         || { echo "out: $output"; return 1; }
+    [[ "$output" == *"the decode did not reach 50% memory-bus utilisation before the launch"* ]] \
+        || { echo "the note must name the bus floor it missed: $output"; return 1; }
     [[ "$output" != *"required arguments were not provided"* ]]
     [[ "$output" == *"RC=1"* ]]
-    [[ "$output" == *"NOTES=p1 stopped at 656/3003 MHz (21%), peak 656 MHz (21%), util ?% after 0s"* ]] \
+    [[ "$output" == *"NOTES=p1 stopped at 656/3003 MHz (21%), peak 656 MHz (21%), gpu util ?%, bus util 0% after 0s"* ]] \
         || { echo "the note was not recorded: $output"; return 1; }
     # A CONTINUATION AFTER AN ASSIGNMENT IS A COMMAND, NOT MORE VALUE (2026-12-13).  The note
-    # used to be built as `__AUTOTUNE_WARM_NOTES+="..." \` followed by `" peak ..."`, which bash
-    # ran as the command `peak 656 MHz (21%), util ?% after 0s` and applied the assignment to
-    # that command alone — so the note was lost and the probe printed "command not found".  The
-    # NOTES line above proves the save; this proves the attempted command is gone.
+    # once read `__AUTOTUNE_WARM_NOTES+="..." \` followed by `" peak ..."`, which bash ran as the
+    # command `peak 656 MHz (21%)...`, so the note was lost and the probe printed "command not
+    # found".  The NOTES line above proves the save; this proves no command was attempted.
     [[ "$output" != *"command not found"* ]] || { echo "out: $output"; return 1; }
     # The claim the code is no longer allowed to make about a position it has not measured.
     [[ "$output" != *"was measured below the clock floor"* ]]
