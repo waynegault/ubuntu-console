@@ -26,6 +26,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 # `Q8_0`, `Q4_K_M`, `UD-Q8_K_XL`, `IQ3_M`, `BF16`, … — matched on a filename boundary so
 # `Qwen4` cannot contribute a `Q4`, and the LONGEST token wins inside one name.
@@ -103,11 +104,17 @@ def target_path(
     return path
 
 
-def snapshot_download(repo_id: str, *, local_dir: str | None = None, **kwargs: object) -> object:
+def snapshot_download(repo_id: str, *, local_dir: str | None = None, **kwargs: Any) -> object:
     """huggingface_hub.snapshot_download, defaulting local_dir to <model>/<QUANT>.
 
     An explicit `local_dir` is passed through untouched.  `allow_patterns` is the quant
     source when no explicit destination is given.
+
+    ``Any`` on the forwarded keywords is the honest annotation, not a shortcut: the values
+    come from the caller and go straight to a third-party function whose overloads accept
+    ``str``, ``Path | None``, sequences and numbers across a dozen parameters.  A closed
+    union cannot express that, and ``object`` made every call fail overload resolution —
+    measured 2026-12-13, two ``call-overload`` errors that reddened the repo-wide mypy gate.
     """
     from huggingface_hub import snapshot_download as _snapshot_download
 
@@ -122,7 +129,7 @@ def snapshot_download(repo_id: str, *, local_dir: str | None = None, **kwargs: o
     return _snapshot_download(repo_id, local_dir=local_dir, **kwargs)
 
 
-def hf_hub_download(repo_id: str, filename: str, *, local_dir: str | None = None, **kwargs: object) -> object:
+def hf_hub_download(repo_id: str, filename: str, *, local_dir: str | None = None, **kwargs: Any) -> object:
     """huggingface_hub.hf_hub_download, defaulting local_dir to <model>/<QUANT>."""
     from huggingface_hub import hf_hub_download as _hf_hub_download
 

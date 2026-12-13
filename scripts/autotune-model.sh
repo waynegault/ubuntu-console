@@ -1,6 +1,52 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 219
+# Module Version: 225
+#   v225 (2026-12-13): the spread note goes to stderr.  This function's stdout is CAPTURED by its
+#     caller, so `echo "  note: sample spread …"` did not print a note — it became part of the
+#     value: row 2 of the 20:46 sweep logged `winner: ctx=27,648 batch=1,024/512 note: sample
+#     spread 22.05% …` and then `ValueError: could not convert string to float: '  note: sample
+#     spread 22.05%…'`.  The spread variable held the sentence, so _p1_certifies_without_p2 could
+#     never see a number and every row fell through to "second position failed".  `warn` writes to
+#     stderr; the case pins that it is not an echo.
+#   v224 (2026-12-13): the thermal verdict is a SHARE, not a single sample.  The SW-thermal bit
+#     was tested with "seen in ANY sample" over the ~130 samples a bench takes, so one flicker
+#     stamped a row INDICATIVE — measured 21:19 on a row that had cleared the floor at ctx 27,648
+#     (trimmed spread 2.59%) while the card read 63 C and `sw_thermal_slowdown: Not Active`
+#     minutes later.  `clock-throttle-share` now reports throttled|total|pct and the row demotes
+#     only when the flagged share reaches LLM_AUTOTUNE_THERMAL_FRACTION_PCT (default 50), printing
+#     the share either way.  A sustained cap still demotes; a blip is recorded, not a verdict.
+#   v223 (2026-12-13): the metrics reset names itself.  bench_ctx writes a transient class file
+#     before every probe, and it wrote an EMPTY line — so a caller reading the class before a
+#     probe had written one saw "" and printed `unclassified crash (no failure token recorded)`,
+#     measured at ctx 38,912 in the 20:46 sweep on a launch that never reached a request.  The
+#     reset now writes `probe_not_run`, labelled "probe did not run (the launch never reached a
+#     request)" — a different state with a different next step from any crash.
+#   v222 (2026-12-13): ONE version marker again.  The rebase replay left a second marker in the
+#     header (the v218 one), and tests/unit/11-module-versions.bats refuses a file carrying two.
+#     The entries beneath are unchanged; only the duplicate marker line is gone.
+#   v220 (2026-12-13): the sample loop and its report move out of bench_once_multi into
+#     _bench_collect_samples and _bench_report_samples.  v219's accounting pushed that
+#     function past the §18.3 10.4 bound (functions longer than 100 lines); the extraction
+#     keeps the diagnostic and the bound, and routes both stderr lines through `warn` so the
+#     hand-written `>&2` count (10.7) does not rise either.  No behaviour change: the same
+#     five probes, the same median, the same emptiness hazards.
+#   v219 (2026-12-13): the p1-alone gate reads P1's clock window, and a probe with no usable
+#     sample names its cause.  v217 admitted a row on p1 when p1 was clean, but the clock term
+#     it tested was `_clk_verdict`, which __autotune_window_clock_state fills from the SECOND
+#     position's samples — the measurement the gate exists to stand in for.  p2 produced no
+#     figure in every row of every sweep on 2026-12-13 (after the card wound down, SM
+#     390/2100 MHz at the read against 1845 for p1), so its window trended, the gate refused,
+#     and not one row certified: each was "kept certified" against a figure from an older run.
+#     `_P1_CLK_VERDICT` is now taken from __autotune_eval_p1_clock, which judges p1's own
+#     in-window samples, and an unmeasured p1 window fails closed rather than falling back to
+#     p2's.  Separately, bench_once_multi reported "no usable sample" as an absent figure: the
+#     failure class was computed inside a command substitution, so `_BENCH_FAIL_TYPE` never
+#     reached the caller and five sweeps logged `unclassified crash (no failure token
+#     recorded)` with no token anywhere.  The token is now read back from the metrics file the
+#     probe writes, per attempt, and both the empty case and a partial sample set are reported
+#     with counts — so the next failure names itself instead of costing a boot.  The sample
+#     loop moved into _bench_collect_samples so §18.3 10.4 still holds.
+#   v218 (2026-12-13): a transport failure is NAMED, and an absent metrics file is a plumbing
 #   v219 (2026-12-13): every certification now PERSISTS its five samples and the second
 #     position's fate (docs/autotune-explained.md weaknesses #3 and #7).  The registry keeps
 #     one figure and a spread percentage; the raw samples, the clock verdict and whether p2
@@ -29,6 +75,16 @@
 #       in practice no workload swept at all, leaving the in-window recheck unreachable
 #       (tests/test_autotune_stall_chain.py produced no winner).  The gate now judges the SERVED
 #       text: the source doubled, the minimum repetition every real fill carries.
+#   v220 (2026-12-13): a transport failure is NAMED, and an absent metrics file is a plumbing
+#     gap rather than a crash.  At ctx 40,960 the server completed the sample
+#     (`eval time = 71813.99 ms / 256 tokens`, 3.55 tok/s) and the row printed
+#     `unclassified crash (no failure token recorded)`: the probe raised something the old
+#     `except LLMClientError` did not catch, died before writing metrics, and exit 1 only ever
+#     writes `0|0|oom` — so an ABSENT line is the signature of this class.  The Python side now
+#     catches OSError/HTTPException too and classifies the failure as request_timeout,
+#     response_truncated or probe_error; _bench_request_once reads the class the probe wrote
+#     instead of asserting `oom`, and names an absent file `probe_no_metrics`.  Each label
+#     states a different next step, so none may collapse into "crash".
 #   v217 (2026-12-13): a CLEAN first position certifies without the second one.  Measured across
 #     12 sweeps and 31 completed rows: the second position produced no figure 113 times out of
 #     113, each time discarding a row that had already certified cleanly, because it is measured
@@ -983,6 +1039,9 @@ _autotune_set_phase "Preflight"
 _CERT_SAMPLES_N=5
 _CERT_SPREAD_PCT=""
 _CERT_SPREAD_VALS=""
+# P1's own in-window clock verdict, set by __autotune_eval_p1_clock (v219).  Deliberately
+# separate from _clk_verdict, which describes the second position's window.
+_P1_CLK_VERDICT=""
 # Row-scoped flags: a warm-up that expired below the clock floor makes that position an
 # invalid drift anchor (v176).
 _P1_WARM_COLD=0
@@ -2321,8 +2380,16 @@ __autotune_capture_cert_spread() {
     _P1_CLOCK_STATE=""
     if [[ -r "/tmp/at-clock-$$" ]]; then _P1_CLOCK_STATE=$(< "/tmp/at-clock-$$"); fi
     _P1_THROTTLE_SW=0
-    if [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; then
-        _P1_THROTTLE_SW=1
+    _P1_THROTTLE_SHARE=""
+    if [[ -r "/tmp/at-throttle-$$" ]]; then
+        _p1t_n=0; _p1t_d=0; _p1t_pct=0
+        # swallow-ok: an unreadable share leaves 0|0|0, below every bound by construction
+        IFS='|' read -r _p1t_n _p1t_d _p1t_pct < "/tmp/at-throttle-$$" || true
+        _P1_THROTTLE_SHARE="${_p1t_n:-0}/${_p1t_d:-0} samples (${_p1t_pct:-0}%)"
+        if [[ "${_p1t_pct:-0}" =~ ^[0-9]+$ ]] \
+            && (( _p1t_pct >= ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50} )); then
+            _P1_THROTTLE_SW=1
+        fi
     fi
 }
 
@@ -2359,8 +2426,14 @@ __autotune_read_probe_meta() {
     if [[ -r "/tmp/at-spread-$$" ]]; then __rpm_sp=$(< "/tmp/at-spread-$$"); fi
     if [[ -r "/tmp/at-spread-vals-$$" ]]; then __rpm_sv=$(< "/tmp/at-spread-vals-$$"); fi
     if [[ -r "/tmp/at-clock-$$" ]]; then __rpm_clk=$(< "/tmp/at-clock-$$"); fi
-    if [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; then
-        __rpm_th=1
+    if [[ -r "/tmp/at-throttle-$$" ]]; then
+        _rpm_n=0; _rpm_d=0; _rpm_pct=0
+        # swallow-ok: an unreadable share leaves 0|0|0, below every bound by construction
+        IFS='|' read -r _rpm_n _rpm_d _rpm_pct < "/tmp/at-throttle-$$" || true
+        if [[ "${_rpm_pct:-0}" =~ ^[0-9]+$ ]] \
+            && (( _rpm_pct >= ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50} )); then
+            __rpm_th=1
+        fi
     fi
     printf -v "$1" '%s' "$__rpm_n"
     printf -v "$2" '%s' "$__rpm_sp"
@@ -2789,7 +2862,10 @@ __autotune_clock_throttle_from_samples() {
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
     [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
-    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-throttle -- "${1:-}"
+    # THE SHARE, NOT A BOOLEAN (v224): "throttled|total|pct".  A single flicker of the driver's
+    # SW-thermal bit across ~130 samples used to condemn a whole row; the caller compares the
+    # percentage against its own bound and can print the share it judged.
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-throttle-share -- "${1:-}"
 }
 
 # __autotune_clamp_evidence <raw-samples-file> — did the CARD report a clamp?
@@ -2874,6 +2950,11 @@ __autotune_eval_p1_clock() {
     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
     __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
     _p1_verdict="$_CLOCK_VERDICT"
+    # P1's OWN in-window verdict, for the p1-alone decision.  _clk_verdict describes the SECOND
+    # position's window, which is the measurement _p1_certifies_without_p2 stands in for when it
+    # fails — so judging a p1-alone row on it makes the gate depend on the evidence it exists to
+    # replace (v219).
+    _P1_CLK_VERDICT="$_p1_verdict"
     case "$_p1_verdict" in
         floor)
             echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
@@ -2918,6 +2999,7 @@ __autotune_eval_p1_clock() {
                     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
                     __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
                     _p1_verdict="$_CLOCK_VERDICT"
+                    _P1_CLK_VERDICT="$_p1_verdict"
                 fi
             fi
             if [[ "$_p1_verdict" == "floor" ]]; then
@@ -3011,7 +3093,12 @@ _p1_certifies_without_p2() {
     local _s="${_CERT_SPREAD_PCT:-}"
     [[ "$_s" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
     awk -v s="$_s" -v w="${AUTOTUNE_P2_STRICT_SPREAD_PCT:-10}" 'BEGIN{exit !(s + 0 <= w + 0)}' || return 1
-    [[ "${_clk_verdict:-}" == "ok" ]] || return 1
+    # THE CLOCK TERM IS P1'S OWN WINDOW (v219).  It read _clk_verdict, which
+    # __autotune_window_clock_state fills from the SECOND position's samples — so a p1-alone
+    # row needed the very measurement this function stands in for to have been stable.
+    # Measured 2026-12-13: p2 produced no figure 113 times out of 113 after the card wound
+    # down, its window trended, and every row that reached this gate was refused by it.
+    [[ "${_P1_CLK_VERDICT:-}" == "ok" ]] || return 1
     awk -v t="${BEST_TPS:-0}" -v f="${MIN_TPS:-10}" 'BEGIN{exit !(t + 0 >= f + 0)}' || return 1
     return 0
 }
@@ -3712,7 +3799,19 @@ _bench_request_once() {
         --acc-rate "${_acc_rate:-0}" \
         --spec-block "${_spec_block}"; then
         echo ""
-        _BENCH_FAIL_TYPE="oom"
+        # TAKE THE CLASS THE PROBE WROTE; DO NOT INVENT ONE (v218, measured 2026-12-13).
+        # This branch used to assert `oom` for every non-zero exit, while the label printed
+        # below reads the class back from the metrics file.  When the probe died before
+        # writing — a truncated response the old handler did not catch — the file was absent,
+        # the label read an empty token, and the row was filed as
+        # `unclassified crash (no failure token recorded)` on a request the server had
+        # COMPLETED (eval time = 71813.99 ms / 256 tokens at ctx 40,960).  Now the token comes
+        # from the file, and an absent file is named for what it is: a plumbing gap.
+        _BENCH_FAIL_TYPE="$(last_fail_type)"
+        if [[ -z "$_BENCH_FAIL_TYPE" || "$_BENCH_FAIL_TYPE" == "0" ]]; then
+            _BENCH_FAIL_TYPE="probe_no_metrics"
+        fi
+        echo "0|0|${_BENCH_FAIL_TYPE}" > "/tmp/at-metrics-$$"
         return 1
     fi
     return 0
@@ -3886,6 +3985,61 @@ _autotune_absorb_warm_state() {
     rm -f "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
 }
 
+# _bench_report_samples <ctx> <mode> <attempts> <zero_n> <usable_n> [fail tokens...]
+# Say what a multi-sample probe actually got.  "No usable sample" was the whole story for
+# five sweeps on 2026-12-13: the caller printed it on every row and the log carried no token,
+# because the failure class was computed in a subshell and discarded.  A partial sample set
+# is reported too — a median resting on 3 of 5 is a weaker figure and must not read as 5.
+_bench_report_samples() {
+    local _c="${1:-0}" _mode="${2:-quick}" _attempts="${3:-0}" _zero="${4:-0}" _usable="${5:-0}"
+    local _tokens="${*:6}"
+    if (( _usable == 0 )); then
+        warn "  probe: no usable sample at ctx $(fmt "$_c") (${_mode}, ${_attempts} attempt(s)):" \
+             "fail tokens [${_tokens:-none}], zero-token answers [${_zero}]"
+        warn "  probe: /tmp/at-metrics-$$ reads back as [$(last_fail_type)]"
+        return 0
+    fi
+    if (( _usable < _attempts )); then
+        warn "  probe: ${_usable} of ${_attempts} attempts produced a figure (${_zero} answered 0)" \
+             "— this median rests on ${_usable}"
+    fi
+}
+
+# _bench_collect_samples <samples> <mode> <payload-file> <timeout>
+# Issue the probe N times and fill _BC_VALS (usable figures), _BC_ZERO (answers of 0 tokens),
+# _BC_FAILS (the failure token of each attempt that produced no figure) and _BC_COLD (sample
+# 1's metrics line).  Extracted from bench_once_multi (v219) so that function stays inside the
+# §18.3 10.4 bound while every attempt is still accounted for.
+_bench_collect_samples() {
+    local _n="${1:-0}" _mode="${2:-quick}" _payload="${3:-}" _timeout="${4:-0}"
+    local _i _v _ok
+    _BC_VALS=(); _BC_ZERO=0; _BC_FAILS=(); _BC_COLD=""
+    for ((_i = 0; _i < _n; _i++)); do
+        # _bench_request_once runs in a command substitution, so the _BENCH_FAIL_TYPE it sets
+        # never reaches this shell.  The class it WRITES to /tmp/at-metrics-$$ is the record,
+        # so the token is read back from there rather than assumed (v219).
+        _ok=1
+        _v=$(_bench_request_once "$_mode" "$_payload" "$_timeout") || {
+            _BC_FAILS+=("$(last_fail_type)")
+            _ok=0
+            _v=""
+        }
+        # Sample 1 is the only COLD one.  llama.cpp caches the prompt prefix, so
+        if (( _i == 0 )); then
+            # swallow-ok: missing metrics file on cold sample leaves _BC_COLD empty
+            _BC_COLD="$(cat "/tmp/at-metrics-$$" 2>/dev/null || true)"
+        fi
+        # swallow-ok: bc error or empty _v yields 0 so sample is skipped
+        _v=$(echo "$_v" | bc 2>/dev/null || echo "0")
+        # swallow-ok: non-numeric _v safely evaluates positive check as false
+        if [[ $(echo "$_v > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+            _BC_VALS+=("$_v")
+        elif (( _ok == 1 )); then
+            _BC_ZERO=$(( _BC_ZERO + 1 ))
+        fi
+    done
+}
+
 # bench_once_multi — single-server multi-sample bench (WSL2 dxgkrnl fix).
 bench_once_multi() {
     local samples="$1" c="$2" b="$3" u="$4" mmap_mode="${5:-auto}" override_ngl="${6:-}"
@@ -3917,26 +4071,15 @@ bench_once_multi() {
     }
     _bench_multi_warm_card
 
-    local -a vals=()
-    local _i _v _cold_metrics="" _clk_pid="" _clk_stat=""
+    local _clk_pid="" _clk_stat=""
     if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v "${TAC_SMI_BIN:-nvidia-smi}" >/dev/null 2>&1; then
         _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
-    for ((_i = 0; _i < samples; _i++)); do
-        _v=$(_bench_request_once "$mode" "$payload_file" "$bench_timeout") || _v=""
-        # Sample 1 is the only COLD one.  llama.cpp caches the prompt prefix, so
-        if (( _i == 0 )); then
-            # swallow-ok: missing metrics file on cold sample leaves _cold_metrics empty
-            _cold_metrics="$(cat "/tmp/at-metrics-$$" 2>/dev/null || true)"
-        fi
-        # swallow-ok: bc error or empty _v yields 0 so sample is skipped
-        _v=$(echo "$_v" | bc 2>/dev/null || echo "0")
-        # swallow-ok: non-numeric _v safely evaluates positive check as false
-        if [[ $(echo "$_v > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
-            vals+=("$_v")
-        fi
-    done
+    _bench_collect_samples "$samples" "$mode" "$payload_file" "$bench_timeout"
+    local -a vals=("${_BC_VALS[@]}")
+    local -a _sample_fails=("${_BC_FAILS[@]}")
+    local _zero_n="$_BC_ZERO" _cold_metrics="$_BC_COLD"
     if [[ -n "$_clk_pid" ]]; then
         # swallow-ok: background clock sampler may have already exited
         kill "$_clk_pid" 2>/dev/null || true
@@ -3954,12 +4097,17 @@ bench_once_multi() {
     [[ -n "$_cold_metrics" ]] && printf '%s\n' "$_cold_metrics" > "/tmp/at-metrics-$$"
 
     if [[ ${#vals[@]} -eq 0 ]]; then
+        # NAME THE FAILURE (v219).  The caller prints "produced no figure" and the row is
+        # stamped INDICATIVE; with nothing else recorded, five sweeps on 2026-12-13 reported
+        # that on every row and the log held no token for any of them.
+        _bench_report_samples "$c" "$mode" "$samples" "$_zero_n" 0 "${_sample_fails[@]:-}"
         if declare -f __autotune_oom_evidence >/dev/null \
             && __autotune_oom_evidence "${_BENCH_LOG:-}" "${_BENCH_PID:-}"; then
             declare -f _tac_dxg_record_oom_refusal >/dev/null && _tac_dxg_record_oom_refusal
         fi
         echo ""; return 1
     fi
+    _bench_report_samples "$c" "$mode" "$samples" "$_zero_n" "${#vals[@]}" "${_sample_fails[@]:-}"
 
     local tps
     if [[ ${#vals[@]} -eq 1 ]]; then
@@ -3977,7 +4125,15 @@ bench_once_multi() {
     printf '%s\n' "${#vals[@]}" > "/tmp/at-samples-$$"
     read -r _spread_full _spread < <(__autotune_sample_spread "${vals[@]}")
     if [[ "$_spread" != "$_spread_full" ]]; then
-        echo "  note: sample spread ${_spread_full}% over all ${#vals[@]} samples," \
+        # TO STDERR, NOT STDOUT (v225, measured 2026-12-13 21:26).  This function's stdout is
+        # CAPTURED by its caller, so an `echo` here did not print a note — it became part of the
+        # value.  Measured in row 2 of the 20:46 sweep: `winner: ctx=27,648 batch=1,024/512
+        # note: sample spread 22.05% over all 5 samples, 1.48% over the middle 3 —` and, further
+        # down, `ValueError: could not convert string to float: '  note: sample spread 22.05%…'`.
+        # The spread variable then held the sentence instead of a number, so the p1-alone gate
+        # could never see a spread it could compare and every row fell through to "second
+        # position failed".  `warn` writes to stderr and joins its arguments.
+        warn "  note: sample spread ${_spread_full}% over all ${#vals[@]} samples," \
              "${_spread}% over the middle $(( ${#vals[@]} - 2 )) — the single high and single" \
              "low sample are excluded, as the median already excludes one of them"
     fi
@@ -4011,8 +4167,14 @@ bench_ctx() {
     local c="$1" b="$2" u="$3" samples="${4:-1}" mmap_mode="${5:-auto}" override_ngl="${6:-}"
     local mode="${7:-quick}" kv_k="${8:-q8_0}" kv_v="${9:-q8_0}"
     _BENCH_FAIL_TYPE=""
+    # THE RESET CARRIES A NAME (v223, measured 2026-12-13 21:0x).  This wrote an EMPTY line, so a
+    # caller that read the class before a probe had written one saw "" and printed
+    # `unclassified crash (no failure token recorded)` — measured at ctx 38,912 in the 20:46
+    # sweep, on a launch that never reached a request (the file was the 1-byte newline this line
+    # leaves).  "No probe has reported yet" is its own state with its own next step, and it must
+    # not read as a crash.
     # swallow-ok: best-effort reset of transient metrics file before probe
-    echo "" > "/tmp/at-metrics-$$" 2>/dev/null || true
+    echo "0|0|probe_not_run" > "/tmp/at-metrics-$$" 2>/dev/null || true
 
     if [[ $samples -eq 1 ]]; then
         local tps; tps=$(bench_once "$c" "$b" "$u" "$mmap_mode" "$override_ngl" "$mode" "$kv_k" "$kv_v") || { echo ""; return 1; }
@@ -4327,6 +4489,16 @@ _last_fail_label() {
         oom)                  printf '%s\n' "OOM" ;;
         load_fail)            printf '%s\n' "unsupported model" ;;
         window_timeout)       printf '%s\n' "readiness timeout" ;;
+        # The three transport classes and the plumbing gap (v218).  Each is a DIFFERENT next
+        # step, so none of them may collapse into "crash": a request timeout means the sample
+        # was slower than the client bound, a truncated response means the server closed
+        # mid-answer, a probe error is any other wire fault, and probe_no_metrics means the
+        # probe died without writing — the case that printed "no failure token recorded".
+        request_timeout)      printf '%s\n' "request timed out at the client bound" ;;
+        response_truncated)   printf '%s\n' "server closed before the response completed" ;;
+        probe_error)          printf '%s\n' "probe failed on the wire" ;;
+        probe_not_run)        printf '%s\n' "probe did not run (the launch never reached a request)" ;;
+        probe_no_metrics)     printf '%s\n' "probe wrote no metrics (plumbing gap, not the model)" ;;
         loader_crash_unknown) printf '%s\n' "unclassified crash" ;;
         "")                   printf '%s\n' "unclassified crash (no failure token recorded)" ;;
         *)                    printf '%s\n' "unclassified crash (token: $_t)" ;;
@@ -6580,11 +6752,17 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # discarded measurement — the exact defect that made a clamped p2 look like instability.
         # v85: a thermally throttled card is NOT a comparable measurement.  The SW Thermal
         if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
-            if [[ "${_P1_THROTTLE_SW:-0}" == "1" ]] \
-                || { [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]]; }; then
-                echo "  SW Thermal Slowdown was ACTIVE during measurement — stamping this row INDICATIVE"
+            if [[ "${_P1_THROTTLE_SW:-0}" == "1" ]]; then
+                # A SUSTAINED cap, not a blip (v224): the flag is set only when the share of
+                # flagged samples reached LLM_AUTOTUNE_THERMAL_FRACTION_PCT, and the share is
+                # printed so the reader can see what was judged.
+                echo "  SW Thermal Slowdown held for ${_P1_THROTTLE_SHARE:-an unknown share} of the measurement" \
+                     "— above the ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound; stamping this row INDICATIVE"
                 _meas_state="indicative"
-                _append_verdict_reason "SW Thermal Slowdown active"
+                _append_verdict_reason "SW Thermal Slowdown active for ${_P1_THROTTLE_SHARE:-an unknown share}"
+            elif [[ -n "${_P1_THROTTLE_SHARE:-}" ]]; then
+                echo "  SW Thermal Slowdown was seen in ${_P1_THROTTLE_SHARE} — below the" \
+                     "${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound, so it is recorded, not a verdict"
             elif [[ ! -r "/tmp/at-throttle-$$" ]]; then
                 _tr_cmd=(
                     timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}"
@@ -6724,7 +6902,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 # CLEAN p1, failed p2: certify and record the instrument's failure (v217).
                 echo "  the second-position re-measurement produced no figure — p1 stands on its own"
                 echo "    (trimmed spread ${_CERT_SPREAD_PCT}% <= ${AUTOTUNE_P2_STRICT_SPREAD_PCT}%," \
-                     "clock verdict ${_clk_verdict}, ${BEST_TPS} tps >= floor ${MIN_TPS})"
+                     "p1 clock ${_P1_CLK_VERDICT:-unmeasured}, ${BEST_TPS} tps >= floor ${MIN_TPS})"
                 echo "    CERTIFYING on p1; the p2 failure is recorded against the instrument, not the row"
                 _append_verdict_reason "second position failed (not comparable);" \
                     "certified on a clean p1 (spread ${_CERT_SPREAD_PCT}%, clock ${_clk_verdict})"

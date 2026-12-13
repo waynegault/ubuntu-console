@@ -770,3 +770,57 @@ def test_autotune_result_launch_collapse_preflight_and_cli(tmp_path: Path) -> No
     assert "classification=card_clamped" in clock_text
     assert "below the 65% clock floor" in clock_text
     assert "detail=SM stayed at 45% (clamped)" in clock_text
+
+
+def test_a_transport_failure_is_named_rather_than_called_a_crash() -> None:
+    """The class the harness reads back must distinguish three different next steps.
+
+    Measured 2026-12-13 at ctx 40,960: the server completed the sample
+    (``eval time 71813.99 ms / 256 tokens``) and the row was filed as
+    ``unclassified crash (no failure token recorded)``, because the probe died on an exception
+    the old handler did not catch and so never wrote a class.  Criterion: a timeout, a
+    truncated response and any other wire fault each carry their own token, and nothing is
+    left blank.
+    """
+    import http.client as http_client
+
+    from tools.autotune.http_probe import _classify_probe_error
+
+    assert _classify_probe_error(TimeoutError("timed out")) == "request_timeout"
+    assert _classify_probe_error(OSError("Connection reset by peer")) == "response_truncated"
+    assert _classify_probe_error(http_client.RemoteDisconnected("closed")) == "response_truncated"
+    assert _classify_probe_error(http_client.IncompleteRead(b"x", 10)) == "response_truncated"
+    assert _classify_probe_error(ValueError("bad payload")) == "probe_error"
+
+
+def test_the_thermal_bit_is_judged_as_a_share_not_a_single_sample(tmp_path: Path) -> None:
+    """A flicker of the driver's SW-thermal bit must not condemn a whole measurement.
+
+    Measured 2026-12-13 21:19: a row that cleared the floor at ctx 27,648 (trimmed spread 2.59%)
+    was stamped INDICATIVE for "SW Thermal Slowdown was ACTIVE during measurement", on a card
+    reading 63 C with `sw_thermal_slowdown: Not Active` minutes later.  The sampler takes ~130
+    samples per bench, and the old predicate answered "seen in ANY sample".
+
+    Criterion: a single flagged sample out of many reports a share near zero; a sustained cap
+    reports 100%.
+    """
+    from tools.autotune.clocks import (
+        clock_throttle_counts_from_samples,
+        clock_throttle_from_samples,
+        clock_throttle_pct_from_samples,
+    )
+
+    flicker = tmp_path / "flicker.csv"
+    rows = ["1800,2100,70,0x0000000000000000,25.0,60"] * 137
+    rows.append("1800,2100,71,0x0000000000000020,25.0,60")
+    flicker.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    assert clock_throttle_counts_from_samples(flicker) == (1, 138)
+    assert clock_throttle_pct_from_samples(flicker) == 0
+    # The old predicate still sees the bit — that is the behaviour being replaced, and it stays
+    # available for callers that want "was it ever seen".
+    assert clock_throttle_from_samples(flicker) is True
+
+    sustained = tmp_path / "sustained.csv"
+    sustained.write_text("\n".join(["1800,2100,88,0x0000000000000020,30.0,60"] * 40) + "\n", encoding="utf-8")
+    assert clock_throttle_pct_from_samples(sustained) == 100
+    assert clock_throttle_counts_from_samples(sustained) == (40, 40)

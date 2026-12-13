@@ -96,9 +96,27 @@ def clock_state_from_samples(path: Path) -> ClockSampleStats | None:
 
 def clock_throttle_from_samples(path: Path) -> bool:
     """Return True if any sample reports SW thermal slowdown bit ``0x20`` in column 4."""
+    throttled, _total = clock_throttle_counts_from_samples(path)
+    return throttled > 0
+
+
+def clock_throttle_counts_from_samples(path: Path) -> tuple[int, int]:
+    """Return ``(throttled, total)`` samples whose column 4 carries SW thermal bit ``0x20``.
+
+    WHY A SHARE AND NOT A BOOLEAN.  Measured 2026-12-13 21:19 in the 20:46 sweep: a row that had
+    cleared the floor at ctx 27,648 (trimmed spread 2.59%) was stamped INDICATIVE for
+    "SW Thermal Slowdown was ACTIVE during measurement", on a card that read 63 °C with
+    `sw_thermal_slowdown: Not Active` minutes later.  The old predicate answered "was the bit
+    seen in ANY sample", and the sampler takes ~130 samples across a bench, so one flicker of the
+    driver's bit condemned the whole measurement — the same single-sample-decides shape the spread
+    verdict already had.  A sustained cap must still demote; a blip must not, so the caller
+    compares this share against its own bound and the log can say "3 of 138 samples".
+    """
     lines = _read_lines(path)
     if lines is None:
-        return False
+        return (0, 0)
+    total = 0
+    throttled = 0
     for line in lines:
         parts = line.split(",")
         if len(parts) < 4:
@@ -106,9 +124,20 @@ def clock_throttle_from_samples(path: Path) -> bool:
         raw = re.sub(r"\s+", "", parts[3]).lower()
         if raw.startswith("0x"):
             raw = raw[2:]
-        if _HEX_PLAIN_RE.match(raw) and (int(raw, 16) & 0x20) != 0:
-            return True
-    return False
+        if not _HEX_PLAIN_RE.match(raw):
+            continue
+        total += 1
+        if (int(raw, 16) & 0x20) != 0:
+            throttled += 1
+    return (throttled, total)
+
+
+def clock_throttle_pct_from_samples(path: Path) -> int:
+    """Percentage of samples (0-100) carrying the SW thermal bit, or 0 when there are none."""
+    throttled, total = clock_throttle_counts_from_samples(path)
+    if total == 0:
+        return 0
+    return (throttled * 100) // total
 
 
 def clamp_evidence(path: Path, *, floor_pct: int = 60, clamp_power_w: int = 0) -> ClampEvidenceResult | None:
