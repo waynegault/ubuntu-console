@@ -47,7 +47,7 @@
 
 REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
 CHECK="$REPO_ROOT/tests/helpers/check-secret-ref-paths.py"
-SCRIPT="$REPO_ROOT/scripts/09d-oc-agents.sh"
+SCRIPT="$REPO_ROOT/tools/oc_agents/secret_refs.py"
 FIXTURES="$REPO_ROOT/tests/fixtures/secret-ref-paths"
 FIXTURE_OK="$FIXTURES/patch-dry-run-ok.txt"
 FIXTURE_REJECTED="$FIXTURES/patch-dry-run-rejected.txt"
