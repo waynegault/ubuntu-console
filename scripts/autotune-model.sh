@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 221
+# Module Version: 222
+#   v222 (2026-12-13): ONE version marker again.  The rebase replay left a second marker in the
+#     header (the v218 one), and tests/unit/11-module-versions.bats refuses a file carrying two.
+#     The entries beneath are unchanged; only the duplicate marker line is gone.
 #   v220 (2026-12-13): the sample loop and its report move out of bench_once_multi into
 #     _bench_collect_samples and _bench_report_samples.  v219's accounting pushed that
 #     function past the §18.3 10.4 bound (functions longer than 100 lines); the extraction
@@ -23,7 +26,6 @@
 #     probe writes, per attempt, and both the empty case and a partial sample set are reported
 #     with counts — so the next failure names itself instead of costing a boot.  The sample
 #     loop moved into _bench_collect_samples so §18.3 10.4 still holds.
-# Module Version: 218
 #   v218 (2026-12-13): a transport failure is NAMED, and an absent metrics file is a plumbing
 #   v219 (2026-12-13): every certification now PERSISTS its five samples and the second
 #     position's fate (docs/autotune-explained.md weaknesses #3 and #7).  The registry keeps
