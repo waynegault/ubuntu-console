@@ -62,7 +62,11 @@ setup() {
     # line numbers in the runner's own text.
     local sb_ln bats_ln
     sb_ln=$(grep -n '^tac_test_state_sandbox\|  *tac_test_state_sandbox "\$TAP_DIR/llm"' "$RUNNER" | head -1 | cut -d: -f1)
-    bats_ln=$(grep -n 'bats --tap --timing "\$bats_file"' "$RUNNER" | head -1 | cut -d: -f1)
+    # c8bb4bb8 taught the runner `--jobs`, so the literal `bats --tap --timing "$bats_file"`
+    # became an array (`_bats_cmd=(bats --tap --timing)` … `"${_bats_cmd[@]}"`).  A pin on the
+    # literal went blank on the whole message (`[ -n "$bats_ln" ]` failed), so this reads the
+    # invocation whether it is spelled literally or built as an array.
+    bats_ln=$(grep -nE 'bats --tap --timing "\$bats_file"|"[$]\{_bats_cmd\[@\]\}"' "$RUNNER" | head -1 | cut -d: -f1)
     [ -n "$sb_ln" ]
     [ -n "$bats_ln" ]
     (( sb_ln < bats_ln )) || { echo "sandbox at line $sb_ln, bats at $bats_ln"; return 1; }

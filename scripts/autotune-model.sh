@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 217
+# Module Version: 218
+#   v218 (2026-12-13): three repairs, each reproduced against CI run 49132591299.
+#     * ONE version line.  v216 and v217 each PREPENDED a "# Module Version:" marker above the
+#       previous one, so the header carried three and tests/unit/11-module-versions.bats refused
+#       the file on the runner ("carries 3 … expected at most 1").  The two extra markers are
+#       gone; their entries remain as changelog lines.
+#     * INTERPRETER.  Seventeen call sites read "${TAC_PYTHON:-${_r}/.venv/bin/python3}", so on
+#       the runner — whose checkout carries no .venv — every tools.autotune entrypoint printed
+#       "No such file or directory" and twelve cases in
+#       tests/unit/68-autotune-fail-class-token.bats went red there while green here.  A
+#       configured/venv PATH that does not exist now falls back to PATH python3 (a NAME is left
+#       alone for the shell to resolve).  Deliberately NOT a shared resolver function: the
+#       suites extract these functions one by one and carry no loader, so each must stay
+#       self-contained.
+#     * NGRAM GATE.  v216 skipped the sweep when the workload PROMPT carried no repeated 4-word
+#       span, but the sweep benches the FILLED payload (bench_ctx mode "filled"), which repeats
+#       that prompt to fill the context — so the predicate read text that is never served, and
+#       in practice no workload swept at all, leaving the in-window recheck unreachable
+#       (tests/test_autotune_stall_chain.py produced no winner).  The gate now judges the SERVED
+#       text: the source doubled, the minimum repetition every real fill carries.
 #   v217 (2026-12-13): a CLEAN first position certifies without the second one.  Measured across
 #     12 sweeps and 31 completed rows: the second position produced no figure 113 times out of
 #     113, each time discarding a row that had already certified cleanly, because it is measured
@@ -11,7 +30,6 @@
 #     AUTOTUNE_P2_STRICT_SPREAD_PCT (default 10), in-window clock verdict `ok`, rate at or above
 #     the floor.  Everything weaker still requires p2, and the p2 failure is recorded in the
 #     verdict reason either way, so the instrument's behaviour stays visible.
-# Module Version: 216
 #   v216 (2026-12-13): three of the seven weaknesses published in docs/autotune-explained.md.
 #     (2) The ngram sweep is gated on the PROMPT TEXT: __prompt_has_repeat decides whether the
 #     workload's prompt carries a repeated 4-word span, and only then is ngram swept.  Measured
@@ -24,7 +42,6 @@
 #     NOT done, and named so they are not mistaken for done: conditional second-position
 #     verification, a modelled search, and a measured noise floor (the sweep logs carry the
 #     per-sample data to compute the last retrospectively).
-# Module Version: 215
 #   v215 (2026-12-13): classify all 123 remaining swallow sites across scripts/autotune-model.sh
 #     with explicit reasons and flatten multiline subshells/continuations cleanly.
 #   v214 (2026-12-13): wire --reasoning-budget launch parity (qwen4* -> 96 unless overridden
@@ -990,6 +1007,7 @@ __autotune_failure_label() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune failure-label \
         --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" -- "${1:-}"
 }
@@ -1663,6 +1681,7 @@ __autotune_combos() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune combos \
         -- "${1:-0}" "${2:-0}" "${3:-0}"
 }
@@ -1672,6 +1691,7 @@ __autotune_anchors() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune anchors \
         -- "${1:-0}" "${2:-0}" "${3:-0}"
 }
@@ -2044,6 +2064,7 @@ __autotune_measurement_verdict() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     __AUTOTUNE_VERDICT=""
     __AUTOTUNE_VERDICT_REASON=""
     {
@@ -2078,6 +2099,7 @@ __autotune_collapse_verdict() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune collapse-verdict \
         -- "${1:-}" "${2:-}"
 }
@@ -2171,6 +2193,7 @@ __autotune_position_drift() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune position-drift \
         -- "${1:-}" "${2:-}"
     return 0
@@ -2354,6 +2377,7 @@ __autotune_sample_spread() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune sample-spread -- "$@"
 }
 
@@ -2683,6 +2707,7 @@ __autotune_clock_verdict() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-verdict \
         --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" --tol "${AUTOTUNE_PLATEAU_TOL_PCT:-10}" \
         -- "${1:-}" "${2:-}" "${3:-}" "${4:-}"
@@ -2745,6 +2770,7 @@ __autotune_clock_state_from_samples() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-state -- "${1:-}"
 }
 
@@ -2753,6 +2779,7 @@ __autotune_clock_throttle_from_samples() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-throttle -- "${1:-}"
 }
 
@@ -2790,6 +2817,7 @@ __autotune_clamp_evidence() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clamp-evidence \
         --floor "${2:-${AUTOTUNE_CLOCK_FLOOR_PCT:-60}}" \
         --power-w "${AUTOTUNE_CLAMP_POWER_W:-0}" \
@@ -2805,6 +2833,7 @@ __autotune_bus_trend() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune bus-trend -- "${1:-}"
 }
 
@@ -3199,6 +3228,7 @@ __autotune_classify_failure() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune classify-failure -- "${1:-}"
     return 0
 }
@@ -3337,8 +3367,10 @@ _bench_spawn() {
         local -a reasoning_args=()
         local _at_r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
         _at_r="${_at_r:-$PWD}"
+        local _at_py="${TAC_PYTHON:-${_at_r}/.venv/bin/python3}"
+        [[ "$_at_py" != */* || -x "$_at_py" ]] || _at_py="python3"
         mapfile -t reasoning_args < <(PYTHONPATH="${_at_r}${PYTHONPATH:+:${PYTHONPATH}}" \
-            "${TAC_PYTHON:-${_at_r}/.venv/bin/python3}" -m tools.autotune reasoning-flags \
+            "$_at_py" -m tools.autotune reasoning-flags \
             --override "${LLAMA_REASONING_BUDGET:-}" -- "${MODEL_FILE:-$MODEL_PATH}" "${_arch:-}")
         # Size THIS launch's poll from the ready time the row has MEASURED (v176).  A
         # size-derived window is what turned a ~850 s load into a false stall at 960 s.
@@ -3659,6 +3691,7 @@ _bench_request_once() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     if ! PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune bench-request \
         --url "$health_url" \
         --payload "$payload_file" \
@@ -4338,6 +4371,7 @@ __autotune_beam_anchors_flat() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     local _res
     _res=$(PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune beam-anchors-flat -- "$@") \
         || return 1
@@ -4351,6 +4385,7 @@ __autotune_beam_round_improved() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune beam-round-improved \
         -- "${1:-0}" "${2:-0}" "${3:-2}"
 }
@@ -5467,6 +5502,7 @@ __autotune_spec_monotonic_stop() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune spec-monotonic-stop \
         -- "${1:-0}" "${2:-0}" "${3:-0}" "${4:-0}"
 }
@@ -5495,18 +5531,21 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # first; draft-mtp is offered only when the file carries the nextn head or a sidecar
     # mtp-*.gguf draft file (HAS_MTP), so a launch is never a guess.
     _sb_types="ngram"
-    # NGRAM CANNOT HIT WITHOUT REPETITION IN THE CONTEXT (v216, measured 2026-12-13 13:50).
-    # ngram spec-decode drafts by copying a span that already appears in the context; the chat
-    # prompt is one paragraph with no repeated 4-word span, so block 4 and block 8 both came
-    # back `accept len 0, rate 0` and were rejected — two launches to learn what the prompt
-    # text says outright.  `legal` and `agentic` prompts carry repeated clauses, so the sweep
-    # still runs there.  Tested on the prompt TEXT, not on a launch: no cycles.
-    if __prompt_has_repeat "$(__workload_prompt_text "$WORKLOAD")"; then
-        :
-    else
+    # NGRAM DRAFTS COPY A SPAN THAT IS IN THE SERVED CONTEXT — and the context this sweep
+    # benches is the FILLED payload (bench_ctx mode "filled"), whose generator repeats the
+    # workload prompt to fill the cache.  v216 judged the prompt AS TYPED, which is not the
+    # text a draft ever sees: no workload's index-0 prompt carries a 4-word repeat, so the
+    # sweep was skipped everywhere and the in-window recheck could not run at all (measured
+    # 2026-12-13).  Judge the served text instead — the source doubled is the minimum
+    # repetition every real fill carries.  A sweep that still cannot win is bounded by
+    # __autotune_spec_sweep_stop's two consecutive zero-accept blocks, the exact pair v216
+    # measured, so no launch is spent beyond that existing economy rule.
+    _sb_src="$(__workload_prompt_text "$WORKLOAD")"
+    if ! __prompt_has_repeat "${_sb_src} ${_sb_src}"
+    then
         _sb_types=""
-        echo "  ngram: no repeated 4-word span in the ${WORKLOAD} prompt — a draft would have"
-        echo "  nothing to copy, so this type is not swept (measured twice at accept 0, 2026-12-13)"
+        echo "  ngram: ${WORKLOAD}'s served text cannot repeat a 4-word span — a draft would"
+        echo "  have nothing to copy, so this type is not swept"
     fi
     [[ "${HAS_MTP:-0}" == "1" ]] && _sb_types="${_sb_types:+$_sb_types }draft-mtp"
     # dflash is a DECLARED row's own draft, so when one is present it is compared against
@@ -6181,8 +6220,10 @@ ttft_probe() {
         local -a reasoning_args=()
         local _at_r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
         _at_r="${_at_r:-$PWD}"
+        local _at_py="${TAC_PYTHON:-${_at_r}/.venv/bin/python3}"
+        [[ "$_at_py" != */* || -x "$_at_py" ]] || _at_py="python3"
         mapfile -t reasoning_args < <(PYTHONPATH="${_at_r}${PYTHONPATH:+:${PYTHONPATH}}" \
-            "${TAC_PYTHON:-${_at_r}/.venv/bin/python3}" -m tools.autotune reasoning-flags \
+            "$_at_py" -m tools.autotune reasoning-flags \
             --override "${LLAMA_REASONING_BUDGET:-}" -- "${MODEL_FILE:-$MODEL_PATH}" "${_arch:-}")
         # Same measured-window sizing as _bench_spawn (v176): a size-derived poll turns
         # a slow load at a larger ctx into a false timeout.
