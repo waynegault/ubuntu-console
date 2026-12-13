@@ -119,11 +119,8 @@ __all__ = [
     "failure_label",
     "gib_to_bytes",
     "kv_bytes_per_element",
-<<<<<<< HEAD
     "kv_ceiling_tokens",
-=======
     "load_registry",
->>>>>>> 45b60a04 (feat(autotune): a retrospective that reads rows the sweep already paid for)
     "measurement_verdict",
     "moe_descent_next",
     "oom_remedy",
