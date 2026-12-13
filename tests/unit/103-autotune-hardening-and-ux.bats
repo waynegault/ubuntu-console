@@ -343,6 +343,66 @@ EOS
     [ "$_phase" = "Phase 2: beam search" ]
 }
 
+@test "probe order: Phase 1's combos and Phase 2's anchors start at the HIGHEST batch/ubatch" {
+    # WAYNE, 2026-12-13: "start at the highest b and ub settings and work down."  Measured the
+    # same day on row 4 (58.0G, certified 42.15 tps at batch 4096/ubatch 1024): Phase 1 probed
+    # 1024/256 and read 11.92 tps; Phase 2's five low-end anchors read 12.77-13.94 tps and only
+    # the sixth probe, 4096/512, reached 36.97.
+    # What this case would catch: a list that starts anywhere but the top, a top pair admitted on
+    # a box without the host room for it, and Phase 1 and Phase 2 disagreeing about which pairs
+    # exist on a given model and box.
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    {
+        _fn "$am" __autotune_combos
+        _fn "$am" __autotune_anchors
+        # Each list is printed on its OWN line, so the assertion can name which one wronged it.
+        echo '__autotune_combos 59405 80000 1 | paste -sd" "; echo'
+        echo '__autotune_anchors 59405 80000 1 | paste -sd" "; echo'
+        # the same model on a discrete card: its own highest safe pair, never 4096.
+        echo '__autotune_combos 59405 80000 0 | paste -sd" "; echo'
+        # a small model keeps the full grid, highest first, on any box.
+        echo '__autotune_combos 800 0 0 | paste -sd" "; echo'
+        echo '__autotune_anchors 800 0 0 | paste -sd" "; echo'
+    } > "$SANDBOX/order.sh"
+    run bash "$SANDBOX/order.sh"
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    # EACH LIST ON ONE LINE, ASSERTED BY LINE NUMBER.  The first draft of this case failed
+    # twice for its own reasons before the code was reached — a `tr "\n" " "` that emitted no
+    # newline, and then a `sed -n '2p'` here that read nothing.  So the lines are PRINTED on
+    # failure, and read positionally.
+    local _l1 _l2 _l3 _lines
+    _lines="$(printf '%s\n' "$output" | grep -E '^[0-9]+:[0-9]+( [0-9]+:[0-9]+)*$')"
+    _l1="$(sed -n '1p' <<< "$_lines")"
+    _l2="$(sed -n '2p' <<< "$_lines")"
+    _l3="$(sed -n '3p' <<< "$_lines")"
+    [ "$_l1" = "4096:1024 2048:512 1024:256" ] || { echo "Phase 1 is not highest-first: $_l1"; return 1; }
+    [ "$_l2" = "4096:1024 2048:512 1024:512 1024:256 512:128" ] \
+        || { echo "Phase 2 is not highest-first: $_l2"; return 1; }
+    [ "$_l3" = "1024:256" ] || { echo "a discrete card must start at its own top safe pair: $_l3"; return 1; }
+}
+
+@test "ctx stop: a certified figure is only comparable at the SAME batch/ubatch" {
+    # WAYNE, 2026-12-13: row 4 was certified 42.15 tps at batch 4096/ubatch 1024, the run probed
+    # 1024/256, read 11.92, and announced "the larger window already costs throughput" — a
+    # difference of batch reported as a difference of window.
+    # What this case would catch: the climb stopping on mismatched coordinates, and a blank
+    # registry value being read as "not comparable" (which would climb past a genuine decline).
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    {
+        _fn "$am" __autotune_cert_ctx_comparable
+        echo '__autotune_cert_ctx_comparable 4096 1024 4096 1024; echo "SAME=$?"'
+        echo '__autotune_cert_ctx_comparable 4096 1024 1024 256; echo "BATCH=$?"'
+        echo '__autotune_cert_ctx_comparable 4096 1024 4096 512; echo "UBATCH=$?"'
+        echo '__autotune_cert_ctx_comparable "" "" 1024 256; echo "BLANK=$?"'
+    } > "$SANDBOX/cmp.sh"
+    run bash "$SANDBOX/cmp.sh"
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"SAME=0"* ]] || { echo "a matched pair must compare: $output"; return 1; }
+    [[ "$output" == *"BATCH=1"* ]] || { echo "a different batch must not compare: $output"; return 1; }
+    [[ "$output" == *"UBATCH=1"* ]] || { echo "a different ubatch must not compare: $output"; return 1; }
+    [[ "$output" == *"BLANK=0"* ]] || { echo "a row that cannot say keeps the old stop: $output"; return 1; }
+}
+
 @test "early-keep: __autotune_should_keep_certified_early gates on p1 flag and draft heads" {
     local am="$REPO_ROOT/scripts/autotune-model.sh"
     {

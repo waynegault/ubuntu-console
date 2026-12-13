@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 210
+# Module Version: 211
+#   v211 (2026-12-13): the probe order starts at the HIGHEST batch/ubatch and walks down
+#     (Wayne, "yes do that. start at the highest b and ub settings and work down"), and the ctx
+#     climb no longer compares a reading against a certified figure taken at different
+#     coordinates.  Measured on row 4 (58.0G, certified 42.15 tps at batch 4096/ubatch 1024):
+#     Phase 1 probed 1024/256, read 11.92 tps and announced "the larger window already costs
+#     throughput" — a difference of batch called a difference of window — and Phase 2's five
+#     low-end anchors read 12.77-13.94 tps before 4096/512 reached 36.97.  `__autotune_combos`
+#     and `__autotune_anchors` now own both orders as functions (a case can ask them and
+#     disagree), the candidate space is built descending, and `__autotune_cert_ctx_comparable`
+#     withholds the stop unless the batch/ubatch match — a blank registry value keeps it.
 #   v210 (2026-12-13): the expiring warm-up's NOTE is recorded again.  v208 built it with
 #     `__AUTOTUNE_WARM_NOTES+="..." \` followed by `" peak ..."`, which bash parses as an
 #     assignment PREFIX to the command `peak 656 MHz (21%), util ?% after 0s`: the note was
@@ -1600,14 +1610,56 @@ _detect_mmproj_flag() {
 }
 _detect_mmproj_flag
 
-# Combos — selected by GGUF file size to avoid guaranteed-OOM combos on large models
-if [[ $MODEL_MB -lt 1000 ]]; then
-    COMBOS=("1024:256" "2048:512" "4096:1024")
-elif [[ $MODEL_MB -lt 2000 ]]; then
-    COMBOS=("1024:256" "2048:512")
-else
-    COMBOS=("1024:256")
-fi
+# __autotune_combos <model_mb> <host_avail_mb> <shared> — Phase 1's starting pairs, HIGHEST
+# FIRST (Wayne, 2026-12-13).  A function because the ORDER is the thing to pin: a case can
+# call this with a model size and read the list, which a list built inline in a 6,800-line
+# script cannot be asked about.
+#
+# Row 4 (58.0G, certified 42.15 tps at ctx 1,048,576, batch 4096, ubatch 1024) used to probe
+# at 1024:256 and read 11.92 tps, then compare that against the certified figure as though
+# only the window differed.  4096:1024 leads ONLY where the host has room (>64 GiB, shared
+# memory); on a 4 GiB discrete card the same rule leaves this branch's own highest safe pair,
+# which is the 1024:256 it has always used.
+__autotune_combos() {
+    local _mb="${1:-0}" _host="${2:-0}" _shared="${3:-0}"
+    # swallow-ok: a non-numeric size falls back to 0, which prints the smallest-model list
+    [[ "$_mb" =~ ^[0-9]+$ ]] || _mb=0
+    # swallow-ok: unknown host room reads as 0, which withholds 4096:1024 rather than admitting it
+    [[ "$_host" =~ ^[0-9]+$ ]] || _host=0
+    if (( _mb < 1000 )); then
+        printf '%s\n' "4096:1024" "2048:512" "1024:256"
+    elif (( _mb < 2000 )); then
+        printf '%s\n' "2048:512" "1024:256"
+    elif [[ "$_shared" == "1" ]] && (( _host > 65536 )); then
+        printf '%s\n' "4096:1024" "2048:512" "1024:256"
+    else
+        printf '%s\n' "1024:256"
+    fi
+}
+
+# __autotune_anchors <model_mb> <host_avail_mb> <shared> — Phase 2's anchor pairs, HIGHEST
+# FIRST, for the same reason and from the same measurement: five low-end anchors read
+# 12.77-13.94 tps and only the sixth probe, 4096/512, reached 36.97.
+__autotune_anchors() {
+    local _mb="${1:-0}" _host="${2:-0}" _shared="${3:-0}"
+    # swallow-ok: a non-numeric size falls back to 0, which prints the smallest-model anchors
+    [[ "$_mb" =~ ^[0-9]+$ ]] || _mb=0
+    # swallow-ok: unknown host room reads as 0, which withholds 4096:1024 rather than admitting it
+    [[ "$_host" =~ ^[0-9]+$ ]] || _host=0
+    if (( _mb < 1000 )); then
+        printf '%s\n' "4096:1024" "2048:512" "1024:256"
+    else
+        # On UNIFIED memory the batch buffer is host RAM, not a 4 GB card's VRAM, so the
+        # "guaranteed OOM" ceiling does not apply: the published tuning for this family on
+        # this memory class runs -b 16384 -ub 4096, and the 27B rows here certified at
+        # ubatch 128-512 only because this branch stopped at 2048:512.  Added where the host
+        # has room, and FIRST, because it is the pair a row is most likely to be certified at.
+        if [[ "$_shared" == "1" ]] && (( _host > 65536 )); then
+            printf '%s\n' "4096:1024"
+        fi
+        printf '%s\n' "2048:512" "1024:512" "1024:256" "512:128"
+    fi
+}
 
 # NAME BOTH POOLS (2026-11-03).  On a discrete card (TAC_HOST_PROFILE_SHARED_MEMORY=0)
 # FREE_VRAM is the allocation bound.  On a unified-memory WSL2 host
@@ -1633,6 +1685,11 @@ then
     fi
 fi
 BUDGET=$(( EFFECTIVE_POOL_MB - MODEL_MB - 200 ))
+
+# Combos — HIGHEST FIRST, WORKING DOWN (Wayne, 2026-12-13).  Chosen here, after
+# _HOST_AVAIL_MB is known, because the top pair is admissible only where the host has room.
+mapfile -t COMBOS < <(__autotune_combos "$MODEL_MB" "${_HOST_AVAIL_MB:-0}" \
+    "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}")
 BENCH_MOE_FLAG=()
 if [[ "${LLM_AUTOTUNE_CPU_MOE:-0}" == "1" ]]; then
     BENCH_MOE_FLAG=(--cpu-moe)
@@ -2057,6 +2114,20 @@ __autotune_certified_outranks() {
     [[ "$state" == "certified" ]] || return 1
     [[ "$recorded" =~ ^[0-9]+([.][0-9]+)?$ && "$measured" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
     awk -v r="$recorded" -v m="$measured" 'BEGIN{exit !(r > 0 && m > 0 && m < r)}'
+}
+
+# __autotune_cert_ctx_comparable <row_b> <row_u> <probe_b> <probe_u> — 0 when a certified
+# figure and a fresh probe were taken at the SAME batch/ubatch, so their tps may be compared.
+#
+# Wayne, 2026-12-13, after row 4: the row was certified 42.15 tps at batch 4096/ubatch 1024,
+# the run probed 1024/256, read 11.92, and the ctx climb stopped because the reading was
+# "BELOW the certified" — a difference of batch, reported as a difference of window.  A blank
+# registry value keeps the old behaviour (comparable), because the row cannot say otherwise
+# and withholding the stop there would climb past a genuine decline.
+__autotune_cert_ctx_comparable() {
+    local _rb="${1:-}" _ru="${2:-}" _pb="${3:-}" _pu="${4:-}"
+    [[ -n "$_rb" && -n "$_ru" ]] || return 0
+    [[ "$_rb" == "$_pb" && "$_ru" == "$_pu" ]]
 }
 
 # __autotune_should_keep_certified_early <p1_outranked> <state> <rec> <best> <mtp> <dflash>
@@ -4442,11 +4513,30 @@ for combo in "${COMBOS[@]}"; do
         # by 2% — row 5 measured 10.21 against a floor of 10 and a certified 13.57 — still
         # paid the climb.  One rung below the certified figure is the verdict: a larger
         # window that already costs throughput is not a candidate.
+        #
+        # LIKE FOR LIKE, OR NOT AT ALL (Wayne, 2026-12-13).  The certified figure was taken at
+        # the row's RECORDED batch/ubatch; this probe is at ${b}/${u}.  Row 4 certified 42.15
+        # tps at batch 4096/ubatch 1024 and the run probed 1024/256, read 11.92, and announced
+        # that "the larger window already costs throughput" — a difference of batch, called a
+        # difference of window.  When the coordinates differ the verdict is withheld and the
+        # climb continues; only a matched pair may stop it.
         if __autotune_certified_outranks "$_row_meas_state" "$_tps" "$tps"; then
-            echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is BELOW the certified ${_tps} tps" \
-                 "at ctx $(fmt "$_ctx") — the larger window already costs throughput; stopping the climb"
-            _P1_CERT_OUTRANKED=1
-            break
+            _row_b=""; _row_u=""
+            # swallow-ok: an absent column keeps the old stop — the registry cannot say
+            _row_b=$(__llm_registry_field "$MODEL_FILE" batch 2>/dev/null) || _row_b=""
+            # swallow-ok: same contract for the ubatch column, whose absence keeps the old stop
+            _row_u=$(__llm_registry_field "$MODEL_FILE" ubatch 2>/dev/null) || _row_u=""
+            if ! __autotune_cert_ctx_comparable "$_row_b" "$_row_u" "$b" "$u"
+            then
+                echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is below the certified ${_tps} tps," \
+                     "but that figure is at batch ${_row_b}/${_row_u} and this probe is at ${b}/${u} —" \
+                     "not like for like; climbing instead of stopping"
+            else
+                echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is BELOW the certified ${_tps} tps" \
+                     "at ctx $(fmt "$_ctx") — the larger window already costs throughput; stopping the climb"
+                _P1_CERT_OUTRANKED=1
+                break
+            fi
         fi
 
         # Always climb past the first success (fixed 2026-09-14): START_CTX
@@ -4619,31 +4709,34 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
 
     BATCHES=()
     UBATCHES=()
-    ANCHORS=()
+    # ANCHORS ARE HIGHEST-FIRST (Wayne, 2026-12-13), from the one function that owns that
+    # order.  Neighbours still walk the axis arrays in their own ascending order, so the
+    # index arithmetic in beam_neighbors is unchanged.
+    mapfile -t ANCHORS < <(__autotune_anchors "$MODEL_MB" "${_HOST_AVAIL_MB:-0}" \
+        "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}")
     if [[ $MODEL_MB -lt 1000 ]]; then
         BATCHES=(1024 2048 4096); UBATCHES=(256 512 1024)
-        ANCHORS=(1024:256 2048:512 4096:1024)
     else
         BATCHES=(512 1024 2048); UBATCHES=(128 256 512)
-        ANCHORS=(512:128 1024:256 1024:512 2048:512)
-        # On UNIFIED memory the batch buffer is host RAM, not a 4 GB card's VRAM, so the
-        # "guaranteed OOM" ceiling this list encodes does not apply here: the published
-        # tuning for this exact model family on this memory class runs -b 16384 -ub 4096,
-        # and every 27B row here certified at ubatch 128-512 because this branch stopped
-        # at 2048:512.  One bigger anchor, added only where the host actually has room.
+        # The 4096/1024 axis is admitted only where the host has room — the same gate
+        # __autotune_anchors applies, so the anchor and the grid agree.
         if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] \
             && (( ${_HOST_AVAIL_MB:-0} > 65536 )); then
-            BATCHES+=(4096); UBATCHES+=(1024); ANCHORS+=(4096:1024)
+            BATCHES+=(4096); UBATCHES+=(1024)
         fi
     fi
 
-    # Candidate space, gated by ctx (big batches need big compute buffers).
+    # Candidate space, gated by ctx (big batches need big compute buffers) — built HIGHEST
+    # FIRST as well, because a fallback that takes its first candidates takes the top of the
+    # grid, not the bottom.
     SPACE=()
     _b=""; _u=""
-    for _b in "${BATCHES[@]}"; do
+    for (( _bi = ${#BATCHES[@]} - 1; _bi >= 0; _bi-- )); do
+        _b="${BATCHES[$_bi]}"
         [[ $BEST_CTX -lt 8192 && $_b -gt 1024 ]] && continue
         [[ $BEST_CTX -lt 16384 && $_b -gt 1536 ]] && continue
-        for _u in "${UBATCHES[@]}"; do
+        for (( _ui = ${#UBATCHES[@]} - 1; _ui >= 0; _ui-- )); do
+            _u="${UBATCHES[$_ui]}"
             [[ $_u -le $_b ]] || continue
             SPACE+=("${_b}:${_u}")
         done
