@@ -107,7 +107,13 @@ SH
 #!/usr/bin/env bash
 printf 'Use%% Mounted on\n 42%% /\n'
 SH
-    chmod +x "$SANDBOX/bin/df"
+    # findmnt is stubbed too: the case must not read the box's own mount flags, or "/" on a
+    # read-only host root would turn this into the skip path.
+    cat > "$SANDBOX/bin/findmnt" <<'SH'
+#!/usr/bin/env bash
+printf '/ rw,relatime\n'
+SH
+    chmod +x "$SANDBOX/bin/df" "$SANDBOX/bin/findmnt"
 
     local err=0
     PATH="$SANDBOX/bin:$PATH" __up_disk_audit "$(date +%s)" 1 err > "$SANDBOX/out.txt" 2>&1
@@ -116,6 +122,95 @@ SH
     [[ "$output" == *"ALL MOUNTS < 90%"* ]]
     [[ "$output" != *"SKIP"* ]]
     [ "$err" = "0" ]
+}
+
+@test "disk audit: a read-only mount at 100% is not LOW SPACE" {
+    # Measured 2026-12-13: WSL mounts its kernel-headers image (/usr/src/linux-headers-*,
+    # a fixed-size ext4 on /dev/sdb) READ-ONLY and fully allocated, so `up` reported
+    # [100% USED - LOW SPACE] for a mount nothing can be freed on — the same false issue
+    # v78 removed for the linux-tools VHD.  The row is keyed on the mount FLAG, so any
+    # read-only image is covered rather than the one path being allow-listed.
+    mkdir -p "$SANDBOX/bin"
+    cat > "$SANDBOX/bin/df" <<'SH'
+#!/usr/bin/env bash
+printf 'Use%% Mounted on\n100%% /usr/src/linux-headers-9.9-test\n'
+SH
+    cat > "$SANDBOX/bin/findmnt" <<'SH'
+#!/usr/bin/env bash
+printf '/usr/src/linux-headers-9.9-test ro,relatime\n'
+SH
+    chmod +x "$SANDBOX/bin/df" "$SANDBOX/bin/findmnt"
+
+    local err=0
+    PATH="$SANDBOX/bin:$PATH" __up_disk_audit "$(date +%s)" 1 err > "$SANDBOX/out.txt" 2>&1
+
+    run cat "$SANDBOX/out.txt"
+    [[ "$output" != *"LOW SPACE"* ]]
+    [ "$err" = "0" ]
+}
+
+@test "disk audit: the same full mount is LOW SPACE when it is writable" {
+    # The falsifier for the case above: same percentage, same path, only the mount flag
+    # differs.  Without it the skip could be passing because the row was never reached.
+    mkdir -p "$SANDBOX/bin"
+    cat > "$SANDBOX/bin/df" <<'SH'
+#!/usr/bin/env bash
+printf 'Use%% Mounted on\n100%% /usr/src/linux-headers-9.9-test\n'
+SH
+    cat > "$SANDBOX/bin/findmnt" <<'SH'
+#!/usr/bin/env bash
+printf '/usr/src/linux-headers-9.9-test rw,relatime\n'
+SH
+    chmod +x "$SANDBOX/bin/df" "$SANDBOX/bin/findmnt"
+
+    local err=0
+    PATH="$SANDBOX/bin:$PATH" __up_disk_audit "$(date +%s)" 1 err > "$SANDBOX/out.txt" 2>&1
+
+    run cat "$SANDBOX/out.txt"
+    [[ "$output" == *"LOW SPACE"* ]]
+    [ "$err" = "1" ]
+}
+
+@test "openclaw doctor: the timeout budget exceeds the measured warm run" {
+    # Measured 2026-12-13, OpenClaw 2026.12.10 on this box: `doctor --non-interactive`
+    # completes in 115 s, so v75's 30 s cap made [TIMED OUT] the only row the step could
+    # ever print.  The floor below is that measurement; a budget at or under it is the
+    # defect, whatever number is written.
+    #
+    # The match is anchored to the CODE line: the changelog above quotes v75's old
+    # `timeout -k 5 30 openclaw doctor …`, and an unanchored grep read that first — the
+    # history entry becoming the "budget" is exactly the false pass this case must not have.
+    local measured=115
+    run grep -oE '^[[:space:]]*timeout -k 5 [0-9]+ openclaw doctor' "$REPO_ROOT/scripts/08-maintenance.sh"
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 1 ]
+
+    local budget
+    budget=$(printf '%s\n' "$output" | awk 'NR == 1 { print $4 }')
+    [[ "$budget" =~ ^[0-9]+$ ]]
+    [ "$budget" -gt "$measured" ]
+}
+
+@test "docs sync: a drift report replays the checker's DRIFT lines and nothing else" {
+    # The row said "update the file the check named" while __docs_sync_check sent the
+    # checker's output to /dev/null — measured 2026-12-13, a peer's five uncommitted cases
+    # produced three DRIFT lines that the reader could not see, so the warning named no file.
+    mkdir -p "$SANDBOX/repo/tools"
+    cat > "$SANDBOX/repo/tools/docs-sync-check.sh" <<'SH'
+#!/usr/bin/env bash
+echo "  OK: module count (16)"
+echo "  DRIFT: README unit count — expected 'BATS unit tests (1234 tests' in README.md"
+echo "DOCS DRIFT DETECTED — update the file named above to match the repo."
+exit 1
+SH
+    chmod +x "$SANDBOX/repo/tools/docs-sync-check.sh"
+    export TACTICAL_REPO_ROOT="$SANDBOX/repo"
+
+    run __docs_sync_check report
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"DRIFT: README unit count"* ]]
+    [[ "$output" == *"DOCS DRIFT DETECTED"* ]]
+    [[ "$output" != *"OK: module count"* ]]
 }
 
 @test "npm snapshot: a failed read is reported, never an empty global root" {

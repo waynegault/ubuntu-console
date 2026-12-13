@@ -2,7 +2,22 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 85
+# Module Version: 86
+#   v86 (2026-12-13): three `up` rows that fired on a healthy box — measured with one
+#     maintenance run at 13:29 GMT and each warning reproduced by hand.
+#     * [15/20] the disk audit skips READ-ONLY mounts.  WSL mounts its kernel-headers
+#       image (/usr/src/linux-headers-*, a fixed-size ext4 on /dev/sdb) ro and fully
+#       allocated, so the row reported LOW SPACE for a mount on which nothing can be
+#       freed — the same false issue v78 removed for the linux-tools VHD.  findmnt's
+#       flags are the authority and the ro set is read once per audit.
+#     * [6/20] `openclaw doctor` gets a measured 240 s budget.  v75's 30 s predates the
+#       checks that now run: OpenClaw 2026.12.10 completes in 115 s here (advisory
+#       `--json` 42 s), so the row could only ever print TIMED OUT, and the SIGKILL at
+#       35 s could land inside doctor's own config/state migrations.
+#     * [18/20] and `docs-sync` replay the checker's own DRIFT lines instead of
+#       discarding them.  The row said "the file the check named" while the name went to
+#       /dev/null, so a peer's uncommitted test (measured: five cases written at 13:22,
+#       committed with the README sync at 13:37) read as unattributable drift.
 #   v85 (2026-12-07): __tac_fix_loopback asks __tac_lo_has_127_0_0_2 (new) whether
 #     127.0.0.2 is reachable on `lo` — literally, or via a 127.0.0.0/8 supernet, which
 #     is what a default `lo` holds as 127.0.0.1/8.  The old grep for the literal
@@ -285,14 +300,33 @@ function __set_cooldown() {
 # Lightweight guardrail only: warns on obvious drift, does not rewrite docs.
 # Delegates to tools/docs-sync-check.sh — the single source of truth for the
 # README drift check, also run by CI (which fails the build on drift).
+# Usage: __docs_sync_check [report]
+#   report — on drift, replay the checker's own DRIFT/ERROR lines.  Without it the row
+#            said "the file the check named" while the name went to /dev/null, so the
+#            reader could not tell a stale README from a peer's uncommitted test file.
 # @returns 0 if the tracked facts match, 1 if README drift is detected.
 # ---------------------------------------------------------------------------
 function __docs_sync_check() {
+    local mode="${1:-quiet}"
     local check_script="${TACTICAL_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/tools/docs-sync-check.sh"
     if [[ -x "$check_script" ]]
     then
-        "$check_script" >/dev/null 2>&1
-        return $?
+        local out rc=0 _line
+        # The assignment itself carries the checker's status; `|| rc=$?` keeps that
+        # status without letting a non-zero read as "nothing was said".
+        out=$("$check_script" 2>&1) || rc=$?
+        if (( rc != 0 )) && [[ "$mode" == "report" ]]
+        then
+            while IFS= read -r _line
+            do
+                case "$_line" in
+                    "  DRIFT:"*|"  ERROR:"*|"DOCS DRIFT"*) printf '%s\n' "$_line" ;;
+                    # The checker's OK lines stay out of the row: only a failure needs naming.
+                    *) ;;
+                esac
+            done <<< "$out"
+        fi
+        return "$rc"
     fi
     return 1
 }
@@ -302,12 +336,12 @@ function __docs_sync_check() {
 # @returns 0 if docs are in sync, 1 if drift is detected.
 # ---------------------------------------------------------------------------
 function docs-sync() {
-    if __docs_sync_check
+    if __docs_sync_check report
     then
         __tac_info "Docs Sync" "[OK]" "$C_Success"
         return 0
     fi
-    __tac_info "Docs Sync" "[DRIFT DETECTED - update the file the check named]" "$C_Warning"
+    __tac_info "Docs Sync" "[DRIFT DETECTED - update the file named above]" "$C_Warning"
     return 1
 }
 
@@ -772,7 +806,13 @@ function __up_openclaw_doctor() {
         if [[ "$__TAC_OPENCLAW_OK" == "1" ]]
         then
             local doc_rc
-            timeout -k 5 30 openclaw doctor --non-interactive --no-workspace-suggestions >/dev/null 2>&1
+            # 240 s is the measured budget, not a guess.  Measured 2026-12-13 on this box
+            # (OpenClaw 2026.12.10): `doctor --non-interactive` completes in 115 s and the
+            # lighter advisory `doctor --json` takes 42 s, so v75's 30 s cap could only ever
+            # report TIMED OUT — and its SIGKILL at 35 s can land inside doctor's own config
+            # and state migrations.  The step runs once per 7-day cooldown, so the ceiling
+            # costs a weekly worst case, never a hang in the common path.
+            timeout -k 5 240 openclaw doctor --non-interactive --no-workspace-suggestions >/dev/null 2>&1
             doc_rc=$?
             if (( doc_rc == 0 ))
             then
@@ -1242,13 +1282,33 @@ function __up_temp_sanitation() {
 }
 
 # ---------------------------------------------------------------------------
-# __up_disk_audit — [15/20] Audit disk space and warn on mounts > 90%.
-# No cooldown. Excludes /snap/, Docker Desktop and the WSL linux-tools mounts
-# (a fixed-size tools VHD that is 100% full by design, not freeable space).
+# __up_disk_audit — [15/20] Audit disk space and warn on writable mounts > 90%.
+# No cooldown. Excludes /snap/, Docker Desktop, the WSL linux-tools mounts
+# (a fixed-size tools VHD that is 100% full by design, not freeable space) and
+# every READ-ONLY mount (nothing on one can be freed, so a LOW SPACE row there is
+# an alarm with no possible action).  The WSL kernel-headers image
+# (/usr/src/linux-headers-*, a fixed-size ext4 on /dev/sdb, mounted ro and fully
+# allocated) is the case measured on 2026-12-13 — same false issue as the VHD.
 # ---------------------------------------------------------------------------
 function __up_disk_audit() {
     local now="$1" force_mode="$2"
     local -n _up_err="$3"
+
+    # The mount flags live in findmnt, not df's output, so read them once into a set
+    # and skip those targets below.  OPTIONS is the LAST field (targets may contain
+    # spaces), so the split is from the right.
+    local -A _ro_mounts=()
+    local _ro_line _ro_target _ro_opts
+    while IFS= read -r _ro_line
+    do
+        _ro_target="${_ro_line% *}"
+        _ro_opts="${_ro_line##* }"
+        if [[ -n "$_ro_target" && ",${_ro_opts}," == *,ro,* ]]
+        then
+            _ro_mounts["$_ro_target"]=1
+        fi
+    # swallow-ok: no mount table means no skip set; the audit still runs and ro mounts read as writable
+    done < <(findmnt -rno TARGET,OPTIONS 2>/dev/null)
 
     # [15/20] Disk Space Audit — warn if any mount point exceeds 90%
     local disk_warn=0 _df_rows=0
@@ -1257,6 +1317,10 @@ function __up_disk_audit() {
         local pct_num=${pct%\%}
         # Validate pct_num is numeric before comparison
         [[ ! "$pct_num" =~ ^[0-9]+$ ]] && continue
+        if [[ -n "${_ro_mounts[$mount]:-}" ]]
+        then
+            continue
+        fi
         if (( pct_num >= 90 ))
         then
             __tac_line "[15/20] Disk: $mount" "[${pct} USED - LOW SPACE]" "$C_Error"
@@ -1521,11 +1585,11 @@ function __up_docs_sync() {
     # [18/20] Documentation drift guard — lightweight README accuracy check.
     if __check_cooldown "docs_sync" "$now" hours_left "$force_mode"
     then
-        if __docs_sync_check
+        if __docs_sync_check report
         then
             __tac_line "[18/20] Docs Sync" "[OK]" "$C_Success"
         else
-            __tac_line "[18/20] Docs Sync" "[DRIFT DETECTED]" "$C_Warning"
+            __tac_line "[18/20] Docs Sync" "[DRIFT DETECTED - update the file named above]" "$C_Warning"
             _up_err=$(( _up_err + 1 ))
         fi
         __set_cooldown "docs_sync" "$now"
