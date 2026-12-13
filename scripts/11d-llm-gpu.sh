@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 67
+# Module Version: 68
+#   v68 (2026-12-13): classify all 85 remaining swallow sites in scripts/11d-llm-gpu.sh
+#     and unwrap multiline pipeline continuations so continuation comments stay absent.
 #   v67 (2026-12-12): __llm_restore_stopped_lanes reads its record through a guarded local
 #     array.  A shell that reached the function without this file's file-scope
 #     __LLM_LANES_STOPPED expanded `${#__LLM_LANES_STOPPED[@]}` as an unbound variable
@@ -259,6 +261,7 @@ function __tac_cleanup_stale_locks() {
     # so comparing it to a raw LLM_KEEPER_DIR that has a trailing slash or is a
     # symlinked path would never match, and the keeper guards below would
     # silently reap nothing. Normalise the comparison target once.
+    # swallow-ok: realpath failure falls back cleanly to raw LLM_KEEPER_DIR
     _c_keeper_dir=$(realpath -m -- "${LLM_KEEPER_DIR:-/tmp}" 2>/dev/null || printf '%s' "${LLM_KEEPER_DIR:-/tmp}")
 
     # Track currently live model-shell wrappers so we do not kill keepers that
@@ -268,7 +271,9 @@ function __tac_cleanup_stale_locks() {
                     "${LLM_MODELSHELL_PID_DIR:-/tmp}"/llm-modelshell.pid
     do
         [[ -f "$_c_ms_kf" ]] || continue
+        # swallow-ok: vanishing/unreadable pid file skips this iteration cleanly
         _c_ms_pid=$(cat "$_c_ms_kf" 2>/dev/null || true)
+        # swallow-ok: dead or vanished pid indicates inactive model-shell wrapper
         if [[ "$_c_ms_pid" =~ ^[0-9]+$ ]] && kill -0 "$_c_ms_pid" 2>/dev/null
         then
             _c_live_model_shells+=("$_c_ms_pid")
@@ -307,7 +312,9 @@ function __tac_cleanup_stale_locks() {
         # a bare redirection into a command-less one (SC2188), and the
         # failure path is wanted. The rest of this module already reads this
         # way.
+        # swallow-ok: vanished or unreadable lock file leaves _c_pid empty treated as stale
         _c_pid=$(cat "$_c_lock" 2>/dev/null || true)
+        # swallow-ok: non-zero kill -0 means lock holder exited and lock file can be removed
         if [[ -z "$_c_pid" ]] || ! kill -0 "$_c_pid" 2>/dev/null
         then
             rm -f "$_c_lock"
@@ -319,7 +326,9 @@ function __tac_cleanup_stale_locks() {
     local _c_bench_active=0
     if [[ -f "$_c_pid_file" ]]
     then
+        # swallow-ok: vanished or unreadable pid file leaves _c_pid empty treated as stale
         _c_pid=$(cat "$_c_pid_file" 2>/dev/null || true)
+        # swallow-ok: non-zero kill -0 means bench owner exited and pid file is stale
         if [[ -z "$_c_pid" ]] || ! kill -0 "$_c_pid" 2>/dev/null
         then
             rm -f "$_c_pid_file"
@@ -335,7 +344,9 @@ function __tac_cleanup_stale_locks() {
     if [[ -f "$_c_bench_lock" ]]
     then
         local _c_lock_owner
+        # swallow-ok: vanished or unreadable lock owner file defaults to inactive bench
         _c_lock_owner=$(cat "$_c_bench_lock" 2>/dev/null || true)
+        # swallow-ok: dead lock owner pid leaves _c_bench_active=0 cleanly
         if [[ "$_c_lock_owner" =~ ^[0-9]+$ ]] && kill -0 "$_c_lock_owner" 2>/dev/null
         then
             _c_bench_active=1
@@ -358,13 +369,16 @@ function __tac_cleanup_stale_locks() {
         [[ "$_c_sp" == "$_c_my_pid" ]] && continue
         # Only kill true orphans: a live keeper/server has a live model-shell
         # parent, so it belongs to an active model run in some other shell.
+        # swallow-ok: exited process yields empty _c_ppid checked by parent guard
         _c_ppid=$(ps -o ppid= -p "$_c_sp" 2>/dev/null | tr -d '[:space:]')
         if [[ -n "$_c_ppid" && "$_c_ppid" != "1" ]] \
            && [[ " ${_c_live_model_shells[*]:-} " == *" $_c_ppid "* ]]
         then
             continue
         fi
+        # swallow-ok: orphan may exit concurrently between /proc scan and kill
         kill -TERM "$_c_sp" 2>/dev/null || true
+    # swallow-ok: /proc fd walk ignores vanished processes safely
     done < <(find /proc/[0-9]*/fd -lname '*llm-stdin*' 2>/dev/null || true)
 
     # orphaned bench timeout wrappers (left behind after interrupted runs)
@@ -372,15 +386,20 @@ function __tac_cleanup_stale_locks() {
     local _c_bp _c_bppid _c_bcmd
     if (( _c_bench_active == 0 ))
     then
+        # swallow-ok: empty pgrep result is normal when no orphan timeout wrappers exist
         for _c_bp in $(pgrep -af '__BENCH_MODE=1' 2>/dev/null | awk '{print $1}' || true)
         do
             [[ "$_c_bp" =~ ^[0-9]+$ ]] || continue
+            # swallow-ok: vanished process yields empty _c_bppid safely ignored by check
             _c_bppid=$(ps -o ppid= -p "$_c_bp" 2>/dev/null | tr -d '[:space:]')
+            # swallow-ok: vanished process yields empty _c_bcmd skipped by pattern check
             _c_bcmd=$(ps -o args= -p "$_c_bp" 2>/dev/null || true)
             if [[ "$_c_bcmd" == *"__BENCH_MODE=1"* ]] && [[ "$_c_bppid" != "$$" ]]
             then
+                # swallow-ok: orphan wrapper may exit before TERM arrives
                 kill -TERM "$_c_bp" 2>/dev/null || true
                 sleep 1
+                # swallow-ok: orphan wrapper may exit during grace period before KILL
                 kill -KILL "$_c_bp" 2>/dev/null || true
             fi
         done
@@ -397,12 +416,16 @@ function __tac_cleanup_stale_locks() {
     do
         [[ -f "$_c_kf" ]] || continue
         local _c_remove_kf=1
+        # swallow-ok: vanished keeper pid file leaves _c_pid empty and triggers removal
         _c_pid=$(cat "$_c_kf" 2>/dev/null || true)
+        # swallow-ok: dead keeper pid leaves _c_remove_kf=1 cleanly
         if [[ "$_c_pid" =~ ^[0-9]+$ ]] && kill -0 "$_c_pid" 2>/dev/null
         then
             # Identity guard against PID reuse: only a keeper has this cwd.
+            # swallow-ok: vanished /proc/PID/cwd reads empty and fails cwd identity check
             if [[ "$(readlink "/proc/$_c_pid/cwd" 2>/dev/null || true)" == "$_c_keeper_dir" ]]
             then
+                # swallow-ok: exited keeper yields empty _c_ppid and fails parent check
                 _c_ppid=$(ps -o ppid= -p "$_c_pid" 2>/dev/null | tr -d '[:space:]')
                 if [[ -n "$_c_ppid" && "$_c_ppid" != "1" ]] \
                    && [[ " ${_c_live_model_shells[*]:-} " == *" $_c_ppid "* ]]
@@ -411,6 +434,7 @@ function __tac_cleanup_stale_locks() {
                     # model-stop flows still have the right target.
                     _c_remove_kf=0
                 else
+                    # swallow-ok: orphan keeper may exit concurrently before TERM
                     kill -TERM "$_c_pid" 2>/dev/null || true
                 fi
             fi
@@ -432,10 +456,13 @@ function __tac_cleanup_stale_locks() {
         _c_cmd=${_c_line#* }
         [[ "$_c_sp" =~ ^[0-9]+$ ]] || continue
         [[ "$_c_cmd" == *"sleep 3600"* ]] || continue
+        # swallow-ok: vanished /proc/PID/cwd mismatches _c_keeper_dir and skips iteration
         [[ "$(readlink "/proc/$_c_sp/cwd" 2>/dev/null || true)" == "$_c_keeper_dir" ]] || continue
+        # swallow-ok: exited sleep helper yields empty _c_ppid treated as unowned
         _c_ppid=$(ps -o ppid= -p "$_c_sp" 2>/dev/null | tr -d '[:space:]')
         if [[ -n "$_c_ppid" && "$_c_ppid" != "1" ]]
         then
+            # swallow-ok: exited parent yields empty _c_owner handled below
             _c_owner=$(ps -o ppid= -p "$_c_ppid" 2>/dev/null | tr -d '[:space:]')
         else
             _c_owner=""
@@ -443,8 +470,10 @@ function __tac_cleanup_stale_locks() {
         if [[ -z "$_c_owner" ]] || [[ "$_c_owner" == "1" ]] \
            || ! [[ " ${_c_live_model_shells[*]:-} " == *" $_c_owner "* ]]
         then
+            # swallow-ok: orphan sleep helper may exit concurrently before TERM
             kill -TERM "$_c_sp" 2>/dev/null || true
         fi
+    # swallow-ok: no matching sleep 3600 processes produces empty stream cleanly
     done < <(pgrep -af 'sleep 3600' 2>/dev/null || true)
 
     return 0
@@ -511,6 +540,7 @@ function __gpu_clear_stale_processes() {
     while IFS= read -r _gpu_pid; do
         [[ "$_gpu_pid" =~ ^[0-9]+$ ]] || continue
         [[ "$_keep_pids" == *" $_gpu_pid "* ]] && continue
+        # swallow-ok: exited process yields empty _gpu_comm and skips iteration
         _gpu_comm=$(ps -o comm= -p "$_gpu_pid" 2>/dev/null | tr -d '[:space:]')
         [[ -z "$_gpu_comm" ]] && continue
         # swallow-ok: a process that exited since the compute-apps read has no cgroup; the empty unit reads as unowned
@@ -519,18 +549,23 @@ function __gpu_clear_stale_processes() {
         _gpu_age=$(ps -o etimes= -p "$_gpu_pid" 2>/dev/null | tr -d '[:space:]')
         if __gpu_stale_context_verdict "$_gpu_comm" "$_gpu_unit" "$_gpu_age"
         then
+            # swallow-ok: stale GPU process may exit concurrently before TERM
             kill -TERM "$_gpu_pid" 2>/dev/null || true
             # Graceful wait (WSL2 dxgkrnl): SIGKILL orphans the process's CUDA
             # handles; poll up to 15s for a clean exit before escalating.
             _stale_wait=0
+            # swallow-ok: non-zero kill -0 indicates process exited cleanly
             while kill -0 "$_gpu_pid" 2>/dev/null && (( _stale_wait < 15 )); do
                 sleep 1; _stale_wait=$((_stale_wait + 1))
             done
+            # swallow-ok: non-zero kill -0 confirms process already exited
             if kill -0 "$_gpu_pid" 2>/dev/null; then
+                # swallow-ok: process may exit between probe and KILL
                 kill -KILL "$_gpu_pid" 2>/dev/null || true
             fi
             count=$((count + 1))
         fi
+    # swallow-ok: missing nvidia-smi or zero compute apps yields empty stream cleanly
     done < <(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null || true)
     if (( count > 0 )); then
         __tac_info "VRAM" "killed ${count} stale GPU process(es)" "$C_Warning"
@@ -567,6 +602,7 @@ function __llm_gpu_lock_holder() {
     local _lock_path
     _lock_path=$(__llm_gpu_lock_path)
     [[ -r "$_lock_path" ]] || return 0
+    # swallow-ok: unreadable or raced lock file returns empty holder safely
     tr -dc '0-9' < "$_lock_path" 2>/dev/null || true
 }
 
@@ -575,6 +611,7 @@ function __llm_gpu_foreign_owner() {
     local _lock_path
     _lock_path=$(__llm_gpu_lock_path)
     [[ -e "$_lock_path" ]] || return 1
+    # swallow-ok: failed non-blocking flock probe is the signal that lock is held
     if flock -n "$_lock_path" -c true 2>/dev/null
     then
         return 1   # we took it, so nobody else holds it
@@ -765,6 +802,7 @@ function __llm_kill_cuda_llama_servers() {
     while IFS='|' read -r _unit _port
     do
         [[ -n "$_unit" ]] || continue
+        # swallow-ok: absent or unloaded unit yields empty _svc_pid and is skipped
         _svc_pid=$(systemctl --user show -p MainPID --value "$_unit" 2>/dev/null | tr -d ' \n' || true)
         if [[ "$_svc_pid" =~ ^[0-9]+$ ]] && (( _svc_pid > 0 ))
         then
@@ -776,6 +814,7 @@ function __llm_kill_cuda_llama_servers() {
     # /proc/PID/exe when it lists nothing (WSL2 dxgkrnl — measured 2026-11-05).  A box
     # with NO nvidia-smi still kills nothing: no attribution beats a name sweep, which
     # would reintroduce the Xe collateral this helper exists to prevent.
+    # swallow-ok: absent nvidia-smi leaves _smi empty and aborts cleanup safely below
     _smi=$(command -v nvidia-smi 2>/dev/null || true)
     if [[ -z "$_smi" ]]
     then
@@ -792,6 +831,7 @@ function __llm_kill_cuda_llama_servers() {
         # "llama", so ANY comm substring match evicts the Xe fleet this helper
         # exists to leave alone.  The executable distinguishes the builds
         # instead: the CUDA trees vs build-opencl.
+        # swallow-ok: exited process yields empty _exe and skips case match
         _exe=$(readlink -f "/proc/$_pid/exe" 2>/dev/null || echo "")
         case "$_exe" in
             */llama.cpp/build-opencl*/bin/llama-server|*/build-cpu*/bin/llama-server)
@@ -827,6 +867,7 @@ function __llm_kill_cuda_llama_servers() {
     if [[ ${#_kill_pids[@]} -gt 0 ]]
     then
         echo "[llm-kill] killing CUDA llama-server PIDs: ${_kill_pids[*]}" >&2
+        # swallow-ok: target CUDA PIDs may exit concurrently before SIGTERM
         kill -TERM "${_kill_pids[@]}" 2>/dev/null || true
         # Graceful wait (WSL2 dxgkrnl): SIGKILL orphans the servers' CUDA
         # handles; poll up to 15s for a clean exit before escalating.
@@ -834,6 +875,7 @@ function __llm_kill_cuda_llama_servers() {
         while (( _llm_wait < 15 )); do
             _alive=0
             for _pid in "${_kill_pids[@]}"; do
+                # swallow-ok: non-zero kill -0 indicates process exited
                 if kill -0 "$_pid" 2>/dev/null; then _alive=1; break; fi
             done
             (( _alive == 0 )) && break
@@ -841,8 +883,10 @@ function __llm_kill_cuda_llama_servers() {
         done
         for _pid in "${_kill_pids[@]}"
         do
+            # swallow-ok: non-zero kill -0 confirms process already exited
             if kill -0 "$_pid" 2>/dev/null
             then
+                # swallow-ok: process may exit between probe and KILL
                 kill -KILL "$_pid" 2>/dev/null || true
             fi
         done
@@ -1163,10 +1207,9 @@ function wake() {
             ;;
     esac
 
-    local gpu_stat
-    gpu_stat=$("$smi_cmd" \
-        --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu \
-        --format=csv,noheader,nounits 2>/dev/null)
+    local gpu_stat _smi_q="utilization.gpu,memory.used,memory.total,temperature.gpu"
+    # swallow-ok: nvidia-smi query failure leaves gpu_stat empty and omits metrics
+    gpu_stat=$("$smi_cmd" --query-gpu="$_smi_q" --format=csv,noheader,nounits 2>/dev/null)
     if [[ -n "$gpu_stat" ]]
     then
         local g_util g_used g_total g_temp
@@ -1247,6 +1290,8 @@ function gpu-status() {
 
     __tac_header "GPU STATUS" "open"
 
+    local _status_q="name,utilization.gpu,memory.used,memory.total,memory.free,"
+    _status_q+="temperature.gpu,power.draw,power.limit"
     while IFS=, read -r gname gutil gmused gmtotal gmfree gtemp gpwr gplim
     do
         gutil="${gutil// /}"; gmused="${gmused// /}"; gmtotal="${gmtotal// /}"
@@ -1285,9 +1330,8 @@ function gpu-status() {
             power="${gpwr} / ${gplim}"
         fi
         __tac_info "Power" "$power" "$C_Text"
-    done < <("$smi" \
-        --query-gpu=name,utilization.gpu,memory.used,memory.total,memory.free,temperature.gpu,power.draw,power.limit \
-        --format=csv,noheader 2>/dev/null)
+    # swallow-ok: nvidia-smi status query failure yields empty stream cleanly
+    done < <("$smi" --query-gpu="$_status_q" --format=csv,noheader 2>/dev/null)
 
     if __gpu_sensor_support "$smi" && [[ -n "$_GPU_SENSORS_NA" ]]
     then
@@ -1295,6 +1339,7 @@ function gpu-status() {
     fi
 
     local pm
+    # swallow-ok: unsupported persistence_mode query defaults to OFF warning below
     pm=$("$smi" --query-gpu=persistence_mode --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
     if [[ "$pm" == "Enabled" ]]
     then
@@ -1374,6 +1419,7 @@ function __gpu_check_lanes() {
 # ---------------------------------------------------------------------------
 function gpu-check() {
     local smi
+    # swallow-ok: missing nvidia-smi leaves smi empty and triggers NOT FOUND diagnostic
     smi=$(__resolve_smi 2>/dev/null) || true
 
     __tac_header "CUDA / GPU CHECK" "open"
@@ -1389,6 +1435,7 @@ function gpu-check() {
 
     # 2. CUDA device visible?
     local gpu_name
+    # swallow-ok: failed device name query leaves gpu_name empty and triggers NONE DETECTED
     gpu_name=$("$smi" --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
     if [[ -z "$gpu_name" ]]
     then
@@ -1403,6 +1450,7 @@ function gpu-check() {
     # same split _llm_gpu_status makes above; two surfaces disagreeing about one box was
     # the defect (v56).
     local vram
+    # swallow-ok: failed VRAM query leaves vram empty and skips pool display
     vram=$("$smi" --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)
     if [[ -n "$vram" ]]
     then
@@ -1415,11 +1463,11 @@ function gpu-check() {
     # 4. llama-server CUDA offload (check the runtime log)
     if __llm_server_running && [[ -f "$LLM_LOG_FILE" ]]
     then
-        local offload_line
-        offload_line=$(grep -i \
-            'offload.*layers to GPU\|offloading.*layers to GPU' \
-            "$LLM_LOG_FILE" 2>/dev/null | tail -1)
+        local offload_line _offload_pat='offload.*layers to GPU\|offloading.*layers to GPU'
+        # swallow-ok: missing offload line leaves offload_line empty and warns below
+        offload_line=$(grep -i "$_offload_pat" "$LLM_LOG_FILE" 2>/dev/null | tail -1)
         local cuda_line
+        # swallow-ok: missing CUDA init line leaves cuda_line empty and reports error below
         cuda_line=$(grep -i 'ggml_cuda.*found.*CUDA' "$LLM_LOG_FILE" 2>/dev/null | tail -1)
 
         if [[ -n "$cuda_line" ]]
@@ -1468,6 +1516,7 @@ function gpu-check() {
 function __gguf_metadata() {
     local fpath="$1" fname
     fname=$(basename "$fpath" .gguf)
+    # swallow-ok: unreadable GGUF file produces empty stream cleanly
     dd if="$fpath" bs=262144 count=1 2>/dev/null | od -A n -t u1 -v | \
     awk -v fname="$fname" '
     #-------------------------------------------------------------------
@@ -1845,6 +1894,7 @@ function __calc_ctx_size() {
     local _model_mb=$(( _file_bytes / 1048576 ))
     local _vram_free_mb
     if command -v nvidia-smi &>/dev/null; then
+        # swallow-ok: nvidia-smi failure or unsupported memory.free falls back to weight subtraction
         _vram_free_mb=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     fi
     [[ "$_vram_free_mb" =~ ^[0-9]+$ ]] || _vram_free_mb=""
@@ -1923,11 +1973,12 @@ function __bench_resolve_files() {
     fi
 
     local latest_files=()
+    local -a _find_cmd=(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f)
     while IFS= read -r bench_file
     do
         latest_files+=("$bench_file")
-    done < <(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f \
-        -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -2 | cut -d' ' -f2-)
+    # swallow-ok: missing/empty bench TSV dir yields empty list and returns 1 below
+    done < <("${_find_cmd[@]}" -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -2 | cut -d' ' -f2-)
 
     if (( ${#latest_files[@]} < 2 ))
     then
@@ -1943,8 +1994,9 @@ function __bench_resolve_files() {
 # Returns 1 if no bench TSV exists.
 # ---------------------------------------------------------------------------
 function __bench_latest_file() {
-    find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f \
-        -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -1 | cut -d' ' -f2-
+    local -a _find_cmd=(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f)
+    # swallow-ok: missing/empty bench TSV dir yields empty output cleanly
+    "${_find_cmd[@]}" -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -1 | cut -d' ' -f2-
 }
 
 # ---------------------------------------------------------------------------
@@ -1998,8 +2050,9 @@ function __spec_decode_stats() {
     local _log="${1:-}"
     [[ -f "$_log" ]] || { echo "0|0|0|0|no"; return 1; }
     local _line
-    _line=$(grep -oE 'draft acceptance = [0-9.]+ \( *[0-9]+ accepted / *[0-9]+ generated\), mean len = *[0-9.]+' \
-        "$_log" 2>/dev/null | tail -1)
+    local _spec_re='draft acceptance = [0-9.]+ \( *[0-9]+ accepted / *[0-9]+ generated\), mean len = *[0-9.]+'
+    # swallow-ok: missing/unreadable log leaves _line empty and returns 1 below
+    _line=$(grep -oE "$_spec_re" "$_log" 2>/dev/null | tail -1)
     [[ -n "$_line" ]] || { echo "0|0|0|0|no"; return 1; }
 
     local _clean
@@ -2029,8 +2082,10 @@ function __spec_block_size() {
         local _act_file _act_row _reg_n_max
         # The pointer holds the model FILE name (the row's identity); resolving it by
         # number would read a DIFFERENT model's spec block after any rescan.
+        # swallow-ok: absent/unreadable ACTIVE_LLM_FILE falls back to default 16
         _act_file=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null || true)
         if [[ -n "$_act_file" ]]; then
+            # swallow-ok: unregistered active model file falls back to default 16
             _act_row=$(__llm_registry_entry_by_file "$_act_file" 2>/dev/null || true)
             _reg_n_max=$(cut -d'|' -f29 <<< "$_act_row")
             [[ "$_reg_n_max" =~ ^[0-9]+$ ]] && [[ $_reg_n_max -gt 0 ]] && { echo "$_reg_n_max"; return 0; }
@@ -2240,6 +2295,7 @@ function __llm_engram_flags() {
 function __calc_threads() {
     local _gpu_layers=$1 _total_layers=$2
     local ncpu pct
+    # swallow-ok: missing nproc binary falls back safely to 16 threads
     ncpu=$(nproc 2>/dev/null || echo 16)
 
     if (( _gpu_layers <= 0 ))

@@ -10,9 +10,12 @@
 #   tools/run-tests.sh --fast             # fast static-analysis tests only
 #   tools/run-tests.sh --llm              # with LLM-dependent tests
 #   tools/run-tests.sh --integration      # with integration tests
+#   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-13): add --jobs/-j N (and BATS_JOBS) for parallel BATS execution
+#   inside _run_bats_file, and classify all remaining swallow sites explicitly.
 #   v11 (2026-11-19): the sandbox's failure line goes through test_line, the file's
 #   own stderr helper, instead of a hand-written printf (ratchet 10.7).  test_line is
 #   defined further down, but nothing between the two points calls it, so the helper
@@ -136,6 +139,7 @@ _load_suite_budgets() {
                 [[ -n "$f" ]] || continue
                 _SUITE_PERCASE["${f#"$REPO_ROOT"/}"]="$percase"
                 _SUITE_FILEBUDGET["${f#"$REPO_ROOT"/}"]="$filebudget"
+            # swallow-ok: compgen exits 1 when a glob matches nothing; bridge validates coverage
             done < <(compgen -G "$REPO_ROOT/$path" || true)
         else
             _SUITE_PERCASE["$path"]="$percase"
@@ -153,20 +157,6 @@ then
     echo "       Install it (sudo apt install bats, or npm i -g bats) and retry." >&2
     exit 2
 fi
-
-# ── Parse flags ──────────────────────────────────────────────────────────────
-_MODE="all"
-_EXTRA_ARGS=()
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --all)          _MODE="all";          shift ;;
-        --llm)          _MODE="llm";          shift ;;
-        --integration)  _MODE="integration";  shift ;;
-        --fast)         _MODE="fast";         shift ;;
-        --)             shift; _EXTRA_ARGS+=("$@"); break ;;
-        *)              _EXTRA_ARGS+=("$1");   shift ;;
-    esac
-done
 
 # ── Colours ──────────────────────────────────────────────────────────────────
 C_Reset=$'\e[0m'
@@ -186,6 +176,37 @@ subheader()  { printf '\033[2m%s\033[0m\n' "  $*"; }
 test_line()  { printf '  %s\n' "$*"; }
 summary()    { printf '\n\033[1m%s\033[0m\n' "  $*"; }
 spacer()     { echo; }
+
+# ── Parse flags ──────────────────────────────────────────────────────────────
+_MODE="all"
+_BATS_JOBS="${BATS_JOBS:-1}"
+_EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --all)          _MODE="all";          shift ;;
+        --llm)          _MODE="llm";          shift ;;
+        --integration)  _MODE="integration";  shift ;;
+        --fast)         _MODE="fast";         shift ;;
+        -j|--jobs)
+            if [[ $# -lt 2 ]]; then
+                test_line "ERROR: $1 requires a positive integer argument." >&2
+                exit 2  # usage error: missing value for --jobs/-j flag
+            fi
+            _BATS_JOBS="$2"
+            shift 2
+            ;;
+        --jobs=*)
+            _BATS_JOBS="${1#--jobs=}"
+            shift
+            ;;
+        --)             shift; _EXTRA_ARGS+=("$@"); break ;;
+        *)              _EXTRA_ARGS+=("$1");   shift ;;
+    esac
+done
+if ! [[ "$_BATS_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    test_line "ERROR: --jobs/BATS_JOBS must be a positive integer (got '$_BATS_JOBS')." >&2
+    exit 2  # usage error: non-positive or non-numeric parallel job count
+fi
 
 # ── Determine BATS files to run ──────────────────────────────────────────────
 _build_bats_list() {
@@ -228,6 +249,11 @@ _run_bats_file() {
     # does not name is still bounded rather than unbounded.
     local _percase="${_SUITE_PERCASE[$_bf_rel]:-300}"
     local _filebudget="${_SUITE_FILEBUDGET[$_bf_rel]:-900}"
+    local -a _bats_cmd=(bats --tap --timing)
+    if (( _BATS_JOBS > 1 )); then
+        _bats_cmd+=(--jobs "$_BATS_JOBS")
+    fi
+    _bats_cmd+=("$bats_file" "${_EXTRA_ARGS[@]}")
 
     while IFS= read -r line; do
         # Parse timing from TAP: "ok N test_name in XXXms" or "not ok N test_name in XXXs"
@@ -285,14 +311,19 @@ _run_bats_file() {
     # the junit record is built from.  BATS_TEST_TIMEOUT bounds each CASE (bats marks
     # it "not ok ... # timeout after Ns" and carries on); `timeout` bounds the FILE,
     # so a suite that wedges outside a case cannot outlive its table budget either.
-    done < <( { BATS_TEST_TIMEOUT="$_percase" timeout -k 5 "$((_filebudget + 15))" \
-        bats --tap --timing "$bats_file" "${_EXTRA_ARGS[@]}" 2>&1 < /dev/null
-        printf '%s\n' "$?" > "$_rc_file"; } | tee "$_tap_file") || true
+    done < <(
+        {
+            env BATS_TEST_TIMEOUT="$_percase" timeout -k 5 "$((_filebudget + 15))" \
+                "${_bats_cmd[@]}" 2>&1 < /dev/null
+            printf '%s\n' "$?" > "$_rc_file"
+        # swallow-ok: subshell exit code is read via _rc_file; pipeline status must not stop runner
+        } | tee "$_tap_file" || true
+    )
     _JUNIT_PAIRS+=("$_bf_rel=$_tap_file")
 
     local _rc=""
-    # swallow-ok: a missing rc file means the subshell never wrote it; the empty value
-    # matches no branch below, and the TAP itself still reports the cases.
+    # A missing rc file leaves _rc empty (matches no branch below); TAP still reports cases.
+    # swallow-ok: missing _rc_file leaves _rc empty and is handled cleanly by branch logic below
     _rc=$(cat "$_rc_file" 2>/dev/null || true)
     if [[ "$_rc" == "124" ]]; then
         _BATS_TIMEOUT=1
@@ -505,6 +536,7 @@ if [[ "${_MODE:-}" != "fast" ]]; then
             if [[ "$_dur_line" =~ ^([0-9.]+)s[[:space:]]+(call|setup|teardown)[[:space:]]+(.*) ]]; then
                 _dur_secs="${BASH_REMATCH[1]}"
                 _dur_test="${BASH_REMATCH[3]}"
+                # swallow-ok: missing bc or unparseable duration skips slow-test highlight safely
                 if (( $(echo "$_dur_secs > 300" | bc 2>/dev/null || echo 0) )); then
                     _slow_py+="  ${C_Red}${_dur_test} took ${_dur_secs}s (>5 min)${C_Reset}"$'\n'
                 fi
@@ -530,8 +562,10 @@ for (( i = 0; i < total; i++ )); do
         val="${BASH_REMATCH[2]}"
         unit="${BASH_REMATCH[3]}"
         if [[ "$unit" == "sec" ]]; then
+            # swallow-ok: bc absence or malformed duration keeps accumulated total_duration_s
             total_duration_s=$(echo "$total_duration_s + $val" | bc 2>/dev/null || echo "$total_duration_s")
         else
+            # swallow-ok: bc absence or malformed ms duration keeps accumulated total_duration_s
             total_duration_s=$(echo "$total_duration_s + $val / 1000" | bc 2>/dev/null || echo "$total_duration_s")
         fi
     fi
@@ -584,6 +618,7 @@ fi
 # Duration summary
 spacer
 if command -v bc &>/dev/null && (( total > 0 )); then
+    # swallow-ok: float formatting failure safely falls back to total count display
     total_duration_s=$(printf "%.0f" "$total_duration_s" 2>/dev/null || echo "$total")
     subheader "Duration: ${total_duration_s}s for ${grand_total} tests"
 else

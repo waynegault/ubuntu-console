@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 203
+# Module Version: 204
+#   v204 (2026-12-13): classify all 44 remaining swallow sites and flatten multiline
+#     continuations into clean helpers/arrays with zero continuation comments.
 #   v203 (2026-12-13): __model_launch_reasoning_flags appends --reasoning-budget 96 for qwen4*
 #     hybrid-thinking rows (overridable via LLAMA_REASONING_BUDGET=<int|off>) so serve and bench
 #     paths preserve output formatting without starving 256-token probes into CODE_EMPTY.
@@ -1191,6 +1193,7 @@ function __model_scan() {
     if [[ -f "$LLM_REGISTRY" ]]
     then
         old_registry_snapshot=$(mktemp "${LLM_REGISTRY}.oldscan.XXXXXX") || return 1
+        # swallow-ok: failure to snapshot old registry cleans up temp file and aborts scan
         cp "$LLM_REGISTRY" "$old_registry_snapshot" 2>/dev/null || {
             rm -f "$old_registry_snapshot"
             return 1
@@ -1377,6 +1380,7 @@ function __model_scan() {
         if [[ -f "$LLM_REGISTRY" ]]
         then
             local prev_row
+            # swallow-ok: missing/unreadable registry entry leaves prev_row empty for fresh scan
             prev_row=$(awk -F'|' -v f="$rel" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null || true)
             if [[ -n "$prev_row" ]]
             then
@@ -1556,6 +1560,7 @@ function __model_scan() {
     if [[ -f "$QUANT_GUIDE" ]]
     then
         local active_file
+        # swallow-ok: absent/unreadable ACTIVE_LLM_FILE means no active model skips archive guard
         active_file=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)
         local archived=0
         local to_archive=()
@@ -2126,6 +2131,7 @@ function __model_list() {
         done < "$LLM_REGISTRY"
         printf '\n  ],\n'
         local d_used_bytes d_total_bytes d_avail_bytes d_pct_n
+        # swallow-ok: df query failure defaults d_used_bytes to 0 for JSON drive summary
         d_used_bytes=$(df -B1 --output=used "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
         d_used_bytes=${d_used_bytes:-0}
         d_total_bytes=$LLAMA_DRIVE_SIZE
@@ -2307,6 +2313,7 @@ function __model_list() {
     done
 
     local d_used_bytes d_total_bytes d_avail_bytes d_pct_n
+    # swallow-ok: df query failure defaults d_used_bytes to 0 for list drive footer
     d_used_bytes=$(df -B1 --output=used "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
     d_used_bytes=${d_used_bytes:-0}
     d_total_bytes=$LLAMA_DRIVE_SIZE
@@ -2553,6 +2560,7 @@ function __model_use_ensure_downloaded() {
         then
             # Check file size before downloading
             local size_num="${size%G}"
+            # swallow-ok: missing bc or non-numeric size skips large-download prompt safely
             if (( $(echo "$size_num > 2" | bc -l 2>/dev/null || echo 0) ))
             then
                 __tac_info "Download Size" "[${size} - This may take several minutes]" "$C_Warning"
@@ -2631,6 +2639,7 @@ function __model_use_select_backend() {
     python_bin=""
     if [[ "$llm_backend" == "python" ]]
     then
+        # swallow-ok: missing python backend binary is reported explicitly on the next lines
         python_bin=$(__llm_python_bin_resolve 2>/dev/null || true)
         if [[ -z "$python_bin" ]]
         then
@@ -2764,10 +2773,8 @@ function __model_use_configure_params() {
     then
         if [[ -n "$smi_cmd" ]]
         then
-            free_vram_mb=$(
-                "$smi_cmd" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null \
-                | head -1 | tr -d ' '
-            )
+            # swallow-ok: nvidia-smi failure or N/A memory.free defaults free_vram_mb to 0 below
+            free_vram_mb=$("$smi_cmd" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
         fi
         [[ "$free_vram_mb" =~ ^[0-9]+$ ]] || free_vram_mb=0
     fi
@@ -2873,7 +2880,11 @@ function __model_use_claim_cuda_card() {
     # 1. Another agent's run owns the card: refuse rather than load a second LLM.
     if declare -f __llm_gpu_foreign_owner &>/dev/null && __llm_gpu_foreign_owner
     then
-        __tac_info "Error" "[CUDA card is owned by another run (pid $(__llm_gpu_lock_holder 2>/dev/null)) — not adding a second LLM to it]" "$C_Error"
+        local _holder=""
+        # swallow-ok: missing/unreadable lock holder pid reads empty inside error notice
+        _holder=$(__llm_gpu_lock_holder 2>/dev/null || true)
+        __tac_info "Error" \
+            "[CUDA card is owned by another run (pid ${_holder}) — not adding a second LLM to it]" "$C_Error"
         return 1
     fi
 
@@ -3873,6 +3884,7 @@ function __model_use_build_command() {
                 # paging IS the experiment on this box, and LLM_ENGRAM_OFFLOAD=0
                 # restores the ordinary guards.
                 use_no_mmap=0
+            # swallow-ok: non-WSL or unreadable /proc/version falls through to size guard
             elif grep -qi microsoft /proc/version 2>/dev/null
             then
                 use_no_mmap=1
@@ -4013,10 +4025,18 @@ function __model_use_launch_server() {
             # `|| true` left the keeper in the caller's cwd, where the reaper
             # cannot attribute it.  A failed cd must not END the keeper either
             # (closing fd 3 would EOF llama-server's stdin), so it reports.
-            mkdir -p "$LLM_KEEPER_DIR" 2>/dev/null \
-                || echo "WARN: could not create keeper dir $LLM_KEEPER_DIR" >&2
-            cd "$LLM_KEEPER_DIR" 2>/dev/null \
-                || echo "WARN: keeper could not enter $LLM_KEEPER_DIR — the orphan reaper matches /proc/PID/cwd and cannot attribute this keeper" >&2
+            # A failed cd must not END the keeper (closing fd 3 would EOF llama-server),
+            # so it explicitly prints a WARN line instead of silent suppression.
+            # swallow-ok: failure warning is explicitly emitted on stderr below
+            if ! mkdir -p "$LLM_KEEPER_DIR" 2>/dev/null; then
+                echo "WARN: could not create keeper dir $LLM_KEEPER_DIR" >&2
+            fi
+            # swallow-ok: failure warning is explicitly emitted on stderr below
+            if ! cd "$LLM_KEEPER_DIR" 2>/dev/null; then
+                local _k_warn="WARN: keeper could not enter $LLM_KEEPER_DIR"
+                _k_warn+=" — orphan reaper matches /proc/PID/cwd and cannot attribute this keeper"
+                echo "$_k_warn" >&2
+            fi
             exec 3>"$stdin_fifo"
             # The PID file is written by the parent after $! is captured.
             # We just need to keep the FIFO open.
@@ -4160,10 +4180,14 @@ function __model_use_wait_healthy() {
         if [[ -n "${__BENCH_MODE:-}" ]]
         then
             local _preflight='{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0}'
+            local -a _pf_curl=(
+                curl -s -o /dev/null -w '%{http_code}' --max-time 30
+                -H 'Content-Type: application/json' -d "$_preflight"
+                "http://127.0.0.1:$LLM_PORT/v1/chat/completions"
+            )
             local _pf_rc
-            _pf_rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 2>/dev/null \
-                -H 'Content-Type: application/json' \
-                -d "$_preflight" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" || echo 0)
+            # swallow-ok: curl error during warmup returns 0 and enters readiness retry loop
+            _pf_rc=$("${_pf_curl[@]}" 2>/dev/null || echo 0)
             # If preflight didn't get a 200, the slot wasn't ready yet — wait for
             # it to stabilise by polling /health until it sticks.
             if [[ "$_pf_rc" != "200" ]]
@@ -4172,9 +4196,8 @@ function __model_use_wait_healthy() {
                 for (( _pf=0; _pf < 60; _pf++ ))
                 do
                     sleep 1
-                    _pf_rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 2>/dev/null \
-                        -H 'Content-Type: application/json' \
-                        -d "$_preflight" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" || echo 0)
+                    # swallow-ok: curl error during warmup retry leaves _pf_rc at 0 to continue polling
+                    _pf_rc=$("${_pf_curl[@]}" 2>/dev/null || echo 0)
                     [[ "$_pf_rc" == "200" ]] && break
                 done
             fi
@@ -4186,7 +4209,9 @@ function __model_use_wait_healthy() {
         # == n_ctx_slot — which holds whether or not -kvu is ever enabled.
         # Loud, never suppressed.
         local _props_json _slot_ctx
+        # swallow-ok: absent or unreachable /props leaves _props_json empty and skips mismatch check
         _props_json=$(curl -s --max-time 10 "http://127.0.0.1:$LLM_PORT/props" 2>/dev/null || true)
+        # swallow-ok: non-JSON /props reply leaves _slot_ctx empty and skips mismatch check
         _slot_ctx=$(printf '%s' "$_props_json" | jq -r '.default_generation_settings.n_ctx // empty' 2>/dev/null || true)
         if [[ "$_slot_ctx" =~ ^[0-9]+$ ]] && (( _slot_ctx != ctx ))
         then
@@ -4201,6 +4226,7 @@ function __model_use_wait_healthy() {
             # the model itself (2026-09-14).
             if [[ -n "${__BENCH_MODE:-}" ]]
             then
+                # swallow-ok: best-effort bench sidecar note if cache path is unwritable
                 printf 'advertised=%s served=%s\n' "$ctx" "$_slot_ctx" > "$LLM_WINDOW_MISMATCH_CACHE" 2>/dev/null
             fi
         fi
@@ -4228,6 +4254,7 @@ function __model_use_wait_healthy() {
         # elapsed value is the health wait's own count, passed in deliberately.
         __model_use_switch_notice "$_health_elapsed" "$_model_swap"
         local offload_info
+        # swallow-ok: missing log file or absent offload line omits optional GPU Offload row
         offload_info=$(grep -oiE 'offload(ing|ed) [0-9]+ .* layers' "$LLM_LOG_FILE" 2>/dev/null | tail -1)
         if [[ -n "$offload_info" ]]
         then
@@ -4472,12 +4499,13 @@ function __model_stop() {
         # exited would be TERMed — measured by inspection 2.6.3, which found 11d:199
         # checking liveness and this path not.  A pid that fails either check is left
         # alone and the fallback below (cwd-scoped, `sleep 3600` only) still reaps it.
-        if [[ "$_keeper_pid" =~ ^[0-9]+$ ]] \
-           && kill -0 "$_keeper_pid" 2>/dev/null \
-           && [[ "$(tr '\0' ' ' < "/proc/$_keeper_pid/cmdline" 2>/dev/null)" == *"sleep 3600"* ]]
-        then
-            # swallow-ok: best-effort kill of the keeper: a pid that already exited is the outcome sought
-            kill -TERM "$_keeper_pid" 2>/dev/null || true
+        # swallow-ok: dead keeper pid skips SIGTERM and proceeds to pid-file removal
+        if [[ "$_keeper_pid" =~ ^[0-9]+$ ]] && kill -0 "$_keeper_pid" 2>/dev/null; then
+            # swallow-ok: vanished keeper cmdline reads empty and leaves unmatched pid alone
+            if [[ "$(tr '\0' ' ' < "/proc/$_keeper_pid/cmdline" 2>/dev/null)" == *"sleep 3600"* ]]; then
+                # swallow-ok: best-effort kill of the keeper: a pid that already exited is the outcome sought
+                kill -TERM "$_keeper_pid" 2>/dev/null || true
+            fi
         fi
         rm -f "$_keeper_file"
     done
@@ -5031,6 +5059,7 @@ function __model_doctor() {
         done < "$LLM_REGISTRY"
     fi
 
+    # swallow-ok: missing default file leaves default_file empty for doctor checks
     default_file=$(__llm_default_file 2>/dev/null || true)
     if [[ -n "$default_file" ]]
     then
@@ -5042,10 +5071,13 @@ function __model_doctor() {
     # un-overridable call site, and the F3 contract is that the bench addresses the
     # watchdog ONLY through LLM_BENCH_WATCHDOG_TIMER (measured 2026-11-14: this line
     # named llama-watchdog.timer literally, so a stubbed run still queried the real unit).
-    if command -v systemctl >/dev/null 2>&1 \
-       && systemctl --user is-active --quiet "${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}" 2>/dev/null
+    if command -v systemctl >/dev/null 2>&1
     then
-        watchdog_active=1
+        # swallow-ok: inactive/disabled watchdog timer returns non-zero cleanly (watchdog_active stays 0)
+        if systemctl --user is-active --quiet "${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}" 2>/dev/null
+        then
+            watchdog_active=1
+        fi
     fi
 
     if __resolve_smi >/dev/null 2>&1
@@ -5066,6 +5098,7 @@ function __model_doctor() {
     if [[ -f "$ACTIVE_LLM_FILE" ]]
     then
         # The pointer holds the model FILE; the number and name come from the resolved row.
+        # swallow-ok: absent or corrupt active-model entry leaves active_known=0 for doctor
         active_entry=$(__llm_active_entry 2>/dev/null || true)
         if [[ -n "$active_entry" ]]
         then
@@ -5313,6 +5346,7 @@ function __model_delete() {
     local fpath="$LLAMA_MODEL_DIR/$file"
 
     local _del_def_file=""
+    # swallow-ok: missing default-model file leaves _del_def_file empty so delete proceeds
     _del_def_file=$(__llm_default_file 2>/dev/null || true)
     if [[ -n "$_del_def_file" && "$file" == "$_del_def_file" ]]
     then
@@ -5366,6 +5400,7 @@ function __model_delete() {
 
     if (( ${#_del_files[@]} > 0 ))
     then
+        # swallow-ok: failure branch explicitly reports permission denied and returns 1
         if rm -f "${_del_files[@]}" 2>/dev/null
         then
             __tac_info "File" "[DELETED]" "$C_Success"
@@ -5566,9 +5601,11 @@ function __model_download() {
         fi
 
         local d_used_bytes
+        # swallow-ok: df query failure defaults d_used_bytes to 0 before download check
         d_used_bytes=$(df -B1 --output=used "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
         d_used_bytes=${d_used_bytes:-0}
         local d_total_now
+        # swallow-ok: df query failure falls back to LLAMA_DRIVE_SIZE budget constant
         d_total_now=$(df -B1 --output=size "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
         d_total_now=${d_total_now:-$LLAMA_DRIVE_SIZE}
         local d_avail_bytes=$(( d_total_now - d_used_bytes ))
@@ -5576,12 +5613,12 @@ function __model_download() {
 
         if [[ "$d_avail_bytes" =~ ^[0-9]+$ ]]
         then
-            local remote_size
+            local remote_size _hf_hdrs
             local _hf_url="https://huggingface.co"
             _hf_url+="/${dl_repo}/resolve/main/${dl_file}"
-            remote_size=$(curl -sfI --max-time 10 \
-                "$_hf_url" 2>/dev/null \
-                | awk 'BEGIN{IGNORECASE=1} /^content-length:/ {sub(/\r$/,"",$2); print $2; exit}')
+            # swallow-ok: remote HEAD probe failure skips optional pre-flight space check
+            _hf_hdrs=$(curl -sfI --max-time 10 "$_hf_url" 2>/dev/null || true)
+            remote_size=$(awk 'BEGIN{IGNORECASE=1} /^content-length:/ {sub(/\r$/,"",$2); print $2; exit}' <<< "$_hf_hdrs")
             if [[ "$remote_size" =~ ^[0-9]+$ ]] && (( remote_size > 0 ))
             then
                 if (( remote_size > d_avail_bytes ))
@@ -5732,6 +5769,7 @@ function __model_archive() {
     local archive_dir="$LLAMA_ARCHIVE_DIR"
 
     local _arc_def_file=""
+    # swallow-ok: missing default-model file leaves _arc_def_file empty so archive proceeds
     _arc_def_file=$(__llm_default_file 2>/dev/null || true)
     if [[ -n "$_arc_def_file" && "$file" == "$_arc_def_file" ]]
     then
@@ -5775,6 +5813,7 @@ function __model_archive() {
     mkdir -p "$archive_dir"
     if (( ${#_arc_files[@]} > 0 ))
     then
+        # swallow-ok: failure branch explicitly reports move error and returns 1
         if mv "${_arc_files[@]}" "$archive_dir/" 2>/dev/null
         then
             __tac_info "File" "[MOVED]" "$C_Success"
@@ -6915,7 +6954,9 @@ function llm-build() {
     # Verify
     local bin="$build_dir/bin/llama-server"
     if [[ -x "$bin" ]]; then
-        local size; size=$(stat --format=%s "$bin" 2>/dev/null)
+        local size
+        # swallow-ok: unreadable binary stat yields empty size and displays ? below
+        size=$(stat --format=%s "$bin" 2>/dev/null)
         local human_size
         if [[ -n "$size" ]]; then
             # swallow-ok: falls back to the raw byte count when numfmt cannot scale it
@@ -6973,14 +7014,17 @@ function __model_token_plan_quota() {
     local cache_file="${TAC_CACHE_DIR}/tac_token_plan_quota"
     local cache_ttl=60
 
+    local -a _tp_curl=(
+        curl -s -w "\n%{http_code}"
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+        -H "Authorization: Bearer ${BAILIAN_TOKEN_PLAN_API_KEY}"
+        -H "Content-Type: application/json"
+        -d '{"model":"qwen3.7-plus","messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
+        --connect-timeout 10 --max-time 20
+    )
     local result
-    result=$(__os_fetch_cached "$cache_file" "$cache_ttl" \
-        curl -s -w "\n%{http_code}" \
-            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions" \
-            -H "Authorization: Bearer ${BAILIAN_TOKEN_PLAN_API_KEY}" \
-            -H "Content-Type: application/json" \
-            -d '{"model":"qwen3.7-plus","messages":[{"role":"user","content":"hi"}],"max_tokens":1}' \
-            --connect-timeout 10 --max-time 20 2>/dev/null) || result=""
+    # swallow-ok: network timeout or curl error yields empty result reported as unreachable below
+    result=$(__os_fetch_cached "$cache_file" "$cache_ttl" "${_tp_curl[@]}" 2>/dev/null) || result=""
 
     local http_code
     http_code=$(tail -1 <<< "$result")
@@ -6992,6 +7036,7 @@ function __model_token_plan_quota() {
     if [[ "$http_code" == "429" ]]; then
         # Extract reset time from the error message
         local reset_msg
+        # swallow-ok: malformed 429 JSON body yields empty reset_msg cleanly
         reset_msg=$(jq -r '.error.message // empty' <<< "$body" 2>/dev/null)
         if [[ -n "$reset_msg" ]]; then
             # Parse: "Your token-plan 5-hour quota has been exhausted. The quota will reset at 07-22 14:44:00 UTC."
@@ -7001,6 +7046,7 @@ function __model_token_plan_quota() {
                 local current_year
                 current_year=$(date +%Y)
                 local reset_epoch
+                # swallow-ok: unparseable reset timestamp yields empty reset_epoch cleanly
                 reset_epoch=$(date -d "${current_year}-${reset_date} UTC" +%s 2>/dev/null || echo "")
                 local now_epoch
                 now_epoch=$(date +%s)
@@ -7046,7 +7092,9 @@ function __model_token_plan_quota() {
         # 200) but no plan was active for it, which the status code alone cannot
         # distinguish from a transient fault.
         local err_code err_msg
+        # swallow-ok: non-JSON error body leaves err_code empty for fallback message below
         err_code=$(jq -r '.error.code // empty' <<< "$body" 2>/dev/null)
+        # swallow-ok: non-JSON error body leaves err_msg empty for fallback message below
         err_msg=$(jq -r '.error.message // empty' <<< "$body" 2>/dev/null)
         if [[ "$err_code" == *Unpurchased* || "$err_code" == AccessDenied* ]]
         then
