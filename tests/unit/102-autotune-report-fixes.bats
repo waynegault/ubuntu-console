@@ -203,10 +203,22 @@ EOS
     } > "$SANDBOX/warm.sh"
     run bash "$SANDBOX/warm.sh"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"SM clock 656/3003 MHz (21%) after 0s"* ]]
+    # v208 widened the line deliberately: the window's PEAK and the card's utilisation are the
+    # facts that separate "busy and cannot boost" from "doing the decode elsewhere".  The
+    # criterion is unchanged — the expiry is a note, and the note names the levels — so the
+    # expectation follows the requirement, not the old wording.
+    [[ "$output" == *"SM clock 656/3003 MHz (21%), peak 656/3003 MHz (21%), gpu util ?% after 0s"* ]] \
+        || { echo "out: $output"; return 1; }
     [[ "$output" != *"required arguments were not provided"* ]]
     [[ "$output" == *"RC=1"* ]]
-    [[ "$output" == *"NOTES=p1 stopped at 656/3003 MHz (21%) after 0s"* ]]
+    [[ "$output" == *"NOTES=p1 stopped at 656/3003 MHz (21%), peak 656 MHz (21%), util ?% after 0s"* ]] \
+        || { echo "the note was not recorded: $output"; return 1; }
+    # A CONTINUATION AFTER AN ASSIGNMENT IS A COMMAND, NOT MORE VALUE (2026-12-13).  The note
+    # used to be built as `__AUTOTUNE_WARM_NOTES+="..." \` followed by `" peak ..."`, which bash
+    # ran as the command `peak 656 MHz (21%), util ?% after 0s` and applied the assignment to
+    # that command alone — so the note was lost and the probe printed "command not found".  The
+    # NOTES line above proves the save; this proves the attempted command is gone.
+    [[ "$output" != *"command not found"* ]] || { echo "out: $output"; return 1; }
     # The claim the code is no longer allowed to make about a position it has not measured.
     [[ "$output" != *"was measured below the clock floor"* ]]
 }

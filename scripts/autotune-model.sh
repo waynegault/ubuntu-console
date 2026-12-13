@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 209
+# Module Version: 210
+#   v210 (2026-12-13): the expiring warm-up's NOTE is recorded again.  v208 built it with
+#     `__AUTOTUNE_WARM_NOTES+="..." \` followed by `" peak ..."`, which bash parses as an
+#     assignment PREFIX to the command `peak 656 MHz (21%), util ?% after 0s`: the note was
+#     never saved (a prefixed assignment does not persist) and every expired window printed
+#     "command not found" to stderr.  Found through the repo's own case, which read `NOTES=`
+#     empty on run 49044537553 — 102-autotune-report-fixes.bats case 10, the BATS job's single
+#     red on that run.  Three plain appends; the case now asserts the note AND the absence of the
+#     stray command, and follows v208's wider wording (peak, util) on its stated criterion.
 #   v209 (2026-12-13): the sample-spread verdict trims the single high and single low sample, so
 #     it agrees with the median it sits beside.  Measured 00:17 on row 1: `samples: 85.29 89.62
 #     84.22 59.08 90.48` — four within 7% and one at 59.08 — read as a 34.70% spread and stamped
@@ -2349,8 +2357,16 @@ __autotune_warm_card() {
             # card that is busy and cannot boost.  Measured 2026-12-12 post-boot: every warm-up
             # read 780/2100 MHz (37%) while the row's own certification reached 1837 (87%),
             # and the log could not say which of the two it was.
-            __AUTOTUNE_WARM_NOTES+="${label} stopped at ${sm}/${max} MHz (${pct}%)," \
-                " peak ${_peak_sm} MHz (${_peak_pct}%), util ${_util:-?}% after ${waited}s"
+            # A CONTINUATION AFTER AN ASSIGNMENT IS A COMMAND, NOT MORE VALUE (2026-12-13).  This
+            # read `__AUTOTUNE_WARM_NOTES+="..." \` newline `" peak ..."`, which bash parses as an
+            # assignment PREFIX to the command `peak 656 MHz (21%), util ?% after 0s` — so the note
+            # was never recorded (a prefixed assignment does not persist) and every expiring
+            # warm-up printed "command not found" to stderr.  Measured through the case
+            # "warm-up: a window that expires is reported as a note": `NOTES=` came back empty and
+            # the red looked like wording alone.  Three plain appends instead.
+            __AUTOTUNE_WARM_NOTES+="${label} stopped at ${sm}/${max} MHz (${pct}%),"
+            __AUTOTUNE_WARM_NOTES+=" peak ${_peak_sm} MHz (${_peak_pct}%),"
+            __AUTOTUNE_WARM_NOTES+=" util ${_util:-?}% after ${waited}s"
             echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%), peak ${_peak_sm}/${max} MHz" \
                  "(${_peak_pct}%), gpu util ${_util:-?}% after ${waited}s" \
                  "— the ${floor_pct}% floor was not reached before the launch"
