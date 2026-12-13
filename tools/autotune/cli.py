@@ -35,6 +35,7 @@ from tools.autotune.sizing import (
     oom_remedy,
     reasoning_flags,
 )
+from tools.autotune.result import build_autotune_result, write_autotune_result
 from tools.autotune.verdicts import (
     beam_anchors_flat,
     beam_round_improved,
@@ -192,6 +193,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tq.add_argument("--workload", required=True, choices=("legal", "agentic"))
     p_tq.add_argument("--prompt", required=True)
     p_tq.add_argument("--timeout", type=float, required=True)
+
+    p_wr = sub.add_parser("write-result", help="Atomically write a validated per-row autotune result file")
+    p_wr.add_argument("--out", required=True)
+    p_wr.add_argument("--rc", type=int, default=0)
+    p_wr.add_argument("--meas-state", default="")
+    p_wr.add_argument("--collapse-detail", default="")
+    p_wr.add_argument("--preflight-stage", default="preflight")
+    p_wr.add_argument("--preflight-class", default="")
+    p_wr.add_argument("--preflight-detail", default="")
+    p_wr.add_argument("--exit3-reason", default="")
+    p_wr.add_argument("--model", default="")
+    p_wr.add_argument("--row", default="")
+    p_wr.add_argument("--baseline-mode", default="")
+    p_wr.add_argument("--baseline-as-of", default="")
+    p_wr.add_argument("--baseline-held-mib", default="")
+    p_wr.add_argument("--baseline-cap-mib", default="")
+    p_wr.add_argument("--baseline-tenants", default="")
+    p_wr.add_argument("--baseline-tenant-count", default="")
+    p_wr.add_argument("--best-ctx", default="0")
+    p_wr.add_argument("--best-b", default="")
+    p_wr.add_argument("--best-u", default="")
+    p_wr.add_argument("--best-tps", default="")
+    p_wr.add_argument("--fail-file", default="")
+    p_wr.add_argument("--row-kept-certified", action="store_true")
+    p_wr.add_argument("--final-registry-state", default="")
+    p_wr.add_argument("--clock-floor", default="60")
 
     return parser
 
@@ -408,5 +435,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not transport_ok:
             return 3
         return 0 if contract_ok else 1
+
+    if cmd == "write-result":
+        result = build_autotune_result(
+            rc=args.rc,
+            meas_state=args.meas_state,
+            collapse_detail=args.collapse_detail,
+            preflight_stage=args.preflight_stage,
+            preflight_class=args.preflight_class,
+            preflight_detail=args.preflight_detail,
+            exit3_reason=args.exit3_reason,
+            model_file=args.model,
+            row_num=args.row,
+            baseline_mode=args.baseline_mode,
+            baseline_as_of=args.baseline_as_of,
+            baseline_held_mib=_parse_nonneg_int(args.baseline_held_mib, 0) if args.baseline_held_mib else None,
+            baseline_cap_mib=_parse_nonneg_int(args.baseline_cap_mib, 0) if args.baseline_cap_mib else None,
+            baseline_tenants=args.baseline_tenants,
+            baseline_tenant_count=(
+                _parse_nonneg_int(args.baseline_tenant_count, 0) if args.baseline_tenant_count else None
+            ),
+            best_ctx=_parse_nonneg_int(args.best_ctx, 0),
+            best_b=args.best_b,
+            best_u=args.best_u,
+            best_tps=args.best_tps,
+            fail_file=Path(args.fail_file) if args.fail_file else None,
+            row_kept_certified=args.row_kept_certified,
+            final_registry_state=args.final_registry_state,
+        )
+        write_autotune_result(
+            Path(args.out),
+            result,
+            clock_floor_pct=_parse_nonneg_int(args.clock_floor, 60),
+        )
+        return 0
 
     return 2

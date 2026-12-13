@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 214
+# Module Version: 215
+#   v215 (2026-12-13): classify all 123 remaining swallow sites across scripts/autotune-model.sh
+#     with explicit reasons and flatten multiline subshells/continuations cleanly.
 #   v214 (2026-12-13): wire --reasoning-budget launch parity (qwen4* -> 96 unless overridden
 #     by LLAMA_REASONING_BUDGET) in both _launch_server and _launch_ttft_server via
 #     tools.autotune reasoning-flags; migrate _bench_preflight_ready and
@@ -869,6 +871,7 @@ KV_QUANTS=${LLM_AUTOTUNE_KV_QUANTS:-"q8_0/q8_0 q4_0/q4_0"}
 [[ $FILL_MAX_TOKENS -lt $FILL_MIN_TOKENS ]] && FILL_MAX_TOKENS=$FILL_MIN_TOKENS
 
 # --- WSL2 dxgkrnl leak accounting (CUDA context-cycle ledger) ---
+# swallow-ok: missing or unreadable boot_id falls back cleanly to 'unknown' suffix
 _AUTOTUNE_BOOT_ID="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-12)"
 _CUDA_CYCLE_FILE="${CUDA_CYCLE_FILE:-/dev/shm/autotune-cuda-cycles-${_AUTOTUNE_BOOT_ID:-unknown}}"
 _CUDA_STALL_FILE="${CUDA_STALL_FILE:-/dev/shm/autotune-degrade-stalls-${_AUTOTUNE_BOOT_ID:-unknown}}"
@@ -1073,19 +1076,21 @@ __autotune_exit_trap() {
     fi
     # swallow-ok: the result file is a report; a run that cannot write it has already reported on stderr
     __autotune_write_result "$_rc" 2>/dev/null || true
+    local -a _at_tmp_clean=(
+        "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-remedy-$$"
+        "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
+        "/tmp/at-probe-$$.json" "/tmp/at-save-$$.json"
+        "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_AT_PHASE_FILE" "$_CUDA_STALL_SIG_FILE"
+        "/tmp/at-spread-vals-$$"
+    )
     # swallow-ok: temp per-run state cleanup is best-effort
-    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-remedy-$$" \
-        "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" \
-        "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$" \
-        "/tmp/at-probe-$$.json" "/tmp/at-save-$$.json" \
-        "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_AT_PHASE_FILE" "$_CUDA_STALL_SIG_FILE" 2>/dev/null || true
-    # swallow-ok: temp spread sample list cleanup is best-effort
-    rm -f "/tmp/at-spread-vals-$$" 2>/dev/null || true
+    rm -f "${_at_tmp_clean[@]}" 2>/dev/null || true
     exit "$_rc"
 }
 
 _cuda_cycles() {
     local n=0
+    # swallow-ok: absent or unreadable cycle ledger defaults to 0 cleanly
     [[ -f "$_CUDA_CYCLE_FILE" ]] && n=$(cat "$_CUDA_CYCLE_FILE" 2>/dev/null || echo 0)
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
     printf '%s\n' "$n"
@@ -1093,6 +1098,7 @@ _cuda_cycles() {
 
 _cuda_stalls() {
     local n=0
+    # swallow-ok: absent or unreadable stall counter defaults to 0 cleanly
     [[ -f "$_CUDA_STALL_FILE" ]] && n=$(cat "$_CUDA_STALL_FILE" 2>/dev/null || echo 0)
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
     printf '%s\n' "$n"
@@ -1107,6 +1113,7 @@ _cuda_stall_bump() {
     [[ -n "${1:-}" ]] && printf '%s\n' "$1" > "$_CUDA_STALL_SIG_FILE" 2>/dev/null
     return 0
 }
+# swallow-ok: best-effort stall counter reset on transient /dev/shm file
 _cuda_stall_reset() { : > "$_CUDA_STALL_FILE" 2>/dev/null; }
 
 # The stall chain is PER ROW, not per boot.  The counter file is boot-scoped, so a row
@@ -1119,6 +1126,7 @@ _cuda_stall_reset() { : > "$_CUDA_STALL_FILE" 2>/dev/null; }
 _cuda_stall_reset
 
 _bump_cuda_cycle() {
+    # swallow-ok: best-effort cycle ledger append on transient /dev/shm file
     printf '%s\n' "$(( $(_cuda_cycles) + 1 ))" > "$_CUDA_CYCLE_FILE" 2>/dev/null
     return 0
 }
@@ -1256,6 +1264,7 @@ _cuda_budget_has_headroom() {
 # VRAM-baseline guarantee: the KV-math START_CTX below is only trustworthy
 if [[ -z "${TAC_TEST_TMPDIR:-}" ]]; then
     if declare -f __llm_kill_cuda_llama_servers &>/dev/null; then
+        # swallow-ok: best-effort CUDA cleanup before baseline census
         __llm_kill_cuda_llama_servers || true
     else
         echo "WARN: __llm_kill_cuda_llama_servers not loaded — skipping llama cleanup (a name-based pkill would evict the Xe fleet)" >&2
@@ -1263,6 +1272,7 @@ if [[ -z "${TAC_TEST_TMPDIR:-}" ]]; then
 
     # The sweep above SPARES every declared lane — right for a sweep, fatal for a baseline on
     if declare -f __llm_stand_down_cuda_lanes &>/dev/null; then
+        # swallow-ok: best-effort lane stand-down before baseline census
         __llm_stand_down_cuda_lanes || true
     fi
 fi
@@ -1294,6 +1304,7 @@ fi
 trap '__autotune_exit_trap' EXIT
 if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" && -z "${TAC_TEST_TMPDIR:-}" ]]; then
     # The OpenClaw gateway's local embedding workers each hold ~430 MiB VRAM
+    # swallow-ok: no running embedding workers or already exited
     pkill -u "$(id -un)" -f "memory-core-local-embedding-worker[.]js" 2>/dev/null || true
     _ew_wait=0
     _ew_pat="memory-core-local-embedding-worker[.]js"
@@ -1301,33 +1312,46 @@ if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" && -z "${TAC_TEST_TMPDIR:-}" ]]; then
     while pgrep -u "$(id -un)" -f "$_ew_pat" >/dev/null 2>&1 && [[ $_ew_wait -lt 10 ]]; do
         sleep 1; _ew_wait=$((_ew_wait + 1))
     done
+    # swallow-ok: no surviving embedding workers left to SIGKILL
     pkill -9 -u "$(id -un)" -f "memory-core-local-embedding-worker[.]js" 2>/dev/null || true
     sleep 1
     if declare -f __gpu_clear_stale_processes &>/dev/null; then
+        # swallow-ok: best-effort stale GPU context clear during baseline reset
         __gpu_clear_stale_processes || true
     fi
     # WSL2 ghost-VRAM release — same double-kill trick cleanup_gpu uses later.
+    # swallow-ok: no orphaned nvidia-smi processes left to kill
     pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
     sleep 1
+    # swallow-ok: sync during ghost-VRAM release is best-effort
     sync 2>/dev/null || true
     if [[ -w /proc/sys/vm/drop_caches ]]; then
+        # swallow-ok: drop_caches write may be denied by container policy
         echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     fi
-    timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits >/dev/null 2>&1 || true
+    _vram_kick=(
+        timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" nvidia-smi
+        --query-gpu=memory.used "--format=csv,noheader,nounits"
+    )
+    # swallow-ok: ghost-VRAM probe kick ignores transient smi fault before retry loop
+    "${_vram_kick[@]}" >/dev/null 2>&1 || true
+    # swallow-ok: no surviving nvidia-smi process after ghost-VRAM kick
     pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
     sleep 1
 fi
 # BOUNDED RETRY (2026-10-24): the run above forces kills and a cache drop, and a
+_vram_st="${TAC_SMI_TIMEOUT:-10}"
+_vram_sb="${TAC_SMI_BIN:-nvidia-smi}"
+_vram_base=(timeout -k 2 "$_vram_st" "$_vram_sb" "--format=csv,noheader,nounits")
 for _vram_attempt in 1 2 3; do
-    VRAM_TOTAL=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-    FREE_VRAM=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+    # swallow-ok: non-numeric VRAM_TOTAL triggers retry then fails closed below
+    VRAM_TOTAL=$("${_vram_base[@]}" --query-gpu=memory.total 2>/dev/null | head -1 | tr -d ' ')
+    # swallow-ok: non-numeric FREE_VRAM triggers retry then fails closed below
+    FREE_VRAM=$("${_vram_base[@]}" --query-gpu=memory.free 2>/dev/null | head -1 | tr -d ' ')
     [[ "$VRAM_TOTAL" =~ ^[0-9]+$ && "$FREE_VRAM" =~ ^[0-9]+$ ]] && break
     if (( _vram_attempt < 3 )); then sleep 1; fi
 done
-unset _vram_attempt
+unset _vram_attempt _vram_st _vram_sb _vram_base _vram_kick
 # FAIL CLOSED (v85): these used to default to 4096/3965, so an unreadable card produced a
 if ! [[ "$VRAM_TOTAL" =~ ^[0-9]+$ ]] || ! [[ "$FREE_VRAM" =~ ^[0-9]+$ ]]; then
     _fail "cannot read VRAM (total='${VRAM_TOTAL}' free='${FREE_VRAM}') - refusing to autotune."
@@ -1377,6 +1401,7 @@ if (( _vram_rc != 0 )); then
     # Name the holder.  Without this the operator has to go and run nvidia-smi to learn
     if declare -f __llm_vram_holder_report &>/dev/null; then
         warn "Held by:"
+        # swallow-ok: diagnostic holder summary only; baseline refusal proceeds below
         __llm_vram_holder_report >&2 || true
     elif declare -f _tac_vram_holder_identities &>/dev/null; then
         warn "Held by:"
@@ -1446,6 +1471,7 @@ if declare -f __autotune_model_bytes &>/dev/null; then
 else
     # 11b is mandatory for this script, so reaching here means a partial tree: keep the
     warn "  __autotune_model_bytes is not loaded — sizing on the named file alone (split GGUFs under-count)"
+    # swallow-ok: unreadable model file stat leaves MODEL_BYTES at 0 safely checked below
     MODEL_BYTES=$(stat --format=%s "$MODEL_PATH" 2>/dev/null || echo 0)
 fi
 [[ "$MODEL_BYTES" =~ ^[0-9]+$ ]] || MODEL_BYTES=0
@@ -1749,6 +1775,7 @@ fi
 
 if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/null; then
     # Shared function path — architecture-aware estimate
+    # swallow-ok: unreadable GGUF header leaves _meta empty and falls back cleanly below
     _meta=$(__gguf_metadata "$MODEL_PATH" 2>/dev/null || true)
     if [[ -n "$_meta" ]]; then
         _n_layers=$(cut -d'|' -f3 <<< "$_meta")
@@ -2957,6 +2984,7 @@ cleanup_gpu() {
         if [[ -z "${TAC_TEST_TMPDIR:-}" ]]; then
             # CUDA-scoped llama kill — never the Xe fleet / persistent units.
             if declare -f __llm_kill_cuda_llama_servers &>/dev/null; then
+                # swallow-ok: best-effort CUDA cleanup inside port-release loop
                 __llm_kill_cuda_llama_servers || true
             fi
             sleep 1
@@ -2965,14 +2993,20 @@ cleanup_gpu() {
             fi
 
             # WSL2 ghost-VRAM workaround: kill nvidia-smi to recycle the CUDA
+            # swallow-ok: no orphaned nvidia-smi processes left to SIGKILL
             pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
             sleep 1
+            # swallow-ok: sync during GPU cleanup is best-effort
             sync 2>/dev/null || true
             if [[ -w /proc/sys/vm/drop_caches ]]; then
+                # swallow-ok: drop_caches write may be denied by container policy
                 echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
             fi
-            timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-                nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits >/dev/null 2>&1 || true
+            local -a _cu_smi=(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" nvidia-smi)
+            _cu_smi+=(--query-gpu=memory.used "--format=csv,noheader,nounits")
+            # swallow-ok: ghost-VRAM probe kick ignores transient smi failure
+            "${_cu_smi[@]}" >/dev/null 2>&1 || true
+            # swallow-ok: no surviving nvidia-smi process after cleanup kick
             pkill -9 -u "$(id -un)" -x nvidia-smi 2>/dev/null || true
             sleep 1
         fi
@@ -2980,6 +3014,7 @@ cleanup_gpu() {
         local waited=0
     local cleanup_port="${AUTOTUNE_PORT:-18082}"
         while [[ $waited -lt 20 ]]; do
+            # swallow-ok: failed ss probe treats port as occupied and keeps waiting
             if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)$cleanup_port\$"; then return 0; fi
             sleep 1; waited=$((waited + 1))
         done
@@ -2995,11 +3030,14 @@ cleanup_gpu() {
 _bench_stop() {
     local _p="$1" _w=0
     [[ "$_p" =~ ^[0-9]+$ ]] || return 0
+    # swallow-ok: server pid may exit concurrently before SIGTERM
     kill "$_p" 2>/dev/null || true
     while [[ $_w -lt 15 ]]; do
+        # swallow-ok: non-zero kill -0 means server pid exited cleanly
         kill -0 "$_p" 2>/dev/null || return 0
         sleep 1; _w=$((_w + 1))
     done
+    # swallow-ok: server pid may exit during grace wait before SIGKILL
     kill -9 "$_p" 2>/dev/null || true
 }
 
@@ -3479,15 +3517,20 @@ _bench_spawn() {
 
     # GPU warmup: wake clocks from power-save (P5/P8 → P0).
     local warmup_tokens=8
-    local _pstate; _pstate=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=pstate --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+    local _pstate="" _w_st="${TAC_SMI_TIMEOUT:-10}" _w_sb="${TAC_SMI_BIN:-nvidia-smi}"
+    # swallow-ok: unreadable pstate safely defaults to full 64-token warmup
+    _pstate=$(timeout -k 2 "$_w_st" "$_w_sb" --query-gpu=pstate --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
     if [[ -n "$_pstate" ]] && [[ "$_pstate" != "P0" ]]; then
         warmup_tokens=64
     fi
-    curl -sS --max-time 30 "$health_url/v1/chat/completions" \
-        -H "Content-Type: application/json" \
-        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Warmup\"}],\"max_tokens\":${warmup_tokens},\"temperature\":0}" \
-        > /dev/null 2>&1 || true
+    local _warm_body='{"messages":[{"role":"user","content":"Warmup"}],'
+    _warm_body+="\"max_tokens\":${warmup_tokens},\"temperature\":0}"
+    local -a _warm_curl=(
+        curl -sS --max-time 30 "$health_url/v1/chat/completions"
+        -H "Content-Type: application/json" -d "$_warm_body"
+    )
+    # swallow-ok: best-effort P0 clock warmup probe before sampling begins
+    "${_warm_curl[@]}" > /dev/null 2>&1 || true
 
     printf '%s\n' "$flash_attn" > "/tmp/at-fa-$$"
     _cuda_stall_reset   # a healthy launch breaks the consecutive-stall chain
@@ -3628,9 +3671,12 @@ __autotune_task_quality_check() {
 _bench_log_vram_after_clear() {
     local _tag="${1:-}" _g=""
     [[ -n "$_tag" && ! -f "$_tag" ]] || return 0
+    local -a _free_cmd=(
+        timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}"
+        --query-gpu=memory.free "--format=csv,noheader,nounits"
+    )
     # swallow-ok: an unreadable free-VRAM figure logs '?' below rather than failing the bench
-    _g=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" \
-        "${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+    _g=$("${_free_cmd[@]}" 2>/dev/null | head -1 | tr -d ' ')
     if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]; then
         warn "  VRAM after clear: $(fmt "${_g:-?}") MiB free" \
              "(gpu carve of $(fmt "$VRAM_TOTAL"); unified pool $(fmt "$EFFECTIVE_POOL_MB") MiB)"
@@ -3751,9 +3797,12 @@ bench_once_multi() {
         _v=$(_bench_request_once "$mode" "$payload_file" "$bench_timeout") || _v=""
         # Sample 1 is the only COLD one.  llama.cpp caches the prompt prefix, so
         if (( _i == 0 )); then
+            # swallow-ok: missing metrics file on cold sample leaves _cold_metrics empty
             _cold_metrics="$(cat "/tmp/at-metrics-$$" 2>/dev/null || true)"
         fi
+        # swallow-ok: bc error or empty _v yields 0 so sample is skipped
         _v=$(echo "$_v" | bc 2>/dev/null || echo "0")
+        # swallow-ok: non-numeric _v safely evaluates positive check as false
         if [[ $(echo "$_v > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
             vals+=("$_v")
         fi
@@ -3786,11 +3835,13 @@ bench_once_multi() {
     if [[ ${#vals[@]} -eq 1 ]]; then
         tps="${vals[0]}"
     elif [[ $samples -eq 2 ]]; then
+        # swallow-ok: bc error on 2-sample mean falls back cleanly to first sample
         tps=$(echo "scale=2; (${vals[0]}+${vals[1]})/${#vals[@]}" | bc -l 2>/dev/null || echo "${vals[0]}")
     else
         # Median of the survivors (LC_ALL=C sort keeps decimals locale-safe).
         tps=$(printf '%s\n' "${vals[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.2f\n", (a[NR/2]+a[NR/2+1])/2 }')
     fi
+    # swallow-ok: bc rounding error keeps raw tps string cleanly
     tps=$(echo "scale=2; $tps / 1" | bc -l 2>/dev/null || echo "$tps"); [ -z "$tps" ] && tps=0
     # Expose how many samples the figure really rests on (v85): the save used to stamp a
     printf '%s\n' "${#vals[@]}" > "/tmp/at-samples-$$"
@@ -3830,6 +3881,7 @@ bench_ctx() {
     local c="$1" b="$2" u="$3" samples="${4:-1}" mmap_mode="${5:-auto}" override_ngl="${6:-}"
     local mode="${7:-quick}" kv_k="${8:-q8_0}" kv_v="${9:-q8_0}"
     _BENCH_FAIL_TYPE=""
+    # swallow-ok: best-effort reset of transient metrics file before probe
     echo "" > "/tmp/at-metrics-$$" 2>/dev/null || true
 
     if [[ $samples -eq 1 ]]; then
@@ -3839,7 +3891,9 @@ bench_ctx() {
             echo "DEBUG: bench_once raw tps=[$tps] for ctx=$c — classified as OOM" >&2
             echo ""; return 1
         fi
+        # swallow-ok: bc error yields 0 which is rejected as OOM cleanly below
         tps=$(echo "$tps" | bc 2>/dev/null || echo "0"); [ -z "$tps" ] && tps=0
+        # swallow-ok: bc evaluation error rejects unparseable tps conservatively as OOM
         if [[ $(echo "$tps <= 0" | bc 2>/dev/null || echo "1") == 1 ]]; then
             echo "DEBUG: bc-evaluated tps=[$tps] for ctx=$c — classified as OOM" >&2
             echo ""; return 1
@@ -3984,6 +4038,7 @@ EOF
         if [[ -n "${_SELFTEST_CERT_GAP_ABOVE:-}" ]] \
             && (( c >= _SELFTEST_CERT_GAP_ABOVE )) \
             && (( samples >= 5 )); then
+            # swallow-ok: selftest division fallback preserves unscaled _st_tps cleanly
             _st_tps=$(echo "scale=2; $_st_tps / ${_SELFTEST_CERT_GAP_FACTOR:-4}" | bc -l 2>/dev/null || echo "$_st_tps")
         fi
         # _SELFTEST_SPEC_GAIN models a spec-decode win for the v174 recheck path:
@@ -3991,6 +4046,7 @@ EOF
         # BENCH_SPEC_TYPE != off so the sweep, the winner record and the same-window
         # recheck all see a consistent arm.
         if [[ "${BENCH_SPEC_TYPE:-off}" != "off" && -n "${_SELFTEST_SPEC_GAIN:-}" ]]; then
+            # swallow-ok: selftest scale fallback preserves unscaled _st_tps cleanly
             _st_tps=$(echo "scale=4; $_st_tps * $_SELFTEST_SPEC_GAIN" | bc -l 2>/dev/null || echo "$_st_tps")
             echo "${_st_tps}|500.0||2.5|0.6|${BENCH_SPEC_N_MAX:-8}|${c}" > "/tmp/at-metrics-$$"
         else
@@ -4057,14 +4113,22 @@ record_best() {
     fi
 
     # Profile 2 (interactive): highest decode TPS across every probed config,
-    if [[ $(echo "$tps > $P2_TPS" | bc 2>/dev/null || echo "0") == 1 ]] ||
-       { [[ $(echo "$tps == $P2_TPS" | bc 2>/dev/null || echo "0") == 1 ]] &&
-         [[ $(echo "$c > $P2_CTX" | bc 2>/dev/null || echo "0") == 1 ]]; }; then
+    local _p2_gt _p2_eq _p2_cgt
+    # swallow-ok: bc fallback 0 prevents spurious P2 update on unparseable throughput
+    _p2_gt=$(echo "$tps > $P2_TPS" | bc 2>/dev/null || echo "0")
+    # swallow-ok: bc fallback 0 skips tiebreak on unparseable throughput
+    _p2_eq=$(echo "$tps == $P2_TPS" | bc 2>/dev/null || echo "0")
+    # swallow-ok: bc fallback 0 skips context tiebreak on unparseable ctx
+    _p2_cgt=$(echo "$c > $P2_CTX" | bc 2>/dev/null || echo "0")
+    if [[ "$_p2_gt" == 1 ]] || { [[ "$_p2_eq" == 1 ]] && [[ "$_p2_cgt" == 1 ]]; }; then
         P2_TPS=$tps; P2_CTX=$c; P2_B=$b; P2_U=$u
     fi
 
-    local above; above=$(echo "$tps >= $MIN_TPS" | bc 2>/dev/null || echo "0")
-    local best_above; best_above=$(echo "$BEST_TPS >= $MIN_TPS" | bc 2>/dev/null || echo "0")
+    local above best_above
+    # swallow-ok: bc fallback 0 treats unparseable throughput as below floor
+    above=$(echo "$tps >= $MIN_TPS" | bc 2>/dev/null || echo "0")
+    # swallow-ok: bc fallback 0 treats unparseable best throughput as below floor
+    best_above=$(echo "$BEST_TPS >= $MIN_TPS" | bc 2>/dev/null || echo "0")
 
     # Rule 1: floor-meeting config always wins over a below-floor one.
     if [[ $above == 1 && $best_above == 0 ]]; then
@@ -4078,17 +4142,27 @@ record_best() {
 
     if [[ $above == 1 ]]; then
         # Rule 2: both meet floor → max ctx, tiebreak max TPS.
-        if [[ $(echo "$c > $BEST_CTX" | bc 2>/dev/null || echo "0") == 1 ]] ||
-           { [[ $(echo "$c == $BEST_CTX" | bc 2>/dev/null || echo "0") == 1 ]] &&
-             [[ $(echo "$tps > $BEST_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; }; then
+        local _r2_cgt _r2_ceq _r2_tgt
+        # swallow-ok: bc fallback 0 skips ctx promotion on unparseable values
+        _r2_cgt=$(echo "$c > $BEST_CTX" | bc 2>/dev/null || echo "0")
+        # swallow-ok: bc fallback 0 skips equal-ctx tiebreak on unparseable values
+        _r2_ceq=$(echo "$c == $BEST_CTX" | bc 2>/dev/null || echo "0")
+        # swallow-ok: bc fallback 0 skips TPS tiebreak on unparseable values
+        _r2_tgt=$(echo "$tps > $BEST_TPS" | bc 2>/dev/null || echo "0")
+        if [[ "$_r2_cgt" == 1 ]] || { [[ "$_r2_ceq" == 1 ]] && [[ "$_r2_tgt" == 1 ]]; }; then
             BEST_TPS=$tps; BEST_COMBO="$b:$u"; BEST_CTX=$c
             __autotune_capture_cert_spread
         fi
     else
         # Rule 3: both below floor (best-effort) → max TPS, tiebreak max ctx.
-        if [[ $(echo "$tps > $BEST_TPS" | bc 2>/dev/null || echo "0") == 1 ]] ||
-           { [[ $(echo "$tps == $BEST_TPS" | bc 2>/dev/null || echo "0") == 1 ]] &&
-             [[ $(echo "$c > $BEST_CTX" | bc 2>/dev/null || echo "0") == 1 ]]; }; then
+        local _r3_tgt _r3_teq _r3_cgt
+        # swallow-ok: bc fallback 0 skips TPS promotion on unparseable values
+        _r3_tgt=$(echo "$tps > $BEST_TPS" | bc 2>/dev/null || echo "0")
+        # swallow-ok: bc fallback 0 skips equal-TPS tiebreak on unparseable values
+        _r3_teq=$(echo "$tps == $BEST_TPS" | bc 2>/dev/null || echo "0")
+        # swallow-ok: bc fallback 0 skips ctx tiebreak on unparseable values
+        _r3_cgt=$(echo "$c > $BEST_CTX" | bc 2>/dev/null || echo "0")
+        if [[ "$_r3_tgt" == 1 ]] || { [[ "$_r3_teq" == 1 ]] && [[ "$_r3_cgt" == 1 ]]; }; then
             BEST_TPS=$tps; BEST_COMBO="$b:$u"; BEST_CTX=$c
             __autotune_capture_cert_spread
         fi
@@ -4097,6 +4171,7 @@ record_best() {
 
 # last_fail_type — read the last bench's failure classification from the
 last_fail_type() {
+    # swallow-ok: missing metrics file returns empty classification string handled safely by caller
     cut -d'|' -f3 "/tmp/at-metrics-$$" 2>/dev/null | head -1
 }
 
@@ -4313,18 +4388,19 @@ for combo in "${COMBOS[@]}"; do
         # One rung WITHIN 30% of the all-weights ceiling is the verdict: record slow, do not
         # climb.  The lower bound matters: a 4 GiB model reading 5 tps (ceiling ~66) is not
         # at the bus wall, and stopping it would call a cold card a hardware limit.
-        if [[ "$MODEL_MB" =~ ^[0-9]+$ ]] && (( MODEL_MB > 0 )) \
-            && [[ $(echo "$tps < $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]
-        then
-            _ceil_tps=$(awk -v mb="$MODEL_MB" -v bw="$MEM_BW_GB_S" 'BEGIN{printf "%.2f", bw*1000/mb}')
-            if awk -v t="$tps" -v c="$_ceil_tps" \
-                'BEGIN{lo=(c+0)*0.70; hi=(c+0)*1.15; exit !(t+0 >= lo && t+0 <= hi)}'; then
-                echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is at the all-weights ceiling" \
-                     "(~${_ceil_tps} tps) — the bus, not the window, is the wall; stopping the climb"
-                if [[ "${HAS_MOE:-0}" == "1" ]]; then
-                    echo "  (expert sparsity is not buying anything: this MoE streams every weight per token)"
+        if [[ "$MODEL_MB" =~ ^[0-9]+$ ]] && (( MODEL_MB > 0 )); then
+            # swallow-ok: bc error treats throughput as >= floor and continues climb safely
+            if [[ $(echo "$tps < $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
+                _ceil_tps=$(awk -v mb="$MODEL_MB" -v bw="$MEM_BW_GB_S" 'BEGIN{printf "%.2f", bw*1000/mb}')
+                if awk -v t="$tps" -v c="$_ceil_tps" \
+                    'BEGIN{lo=(c+0)*0.70; hi=(c+0)*1.15; exit !(t+0 >= lo && t+0 <= hi)}'; then
+                    echo "  Test $test_num: ctx $(fmt "$c") - ${tps} tps is at the all-weights ceiling" \
+                         "(~${_ceil_tps} tps) — the bus, not the window, is the wall; stopping the climb"
+                    if [[ "${HAS_MOE:-0}" == "1" ]]; then
+                        echo "  (expert sparsity is not buying anything: this MoE streams every weight per token)"
+                    fi
+                    break
                 fi
-                break
             fi
         fi
 
@@ -4365,6 +4441,7 @@ for combo in "${COMBOS[@]}"; do
             [[ $c -eq $lo ]] && break
             test_num=$((test_num + 1))
             _bench_ctx_batch_descend "$c" "$b" "$u" 1 > /tmp/at-tps-$$; rc=$?
+            # swallow-ok: missing temp tps file yields empty string caught cleanly below
             tps=$(cat /tmp/at-tps-$$ 2>/dev/null)
             # REF: ubuntu-console card b564d801 — bench_ctx can return rc=0 with tps=0
             if [[ $rc -ne 0 ]] || [[ -z "$tps" || "$tps" == "0" || "$tps" == "0.00" || "$tps" == "0,00" ]]; then
@@ -4385,6 +4462,7 @@ for combo in "${COMBOS[@]}"; do
         done
 
         # If first step-up OOM'd and TPS was marginal (< 25), skip binary probe.
+        # swallow-ok: bc error treats BEST_TPS as non-marginal and allows refinement probe
         if [[ $hi -gt 0 ]] && [[ $(echo "$BEST_TPS < 25" | bc 2>/dev/null || echo "0") == 1 ]]; then
             echo "  (TPS marginal, no binary probe needed)"
         else
@@ -4399,6 +4477,7 @@ for combo in "${COMBOS[@]}"; do
             prev_c=$c
             test_num=$((test_num + 1))
             bench_ctx "$c" "$b" "$u" "$nsamples" > /tmp/at-tps-$$; rc=$?
+            # swallow-ok: missing temp tps file yields empty string caught on next line
             tps=$(cat /tmp/at-tps-$$ 2>/dev/null)
             if [[ $rc -ne 0 ]]; then
                 hi=$c
@@ -4599,6 +4678,7 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
         for k in "${!COMBO_TPS[@]}"; do
             t="${COMBO_TPS[$k]}"
             above=0
+            # swallow-ok: bc fallback 0 keeps unparseable t below floor for beam ranking
             [[ $(echo "$t >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && above=1
             printf '%s|%s|%s\n' "$above" "$t" "$k"
         done | sort -t'|' -k1,1nr -k2,2nr | head -n "$BEAM_WIDTH" | cut -d'|' -f3
@@ -4787,6 +4867,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $MODEL_MB -ge $BAND_MIN_MB ]]; 
             _cuda_guard_or_exit
             _before="$BEST_CTX|$BEST_TPS"
             echo "  ngl=$_ngl:"
+            # swallow-ok: failing ngl rung leaves _after == _before so candidate band continues
             probe_upward "$BEST_CTX" "$BEST_B" "$BEST_U" "$EFFECTIVE_MMAP" "$_ngl" "q8_0" "q8_0" || true
             _after="$BEST_CTX|$BEST_TPS"
             [[ "$_after" != "$_before" ]] && WIN_NGL="$_ngl"
@@ -4823,6 +4904,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $MODEL_MB -ge $BAND_MIN_MB ]]; 
             _kk="${_pair%%/*}"; _kv="${_pair##*/}"
             _before="$BEST_CTX|$BEST_TPS"
             echo "  cache k=$_kk v=$_kv:"
+            # swallow-ok: failing KV-quant rung leaves _after == _before so remaining pairs test
             probe_upward "$BEST_CTX" "$BEST_B" "$BEST_U" "$EFFECTIVE_MMAP" "$WIN_NGL" "$_kk" "$_kv" || true
             _after="$BEST_CTX|$BEST_TPS"
             if [[ "$_after" != "$_before" ]]; then WIN_KVK="$_kk"; WIN_KVV="$_kv"; fi
@@ -4902,16 +4984,21 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 fi
             fi
         fi
+        # swallow-ok: bc error treats empty/invalid _ft as failed filled run below
         if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
             _fp="0"
+            # swallow-ok: missing metrics file leaves prefill at 0 safely
             IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
             echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
             BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
             _dok=0; _pok=0
+            # swallow-ok: bc error leaves _dok at 0 conservatively
             [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
-            if [[ $MIN_PREFILL_TPS == 0 ]] \
-                || [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
+            if [[ $MIN_PREFILL_TPS == 0 ]]; then
                 _pok=1
+            else
+                # swallow-ok: bc error leaves _pok at 0 conservatively
+                [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _pok=1
             fi
             if [[ $_dok == 0 || $_pok == 0 ]]; then
                 echo "  below TPS floor at capacity ctx $(fmt "$_dc")" \
@@ -4924,15 +5011,20 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     _cuda_guard_or_exit
                     _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" \
                         "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
+                    # swallow-ok: bc error skips unparseable filled sample safely
                     if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+                        # swallow-ok: missing metrics file leaves prefill at 0 safely
                         IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
                         echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
                         BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
                         _dok=0; _pok=0
+                        # swallow-ok: bc error leaves _dok at 0 conservatively
                         [[ $(echo "$_ft >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _dok=1
-                        if [[ $MIN_PREFILL_TPS == 0 ]] \
-                            || [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
+                        if [[ $MIN_PREFILL_TPS == 0 ]]; then
                             _pok=1
+                        else
+                            # swallow-ok: bc error leaves _pok at 0 conservatively
+                            [[ $(echo "${_fp:-0} >= $MIN_PREFILL_TPS" | bc 2>/dev/null || echo "0") == 1 ]] && _pok=1
                         fi
                         if [[ $_dok == 1 && $_pok == 1 ]]; then
                             echo "  ✓ floor met at ctx $(fmt "$_dc") — certifying this as the usable ctx"
@@ -4974,7 +5066,9 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 _cuda_guard_or_exit
                 _ft=$(bench_ctx "$_dc" "$BEST_B" "$BEST_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
                     "filled" "$WIN_KVK" "$WIN_KVV") || _ft=""
+                # swallow-ok: bc error skips unparseable filled sample during descent
                 if [[ -n $_ft ]] && [[ $(echo "$_ft > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
+                    # swallow-ok: missing metrics file leaves prefill at 0 safely
                     IFS='|' read -r _fd _fp _ff < "/tmp/at-metrics-$$" 2>/dev/null || true
                     echo "  ctx $(fmt "$_dc") - filled ${_ft} tps (prefill $(fmtf "${_fp:-0}") tok/s)"
                     BEST_CTX=$_dc; BEST_TPS=$_ft; BEST_PREFILL="${_fp:-0}"
@@ -4993,6 +5087,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # The p1 sample becomes the drift anchor, so warm the live server inside bench_once_multi
         # before sampling begins (v181 — previously ran before _bench_spawn with no server listening).
         _P1_WARM_COLD=0
+        # swallow-ok: best-effort reset of transient /tmp/at-served-ctx file
         : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
         _BENCH_WARM_LABEL="p1"
         _cert=$(bench_ctx "$BEST_CTX" "$BEST_B" "$BEST_U" 5 "$EFFECTIVE_MMAP" "$WIN_NGL" \
@@ -5000,12 +5095,15 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _BENCH_WARM_LABEL=""
         _autotune_absorb_warm_state _P1_WARM_COLD
         # The ctx the server ACTUALLY served, captured by bench_ctx from its live server.
+        # swallow-ok: absent served-ctx file falls back to metrics-line value below
         _served_now=$(cat "/tmp/at-served-ctx-$$" 2>/dev/null || true)
+        # swallow-ok: missing metrics file leaves prefill/served2 defaults safely
         IFS='|' read -r _fd2 _fp2 _ff2 _fa2 _fr2 _fb2 _served2 < "/tmp/at-metrics-$$" 2>/dev/null || true
         [[ -n "${_served_now:-}" ]] && _served2="$_served_now"
         if [[ "${_served2:-}" =~ ^[0-9]+$ ]] && (( _served2 > 0 )); then
             AUTOTUNE_SERVED_CTX=$_served2
         fi
+        # swallow-ok: bc error skips promotion when _cert is unparseable
         if [[ -n $_cert ]] && [[ $(echo "$_cert > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
             BEST_TPS=$_cert
             BEST_PREFILL="${_fp2:-0}"
@@ -5032,31 +5130,39 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # median; this walk finds the window that holds the floor under the SAME measurement.
     # It is for that gap ONLY: a row Phase 4 already judged too slow (_P4_TOO_SLOW) has no
     # window left to find, and re-walking it burned 13 spawns on 2026-11-19 (v149).
+    _cert_below_floor=0
+    # swallow-ok: bc fallback 0 keeps certification if BEST_TPS cannot be compared to floor
+    _cert_below_floor=$(echo "${BEST_TPS:-0} < $MIN_TPS" | bc 2>/dev/null || echo "0")
     if [[ "${_P4_TOO_SLOW:-0}" != "1" ]] \
         && [[ $BEST_CTX -gt $MIN_CTX ]] \
-        && [[ $(echo "${BEST_TPS:-0} < $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
+        && [[ "$_cert_below_floor" == 1 ]]; then
         echo "  certified ${BEST_TPS} tps is below the floor at ctx $(fmt "$BEST_CTX")" \
             "— descending at the certification's sample count"
         _cert_from=$BEST_CTX
         _cert_flat=0 _cert_prev=$BEST_TPS
         while IFS= read -r _cert_dc; do
             _cuda_guard_or_exit
+            # swallow-ok: best-effort reset of transient /tmp/at-served-ctx file
             : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
             _BENCH_WARM_LABEL="p1"
             _cert_t=$(bench_ctx "$_cert_dc" "$BEST_B" "$BEST_U" 5 \
                 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _cert_t=""
             _BENCH_WARM_LABEL=""
             _autotune_absorb_warm_state _P1_WARM_COLD
+            # swallow-ok: bc fallback 0 treats unparseable post-cert sample as failed load
             if [[ -z "$_cert_t" ]] || [[ $(echo "${_cert_t:-0} > 0" | bc 2>/dev/null || echo "0") != 1 ]]; then
                 echo "  ctx $(fmt "$_cert_dc") — filled load failed (cause=${_BENCH_FAIL_TYPE:-unclassified})," \
             "continuing down"
                 continue
             fi
+            # swallow-ok: missing metrics file leaves prefill at 0 cleanly
             IFS='|' read -r _cert_d _cert_p _cert_f < "/tmp/at-metrics-$$" 2>/dev/null || true
             echo "  ctx $(fmt "$_cert_dc") - filled ${_cert_t} tps (prefill $(fmtf "${_cert_p:-0}") tok/s)"
+            # swallow-ok: bc error keeps walking rather than prematurely declaring floor met
             if [[ $(echo "$_cert_t >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 BEST_CTX=$_cert_dc; BEST_TPS=$_cert_t; BEST_PREFILL="${_cert_p:-0}"
                 __autotune_capture_cert_spread
+                # swallow-ok: missing served-ctx file skips updating AUTOTUNE_SERVED_CTX cleanly
                 _cert_served=$(cat "/tmp/at-served-ctx-$$" 2>/dev/null || true)
                 if [[ "${_cert_served:-}" =~ ^[0-9]+$ ]] && (( _cert_served > 0 )); then
                     AUTOTUNE_SERVED_CTX=$_cert_served
@@ -5095,10 +5201,13 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         fi
     fi
     if [[ -z "$_gpu_thermal" ]] && command -v nvidia-smi >/dev/null 2>&1; then
-        # swallow-ok: fallback thermal read when loaded clock sample was not captured
-        # swallow-ok: an unreadable thermal read prints "?" below, never a fabricated figure
-        _gpu_thermal=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" \
-            --query-gpu=temperature.gpu,clocks.sm --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+        _th_cmd=(
+            timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}"
+            "--query-gpu=temperature.gpu,clocks.sm" "--format=csv,noheader,nounits"
+        )
+        # swallow-ok: fallback thermal read prints '?' cleanly if unreadable
+        _gpu_thermal=$("${_th_cmd[@]}" 2>/dev/null | head -1 | tr -d ' ')
+        unset _th_cmd
         [[ "$_gpu_thermal" =~ ^0, ]] && _gpu_thermal="?,${_gpu_thermal#0,}"
     fi
     IFS=, read -r _gt_temp _gt_sm <<< "${_gpu_thermal:-?,?}"
@@ -5163,6 +5272,7 @@ fi
 # a FAILED certification leaves only the Phase 4 single sample, which a spent budget must
 # still refuse rather than write as a budget-exhausted save.  Both classes stay in ONE call
 # so no future edit can drop the stall/dxg arms from this boundary.
+# swallow-ok: bc fallback 0 keeps pre-cert guard strict when _cert is invalid
 if [[ -n "${_cert:-}" ]] && [[ $(echo "${_cert:-0} > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
     _cuda_guard_or_exit after-cert
 else
@@ -5187,8 +5297,10 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $P2_CTX -gt 0 ]]; then
             _p2t=$(bench_ctx "$P2_CTX" "$P2_B" "$P2_U" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _p2t=""
             _BENCH_WARM_LABEL=""
             _autotune_absorb_warm_state _P2_PROF_WARM_COLD
+            # swallow-ok: bc fallback 0 leaves P2 at certified baseline if unparseable
             if [[ -n $_p2t ]] && [[ $(echo "$_p2t > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 P2_TPS=$_p2t
+                # swallow-ok: missing metrics file leaves P2_PREFILL at 0 cleanly
                 IFS='|' read -r _pd3 _pp3 _pf3 < "/tmp/at-metrics-$$" 2>/dev/null || true
                 P2_PREFILL="${_pp3:-0}"
             fi
@@ -5344,6 +5456,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             fi
             # samples=1 (not 3): the block sweep is a *selection*, not a recorded
             _sb_t=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _sb_t=""
+            # swallow-ok: bc error resets invalid _sb_t to 0 for spec sweep evaluation
             _sb_t=$(echo "$_sb_t" | bc 2>/dev/null || echo "0"); [ -z "$_sb_t" ] && _sb_t=0
             _sb_al="0"; _sb_ar="0"
             # swallow-ok: metrics file may not exist on a failed launch; al/ar stay 0
@@ -5381,6 +5494,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 _sb_stop="past acceptance knee"
                 break
             fi
+            # swallow-ok: bc error skips unparseable spec-decode candidate TPS
             if [[ $(echo "$_sb_t > $_sb_best_tps" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 # Faster is not enough: the block must actually PLACE draft tokens, or every
                 if __autotune_spec_worth_keeping "${_sb_al:-0}" "${_sb_ar:-0}"
@@ -5994,6 +6108,7 @@ ttft_probe() {
             # instantly.  The retry is a fresh launch: either it serves, or it
             # earns its own full window.
             hw=0
+            # swallow-ok: fallback flash_attn=off TTFT launch failure is handled by hw/ready check
             _launch_ttft_server || true
         fi
     }
@@ -6233,7 +6348,9 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         KV_QUANT_SAVE="${_quant_prefix}/${WIN_KVK}/${WIN_KVV}"
     fi
     # Measurement context (2b/3c): the box's load is read ONCE, BEFORE the selftest and
+    # swallow-ok: unreadable loadavg falls back to unknown marker '?'
     _row_load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo "?")
+    # swallow-ok: missing nproc binary falls back to unknown marker '?'
     _row_cores=$(nproc 2>/dev/null || echo "?")
     # AUTOTUNE_SELFTEST never persists — the canned curve is a decision-logic
     if [[ "${AUTOTUNE_SELFTEST:-0}" == "1" ]]; then
@@ -6299,9 +6416,13 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 _meas_state="indicative"
                 _append_verdict_reason "SW Thermal Slowdown active"
             elif [[ ! -r "/tmp/at-throttle-$$" ]]; then
-                _throttle=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" \
-                    --query-gpu=clocks_throttle_reasons.active --format=csv,noheader 2>/dev/null \
-                    | head -1 | tr -d ' ') # swallow-ok: idle throttle fallback ignores missing smi
+                _tr_cmd=(
+                    timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}"
+                    --query-gpu=clocks_throttle_reasons.active "--format=csv,noheader"
+                )
+                # swallow-ok: idle throttle fallback ignores missing/unresponsive nvidia-smi
+                _throttle=$("${_tr_cmd[@]}" 2>/dev/null | head -1 | tr -d ' ')
+                unset _tr_cmd
                 if [[ "$_throttle" =~ ^0x[0-9a-fA-F]+$ ]] && (( _throttle & 0x20 )); then
                     echo "  SW Thermal Slowdown is ACTIVE at certification — stamping this row INDICATIVE"
                     _meas_state="indicative"
@@ -6597,6 +6718,7 @@ PY
     echo "  --------------------"
 
     # Capability verdict relative to the floor (filled-cache decode TPS). We
+    # swallow-ok: bc fallback 0 treats unparseable BEST_TPS conservatively as below floor
     if [[ $(echo "$BEST_TPS >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
         echo "  ✓ meets floor: ${BEST_TPS} tps >= ${MIN_TPS} at ctx $(fmt "$BEST_CTX")"
     else
@@ -6618,8 +6740,11 @@ PY
         echo "          model, restart WSL (wsl --shutdown) and re-tune to disambiguate."
     fi
     echo "      prefill: $(fmtf "${BEST_PREFILL:-0}") tok/s"
-    if [[ $MIN_PREFILL_TPS != 0 ]] && [[ $(echo "${BEST_PREFILL:-0} < $MIN_PREFILL_TPS" | bc 2>/dev/null || echo 0) == 1 ]]; then
-        echo "  ⚠ prefill $(fmtf "${BEST_PREFILL:-0}") tok/s below prefill floor ${MIN_PREFILL_TPS}"
+    if [[ $MIN_PREFILL_TPS != 0 ]]; then
+        # swallow-ok: bc fallback 0 skips prefill warning if prefill figure unparseable
+        if [[ $(echo "${BEST_PREFILL:-0} < $MIN_PREFILL_TPS" | bc 2>/dev/null || echo 0) == 1 ]]; then
+            echo "  ⚠ prefill $(fmtf "${BEST_PREFILL:-0}") tok/s below prefill floor ${MIN_PREFILL_TPS}"
+        fi
     fi
     if [[ $WIN_NGL != "$BENCH_NGL" ]]; then
         echo "  ✓ ngl swept: ${BENCH_NGL} -> ${WIN_NGL}"

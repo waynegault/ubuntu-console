@@ -15,6 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from tools.autotune import (
+    AutotuneResult,
     ClampEvidenceResult,
     ClockSampleStats,
     ClockVerdictResult,
@@ -26,6 +27,7 @@ from tools.autotune import (
     beam_round_improved,
     bench_preflight_step,
     bench_request_once,
+    build_autotune_result,
     build_ttft_payload,
     bus_trend,
     clamp_evidence,
@@ -44,11 +46,13 @@ from tools.autotune import (
     oom_remedy,
     position_drift,
     reasoning_flags,
+    render_autotune_result,
     sample_spread,
     spec_monotonic_stop,
     task_quality_probe,
     ttft_preflight,
     ttft_stream_probe,
+    write_autotune_result,
 )
 from tools.autotune.cli import main as cli_main
 from tools.llm_client import LLMClientError
@@ -639,3 +643,130 @@ def test_task_quality_probe_variants(capsys: pytest.CaptureFixture[str]) -> None
         server.shutdown()
         thread.join(timeout=2)
         server.server_close()
+
+
+def test_autotune_result_validation_and_bool_rejection() -> None:
+    with pytest.raises(ValidationError):
+        AutotuneResult.model_validate({"outcome": "certified", "unexpected": 1})
+
+    with pytest.raises(ValidationError, match="boolean"):
+        AutotuneResult(exit_rc=True)
+    with pytest.raises(ValidationError, match="boolean"):
+        AutotuneResult(best_ctx=False)
+    with pytest.raises(ValidationError, match="boolean"):
+        AutotuneResult(baseline_held_mib=True)
+    with pytest.raises(ValueError, match="boolean"):
+        build_autotune_result(rc=True)
+
+
+def test_autotune_result_certified_census_and_kept_certified(tmp_path: Path) -> None:
+    out_file = tmp_path / "result.env"
+    res = build_autotune_result(
+        rc=0,
+        meas_state="certified",
+        model_file="Qwen4-35B-A3B.gguf",
+        row_num="4",
+        baseline_mode="census",
+        baseline_as_of="2026-12-13T12:00:00Z",
+        baseline_held_mib=2100,
+        baseline_cap_mib=12288,
+        baseline_tenants="llama-cuda-qwen3embedding-embed.service",
+        baseline_tenant_count=1,
+        best_ctx=131072,
+        best_b="4096",
+        best_u="1024",
+        best_tps="42.15",
+        row_kept_certified=True,
+    )
+    rendered = write_autotune_result(out_file, res)
+    disk_text = out_file.read_text(encoding="utf-8")
+    assert disk_text == rendered
+    lines = disk_text.splitlines()
+    assert lines[0:3] == ["outcome=certified", "stage=certified", "classification=certified"]
+    assert "exit_rc=0" in lines
+    assert "model=Qwen4-35B-A3B.gguf" in lines
+    assert "row=4" in lines
+    assert "baseline=census" in lines
+    assert "baseline_held_mib=2100" in lines
+    assert "baseline_cap_mib=12288" in lines
+    assert "baseline_tenants=llama-cuda-qwen3embedding-embed.service" in lines
+    assert "baseline_tenant_count=1" in lines
+    assert "config=ctx=131072 batch=4096 ubatch=1024 tps=42.15" in lines
+    assert "state=certified" in lines
+    assert "meas_state=certified" in lines
+    assert lines[-1] == "registry_state=kept_certified"
+
+
+def test_autotune_result_launch_collapse_preflight_and_cli(tmp_path: Path) -> None:
+    fail_file = tmp_path / "fail"
+    fail_file.write_text(
+        "\n".join(
+            [
+                "classification=resource_exhausted",
+                "config=ctx=65536 batch=4096 ubatch=1024 ngl=999",
+                "log=/tmp/bench.log",
+                "tail=cudaMalloc failed: out of memory",
+                "tail=failed to allocate KV buffer",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cli_out = tmp_path / "cli_result.env"
+    rc = cli_main(
+        [
+            "write-result",
+            "--out",
+            str(cli_out),
+            "--rc",
+            "1",
+            "--model",
+            "Big.gguf",
+            "--row",
+            "2",
+            "--fail-file",
+            str(fail_file),
+            "--final-registry-state",
+            "untested",
+        ]
+    )
+    assert rc == 0
+    launch_lines = cli_out.read_text(encoding="utf-8").splitlines()
+    assert launch_lines[:3] == [
+        "outcome=not_certified",
+        "stage=launch",
+        "classification=resource_exhausted",
+    ]
+    assert "reason=resource exhaustion (OOM / failed allocation)" in launch_lines
+    assert "config=ctx=65536 batch=4096 ubatch=1024 ngl=999" in launch_lines
+    assert "log=/tmp/bench.log" in launch_lines
+    assert "tail=cudaMalloc failed: out of memory" in launch_lines
+    assert "tail=failed to allocate KV buffer" in launch_lines
+    assert launch_lines[-1] == "registry_state=untested"
+
+    collapse_res = build_autotune_result(
+        rc=3,
+        collapse_detail="certified 5.0 tps vs 25.0 tps earlier (>=2x drop)",
+        exit3_reason="tps_collapse",
+        model_file="Collapse.gguf",
+        row_num="1",
+    )
+    collapse_text = render_autotune_result(collapse_res)
+    assert "stage=collapse" in collapse_text
+    assert "classification=adapter_degraded" in collapse_text
+    assert "detail=certified 5.0 tps vs 25.0 tps earlier (>=2x drop)" in collapse_text
+    assert "exit3_reason=tps_collapse" in collapse_text
+
+    clock_res = build_autotune_result(
+        rc=1,
+        preflight_stage="clock",
+        preflight_class="card_clamped",
+        preflight_detail="SM stayed at 45% (clamped)",
+        model_file="Clamp.gguf",
+        row_num="3",
+    )
+    clock_text = render_autotune_result(clock_res, clock_floor_pct=65)
+    assert "stage=clock" in clock_text
+    assert "classification=card_clamped" in clock_text
+    assert "below the 65% clock floor" in clock_text
+    assert "detail=SM stayed at 45% (clamped)" in clock_text

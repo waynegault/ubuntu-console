@@ -29,6 +29,12 @@ from tools.autotune.models import (
     SizingPlan,
     TtftStreamResult,
 )
+from tools.autotune.result import (
+    AutotuneResult,
+    build_autotune_result,
+    render_autotune_result,
+    write_autotune_result,
+)
 from tools.autotune.sizing import (
     anchors,
     build_sizing_plan,
@@ -48,6 +54,7 @@ from tools.autotune.verdicts import (
 )
 
 __all__ = [
+    "AutotuneResult",
     "ClampEvidenceResult",
     "ClockSampleStats",
     "ClockVerdictResult",
@@ -62,6 +69,7 @@ __all__ = [
     "beam_round_improved",
     "bench_preflight_step",
     "bench_request_once",
+    "build_autotune_result",
     "build_sizing_plan",
     "build_ttft_payload",
     "bus_trend",
@@ -81,9 +89,11 @@ __all__ = [
     "oom_remedy",
     "position_drift",
     "reasoning_flags",
+    "render_autotune_result",
     "sample_spread",
     "spec_monotonic_stop",
     "task_quality_probe",
     "ttft_preflight",
     "ttft_stream_probe",
+    "write_autotune_result",
 ]

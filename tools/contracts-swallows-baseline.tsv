@@ -52,6 +52,7 @@ unclassified	scripts/12-dashboard-help.sh	13
 unclassified	scripts/13-init.sh	7
 unclassified	scripts/14-wsl-extras.sh	9
 unclassified	scripts/_startup-env.sh	3
+# 2026-12-13 (Batch 2): scripts/autotune-model.sh (123 -> 0, v215) classified; row removed.
 # 2026-12-13 (Batch 1): scripts/02-error-handling.sh (28 -> 0, v12), scripts/09e-oc-health.sh
 # (25 -> 0, v39), scripts/11d-llm-gpu.sh (85 -> 0, v68), scripts/11e-llm-model.sh (44 -> 0, v204),
 # and tools/run-tests.sh (8 -> 0, v12) classified; all 5 rows removed (190 sites cleared).
@@ -59,7 +60,6 @@ unclassified	scripts/_startup-env.sh	3
 # probes + classified _bench_spawn swallows); tools/clean-orphans.sh went 40 -> 0 (v7 removed
 # row); stale scripts/11e-llm-model.sh (45 -> 44) and tools/lint.sh (12 -> 11) tightened.
 #
-unclassified	scripts/autotune-model.sh	123
 unclassified	scripts/load-vault-env.sh	9
 unclassified	bin/bench-timeout-runner.sh	9
 unclassified	bin/gpu-busy.sh	17
