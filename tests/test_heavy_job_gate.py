@@ -362,3 +362,57 @@ def test_the_prune_writes_nothing_for_a_narrowed_or_empty_collection() -> None:
         conftest._prune_vanished_nodeids(session)  # type: ignore[arg-type]
         assert cache.written == [], f"pruned on whole_tree={whole} collected={collected!r}"
         assert cache.get("cache/lastfailed") == stale
+
+
+def _run_selection(lock_path: Path, selection: list[str]) -> tuple[int, str]:
+    """Run a real pytest selection against a lock the real bin/heavy-job holds."""
+    env = _heavy_env(lock_path)
+    env["TAC_HEAVY_JOB_WAIT_S"] = "2"
+    env.pop("TEST_RUN_PIPE", None)
+    with _held_by_heavy_job(lock_path):
+        proc = subprocess.run(
+            [pytest_interpreter(), "-m", "pytest", *selection, "-q", "--no-header", "-p", "no:cacheprovider"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def test_a_busy_box_skips_only_the_bats_cases_and_still_runs_the_rest(tmp_path: Path) -> None:
+    """Catches the measured 2026-12-13 panel run that executed NOTHING.
+
+    A VS Code selection carried one BATS-bridge case plus ten pure-Python cases while a live
+    autotune held the lock; the old gate called ``pytest.exit(returncode=3)`` for the WHOLE
+    session, so the ten cases that never touch the card were lost with the one that needed it
+    and the panel showed "0 test(s), exit 3".
+
+    Wrong outcome detected: rc != 0 (the whole session cancelled) or the Python case not
+    reported, when only one item in the selection needs the box.
+    """
+    rc, combined = _run_selection(
+        tmp_path / "heavy-job.lock",
+        [
+            "tests",
+            "-k",
+            "dxg_tight_budget or test_the_queue_bound_is_an_hour_for_a_terminal_run_and_short_for_the_panel",
+        ],
+    )
+    assert rc == 0, f"a mixed selection was cancelled instead of narrowed (rc={rc}):\n{combined}"
+    assert "1 passed" in combined, combined
+    assert "1 skipped" in combined, combined
+    assert "BATS case(s) skipped" in combined, combined
+
+
+def test_an_all_bats_selection_still_refuses_rather_than_reporting_a_silent_zero(tmp_path: Path) -> None:
+    """The narrowing must not swallow a selection that has nothing left to run.
+
+    Wrong outcome detected: an all-BATS selection returning 0 with everything skipped — a
+    green that measured nothing, which is the shape the original refusal existed to prevent.
+    """
+    rc, combined = _run_selection(tmp_path / "heavy-job.lock", ["tests", "-k", "dxg_tight_budget"])
+    assert rc == 3, f"an all-BATS selection must stay NOT-RUN (rc={rc}):\n{combined}"
+    assert "refusing to start a saturating run" in combined, combined
