@@ -85,6 +85,21 @@ classify_with() {
     [ "$output" = "unclassified" ]
 }
 
+@test "a reset with no probe behind it is a state, not a crash (v223)" {
+    # Measured 2026-12-13 21:0x at ctx 38,912: `bench_ctx` resets /tmp/at-metrics-$$ before every
+    # probe, and that reset wrote an EMPTY line.  A caller reading the class before any probe
+    # wrote one therefore saw "" and printed "unclassified crash (no failure token recorded)" on
+    # a launch that never reached a request.  Catches: a reset that leaves no name, or a label
+    # that maps the named state back to a crash.
+    run bash -c 'source "$1"; _last_fail_label probe_not_run' _ "$HARNESS"
+    [ "$output" = "probe did not run (the launch never reached a request)" ]
+
+    # The reset itself must write that token — a shape guard on purpose, because the state only
+    # exists between two lines and no behaviour can observe it without launching a server.
+    run grep -c 'echo "0|0|probe_not_run" > "/tmp/at-metrics-\$\$"' "$SCRIPT"
+    [ "$output" -ge 1 ]
+}
+
 @test "the transport classes name themselves instead of reading as a crash (v218)" {
     # Measured 2026-12-13 at ctx 40,960: the server completed the sample (eval time 71813.99 ms
     # / 256 tokens) and the harness printed "unclassified crash (no failure token recorded)",

@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 222
+# Module Version: 223
+#   v223 (2026-12-13): the metrics reset names itself.  bench_ctx writes a transient class file
+#     before every probe, and it wrote an EMPTY line — so a caller reading the class before a
+#     probe had written one saw "" and printed `unclassified crash (no failure token recorded)`,
+#     measured at ctx 38,912 in the 20:46 sweep on a launch that never reached a request.  The
+#     reset now writes `probe_not_run`, labelled "probe did not run (the launch never reached a
+#     request)" — a different state with a different next step from any crash.
 #   v222 (2026-12-13): ONE version marker again.  The rebase replay left a second marker in the
 #     header (the v218 one), and tests/unit/11-module-versions.bats refuses a file carrying two.
 #     The entries beneath are unchanged; only the duplicate marker line is gone.
@@ -4122,8 +4128,14 @@ bench_ctx() {
     local c="$1" b="$2" u="$3" samples="${4:-1}" mmap_mode="${5:-auto}" override_ngl="${6:-}"
     local mode="${7:-quick}" kv_k="${8:-q8_0}" kv_v="${9:-q8_0}"
     _BENCH_FAIL_TYPE=""
+    # THE RESET CARRIES A NAME (v223, measured 2026-12-13 21:0x).  This wrote an EMPTY line, so a
+    # caller that read the class before a probe had written one saw "" and printed
+    # `unclassified crash (no failure token recorded)` — measured at ctx 38,912 in the 20:46
+    # sweep, on a launch that never reached a request (the file was the 1-byte newline this line
+    # leaves).  "No probe has reported yet" is its own state with its own next step, and it must
+    # not read as a crash.
     # swallow-ok: best-effort reset of transient metrics file before probe
-    echo "" > "/tmp/at-metrics-$$" 2>/dev/null || true
+    echo "0|0|probe_not_run" > "/tmp/at-metrics-$$" 2>/dev/null || true
 
     if [[ $samples -eq 1 ]]; then
         local tps; tps=$(bench_once "$c" "$b" "$u" "$mmap_mode" "$override_ngl" "$mode" "$kv_k" "$kv_v") || { echo ""; return 1; }
@@ -4446,6 +4458,7 @@ _last_fail_label() {
         request_timeout)      printf '%s\n' "request timed out at the client bound" ;;
         response_truncated)   printf '%s\n' "server closed before the response completed" ;;
         probe_error)          printf '%s\n' "probe failed on the wire" ;;
+        probe_not_run)        printf '%s\n' "probe did not run (the launch never reached a request)" ;;
         probe_no_metrics)     printf '%s\n' "probe wrote no metrics (plumbing gap, not the model)" ;;
         loader_crash_unknown) printf '%s\n' "unclassified crash" ;;
         "")                   printf '%s\n' "unclassified crash (no failure token recorded)" ;;
