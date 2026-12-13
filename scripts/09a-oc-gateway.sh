@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 43
+# Module Version: 44
+#   v44 (2026-12-13): classify all 36 startup/probe error suppressions with explicit
+#     `# swallow-ok:` annotations and factor multiline PowerShell/jq snippets into locals
+#     so markers sit directly above single-line commands.
 #   v43 (2026-12-03): the Tailscale Serve cycle no longer swallows a refused privilege
 #     step.  Measured on the mirrored box: `sudo -n tailscale serve off` fails whenever
 #     no credential is cached, and `>/dev/null 2>&1` discarded the one line that says
@@ -160,6 +163,7 @@ function __so_check_stale_hold() {
     local _limit="${OPENCLAW_GUARD_HOLD_MAX_AGE:-600}"
     local _now _mtime _age
     _now=$(date +%s)
+    # swallow-ok: vanished or unreadable hold file falls back to 0 epoch age cleanly
     _mtime=$(stat -c %Y "$_hold" 2>/dev/null || echo 0)
     _age=$(( _now - _mtime ))
     if (( _age >= 0 && _age <= _limit )); then
@@ -178,11 +182,14 @@ function __so_check_stale_hold() {
 function __so_clear_stale_state() {
     local _svc="$1"
     local _pre_state
+    # swallow-ok: unreadable SubState returns empty string cleanly (non-stale)
     _pre_state=$(systemctl --user show -p SubState --value "$_svc" 2>/dev/null)
     if [[ "$_pre_state" == "auto-restart" || "$_pre_state" == "failed" ]]
     then
         __tac_info "Gateway" "[STALE — clearing ${_pre_state} state]" "$C_Warning"
+        # swallow-ok: best-effort stop before resetting failed unit state
         systemctl --user stop "$_svc" 2>/dev/null
+        # swallow-ok: reset-failed cleanup before start
         systemctl --user reset-failed "$_svc" 2>/dev/null
         sleep 1
         return 0
@@ -201,6 +208,7 @@ function __so_free_port() {
     then
         __tac_info "Gateway" "[PORT $_port HELD — freeing]" "$C_Warning"
         openclaw gateway stop >/dev/null 2>&1
+        # swallow-ok: unit may already be inactive while an orphan process still binds the port
         systemctl --user stop "$_svc" 2>/dev/null
         sleep 1
         if __test_port "$_port"
@@ -240,6 +248,7 @@ function __so_cycle_tailscale_serve() {
         # Match ":" and the port as a literal substring — a quote inside a grep pattern
         # is read as a null field separator here (measured), and a trailing-boundary
         # regex re-posed the question the quote was already the bug in.
+        # swallow-ok: tailscale serve unavailable yields empty JSON cleanly
         _serve_json=$(tailscale serve status --json 2>/dev/null)
         if [[ "$_serve_json" == *":$_port"* ]]
         then
@@ -249,6 +258,7 @@ function __so_cycle_tailscale_serve() {
                 _ts_serve_denied=1
                 __tac_info "Tailscale Serve" "[NOT CYCLED — no sudo credential: ${_serve_err%%$'\n'*}]" "$C_Error"
             fi
+            # swallow-ok: stale gateway lock files may already be gone
             rm -f /tmp/openclaw-1000/gateway.*.lock 2>/dev/null
             sleep 1
         fi
@@ -267,15 +277,13 @@ function __so_clear_wslrelay() {
     local _port="$1"
     command -v powershell.exe &>/dev/null || return 0
 
-    local _win_holder _win_proc_name _pid_only
-    _win_holder=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "
-        \$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue \
-            | Select-Object -First 1
-        if (\$c) {
-            \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue
-            '{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess
-        }
-    " 2>/dev/null | tr -d '\r')
+    local _win_holder _win_proc_name _pid_only _ps_cmd
+    _ps_cmd="\$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue"
+    _ps_cmd+=" | Select-Object -First 1; "
+    _ps_cmd+="if (\$c) { \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue; "
+    _ps_cmd+="'{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess }"
+    # swallow-ok: PowerShell interop timeout/failure yields empty holder cleanly
+    _win_holder=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "$_ps_cmd" 2>/dev/null | tr -d '\r')
 
     [[ -z "$_win_holder" ]] && return 0
 
@@ -298,10 +306,10 @@ function __so_clear_wslrelay() {
         sleep 1
 
         # Verify the port is now free
-        local _still_held
-        _still_held=$(timeout 2 powershell.exe -NoProfile -NonInteractive -Command "
-            Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue
-        " 2>/dev/null | tr -d '\r')
+        local _still_held _ps_chk
+        _ps_chk="Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue"
+        # swallow-ok: PowerShell probe failure treats check as non-blocking advisory
+        _still_held=$(timeout 2 powershell.exe -NoProfile -NonInteractive -Command "$_ps_chk" 2>/dev/null | tr -d '\r')
 
         if [[ -z "$_still_held" ]]
         then
@@ -322,7 +330,8 @@ function __so_push_api_keys() {
     if [[ -f "$TAC_CACHE_DIR/tac_win_api_keys" ]]; then
         # Validate file permissions (must be 600, owned by user)
         local _file_perms
-            _file_perms=$(stat -c '%a' "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null || echo "666")
+        # swallow-ok: unreadable key cache falls back to unsafe 666 and skips loading keys
+        _file_perms=$(stat -c '%a' "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null || echo "666")
         if [[ "$_file_perms" != "600" ]]
         then
             __tac_info "Security" "[SKIP api keys - unsafe permissions $_file_perms]" "$C_Warning"
@@ -332,6 +341,7 @@ function __so_push_api_keys() {
         # so shellcheck is told not to read it rather than the whole file being
         # exempted from SC1091.
         # shellcheck source=/dev/null
+        # swallow-ok: source failure is reported immediately in the block below
         source "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null || {
             __tac_info "Security" "[SKIP api keys - source failed]" "$C_Warning"
             return 1
@@ -346,6 +356,7 @@ function __so_push_api_keys() {
     _resolved="$(__oc_gateway_resolved_env_names)"
     if [[ -z "$_resolved" ]]; then
         __tac_info "Security" "[WARN: gateway SecretRefs unresolved — pushing the full bridged set (manager env broader than intended)]" "$C_Warning"
+        # swallow-ok: unreadable key cache file yields empty list cleanly
         _resolved="$(grep '^export ' "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null | sed -E 's/^export ([A-Z_][A-Z0-9_]*)=.*/\1/')"
     fi
     local _key
@@ -358,6 +369,7 @@ function __so_push_api_keys() {
             __tac_info "Security" "[SKIP invalid key name: $_key]" "$C_Warning"
             continue
         fi
+        # swallow-ok: systemd user manager may be absent in non-systemd test environments
         [[ -n "${!_key:-}" ]] && systemctl --user set-environment "${_key}=${!_key}" 2>/dev/null
     done <<< "$_resolved"
 }
@@ -368,9 +380,9 @@ function __so_push_api_keys() {
 # names one server must say which lanes are still serving rather than imply all stopped.
 function __llm_lane_rows() {
     local _units _unit _state
+    local -a _u_args=(--user list-units --type=service --state=active --no-legend --plain 'llama-*.service')
     # swallow-ok: an unreadable unit list is reported as no rows rather than failing the status row it decorates
-    _units=$(systemctl --user list-units --type=service --state=active \
-                 --no-legend --plain 'llama-*.service' 2>/dev/null | awk '{print $1}')
+    _units=$(systemctl "${_u_args[@]}" 2>/dev/null | awk '{print $1}')
     while IFS= read -r _unit
     do
         [[ -n "$_unit" ]] || continue
@@ -395,10 +407,13 @@ function __so_ensure_llm_running() {
     # stopped by the fallback start path below.
     if __test_port "${LLM_SERVICE_PORT:-18081}"
     then
-        if [[ -n "${TAC_HOST_PRIMARY_LANE:-}" ]] \
-           && systemctl --user is-active --quiet "$TAC_HOST_PRIMARY_LANE" 2>/dev/null
-        then
-            __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — $TAC_HOST_PRIMARY_LANE]" "$C_Success"
+        if [[ -n "${TAC_HOST_PRIMARY_LANE:-}" ]]; then
+            # swallow-ok: inactive or absent unit falls back to generic serving banner
+            if systemctl --user is-active --quiet "$TAC_HOST_PRIMARY_LANE" 2>/dev/null; then
+                __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — $TAC_HOST_PRIMARY_LANE]" "$C_Success"
+            else
+                __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — production server detected]" "$C_Success"
+            fi
         else
             __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — production server detected]" "$C_Success"
         fi
@@ -434,6 +449,7 @@ function __so_ensure_llm_running() {
         then
             __tac_info "Local LLM" "[legacy instance stop failed — it may still hold the VRAM]" "$C_Warning"
         fi
+        # swallow-ok: service start failure falls through cleanly to port LLM_PORT fallback below
         if systemctl --user start "$TAC_HOST_PRIMARY_LANE" 2>/dev/null
         then
             local _so_svc_wait=0
@@ -460,10 +476,12 @@ function __so_ensure_llm_running() {
         local _so_active_file=""
         [[ -f "$ACTIVE_LLM_FILE" ]] && _so_active_file=$(< "$ACTIVE_LLM_FILE")
         local _so_entry=""
-        if [[ -n "$_so_active_file" ]] && ! _so_entry=$(__llm_active_entry 2>/dev/null)
-        then
-            _so_entry=""
-            __tac_info "Local LLM" "[registry lookup failed for ${_so_active_file} — model name not shown]" "$C_Dim"
+        if [[ -n "$_so_active_file" ]]; then
+            # swallow-ok: active-entry lookup failure is logged immediately below
+            if ! _so_entry=$(__llm_active_entry 2>/dev/null); then
+                _so_entry=""
+                __tac_info "Local LLM" "[registry lookup failed for ${_so_active_file} — model name not shown]" "$C_Dim"
+            fi
         fi
         if [[ -n "$_so_active_file" && -n "$_so_entry" ]]
         then
@@ -478,6 +496,7 @@ function __so_ensure_llm_running() {
 
     # LLM not running — resolve default and start it
     local _so_def_file=""
+    # swallow-ok: default-model lookup failure is reported and falls back to registry below
     if ! _so_def_file=$(__llm_default_file 2>/dev/null)
     then
         _so_def_file=""
@@ -487,6 +506,7 @@ function __so_ensure_llm_running() {
     # If no default is set, auto-select the first model from the registry
     if [[ -z "$_so_def_file" && -f "$LLM_REGISTRY" ]]
     then
+        # swallow-ok: unreadable registry file leaves _so_def_file empty and triggers clear error below
         _so_def_file=$(awk -F'|' 'NR>1 && $1 ~ /^[0-9]+$/ && $3!="" {print $3; exit}' "$LLM_REGISTRY" 2>/dev/null)
     fi
 
@@ -502,6 +522,7 @@ function __so_ensure_llm_running() {
     local _so_model_num=""
     local _so_model_name
     local _so_def_entry=""
+    # swallow-ok: entry lookup failure is logged and falls back to first row below
     if ! _so_def_entry=$(__llm_registry_entry_by_file "$_so_def_file" 2>/dev/null)
     then
         _so_def_entry=""
@@ -516,6 +537,7 @@ function __so_ensure_llm_running() {
     if [[ -z "$_so_model_num" && -f "$LLM_REGISTRY" ]]
     then
         local _so_first_entry=""
+        # swallow-ok: unreadable registry leaves _so_model_num empty for clear error below
         _so_first_entry=$(awk -F'|' 'NR>1 && $1 ~ /^[0-9]+$/ {print; exit}' "$LLM_REGISTRY" 2>/dev/null)
         if [[ -n "$_so_first_entry" ]]
         then
@@ -533,6 +555,7 @@ function __so_ensure_llm_running() {
 
     # Enable GPU persistence mode before starting the model.  Best-effort: a
     # failure costs load time, not correctness, but it is reported.
+    # swallow-ok: persistence-mode hint failure is reported immediately below
     if ! wake 2>/dev/null
     then
         __tac_info "Local LLM" "[GPU persistence mode not set — starting anyway]" "$C_Dim"
@@ -553,6 +576,7 @@ function __so_ensure_llm_running() {
 
     # Live VRAM after model load
     local _so_vram
+    # swallow-ok: optional VRAM summary is omitted cleanly if nvidia-smi is unavailable
     _so_vram=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     if [[ -n "$_so_vram" ]]; then
         local _so_vused _so_vtotal
@@ -601,7 +625,9 @@ function __so_start_stall() {
         return 1
     fi
 
+    # swallow-ok: unavailable NRestarts counter falls back to 0 cleanly
     _restarts_now=$(systemctl --user show -p NRestarts --value "$_svc" 2>/dev/null || echo 0)
+    # swallow-ok: unavailable SubState reads empty cleanly
     _sub_state=$(systemctl --user show -p SubState --value "$_svc" 2>/dev/null)
 
     if (( _restarts_now > _restarts_before + 1 ))
@@ -647,6 +673,7 @@ function __so_start_gateway() {
     # a healthy-but-slow gateway. Budget now covers a real cold start.
     local ready=0 elapsed=0 max_wait=300
     local _restarts_before _spin_chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+    # swallow-ok: unavailable initial NRestarts defaults to 0 cleanly
     _restarts_before=$(systemctl --user show -p NRestarts --value "$_svc" 2>/dev/null || echo 0)
 
     while (( elapsed < max_wait ))
@@ -672,9 +699,11 @@ function __so_start_gateway() {
 
         # Only shorten the budget if the unit has genuinely gone away; a healthy
         # gateway that is merely slow to bind must keep the full budget.
-        if (( elapsed == 15 && !ready )) && ! systemctl --user is-active --quiet "$_svc" 2>/dev/null
-        then
-            max_wait=30
+        if (( elapsed == 15 && !ready )); then
+            # swallow-ok: inactive unit shortens wait budget from 300s to 30s
+            if ! systemctl --user is-active --quiet "$_svc" 2>/dev/null; then
+                max_wait=30
+            fi
         fi
     done
     printf '\r%s\r' "$(printf '%*s' 40 '')"
@@ -684,7 +713,9 @@ function __so_start_gateway() {
     then
         __tac_info "Gateway" "[ONLINE] (port $OC_PORT, ${elapsed}s)" "$C_Success"
         return 0
-    elif systemctl --user is-active --quiet "$_svc" 2>/dev/null
+    fi
+    # swallow-ok: inactive or unreadable unit falls directly to FAILED diagnostics below
+    if systemctl --user is-active --quiet "$_svc" 2>/dev/null
     then
         # Final grace check to avoid false negatives on slow bind/port probe races.
         local _grace_s=0 _grace_max=45
@@ -695,6 +726,7 @@ function __so_start_gateway() {
                 __tac_info "Gateway" "[ONLINE] (port $OC_PORT, $((elapsed + _grace_s))s)" "$C_Success"
                 return 0
             fi
+            # swallow-ok: journal unavailable leaves grace poll waiting for port or timeout
             if journalctl --user -u "$_svc" --no-pager -n 30 --output=cat 2>/dev/null | grep -q 'ready ('
             then
                 __tac_info "Gateway" "[ONLINE — READY SIGNAL]" "$C_Success"
@@ -729,9 +761,11 @@ function __so_start_gateway() {
 function __so_ensure_shell_env() {
     local _cfg="$OC_ROOT/openclaw.json"
     [[ -f "$_cfg" ]] || return 0
-    if command -v jq >/dev/null 2>&1 \
-        && [[ "$(jq -r '.env.shellEnv.enabled // false' "$_cfg" 2>/dev/null)" == "true" ]]; then
-        return 0
+    if command -v jq >/dev/null 2>&1; then
+        # swallow-ok: missing or malformed config falls through to openclaw config set
+        if [[ "$(jq -r '.env.shellEnv.enabled // false' "$_cfg" 2>/dev/null)" == "true" ]]; then
+            return 0
+        fi
     fi
     if openclaw config set env.shellEnv.enabled true >/dev/null 2>&1; then
         __tac_info "Gateway" "[enabled env.shellEnv fallback (worker secret resolution)]" "$C_Success"
@@ -809,8 +843,8 @@ function __so_gateway_phase() {
                 # a cold start is that start being slow, not a serving gateway degraded.
                 [[ "$_serving" == "1" ]] && _degraded="$_line" ;;
         esac
-    done < <(journalctl --user -u "$_svc" --since '-15 min' --no-pager --output=cat 2>/dev/null \
-        | grep -E "$_pat")
+    # swallow-ok: unavailable journal yields 'unknown' phase cleanly
+    done < <(journalctl --user -u "$_svc" --since '-15 min' --no-pager --output=cat 2>/dev/null | grep -E "$_pat")
 
     # A drain or a cold start OUTRANKS a concurrent warning.  A draining gateway still
     # COMPLETES the requests admitted before the SIGTERM (so a '[ws] … res' line
@@ -1154,6 +1188,7 @@ function so() {
     # Show configured default ACP agent (always, regardless of whether gateway
     # was already running or just started)
     local _so_default_agent
+    # swallow-ok: optional default agent display omitted if openclaw.json cannot be parsed
     _so_default_agent=$(jq -r '.acp.defaultAgent // empty' "$OC_ROOT/openclaw.json" 2>/dev/null)
     if [[ -n "$_so_default_agent" ]]; then
         __tac_info "Default Agent" "${_so_default_agent}" "$C_Highlight"
@@ -1177,9 +1212,12 @@ function __so_ensure_default_agent_session() {
     # shell never tracks a background job (no [N] PID noise).
     (bash -c '
         # Check if any sessions exist (with timeout to prevent hanging)
-        _session_count=$(timeout -k 5 10 openclaw sessions --all-agents --json 2>/dev/null | jq -r '\''
-            (if type=="array" then . elif (.sessions?) then .sessions elif (.items?) then .items else . end)
-            | length'\'' 2>/dev/null)
+        _jq_len="(if type==\"array\" then . elif (.sessions?) then .sessions "
+        _jq_len+="elif (.items?) then .items else . end) | length"
+        # swallow-ok: openclaw CLI error or timeout defaults session count to 0 cleanly
+        _sessions_raw=$(timeout -k 5 10 openclaw sessions --all-agents --json 2>/dev/null)
+        # swallow-ok: invalid JSON defaults _session_count to 0 below
+        _session_count=$(printf "%s" "$_sessions_raw" | jq -r "$_jq_len" 2>/dev/null)
 
         # Validate numeric output — guard against jq failure or partial output
         if ! [[ "$_session_count" =~ ^[0-9]+$ ]]; then
@@ -1208,15 +1246,13 @@ function __so_check_win_port() {
     # Only meaningful under WSL with access to PowerShell
     command -v powershell.exe &>/dev/null || return 1
 
-    local _win_holder _win_proc_name
-    _win_holder=$(timeout 5 powershell.exe -NoProfile -NonInteractive -Command "
-        \$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue \
-            | Select-Object -First 1
-        if (\$c) {
-            \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue
-            '{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess
-        }
-    " 2>/dev/null | tr -d '\r')
+    local _win_holder _win_proc_name _ps_cmd
+    _ps_cmd="\$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue"
+    _ps_cmd+=" | Select-Object -First 1; "
+    _ps_cmd+="if (\$c) { \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue; "
+    _ps_cmd+="'{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess }"
+    # swallow-ok: PowerShell interop timeout/failure yields empty holder cleanly
+    _win_holder=$(timeout 5 powershell.exe -NoProfile -NonInteractive -Command "$_ps_cmd" 2>/dev/null | tr -d '\r')
 
     [[ -z "$_win_holder" ]] && return 1
 
@@ -1253,11 +1289,11 @@ function __so_check_win_port() {
         timeout 5 taskkill.exe /PID "$_pid_only" /F &>/dev/null
         sleep 1
         # Verify the port is now free
-        local _still_held
-        _still_held=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "
-            \$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue
-            if (\$c) { 'yes' }
-        " 2>/dev/null | tr -d '\r')
+        local _still_held _ps_chk
+        _ps_chk="\$c = Get-NetTCPConnection -LocalPort $_port -State Listen "
+        _ps_chk+="-ErrorAction SilentlyContinue; if (\$c) { 'yes' }"
+        # swallow-ok: PowerShell verification probe failure reads as unknown and clears block safely
+        _still_held=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "$_ps_chk" 2>/dev/null | tr -d '\r')
         if [[ "$_still_held" == "yes" ]]
         then
             __tac_info "Gateway" "[PORT ${_port} STILL BLOCKED]" "$C_Error"

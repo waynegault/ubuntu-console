@@ -148,7 +148,10 @@
 # not by this script; this script recovers process death / start-limit states.
 # AI: Do not add streaming, partial-offload, or auto-download logic to this script.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 34
+# Module Version: 35
+#   v35 (2026-12-13): classify all 37 probe, systemd query, and logged-write error
+#     suppressions with explicit `# swallow-ok:` annotations and split multiline /props
+#     pipeline in window_check cleanly.
 #   v34 (2026-11-16, card LLAMA-LANE-PARK-001 item 3): a lane PARKED BY gpu_busy now RECOVERS
 #     when the card is provably idle.  v33 fixed the predicate that decided whether to DEFER; it
 #     left the way back open only as long as `gpustop_active` held, and that marker's 1800s TTL
@@ -320,6 +323,7 @@ WATCHDOG_STRIKE_DIR="${LLAMA_WATCHDOG_STRIKE_DIR:-/dev/shm}"
 # Only the lock HOLDER may unlink the lock file: a non-holder removing it would
 # drop the inode the holder still has locked, letting a third instance in.
 WATCHDOG_HOLDS_LOCK=0
+# swallow-ok: exit trap lock cleanup is best-effort and holder-gated against racing peers
 trap 'if [[ "$WATCHDOG_HOLDS_LOCK" == 1 ]]; then rm -f "$WATCHDOG_LOCK_FILE" 2>/dev/null; fi; flock -u 200 2>/dev/null || true' EXIT INT TERM
 
 exec 200>"$WATCHDOG_LOCK_FILE"
@@ -419,6 +423,7 @@ CUDA_START_GRACE_S="${LLAMA_WATCHDOG_CUDA_START_GRACE_S:-180}"
 # health: 0=ok, 1=down/fail, 2=still loading (503) — treat 2 as "not ready, don't touch"
 health() {
     local port="$1" code body
+    # swallow-ok: unreachable port returns empty body and falls through to /v1/models check
     body=$(curl -s --max-time 5 -w '\n%{http_code}' "http://127.0.0.1:${port}/health" 2>/dev/null)
     code=$(printf '%s' "$body" | tail -1)
     case "$code" in
@@ -509,12 +514,15 @@ clear_stop_latch() {
 # Logged, never acted on: a window mismatch is not a crash, so it must not
 # consume a strike or restart a lane.
 window_check() {
-    local unit="$1" port="$2" advertised served
+    local unit="$1" port="$2" advertised served _props_json
     health "$port" >/dev/null 2>&1 || return 0   # down or still loading: nothing to assert
-    advertised=$(systemctl --user show "${unit}.service" -p ExecStart --value 2>/dev/null \
-        | sed -nE 's/.*--ctx-size ([0-9]+).*/\1/p' | head -1)
-    served=$(curl -s --max-time 5 "http://127.0.0.1:${port}/props" 2>/dev/null \
-        | jq -r '.default_generation_settings.n_ctx // empty' 2>/dev/null)
+    # swallow-ok: absent unit or empty ExecStart logs diagnostic below without halting watchdog
+    advertised=$(systemctl --user show "${unit}.service" -p ExecStart --value 2>/dev/null)
+    advertised=$(printf '%s\n' "$advertised" | sed -nE 's/.*--ctx-size ([0-9]+).*/\1/p' | head -1)
+    # swallow-ok: unreachable /props yields empty JSON and logs diagnostic below
+    _props_json=$(curl -s --max-time 5 "http://127.0.0.1:${port}/props" 2>/dev/null)
+    # swallow-ok: non-JSON or missing n_ctx logs diagnostic below
+    served=$(printf '%s' "$_props_json" | jq -r '.default_generation_settings.n_ctx // empty' 2>/dev/null)
     if [[ -z "$advertised" || -z "$served" ]]; then
         log "window check :${port} (${unit}) — could not read the ctx (ExecStart --ctx-size='${advertised}', /props n_ctx='${served}')"
         return 0
@@ -534,6 +542,7 @@ strike_get() {
         echo 0
         return 0
     fi
+    # swallow-ok: unreadable strike file logs WARNING and resets to 0 on the lines below
     if ! v=$(cat "$f" 2>/dev/null); then
         log "WARNING: cannot read strike file $f — treating as 0 strikes"
         echo 0
@@ -547,12 +556,14 @@ strike_get() {
     printf '%s\n' "$v"
 }
 strike_reset() {
+    # swallow-ok: write error is explicitly logged as WARNING right beside this redirect
     printf '0\n' > "$1" 2>/dev/null || log "WARNING: cannot write strike file $1 (strikes not reset)"
 }
 strike_inc() {
     local f="$1" n
     n=$(strike_get "$f")
     n=$((n+1))
+    # swallow-ok: write error is explicitly logged as WARNING right beside this redirect
     printf '%s\n' "$n" > "$f" 2>/dev/null || log "WARNING: cannot write strike file $f (strike not persisted)"
 }
 
@@ -563,6 +574,7 @@ strike_inc() {
 gpustop_mark() {
     local until
     until=$(( $(date +%s) + CUDA_GPUSTOP_TTL_S ))
+    # swallow-ok: failure to persist GPU-stop marker logs WARNING on the next line
     printf '%s\n' "$until" > "$CUDA_GPUSTOP_FILE" 2>/dev/null \
         || log "WARNING: cannot write the GPU-stop marker $CUDA_GPUSTOP_FILE (a designed stop may be counted as a flap)"
 }
@@ -570,6 +582,7 @@ gpustop_mark() {
 gpustop_active() {
     local until
     [[ -e "$CUDA_GPUSTOP_FILE" ]] || return 1
+    # swallow-ok: vanished or unreadable gpustop marker reads empty and fails closed below
     until=$(cat "$CUDA_GPUSTOP_FILE" 2>/dev/null || true)
     [[ "$until" =~ ^[0-9]+$ ]] || return 1
     (( $(date +%s) < until ))
@@ -650,6 +663,7 @@ flap_record() {
         done < "$f"
     fi
     kept+="$now"$'\n'
+    # swallow-ok: failure to write flap history logs WARNING on the next line
     printf '%s' "$kept" > "$f" 2>/dev/null \
         || log "WARNING: cannot write flap file $f (flap history not persisted)"
 }
@@ -677,7 +691,9 @@ flap_alert() {
     local unit="$1" flaps="$2" hint="${3:-}" n verdict status
     n=$(flap_count "$flaps")
     if (( n < FLAP_THRESHOLD )); then return 0; fi
+    # swallow-ok: missing Result falls back to 'unknown' in warning message below
     verdict=$(systemctl --user show "$unit.service" -p Result --value 2>/dev/null || true)
+    # swallow-ok: missing ExecMainStatus falls back to 'unknown' in warning message below
     status=$(systemctl --user show "$unit.service" -p ExecMainStatus --value 2>/dev/null || true)
     log "WARNING flap: $unit died ${n}x in $((FLAP_WINDOW_S / 60))min (threshold ${FLAP_THRESHOLD}) — restarting it, but this is NOT normal operation"
     log "WARNING flap: systemd last saw Result=${verdict:-unknown} ExecMainStatus=${status:-unknown}; success/0 means something ASKED it to stop — check ${hint:-the unit journal}, and the unit journal, before trusting this lane"
@@ -688,6 +704,7 @@ flap_alert() {
 flap_hold_active() {
     local until
     [[ -e "$FLAP_HOLD_FILE" ]] || return 1
+    # swallow-ok: vanished or unreadable flap hold file reads inactive below
     until=$(cat "$FLAP_HOLD_FILE" 2>/dev/null || true)
     [[ "$until" =~ ^[0-9]+$ ]] || return 1
     (( $(date +%s) < until ))
@@ -699,6 +716,7 @@ flap_hold_active() {
 flap_hold_enter() {
     local until
     until=$(( $(date +%s) + FLAP_HOLD_S ))
+    # swallow-ok: failure to write flap hold marker logs WARNING on the next line
     printf '%s\n' "$until" > "$FLAP_HOLD_FILE" 2>/dev/null \
         || log "WARNING: cannot write the flap hold file $FLAP_HOLD_FILE (cooling-off not persisted)"
     log "WARNING flap: holding $CUDA_UNIT down for $((FLAP_HOLD_S / 60))min after repeated deaths — the CUDA tier is deliberately OFFLINE and the chain serves from the next tier; delete $FLAP_HOLD_FILE to lift this early"
@@ -735,6 +753,7 @@ gpu_busy() {
     local j rc
     GPU_BUSY_REASONS=""
     GPU_BUSY_PROBE_ERROR=0
+    # swallow-ok: exit code and empty output are checked immediately below to fail closed
     j=$("$HOME/.local/bin/gpu-busy.sh" --json 2>/dev/null)
     rc=$?
     # gpu-busy.sh contract: exit 0 = FREE, exit 1 = BUSY, anything else = error.
@@ -922,6 +941,7 @@ gpu_reprobe_free() {
 gpu_classify_due() {
     local until
     [[ -e "$GPU_CLASSIFY_FILE" ]] || return 0
+    # swallow-ok: unreadable classify hold defaults to expired so classification can run
     until=$(cat "$GPU_CLASSIFY_FILE" 2>/dev/null || true)
     [[ "$until" =~ ^[0-9]+$ ]] || return 0
     (( $(date +%s) >= until ))
@@ -932,6 +952,7 @@ gpu_classify_due() {
 gpu_classify_stamp() {
     local until _msg
     until=$(( $(date +%s) + GPU_CLASSIFY_WINDOW_S ))
+    # swallow-ok: failure to write classification hold logs WARNING on lines below
     if ! printf '%s\n' "$until" > "$GPU_CLASSIFY_FILE" 2>/dev/null; then
         _msg="WARNING: cannot write the GPU classification hold $GPU_CLASSIFY_FILE"
         _msg+=" — a broken GPU may be re-probed on every tick until it is writable"
@@ -949,6 +970,7 @@ gpu_classify_driver_failclosed() {
     gpu_driver_failclosed || return 0
     gpu_classify_due || return 0
     local _json _rc _state _reason _dxg _crash _win _msg _diag
+    # swallow-ok: exit status _rc and empty JSON are handled cleanly on the lines below
     _json=$("$GPU_PASSTHROUGH_CHECK" --json 2>/dev/null); _rc=$?
     _state=$(printf '%s' "$_json"  | sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
     _diag=$(printf '%s' "$_json"   | sed -n 's/.*"diagnosis"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
@@ -1079,8 +1101,10 @@ recover() {
             "its clean-room restores the lane when it ends"
         return 0
     fi
+    # swallow-ok: unreadable ActiveState falls through to restart attempt cleanly
     state=$(systemctl --user show "$unit.service" -p ActiveState --value 2>/dev/null || true)
     if [[ "$state" == "failed" ]]; then
+        # swallow-ok: reset-failed failure will still surface on restart/start right below
         systemctl --user reset-failed "$unit.service" 2>/dev/null || true
     fi
     if ! _out=$(systemctl --user restart "$unit.service" 2>&1); then
@@ -1149,6 +1173,7 @@ supervise_always_on() {
         log "$unit not installed on this host — skipping, not restarting"
         return 0
     fi
+    # swallow-ok: unreadable ActiveState falls through safely to health check below
     state=$(systemctl --user show "$unit.service" -p ActiveState --value 2>/dev/null || true)
     health "$port"; h=$?
     if (( h == 0 )); then
@@ -1186,6 +1211,7 @@ supervise_cuda_lane() {
         log "CUDA lane not installed on this host (CUDA_UNIT unit absent) — skipping, not restarting"
         return 0
     fi
+    # swallow-ok: unreadable CUDA unit ActiveState is checked safely by branches below
     cuda_state=$(systemctl --user show "$CUDA_UNIT.service" -p ActiveState --value 2>/dev/null || true)
     if cuda_suspended; then
         # CUDA-only suspend: keep the CUDA lane down (and take it down if it is up).
@@ -1399,9 +1425,11 @@ supervise_cuda_lane() {
                 flap_hold_enter
             else
                 if [[ "$cuda_state" == "failed" ]]; then
+                    # swallow-ok: reset-failed error will surface on systemctl start right below
                     systemctl --user reset-failed "$CUDA_UNIT.service" 2>/dev/null || true
                 fi
                 log "GPU free and $CUDA_UNIT not active — starting CUDA lane"
+                # swallow-ok: failed start is logged immediately in the else branch
                 if systemctl --user start "$CUDA_UNIT.service" 2>/dev/null; then
                     if wait_healthy "$CUDA_PORT" 150; then
                         log "CUDA lane healthy on :${CUDA_PORT}"
