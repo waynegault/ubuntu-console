@@ -462,6 +462,31 @@ EOF
     [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
 }
 
+@test "sample-spread: one stray sample does not decide a row (v209)" {
+    local fn="$SANDBOX/spread.sh"
+    sed -n '/^__autotune_sample_spread()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+
+    # The five samples a real row produced at 2026-12-13 00:17, where (max-min)/max read 34.70%
+    # and stamped INDICATIVE a row whose median was 85.29 against a certified 82.76.
+    # Criterion: a spread the median already ignores one extreme of must not be decided by it.
+    read -r full trimmed <<< "$(__autotune_sample_spread 85.29 89.62 84.22 59.08 90.48)"
+    [[ "$full" == "34.70" ]] || { echo "the full spread must still be reported (got '$full')"; return 1; }
+    awk -v t="$trimmed" 'BEGIN{exit !(t < 25)}' \
+        || { echo "four samples within 7% must clear the 25% tolerance (got '$trimmed')"; return 1; }
+
+    # A GENUINE decline moves adjacent samples and must survive the trim, or this change would
+    # turn every two-bad-sample collapse into a certificate.
+    read -r full trimmed <<< "$(__autotune_sample_spread 85 89 40 42 84)"
+    awk -v t="$trimmed" 'BEGIN{exit !(t > 25)}' \
+        || { echo "a 2-of-5 collapse was trimmed away (got '$trimmed')"; return 1; }
+
+    # Fewer than four samples have no pair to trim, so the figure is unchanged.
+    read -r full trimmed <<< "$(__autotune_sample_spread 80 84)"
+    [[ "$full" == "$trimmed" ]] || { echo "a 2-sample row must not be trimmed"; return 1; }
+}
+
 @test "collapse-baseline: an empty-cache probe is not compared with a filled certification (v207)" {
     local fn="$SANDBOX/collapse.sh"
     {

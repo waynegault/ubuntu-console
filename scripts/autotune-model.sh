@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 208
+# Module Version: 209
+#   v209 (2026-12-13): the sample-spread verdict trims the single high and single low sample, so
+#     it agrees with the median it sits beside.  Measured 00:17 on row 1: `samples: 85.29 89.62
+#     84.22 59.08 90.48` — four within 7% and one at 59.08 — read as a 34.70% spread and stamped
+#     INDICATIVE a row whose median (85.29) beat its certified 82.76.  A genuine decline moves
+#     adjacent samples and survives the trim (85 89 40 42 84 -> 50.59%), which is pinned.
 #   v208 (2026-12-12): the warm-up gates on the PEAK clock in its window, not on the reading
 #     that follows the last request, and it records GPU utilisation when it expires.  DVFS
 #     peaks within a second of a decode and sags while the next request is prepared — one lane
@@ -2250,6 +2255,34 @@ __autotune_read_probe_meta() {
     printf -v "$5" '%s' "$__rpm_th"
 }
 
+# __autotune_sample_spread <v1> <v2> ... — "<full> <trimmed>", both as percentages of the
+# largest sample.
+#
+# ONE STRAY SAMPLE DOES NOT DECIDE A ROW (v209, measured 2026-12-13 00:17).  A revised row read
+# `samples: 85.29 89.62 84.22 59.08 90.48` — four within 7% of each other and one at 59.08 —
+# and (max-min)/max turned that into a 34.70% spread, which stamped INDICATIVE a row whose own
+# median was 85.29 against a certified 82.76.  The MEDIAN already ignores one extreme; the
+# spread did not, so two statistics disagreed about the same five numbers.
+#
+# The trimmed figure drops the single low and single high sample, which is what makes it agree
+# with the median.  A genuine decline moves two or more ADJACENT samples and survives the trim:
+# 85 89 40 42 84 reads 55.06% full and 50.59% trimmed, still far past any tolerance.
+__autotune_sample_spread() {
+    local full="" trimmed=""
+    (( $# >= 1 )) || { printf '0.00 0.00'; return 0; }
+    full=$(printf '%s\n' "$@" | LC_ALL=C sort -n \
+        | awk 'NR==1{min=$1} {max=$1} END{if (max>0) printf "%.2f", (max-min)*100/max}')
+    trimmed="$full"
+    if (( $# >= 4 )); then
+        trimmed=$(printf '%s\n' "$@" | LC_ALL=C sort -n \
+            | awk '{v[++m]=$1}
+                   END{ if (m >= 4) { min=v[2]; max=v[m-1]
+                                       if (max > 0) printf "%.2f", (max-min)*100/max } }')
+        [[ -n "$trimmed" ]] || trimmed="$full"
+    fi
+    printf '%s %s' "${full:-0.00}" "${trimmed:-0.00}"
+}
+
 # __autotune_warm_card <label> — hold the card at boost before a drift position.
 #
 # Measured 2026-11-30/12-01: Calme's p1 read 25.47 and 26.30 while p2 read 39.59 and 44.48, so
@@ -3839,8 +3872,12 @@ bench_once_multi() {
     tps=$(echo "scale=2; $tps / 1" | bc -l 2>/dev/null || echo "$tps"); [ -z "$tps" ] && tps=0
     # Expose how many samples the figure really rests on (v85): the save used to stamp a
     printf '%s\n' "${#vals[@]}" > "/tmp/at-samples-$$"
-    _spread=$(printf '%s\n' "${vals[@]}" | LC_ALL=C sort -n \
-        | awk 'NR==1{min=$1} {max=$1} END{if (max>0) printf "%.2f", (max-min)*100/max}')
+    read -r _spread_full _spread < <(__autotune_sample_spread "${vals[@]}")
+    if [[ "$_spread" != "$_spread_full" ]]; then
+        echo "  note: sample spread ${_spread_full}% over all ${#vals[@]} samples," \
+             "${_spread}% over the middle $(( ${#vals[@]} - 2 )) — the single high and single" \
+             "low sample are excluded, as the median already excludes one of them"
+    fi
     printf '%s\n' "$_spread" > "/tmp/at-spread-$$"
     printf '%s\n' "${vals[*]}" > "/tmp/at-spread-vals-$$"
     local _probe_th="0" _probe_pair _probe_py _probe_repo
