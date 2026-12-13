@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 202
+# Module Version: 203
+#   v203 (2026-12-13): __model_launch_reasoning_flags appends --reasoning-budget 96 for qwen4*
+#     hybrid-thinking rows (overridable via LLAMA_REASONING_BUDGET=<int|off>) so serve and bench
+#     paths preserve output formatting without starving 256-token probes into CODE_EMPTY.
 #   v202 (2026-12-12): __llm_build asks for NCCL only when the box has more than one CUDA device,
 #     because the recipe passed -DGGML_CUDA_NCCL=ON unconditionally and every single-card
 #     configure printed "Warning: NCCL not found" - a request nothing could satisfy.
@@ -1869,6 +1872,29 @@ function __model_launch_sampler_flags() {
     if [[ -n "$_rln" ]]
     then
         printf '%s\n' "--repeat-last-n" "$_rln"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# __model_launch_reasoning_flags <registry file value> <arch> — bounded thinking
+# budget for hybrid-thinking models (e.g. qwen4exp), one argv word per line.
+# Defaults to --reasoning-budget 96 for qwen4* unless LLAMA_REASONING_BUDGET is
+# set (integer >= -1, or "off" to omit the flag).
+# ---------------------------------------------------------------------------
+function __model_launch_reasoning_flags() {
+    local _row_file="${1:-}" _row_arch="${2:-}" _budget="${LLAMA_REASONING_BUDGET:-}"
+    if [[ -z "$_budget" ]]
+    then
+        if [[ "${_row_arch,,}" == qwen4* || "${_row_file,,}" == *qwen4* ]]
+        then
+            _budget="96"
+        fi
+    fi
+    [[ -z "$_budget" || "$_budget" == "off" ]] && return 0
+    if [[ "$_budget" =~ ^(-1|[0-9]+)$ ]]
+    then
+        printf '%s\n' "--reasoning-budget" "$_budget"
     fi
     return 0
 }
@@ -3761,6 +3787,10 @@ function __model_use_build_command() {
         # EXACTLY), never a basename.
         mapfile -t _samp_flags < <(__model_launch_sampler_flags "$file")
         (( ${#_samp_flags[@]} > 0 )) && cmd+=("${_samp_flags[@]}")
+
+        local -a _reason_flags=()
+        mapfile -t _reason_flags < <(__model_launch_reasoning_flags "$file" "${arch:-}")
+        (( ${#_reason_flags[@]} > 0 )) && cmd+=("${_reason_flags[@]}")
     else
         cmd=("$python_bin" "-m" "$LLM_SERVER_MODULE")
         cmd+=("--model" "$model_path" "--port" "$LLM_PORT" "--host" "127.0.0.1")
