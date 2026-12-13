@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 219
+# Module Version: 220
 #   v219 (2026-12-13): every certification now PERSISTS its five samples and the second
 #     position's fate (docs/autotune-explained.md weaknesses #3 and #7).  The registry keeps
 #     one figure and a spread percentage; the raw samples, the clock verdict and whether p2
@@ -29,6 +29,16 @@
 #       in practice no workload swept at all, leaving the in-window recheck unreachable
 #       (tests/test_autotune_stall_chain.py produced no winner).  The gate now judges the SERVED
 #       text: the source doubled, the minimum repetition every real fill carries.
+#   v220 (2026-12-13): a transport failure is NAMED, and an absent metrics file is a plumbing
+#     gap rather than a crash.  At ctx 40,960 the server completed the sample
+#     (`eval time = 71813.99 ms / 256 tokens`, 3.55 tok/s) and the row printed
+#     `unclassified crash (no failure token recorded)`: the probe raised something the old
+#     `except LLMClientError` did not catch, died before writing metrics, and exit 1 only ever
+#     writes `0|0|oom` — so an ABSENT line is the signature of this class.  The Python side now
+#     catches OSError/HTTPException too and classifies the failure as request_timeout,
+#     response_truncated or probe_error; _bench_request_once reads the class the probe wrote
+#     instead of asserting `oom`, and names an absent file `probe_no_metrics`.  Each label
+#     states a different next step, so none may collapse into "crash".
 #   v217 (2026-12-13): a CLEAN first position certifies without the second one.  Measured across
 #     12 sweeps and 31 completed rows: the second position produced no figure 113 times out of
 #     113, each time discarding a row that had already certified cleanly, because it is measured
@@ -3712,7 +3722,19 @@ _bench_request_once() {
         --acc-rate "${_acc_rate:-0}" \
         --spec-block "${_spec_block}"; then
         echo ""
-        _BENCH_FAIL_TYPE="oom"
+        # TAKE THE CLASS THE PROBE WROTE; DO NOT INVENT ONE (v218, measured 2026-12-13).
+        # This branch used to assert `oom` for every non-zero exit, while the label printed
+        # below reads the class back from the metrics file.  When the probe died before
+        # writing — a truncated response the old handler did not catch — the file was absent,
+        # the label read an empty token, and the row was filed as
+        # `unclassified crash (no failure token recorded)` on a request the server had
+        # COMPLETED (eval time = 71813.99 ms / 256 tokens at ctx 40,960).  Now the token comes
+        # from the file, and an absent file is named for what it is: a plumbing gap.
+        _BENCH_FAIL_TYPE="$(last_fail_type)"
+        if [[ -z "$_BENCH_FAIL_TYPE" || "$_BENCH_FAIL_TYPE" == "0" ]]; then
+            _BENCH_FAIL_TYPE="probe_no_metrics"
+        fi
+        echo "0|0|${_BENCH_FAIL_TYPE}" > "/tmp/at-metrics-$$"
         return 1
     fi
     return 0
@@ -4327,6 +4349,15 @@ _last_fail_label() {
         oom)                  printf '%s\n' "OOM" ;;
         load_fail)            printf '%s\n' "unsupported model" ;;
         window_timeout)       printf '%s\n' "readiness timeout" ;;
+        # The three transport classes and the plumbing gap (v218).  Each is a DIFFERENT next
+        # step, so none of them may collapse into "crash": a request timeout means the sample
+        # was slower than the client bound, a truncated response means the server closed
+        # mid-answer, a probe error is any other wire fault, and probe_no_metrics means the
+        # probe died without writing — the case that printed "no failure token recorded".
+        request_timeout)      printf '%s\n' "request timed out at the client bound" ;;
+        response_truncated)   printf '%s\n' "server closed before the response completed" ;;
+        probe_error)          printf '%s\n' "probe failed on the wire" ;;
+        probe_no_metrics)     printf '%s\n' "probe wrote no metrics (plumbing gap, not the model)" ;;
         loader_crash_unknown) printf '%s\n' "unclassified crash" ;;
         "")                   printf '%s\n' "unclassified crash (no failure token recorded)" ;;
         *)                    printf '%s\n' "unclassified crash (token: $_t)" ;;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import re
@@ -43,6 +44,36 @@ def _format_num(value: float) -> str:
     return f"{value}"
 
 
+def _classify_probe_error(exc: BaseException) -> str:
+    """Name a transport failure so the harness never has to guess.
+
+    Measured 2026-12-13 on row 1 at ctx 40,960: the server completed the whole sample
+    (`eval time = 71813.99 ms / 256 tokens`, 3.55 tok/s) and the harness reported
+    `unclassified crash (no failure token recorded)`.  The reason it had no token is that the
+    request raised something the `except LLMClientError` did not catch, so `bench_request_once`
+    never reached its metrics write at all — and exit 1 only ever writes `0|0|oom`, which makes
+    an ABSENT metrics line the signature of this class rather than of any model failure.
+
+    Three shapes, each with a different next step, so they are not collapsed into one:
+      request_timeout     the client's bound elapsed; the decode was slower than the bound allows
+      response_truncated  the peer closed mid-response (killed, reset, incomplete read)
+      probe_error         anything else on the wire; the exception name is printed beside it
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, TimeoutError) or "timed out" in text or "timeout" in text:
+        return "request_timeout"
+    if (
+        "remotedisconnected" in text
+        or "incompleteread" in text
+        or "reset by peer" in text
+        or "connection aborted" in text
+        or "connection broken" in text
+        or "incomplete read" in text
+    ):
+        return "response_truncated"
+    return "probe_error"
+
+
 def bench_request_once(
     *,
     health_url: str,
@@ -74,12 +105,30 @@ def bench_request_once(
 
     req_max = _coerce_nonneg_int(payload_obj.get("max_tokens", 0)) if isinstance(payload_obj, dict) else 0
     resp_obj: dict[str, Any] = {}
+    _probe_fail = ""
     start_ns = time.monotonic_ns()
     try:
         resp_obj = post_url(f"{health_url.rstrip('/')}/v1/chat/completions", payload_obj, timeout=timeout_s)
-    except LLMClientError as exc:
-        print(f"[tac] warning: chat completion probe failed: {exc}", file=sys.stderr)
+    except (LLMClientError, OSError, http.client.HTTPException) as exc:
+        # WIDER THAN LLMClientError ON PURPOSE (measured 2026-12-13).  A truncated or reset
+        # response arrives as OSError / http.client.HTTPException and escaped the old handler,
+        # so the process died before writing metrics at all and the harness filed the row as
+        # "unclassified crash (no failure token recorded)" — on a request the server had
+        # actually completed.  Every class is now named and written.
+        _probe_fail = _classify_probe_error(exc)
+        print(f"[tac] warning: chat completion probe failed ({_probe_fail}): {exc}", file=sys.stderr)
     end_ns = time.monotonic_ns()
+    if _probe_fail:
+        atomic_write_text(metrics_path, f"0|0|{_probe_fail}\n")
+        return False, HttpProbeMetrics(
+            decode_tps=0.0,
+            prefill_tps=0.0,
+            fail_type=_probe_fail,
+            delivered_tokens=0,
+            prompt_tokens=0,
+            elapsed_ms=0,
+            served_ctx=None,
+        )
     elapsed_ms = max(1, (end_ns - start_ns) // 1_000_000) if resp_obj and end_ns > start_ns else 0
 
     raw_usage = resp_obj.get("usage")

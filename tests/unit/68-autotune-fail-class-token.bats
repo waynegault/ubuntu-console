@@ -85,6 +85,26 @@ classify_with() {
     [ "$output" = "unclassified" ]
 }
 
+@test "the transport classes name themselves instead of reading as a crash (v218)" {
+    # Measured 2026-12-13 at ctx 40,960: the server completed the sample (eval time 71813.99 ms
+    # / 256 tokens) and the harness printed "unclassified crash (no failure token recorded)",
+    # because the probe died on an exception the handler did not catch and so never wrote a
+    # class.  Criterion: each transport shape gets its OWN label, and the absent-metrics case
+    # is named as a plumbing gap rather than as a model failure.
+    run bash -c 'source "$1"; _last_fail_label request_timeout' _ "$HARNESS"
+    [ "$output" = "request timed out at the client bound" ]
+    run bash -c 'source "$1"; _last_fail_label response_truncated' _ "$HARNESS"
+    [ "$output" = "server closed before the response completed" ]
+    run bash -c 'source "$1"; _last_fail_label probe_error' _ "$HARNESS"
+    [ "$output" = "probe failed on the wire" ]
+    run bash -c 'source "$1"; _last_fail_label probe_no_metrics' _ "$HARNESS"
+    [ "$output" = "probe wrote no metrics (plumbing gap, not the model)" ]
+    # The empty token keeps its old wording: it is still the signature of a class nobody named,
+    # and @test "without the carried class the same empty log still says unclassified" pins it.
+    run bash -c 'source "$1"; _last_fail_label ""' _ "$HARNESS"
+    [[ "$output" == *"unclassified crash (no failure token recorded)"* ]]
+}
+
 @test "load_fail carries no token at all (mapping would manufacture a verdict)" {
     run bash -c 'source "$1"; _bench_class_from_startup load_fail' _ "$HARNESS"
     [ "$status" -eq 0 ]

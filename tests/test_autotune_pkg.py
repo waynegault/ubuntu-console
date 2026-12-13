@@ -770,3 +770,24 @@ def test_autotune_result_launch_collapse_preflight_and_cli(tmp_path: Path) -> No
     assert "classification=card_clamped" in clock_text
     assert "below the 65% clock floor" in clock_text
     assert "detail=SM stayed at 45% (clamped)" in clock_text
+
+
+def test_a_transport_failure_is_named_rather_than_called_a_crash() -> None:
+    """The class the harness reads back must distinguish three different next steps.
+
+    Measured 2026-12-13 at ctx 40,960: the server completed the sample
+    (``eval time 71813.99 ms / 256 tokens``) and the row was filed as
+    ``unclassified crash (no failure token recorded)``, because the probe died on an exception
+    the old handler did not catch and so never wrote a class.  Criterion: a timeout, a
+    truncated response and any other wire fault each carry their own token, and nothing is
+    left blank.
+    """
+    import http.client as http_client
+
+    from tools.autotune.http_probe import _classify_probe_error
+
+    assert _classify_probe_error(TimeoutError("timed out")) == "request_timeout"
+    assert _classify_probe_error(OSError("Connection reset by peer")) == "response_truncated"
+    assert _classify_probe_error(http_client.RemoteDisconnected("closed")) == "response_truncated"
+    assert _classify_probe_error(http_client.IncompleteRead(b"x", 10)) == "response_truncated"
+    assert _classify_probe_error(ValueError("bad payload")) == "probe_error"
