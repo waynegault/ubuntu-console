@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-13): the rebuilt session is created with tmux's status bar OFF.  Wayne asked for
+#     "a bash session that survives restarts. i just dont want it to say [demo] 0:bash* ..." —
+#     the bar returns with every rebuild because only the session is recreated, never its
+#     options, so `status` is now set on the session this run created or reused.
 # bash-session-resume.sh - bring a BASH session back after a WSL restart, and continue it.
 #
 # WHAT "CONTINUE" CAN MEAN FOR A TERMINAL. tmux dies with the VM - it cannot survive it - so the session
@@ -136,6 +140,15 @@ resume() {
         printf 'boot=%s\nstate=failed\n' "$cur" > "$DONE"
         _die "the session does not exist after creation - resume FAILED"
     fi
+
+    # A REBUILT SESSION CARRIES NO STATUS BAR (Wayne, 2026-12-13: "i want a bash session that
+    # survives restarts. i just dont want it to say [demo] 0:bash* ...").  The bar is what printed
+    # that line at the foot of his terminal, and it returns with every rebuild because only the
+    # session is recreated — its options are not.  `status` is a SESSION option, so it is set on
+    # the session this run created or reused, every time.  Reported, not fatal: losing the bar is
+    # not a reason to lose the session.
+    tmux set-option -t "$s_name" status off \
+        || _say "could not hide the status bar on '$s_name' (the session itself is usable)"
 
     # swallow-ok: an empty witness is reported in the proof line rather than aborting the resume
     witness=$(tmux list-panes -t "$s_name" -F '#{pane_pid} #{pane_current_path}' 2>/dev/null | head -1)

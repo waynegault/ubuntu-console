@@ -159,6 +159,31 @@ FAKE
     grep -q '^RemainAfterExit=yes$' "$REPO_ROOT/systemd/bash-session-resume.service"
 }
 
+@test "bash-session-resume: a rebuilt session carries no tmux status bar (v2)" {
+    # Wayne, 2026-12-13: "i want a bash session that survives restarts. i just dont want it to say
+    # [demo] 0:bash* ...".  The bar returns with every rebuild because only the SESSION is
+    # recreated, never its options — so the resume must set `status off` on the session it creates
+    # or reuses.  Catches: a creation path that drops the option, which brings the bar back at the
+    # next boot and nowhere else.
+    local work="$SANDBOX/w2"
+    mkdir -p "$work"
+    run "$REPO_ROOT/bin/bash-session-resume.sh" --arm --session barless --cwd "$work" --cmd 'sleep 30'
+    [ "$status" -eq 0 ]
+    sed -i 's/^boot_id=.*/boot_id=aabbccddeeff/' "$TAC_BASH_RESUME_DIR/state.env"
+
+    run "$REPO_ROOT/bin/bash-session-resume.sh" --resume
+    [ "$status" -eq 0 ] || { echo "the resume itself must succeed (got '$output')"; return 1; }
+    tmux has-session -t barless 2>/dev/null \
+        || { echo "the resume did not create the session it claims"; return 1; }
+    # The observable: the session's own option, read back from tmux.
+    if [ "$(tmux show-options -t barless -v status 2>/dev/null)" != "off" ]; then
+        echo "the rebuilt session carries a status bar"
+        tmux kill-session -t barless 2>/dev/null
+        return 1
+    fi
+    tmux kill-session -t barless 2>/dev/null
+}
+
 @test "session resume scripts shell-parse clean, and are executable" {
     # NOT an ASCII check: this repo's shell comments use em dashes deliberately. The ASCII rule belongs to
     # Windows .cmd/.ps1 helpers, where cmd.exe reads the bytes (measured 2026-12-11).
