@@ -6,7 +6,14 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-12): the queue count is BOX-AWARE.  `_tac_ci_run_named_other_box` skips a run
+#     whose every box-tagged job name is the other box's, because a queued run carries no
+#     labels and no runner (measured 23:59 GMT: labels=null, runnerName=none for all six jobs
+#     of run 49042252785, every name ending "(ARM64)").  ci.yml names each job
+#     "... (${{ matrix.box }})" from config/hosts.d, so the suffix is the box.  Without this a
+#     push's ARM64 backlog refused every sweep on the X64 box: measured 23:49 with ZERO
+#     Runner.Worker processes here.  Our own queued run is still counted (the converse case).
 #   v14 (2026-12-12): the default REFUSE arm names how to stop the CI again.  v13's queue work
 #     (1fb3f420, 7e046ad3) rewrote the refusal and dropped `gh run cancel <run-id>`, so the
 #     operator was refused without being told how to identify or stop the job holding the box —
@@ -513,6 +520,57 @@ _tac_ci_runs_running_jobs() {
 #
 # A run whose JOB is in_progress here is not waiting behind, even when GitHub calls the RUN
 # `queued` (measured 2026-12-11 01:09 GMT): it is the one executing, so it is excluded.
+
+# _tac_ci_this_box_tag — "X64" or "ARM64": the tag ci.yml's matrix puts in every job name,
+# derived from config/hosts.d by tools/ci-boxes.sh.
+_tac_ci_this_box_tag() {
+    local _box="${TAC_HOST_CI_BOX:-}" _arch=""
+    if [[ -z "$_box" ]]; then
+        # swallow-ok: the uname fallback maps only known arches; an unknown one leaves it empty
+        _arch="$(uname -m 2>/dev/null)" || _arch=""
+        case "$_arch" in
+            aarch64|arm64) _box="ARM64" ;;
+            x86_64|amd64)  _box="X64" ;;
+            *) ;;
+        esac
+    fi
+    printf '%s' "$_box"
+}
+
+# _tac_ci_run_named_other_box <gh_bin> <run_id> — 0 when EVERY box-tagged job name names the
+# OTHER box, 1 when this box's or when nothing is tagged.
+#
+# A QUEUED RUN HAS NO RUNNER AND NO LABELS (measured 2026-12-12 23:59 GMT): `gh run view
+# --json jobs` answered `labels=null, runnerName=none` for every job of run 49042252785 while
+# all six names ended "(ARM64)".  So labels cannot classify the queue, and the count that
+# decides the gate counted a run that can never execute here: at 23:49 this box refused to
+# measure with ZERO Runner.Worker processes on it, because a push's ARM64 jobs sat queued for
+# the ASUS.  ci.yml names every job "... (${{ matrix.box }})" from config/hosts.d, so that
+# suffix is the box — the same signal the operator reads.
+_tac_ci_run_named_other_box() {
+    local _gh="$1" _id="$2" _box _names _n _tagged=0 _mine=0
+    _box="$(_tac_ci_this_box_tag)"
+    [[ -n "$_box" ]] || return 1
+    # swallow-ok: a failed or empty view is "unknown", which returns 1 and counts the run
+    _names="$("$_gh" run view "$_id" --json jobs --jq '.jobs[].name' 2>/dev/null)" || return 1
+    [[ -n "$_names" ]] || return 1
+    while IFS= read -r _n; do
+        [[ -n "$_n" ]] || continue
+        case "$_n" in
+            *"(X64)"*|*"(ARM64)"*)
+                _tagged=$(( _tagged + 1 ))
+                [[ "$_n" == *"($_box)"* ]] && _mine=$(( _mine + 1 ))
+                ;;
+            *)
+                # an untagged job name says nothing about which box runs it, so it is not used
+                # to classify the run either way
+                ;;
+        esac
+    done <<< "$_names"
+    (( _tagged > 0 && _mine == 0 ))
+}
+
+# _tac_ci_queue_behind [gh] — the runs this box would be waiting behind (the block above).
 _tac_ci_queue_behind() {
     local _gh="${1:-${TAC_GH_BIN:-gh}}"
     local _sel _rows="" _running="" _skip=" " _status _id _name _found=0
@@ -536,6 +594,10 @@ _tac_ci_queue_behind() {
     do
         [[ -n "$_id" ]] || continue
         [[ "$_skip" == *" $_id "* ]] && continue
+        # A run queued for the OTHER box holds no runner here and cannot contend with a row.
+        if _tac_ci_run_named_other_box "$_gh" "$_id"; then
+            continue
+        fi
         printf '%s|%s|%s\n' "$_id" "${_name:-unknown workflow}" "$_status"
         _found=1
     done <<< "$_rows"

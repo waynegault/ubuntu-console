@@ -491,6 +491,57 @@ STUB
     [[ "$output" == *"Behavioral BATS"* ]] || { echo "out: $output"; return 1; }
 }
 
+@test "ci gate: a run queued for the OTHER box is not this box's contention (v15)" {
+    # Measured 2026-12-12 23:49 GMT: ZERO Runner.Worker processes on this box, and autotune
+    # refused to measure because run 49042252785 sat queued with all six jobs named
+    # "(ARM64)" — a run that can never execute on the X64 box.  A queued run carries no
+    # labels and no runner (measured: labels=null, runnerName=none), so the job NAME is the
+    # only signal.  What this case would catch: a queue count that treats the other box's
+    # backlog as this box's contention, which blocks every sweep behind the peer's push.
+    local _other="$SANDBOX/stub-gh-other" _mine="$SANDBOX/stub-gh-mine"
+    cat > "$_other" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "run list") printf 'queued|5001|CI\n'; exit 0 ;;
+    "run view")
+        case " $* " in
+            *" --jq "*) printf 'Fast Test Suite (ARM64)\nLint & Static Analysis (ARM64)\n' ;;
+            *)          printf '{"jobs":[{"status":"queued","name":"Fast Test Suite (ARM64)"}]}\n' ;;
+        esac
+        exit 0 ;;
+esac
+exit 0
+STUB
+    # The same shape, but for this box: it must still be counted.
+    cat > "$_mine" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "run list") printf 'queued|5002|CI\n'; exit 0 ;;
+    "run view")
+        case " $* " in
+            *" --jq "*) printf 'Fast Test Suite (X64)\nDocs Sync Check (X64)\n' ;;
+            *)          printf '{"jobs":[{"status":"queued","name":"Fast Test Suite (X64)"}]}\n' ;;
+        esac
+        exit 0 ;;
+esac
+exit 0
+STUB
+    chmod +x "$_other" "$_mine"
+    run env TAC_HOST_CI_BOX=X64 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        if _out=$(_tac_ci_queue_behind "$2"); then printf "COUNTED:%s\n" "$_out"; else printf "NONE\n"; fi
+    ' _ "$REPO_ROOT" "$_other"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NONE"* ]] || { echo "an ARM64 run was counted on the X64 box (got '$output')"; return 1; }
+
+    run env TAC_HOST_CI_BOX=X64 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        if _out=$(_tac_ci_queue_behind "$2"); then printf "COUNTED:%s\n" "$_out"; else printf "NONE\n"; fi
+    ' _ "$REPO_ROOT" "$_mine"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"COUNTED:5002|CI|queued"* ]] || { echo "this box's own queued run was dropped (got '$output')"; return 1; }
+}
+
 @test "ci gate: 'c' finds a run GitHub still calls queued and cancels it by id" {
     # Measured 2026-12-11 01:09 UTC = 01:09 GMT: run 48687042773 read `queued` in
     # `gh run list` while its job "Behavioral BATS (unit + integration) (ARM64)" was
