@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 220
+# Module Version: 221
+#   v219 (2026-12-13): the p1-alone gate reads P1's clock window, and a probe with no usable
+#     sample names its cause.  v217 admitted a row on p1 when p1 was clean, but the clock term
+#     it tested was `_clk_verdict`, which __autotune_window_clock_state fills from the SECOND
+#     position's samples — the measurement the gate exists to stand in for.  p2 produced no
+#     figure in every row of every sweep on 2026-12-13 (after the card wound down, SM
+#     390/2100 MHz at the read against 1845 for p1), so its window trended, the gate refused,
+#     and not one row certified: each was "kept certified" against a figure from an older run.
+#     `_P1_CLK_VERDICT` is now taken from __autotune_eval_p1_clock, which judges p1's own
+#     in-window samples, and an unmeasured p1 window fails closed rather than falling back to
+#     p2's.  Separately, bench_once_multi reported "no usable sample" as an absent figure: the
+#     failure class was computed inside a command substitution, so `_BENCH_FAIL_TYPE` never
+#     reached the caller and five sweeps logged `unclassified crash (no failure token
+#     recorded)` with no token anywhere.  The token is now read back from the metrics file the
+#     probe writes, per attempt, and both the empty case and a partial sample set are reported
+#     with counts — so the next failure names itself instead of costing a boot.
+# Module Version: 218
+#   v218 (2026-12-13): a transport failure is NAMED, and an absent metrics file is a plumbing
 #   v219 (2026-12-13): every certification now PERSISTS its five samples and the second
 #     position's fate (docs/autotune-explained.md weaknesses #3 and #7).  The registry keeps
 #     one figure and a spread percentage; the raw samples, the clock verdict and whether p2
@@ -993,6 +1010,9 @@ _autotune_set_phase "Preflight"
 _CERT_SAMPLES_N=5
 _CERT_SPREAD_PCT=""
 _CERT_SPREAD_VALS=""
+# P1's own in-window clock verdict, set by __autotune_eval_p1_clock (v219).  Deliberately
+# separate from _clk_verdict, which describes the second position's window.
+_P1_CLK_VERDICT=""
 # Row-scoped flags: a warm-up that expired below the clock floor makes that position an
 # invalid drift anchor (v176).
 _P1_WARM_COLD=0
@@ -2884,6 +2904,11 @@ __autotune_eval_p1_clock() {
     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
     __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
     _p1_verdict="$_CLOCK_VERDICT"
+    # P1's OWN in-window verdict, for the p1-alone decision.  _clk_verdict describes the SECOND
+    # position's window, which is the measurement _p1_certifies_without_p2 stands in for when it
+    # fails — so judging a p1-alone row on it makes the gate depend on the evidence it exists to
+    # replace (v219).
+    _P1_CLK_VERDICT="$_p1_verdict"
     case "$_p1_verdict" in
         floor)
             echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
@@ -2928,6 +2953,7 @@ __autotune_eval_p1_clock() {
                     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
                     __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
                     _p1_verdict="$_CLOCK_VERDICT"
+                    _P1_CLK_VERDICT="$_p1_verdict"
                 fi
             fi
             if [[ "$_p1_verdict" == "floor" ]]; then
@@ -3021,7 +3047,12 @@ _p1_certifies_without_p2() {
     local _s="${_CERT_SPREAD_PCT:-}"
     [[ "$_s" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
     awk -v s="$_s" -v w="${AUTOTUNE_P2_STRICT_SPREAD_PCT:-10}" 'BEGIN{exit !(s + 0 <= w + 0)}' || return 1
-    [[ "${_clk_verdict:-}" == "ok" ]] || return 1
+    # THE CLOCK TERM IS P1'S OWN WINDOW (v219).  It read _clk_verdict, which
+    # __autotune_window_clock_state fills from the SECOND position's samples — so a p1-alone
+    # row needed the very measurement this function stands in for to have been stable.
+    # Measured 2026-12-13: p2 produced no figure 113 times out of 113 after the card wound
+    # down, its window trended, and every row that reached this gate was refused by it.
+    [[ "${_P1_CLK_VERDICT:-}" == "ok" ]] || return 1
     awk -v t="${BEST_TPS:-0}" -v f="${MIN_TPS:-10}" 'BEGIN{exit !(t + 0 >= f + 0)}' || return 1
     return 0
 }
@@ -3940,13 +3971,26 @@ bench_once_multi() {
     _bench_multi_warm_card
 
     local -a vals=()
+    # What each attempt produced, so "no usable sample" can name its cause instead of standing
+    # alone (v219): the failure class of every attempt that yielded no figure, and how many
+    # answered with 0 tokens.
+    local -a _sample_fails=()
+    local _zero_n=0
     local _i _v _cold_metrics="" _clk_pid="" _clk_stat=""
     if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v "${TAC_SMI_BIN:-nvidia-smi}" >/dev/null 2>&1; then
         _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
     for ((_i = 0; _i < samples; _i++)); do
-        _v=$(_bench_request_once "$mode" "$payload_file" "$bench_timeout") || _v=""
+        # _bench_request_once runs in a command substitution, so the _BENCH_FAIL_TYPE it sets
+        # never reaches this shell.  The class it WRITES to /tmp/at-metrics-$$ is the record,
+        # so the token is read back from there rather than assumed (v219).
+        local _sample_ok=1
+        _v=$(_bench_request_once "$mode" "$payload_file" "$bench_timeout") || {
+            _sample_fails+=("$(last_fail_type)")
+            _sample_ok=0
+            _v=""
+        }
         # Sample 1 is the only COLD one.  llama.cpp caches the prompt prefix, so
         if (( _i == 0 )); then
             # swallow-ok: missing metrics file on cold sample leaves _cold_metrics empty
@@ -3957,6 +4001,8 @@ bench_once_multi() {
         # swallow-ok: non-numeric _v safely evaluates positive check as false
         if [[ $(echo "$_v > 0" | bc 2>/dev/null || echo "0") == 1 ]]; then
             vals+=("$_v")
+        elif (( _sample_ok == 1 )); then
+            _zero_n=$(( _zero_n + 1 ))
         fi
     done
     if [[ -n "$_clk_pid" ]]; then
@@ -3976,11 +4022,21 @@ bench_once_multi() {
     [[ -n "$_cold_metrics" ]] && printf '%s\n' "$_cold_metrics" > "/tmp/at-metrics-$$"
 
     if [[ ${#vals[@]} -eq 0 ]]; then
+        # NAME THE FAILURE (v219).  The caller prints "produced no figure" and the row is
+        # stamped INDICATIVE; with nothing else recorded, five sweeps on 2026-12-13 reported
+        # that on every row and the log held no token for any of them.
+        echo "  probe: no usable sample at ctx $(fmt "${c:-0}") (${mode}, ${samples} attempt(s)):" \
+             "fail tokens [${_sample_fails[*]:-none}], zero-token answers [${_zero_n}]" >&2
+        echo "  probe: /tmp/at-metrics-$$ reads back as [$(last_fail_type)]" >&2
         if declare -f __autotune_oom_evidence >/dev/null \
             && __autotune_oom_evidence "${_BENCH_LOG:-}" "${_BENCH_PID:-}"; then
             declare -f _tac_dxg_record_oom_refusal >/dev/null && _tac_dxg_record_oom_refusal
         fi
         echo ""; return 1
+    fi
+    if (( ${#vals[@]} < samples )); then
+        echo "  probe: ${#vals[@]} of ${samples} attempts produced a figure (${_zero_n} answered 0)" \
+             "— this median rests on ${#vals[@]}" >&2
     fi
 
     local tps
@@ -6755,7 +6811,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 # CLEAN p1, failed p2: certify and record the instrument's failure (v217).
                 echo "  the second-position re-measurement produced no figure — p1 stands on its own"
                 echo "    (trimmed spread ${_CERT_SPREAD_PCT}% <= ${AUTOTUNE_P2_STRICT_SPREAD_PCT}%," \
-                     "clock verdict ${_clk_verdict}, ${BEST_TPS} tps >= floor ${MIN_TPS})"
+                     "p1 clock ${_P1_CLK_VERDICT:-unmeasured}, ${BEST_TPS} tps >= floor ${MIN_TPS})"
                 echo "    CERTIFYING on p1; the p2 failure is recorded against the instrument, not the row"
                 _append_verdict_reason "second position failed (not comparable);" \
                     "certified on a clean p1 (spread ${_CERT_SPREAD_PCT}%, clock ${_clk_verdict})"

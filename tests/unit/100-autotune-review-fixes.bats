@@ -473,25 +473,29 @@ EOF
     # The failing shape measured 2026-12-13: p2 gave no figure 113 times out of 113 because the
     # card had wound down between the positions.  Criterion: a row whose OWN measurement is
     # clean must not be discarded for the instrument's inability to repeat it.
-    _CERT_SPREAD_PCT=4.75; _clk_verdict=ok; BEST_TPS=10.31
+    _CERT_SPREAD_PCT=4.75; _P1_CLK_VERDICT=ok; _clk_verdict=trend; BEST_TPS=10.31
     _p1_certifies_without_p2 \
-        || { echo "a clean p1 (spread 4.75%, clock ok, above floor) was not allowed to certify"; return 1; }
+        || { echo "a clean p1 was refused because the SECOND position's window trended"; return 1; }
 
     # ...and every weaker shape keeps the p2 requirement, which is the case the check exists for.
-    _CERT_SPREAD_PCT=15; _clk_verdict=ok; BEST_TPS=40
+    _CERT_SPREAD_PCT=15; _P1_CLK_VERDICT=ok; _clk_verdict=ok; BEST_TPS=40
     if _p1_certifies_without_p2; then echo "a 15% spread is not clean enough to stand without p2"; return 1; fi
 
-    _CERT_SPREAD_PCT=4.75; _clk_verdict=trend; BEST_TPS=40
-    if _p1_certifies_without_p2; then echo "a trending clock must still require the second position"; return 1; fi
+    _CERT_SPREAD_PCT=4.75; _P1_CLK_VERDICT=trend; _clk_verdict=ok; BEST_TPS=40
+    if _p1_certifies_without_p2; then echo "a trending p1 window must still require the second position"; return 1; fi
 
-    _CERT_SPREAD_PCT=4.75; _clk_verdict=floor; BEST_TPS=40
-    if _p1_certifies_without_p2; then echo "a clamped clock must still require the second position"; return 1; fi
+    _CERT_SPREAD_PCT=4.75; _P1_CLK_VERDICT=floor; _clk_verdict=ok; BEST_TPS=40
+    if _p1_certifies_without_p2; then echo "a clamped p1 must still require the second position"; return 1; fi
 
-    _CERT_SPREAD_PCT=4.75; _clk_verdict=ok; BEST_TPS=9.4
+    # An unmeasured p1 window is not a clean one: fail closed, never fall back to p2's window.
+    _CERT_SPREAD_PCT=4.75; _P1_CLK_VERDICT=""; _clk_verdict=ok; BEST_TPS=40
+    if _p1_certifies_without_p2; then echo "an unmeasured p1 clock was treated as clean"; return 1; fi
+
+    _CERT_SPREAD_PCT=4.75; _P1_CLK_VERDICT=ok; _clk_verdict=ok; BEST_TPS=9.4
     if _p1_certifies_without_p2; then echo "a row below the tps floor must not certify at all"; return 1; fi
 
     # An unreadable spread is not a clean one.
-    _CERT_SPREAD_PCT=""; _clk_verdict=ok; BEST_TPS=40
+    _CERT_SPREAD_PCT=""; _P1_CLK_VERDICT=ok; _clk_verdict=ok; BEST_TPS=40
     if _p1_certifies_without_p2; then echo "an unreadable spread was treated as clean"; return 1; fi
 }
 
