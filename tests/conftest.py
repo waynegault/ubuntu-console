@@ -301,12 +301,35 @@ def ensure_heavy_job_session(
     try:
         _HEAVY_JOB_FD = acquire_heavy_job_lock(lock_path, wait_s, owner, announce=_announce)
     except HeavyJobBusy as exc:
-        pytest.exit(
-            f"heavy-job: {exc}\n"
-            "heavy-job: refusing to start a saturating run beside it — see `bin/heavy-job --status`.\n"
-            f"heavy-job: this run gave up after {wait_s}s; TAC_HEAVY_JOB_WAIT_S=<seconds> raises the bound.",
-            returncode=3,
+        # A BUSY BOX NARROWS THE SELECTION; IT DOES NOT CANCEL IT (measured 2026-12-13).
+        # This used to `pytest.exit(..., returncode=3)` for the WHOLE session, so a VS Code
+        # selection that carried one BATS-bridge case plus ten pure-Python cases ran NOTHING
+        # while a live sweep held the lock — the panel showed "0 test(s), exit 3" and the ten
+        # cases that never touch the card were lost with the one that needed it.  The lock
+        # exists to keep a measurement uncontended, and only BATS items saturate: so those are
+        # skipped BY NAME with the holder quoted, and the rest run.
+        #
+        # An all-BATS selection keeps the old refusal, because then nothing could run and a
+        # silent zero would read as a pass.  Returncode 3 still means NOT-RUN.
+        bats_items = [i for i in items if _is_bats_item(i)]
+        other_items = [i for i in items if not _is_bats_item(i)]
+        if not other_items:
+            pytest.exit(
+                f"heavy-job: {exc}\n"
+                "heavy-job: refusing to start a saturating run beside it — see `bin/heavy-job --status`.\n"
+                f"heavy-job: this run gave up after {wait_s}s; TAC_HEAVY_JOB_WAIT_S=<seconds> raises the bound.",
+                returncode=3,
+            )
+        for _item in bats_items:
+            _item.add_marker(pytest.mark.skip(reason=f"heavy-job: the box is held by {exc}"))
+        print(
+            f"heavy-job: {len(bats_items)} BATS case(s) skipped — the box is held;"
+            f" ran the {len(other_items)} that need no GPU."
+            f" Holder: {_holder_text(lock_path) or 'unnamed'}",
+            file=sys.stderr,
+            flush=True,
         )
+        return
     os.environ["HEAVY_JOB_HELD"] = "1"
     config.add_cleanup(_release_heavy_job_session)
 

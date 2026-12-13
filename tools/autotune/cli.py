@@ -13,7 +13,9 @@ from tools.autotune.clocks import (
     bus_trend,
     clamp_evidence,
     clock_state_from_samples,
+    clock_throttle_counts_from_samples,
     clock_throttle_from_samples,
+    clock_throttle_pct_from_samples,
     clock_verdict,
     position_drift,
     sample_spread,
@@ -48,6 +50,14 @@ from tools.autotune.sizing import (
     reasoning_flags,
 )
 from tools.autotune.result import build_autotune_result, write_autotune_result
+from tools.autotune.retro import (
+    backtest_gate,
+    load_registry,
+    render_report,
+    report_as_dict,
+    report_json,
+    scan_logs,
+)
 from tools.autotune.verdicts import (
     beam_anchors_flat,
     beam_round_improved,
@@ -77,6 +87,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ct = sub.add_parser("clock-throttle", help="Detect SW thermal slowdown bit 0x20 in CSV samples")
     p_ct.add_argument("file", nargs="?", default="", help="Sample CSV path")
+
+    p_cts = sub.add_parser(
+        "clock-throttle-share",
+        help="Share of samples carrying SW thermal slowdown bit 0x20: prints throttled|total|pct",
+    )
+    p_cts.add_argument("file", nargs="?", default="", help="Sample CSV path")
 
     p_ce = sub.add_parser("clamp-evidence", help="Detect hardware clamp evidence in low-clock samples")
     p_ce.add_argument("--floor", default="60", help="SM clock floor percentage")
@@ -275,6 +291,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wr.add_argument("--final-registry-state", default="")
     p_wr.add_argument("--clock-floor", default="60")
 
+    p_rt = sub.add_parser("retro", help="Retrospective: spread floor, position drift, gate replay")
+    p_rt.add_argument("--registry", default="", help="Registry path (pipe-delimited)")
+    p_rt.add_argument("--logs", default="", help="Directory of sweep logs to pool")
+    p_rt.add_argument("--strict-spread", default="10", help="p1-alone trimmed-spread bound, pct")
+    p_rt.add_argument("--floor", default="10", help="tps floor in force for these rows")
+    p_rt.add_argument("--drift-bound", default="25", help="drift demotion bound, pct")
+    p_rt.add_argument("--min-n", default="10", help="Rows below which a conclusion is withheld")
+    p_rt.add_argument("--json", action="store_true", help="Machine-readable output")
+
     return parser
 
 
@@ -296,6 +321,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd == "clock-throttle":
         hit = bool(args.file) and clock_throttle_from_samples(Path(args.file))
         print("1" if hit else "0")
+        return 0
+
+    if cmd == "clock-throttle-share":
+        if not args.file:
+            return 2
+        throttled, total = clock_throttle_counts_from_samples(Path(args.file))
+        pct = clock_throttle_pct_from_samples(Path(args.file))
+        print(f"{throttled}|{total}|{pct}")
         return 0
 
     if cmd == "clamp-evidence":
@@ -625,6 +658,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(args.out),
             result,
             clock_floor_pct=_parse_nonneg_int(args.clock_floor, 60),
+        )
+        return 0
+
+    if cmd == "retro":
+        if not args.registry:
+            print("[autotune] retro needs --registry", file=sys.stderr)
+            return 2
+        rows = load_registry(Path(args.registry))
+        logs = scan_logs(Path(args.logs)) if args.logs else []
+        backtest = backtest_gate(
+            rows,
+            strict_spread_pct=float(args.strict_spread),
+            floor_tps=float(args.floor),
+            drift_bound_pct=float(args.drift_bound),
+        )
+        if args.json:
+            print(
+                report_json(
+                    report_as_dict(
+                        registry_path=Path(args.registry),
+                        rows=rows,
+                        logs=logs,
+                        backtest=backtest,
+                    )
+                )
+            )
+            return 0
+        print(
+            render_report(
+                registry_path=Path(args.registry),
+                rows=rows,
+                logs=logs,
+                backtest=backtest,
+                min_n=_parse_nonneg_int(args.min_n, 10),
+            )
         )
         return 0
 
