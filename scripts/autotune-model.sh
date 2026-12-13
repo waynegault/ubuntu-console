@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 218
+# Module Version: 219
+#   v219 (2026-12-13): every certification now PERSISTS its five samples and the second
+#     position's fate (docs/autotune-explained.md weaknesses #3 and #7).  The registry keeps
+#     one figure and a spread percentage; the raw samples, the clock verdict and whether p2
+#     produced a figure at all existed only in the sweep log, and the samples only on the
+#     paths that chose to print them.  `tools.autotune history-append` appends one typed
+#     record to ${LLM_STATE_DIR}/autotune-history.jsonl, so a noise floor can be computed
+#     from data we own and "p2 agreed" can no longer be confused with "p2 never measured".
+#     A sidecar, deliberately: no registry column changes, so the 51-field row and its
+#     fixtures do not move.  The write is non-fatal but LOUD — a missing record says so.
 #   v218 (2026-12-13): three repairs, each reproduced against CI run 49132591299.
 #     * ONE version line.  v216 and v217 each PREPENDED a "# Module Version:" marker above the
 #       previous one, so the header carried three and tests/unit/11-module-versions.bats refused
@@ -6803,6 +6812,39 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             AUTOTUNE_SAVE_STATE=slow
         fi
         export AUTOTUNE_SAVE_STATE
+        # ── MEASUREMENT HISTORY (v219) ──────────────────────────────────────
+        # What the registry cannot hold: the five raw samples, the clock verdict, and
+        # whether the second position produced a figure at all.  "no-figure" and
+        # "measured" are different facts and only the first is a statement about the
+        # instrument; collapsing them is what hid a 113/113 p2 failure rate until the
+        # values were read back out of the logs (v217).  Written even when the row is
+        # kept rather than overwritten: this is a record of the measurement, not of the
+        # registry write.  Non-fatal, but it says so when it does not land.
+        _hist_p2="no-figure"
+        (( _pos2_skipped == 1 )) && _hist_p2="skipped-budget"
+        [[ -n "${_meas_drift_pct:-}" ]] && _hist_p2="measured"
+        if [[ -z "${LLM_STATE_DIR:-}" ]]; then
+            echo "  WARNING: LLM_STATE_DIR is unset — the measurement history record was NOT written"
+        elif [[ -z "${_CERT_SPREAD_VALS:-}" ]]; then
+            echo "  WARNING: no per-sample values were captured — the measurement history record was NOT written"
+        elif _hist_pair="$(_at_record_python)"; then
+            PYTHONPATH="${_hist_pair#*|}" "${_hist_pair%%|*}" -m tools.autotune history-append \
+                --file "$LLM_STATE_DIR/autotune-history.jsonl" \
+                --model "$MODEL_FILE" --box "${TAC_HOST_PROFILE:-}" \
+                --ctx "$BEST_CTX" --batch "$BEST_B" --ubatch "$BEST_U" \
+                --kv "${WIN_KVK}/${WIN_KVV}" --ngl "${WIN_NGL:-}" \
+                --workload "${WORKLOAD:-chat}" \
+                --samples "${_CERT_SPREAD_VALS}" \
+                --spread-pct "${_CERT_SPREAD_PCT:-}" \
+                --clock-verdict "${_clk_verdict:-}" \
+                --clock-pct-of-max "${_clock_of_max:-}" \
+                --p2-state "$_hist_p2" \
+                --p2-tps "${_meas_pos2:-}" --drift-pct "${_meas_drift_pct:-}" \
+                --meas-state "${_meas_state:-indicative}" \
+                || echo "  WARNING: the measurement history record was NOT written (history-append failed)"
+        else
+            echo "  WARNING: no usable python for tools.autotune — the measurement history record was NOT written"
+        fi
         _save_carve="$VRAM_TOTAL"
         _win_flash_attn="on"
         [[ -r "/tmp/at-fa-$$" ]] && _win_flash_attn=$(< "/tmp/at-fa-$$")
