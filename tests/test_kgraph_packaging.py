@@ -31,12 +31,12 @@ import zipfile
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-PYPROJECT = REPO / "kgraph-pyproject.toml"
+PYPROJECT = REPO / "pyproject.toml"
 UV = shutil.which("uv")
 
 
 def _stage(tmp: pathlib.Path) -> pathlib.Path:
-    """Lay out the two packages beside kgraph-pyproject.toml so setuptools can build."""
+    """Lay out the two packages beside a copy of the real manifest, so the build is isolated."""
     (tmp / "scripts").mkdir(parents=True)
     shutil.copytree(REPO / "scripts" / "kgraph", tmp / "scripts" / "kgraph")
     shutil.copytree(REPO / "tools", tmp / "tools")

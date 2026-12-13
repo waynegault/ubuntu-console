@@ -56,7 +56,9 @@ packages = ["kgraph", "tools"]
 # `config/concept-aliases.json` is NOT optional data: kgraph.constants loads it at import time and
 # raises ConceptConfigError when it is absent. Measured 2026-12-13 in a clean venv: a wheel built
 # without it imported `kgraph`, then failed on `import kgraph.cli`.
-kgraph = ["*.md", "config/*.json"]
+# `templates/kgraph.html` is the same shape one step later: without it the viewer logs "missing or
+# unreadable" and `kgraph html` cannot work, so it is package data, not source-tree convenience.
+kgraph = ["*.md", "config/*.json", "templates/*.html"]
 
 [tool.mypy]
 python_version = "3.14"
