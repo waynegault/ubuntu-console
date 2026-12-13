@@ -462,6 +462,21 @@ EOF
     [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
 }
 
+@test "the spread note is a diagnostic, not a value (v225)" {
+    # SOURCE-SHAPE GUARD, named as one.  Catches: an `echo` on a stream the caller captures —
+    # measured 2026-12-13 21:26 in row 2, where the note became the batch field
+    # (`winner: ctx=27,648 batch=1,024/512 note: sample spread 22.05% …`) and then a float parse
+    # (`ValueError: could not convert string to float: '  note: sample spread 22.05% …'`), so the
+    # p1-alone gate never saw a number and every row fell through to "second position failed".
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    # Anchored to a CODE line: the header quotes the old form verbatim when it records this
+    # defect, and a whole-file grep then matches its own changelog (measured here, first run).
+    run grep -nE '^[[:space:]]*echo "  note: sample spread' "$am"
+    [ "$status" -ne 0 ] || { echo "the spread note is echoed onto the captured stdout stream"; return 1; }
+    run grep -nE '^[[:space:]]*warn "  note: sample spread' "$am"
+    [ "$status" -eq 0 ] || { echo "the spread note is not routed through warn (stderr)"; return 1; }
+}
+
 @test "p2: a clean first position certifies without it, a marginal one does not (v217)" {
     local fn="$SANDBOX/p1only.sh"
     sed -n '/^_p1_certifies_without_p2()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
@@ -669,13 +684,15 @@ EOF
     source "$fn"
 
     printf '2400,3003,70,0x0000000000000001\n2400,3003,72,0x0000000000000020\n' > "$SANDBOX/th_yes.csv"
-    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_yes.csv")" = "1" ]
+    # The helper reports a SHARE (v224): "throttled|total|pct".  One flagged sample in two is
+    # 50%, which is the boundary the row's verdict compares against.
+    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_yes.csv")" = "1|2|50" ]
 
     printf '2400,3003,72,0x0000000000000060\n' > "$SANDBOX/th_comb.csv"
-    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_comb.csv")" = "1" ]
+    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_comb.csv")" = "1|1|100" ]
 
     printf '2400,3003,65,0x0000000000000000\n2400,3003,66,0x0000000000000004\n' > "$SANDBOX/th_no.csv"
-    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_no.csv")" = "0" ]
+    [ "$(__autotune_clock_throttle_from_samples "$SANDBOX/th_no.csv")" = "0|2|0" ]
 }
 
 @test "profile-save: spec_type=__CLEAR__ wipes stale spec columns and verifies meas_state col 45 (F8)" {
@@ -735,13 +752,13 @@ EOF
         echo 'printf "4.50\n" > "/tmp/at-spread-$$"'
         echo 'printf "50.1 51.2 49.0\n" > "/tmp/at-spread-vals-$$"'
         echo 'printf "2,92,65,2760\n" > "/tmp/at-clock-$$"'
-        echo 'printf "1\n" > "/tmp/at-throttle-$$"'
+        echo 'printf "1|1|100\n" > "/tmp/at-throttle-$$"'
         echo '__autotune_read_probe_meta _n _sp _sv _clk _th'
         echo 'printf "5\n" > "/tmp/at-samples-$$"'
         echo 'printf "9.99\n" > "/tmp/at-spread-$$"'
         echo 'printf "40.0 44.0\n" > "/tmp/at-spread-vals-$$"'
         echo 'printf "15,50,70,1500\n" > "/tmp/at-clock-$$"'
-        echo 'printf "0\n" > "/tmp/at-throttle-$$"'
+        echo 'printf "0|138|0\n" > "/tmp/at-throttle-$$"'
         echo 'printf "ARM1=%s|%s|%s|%s|%s\n" "$_n" "$_sp" "$_sv" "$_clk" "$_th"'
         echo 'rm -f "/tmp/at-samples-$$" "/tmp/at-spread-$$" "/tmp/at-spread-vals-$$" "/tmp/at-clock-$$" "/tmp/at-throttle-$$"'
         echo 'ANY_OK=true; BEST_COMBO="1024:256"; BEST_CTX=8192; BEST_B=1024; BEST_U=256; BEST_TPS=50.1'

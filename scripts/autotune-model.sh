@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 224
+# Module Version: 225
+#   v225 (2026-12-13): the spread note goes to stderr.  This function's stdout is CAPTURED by its
+#     caller, so `echo "  note: sample spread …"` did not print a note — it became part of the
+#     value: row 2 of the 20:46 sweep logged `winner: ctx=27,648 batch=1,024/512 note: sample
+#     spread 22.05% …` and then `ValueError: could not convert string to float: '  note: sample
+#     spread 22.05%…'`.  The spread variable held the sentence, so _p1_certifies_without_p2 could
+#     never see a number and every row fell through to "second position failed".  `warn` writes to
+#     stderr; the case pins that it is not an echo.
 #   v224 (2026-12-13): the thermal verdict is a SHARE, not a single sample.  The SW-thermal bit
 #     was tested with "seen in ANY sample" over the ~130 samples a bench takes, so one flicker
 #     stamped a row INDICATIVE — measured 21:19 on a row that had cleared the floor at ctx 27,648
@@ -4118,7 +4125,15 @@ bench_once_multi() {
     printf '%s\n' "${#vals[@]}" > "/tmp/at-samples-$$"
     read -r _spread_full _spread < <(__autotune_sample_spread "${vals[@]}")
     if [[ "$_spread" != "$_spread_full" ]]; then
-        echo "  note: sample spread ${_spread_full}% over all ${#vals[@]} samples," \
+        # TO STDERR, NOT STDOUT (v225, measured 2026-12-13 21:26).  This function's stdout is
+        # CAPTURED by its caller, so an `echo` here did not print a note — it became part of the
+        # value.  Measured in row 2 of the 20:46 sweep: `winner: ctx=27,648 batch=1,024/512
+        # note: sample spread 22.05% over all 5 samples, 1.48% over the middle 3 —` and, further
+        # down, `ValueError: could not convert string to float: '  note: sample spread 22.05%…'`.
+        # The spread variable then held the sentence instead of a number, so the p1-alone gate
+        # could never see a spread it could compare and every row fell through to "second
+        # position failed".  `warn` writes to stderr and joins its arguments.
+        warn "  note: sample spread ${_spread_full}% over all ${#vals[@]} samples," \
              "${_spread}% over the middle $(( ${#vals[@]} - 2 )) — the single high and single" \
              "low sample are excluded, as the median already excludes one of them"
     fi
