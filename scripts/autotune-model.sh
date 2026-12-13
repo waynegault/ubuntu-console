@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 225
+# Module Version: 226
+#   v226 (2026-12-13): a SUSTAINED SW-thermal cap is seen again.  v224 changed the sampler's
+#     throttle file from a boolean to "throttled|total|pct", but the probe writer still compared
+#     it to "1" — so the probe record said "not throttled" for a row with 0x20 in 100% of its
+#     samples, and __autotune_read_probe_meta (which the certification capture trusts) read the
+#     flag from that record.  Measured by
+#     tests/test_autotune_phase4_6_e2e.py::test_e2e_thermal_throttle_0x20_kept_certified_preserves_prior_row:
+#     the capped row certified and overwrote a clean certified row, where the case requires
+#     meas_state=indicative + registry_state=kept_certified.  The writer now applies the same
+#     LLM_AUTOTUNE_THERMAL_FRACTION_PCT bound as the two readers, so a blip is still recorded
+#     and a cap still demotes.
 #   v225 (2026-12-13): the spread note goes to stderr.  This function's stdout is CAPTURED by its
 #     caller, so `echo "  note: sample spread …"` did not print a note — it became part of the
 #     value: row 2 of the 20:46 sweep logged `winner: ctx=27,648 batch=1,024/512 note: sample
@@ -4140,7 +4150,7 @@ bench_once_multi() {
     printf '%s\n' "$_spread" > "/tmp/at-spread-$$"
     printf '%s\n' "${vals[*]}" > "/tmp/at-spread-vals-$$"
     local _probe_th="0" _probe_pair _probe_py _probe_repo
-    [[ -r "/tmp/at-throttle-$$" ]] && [[ "$(< "/tmp/at-throttle-$$")" == "1" ]] && _probe_th="1"
+    if __autotune_probe_throttled; then _probe_th="1"; fi
     if _probe_pair="$(_at_record_python)"; then
         _probe_py="${_probe_pair%%|*}"
         _probe_repo="${_probe_pair#*|}"
@@ -4160,6 +4170,20 @@ bench_once_multi() {
     declare -f _tac_dxg_record_model_served >/dev/null && _tac_dxg_record_model_served
     echo "$tps"
     return 0
+}
+
+# __autotune_probe_throttled — 0 when the sampler's last share reached the thermal bound.
+# The share file holds "throttled|total|pct" (v224).  The probe writer compared it to "1" for a
+# day, so the probe record it writes said "not throttled" for a 100% cap — and
+# __autotune_read_probe_meta, which the certification capture trusts, takes the flag from that
+# record (v226, measured by tests/test_autotune_phase4_6_e2e.py::test_e2e_thermal_throttle_0x20…).
+__autotune_probe_throttled() {
+    local _f="/tmp/at-throttle-$$" _n=0 _d=0 _pct=0
+    [[ -r "$_f" ]] || return 1
+    # swallow-ok: an unreadable share answers "not throttled", the same direction as an absent file
+    IFS='|' read -r _n _d _pct < "$_f" || true
+    [[ "${_pct:-}" =~ ^[0-9]+$ ]] || return 1
+    (( _pct >= ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50} ))
 }
 
 # bench_ctx — returns decode TPS on stdout, empty on failure. RC 0/1.
