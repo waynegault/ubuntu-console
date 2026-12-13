@@ -98,25 +98,42 @@ Status is stated per point, because "we know" and "we fixed" are different claim
 |---|---|---|
 | 1 | **Cost per row is high: ~15-20 launches**, one boot covers ~4 rows (measured: 22 cycles, 26m22s for one 3 B row). `model bench` answers "how fast is this" in one launch. | **Partly addressed.** The ngram gate below removes two launches per row; the rest is dominated by two-position verification (row 3). |
 | 2 | **Phases discover what the file already says.** | **Fixed for spec decoding.** The sweep tests the prompt text for a repeated 4-word span before sweeping ngram at all — no repetition means no possible draft hit, and two launches were spent proving it twice (`accept len 0`). A missing nextn head was already a metadata check; the thread probe is already a no-op when the ceiling equals the base. |
-| 3 | **Two-position verification doubles the cost** to catch *position drift*, a box artefact rather than a model property. | **Open — proposal below.** |
-| 4 | **Greedy ladder, not a modelled search** — no surrogate, no Bayesian optimisation, no transfer between similar architectures. | **Open — proposal below.** Step 1 of the Bayesian design (top-k interleaved confirmation, `tools/autotune/confirmation.py`) is prototyped and unit-tested off-box, including a seeded winner's-curse simulation; it is not yet wired into the sweep, and on-hardware validation is outstanding. |
+| 3 | **Two-position verification doubles the cost** to catch *position drift*, a box artefact rather than a model property. | **Implemented on p1's own evidence, and measured.** A row now certifies on the first position alone when that position is clean (trimmed spread ≤ 10%, its own clock window `ok`, rate at or above the floor); everything weaker still requires the second. A retrospective over 154 logged rows found the second position read *lower* in 125 of them, median −41.5% — a one-sided drift, which is a covariate (the card cools between the positions) rather than noise. The 10% trigger is still asserted, not derived. |
+| 4 | **Greedy ladder, not a modelled search** — no surrogate, no Bayesian optimisation, no transfer between similar architectures. | **Open, and deliberately after the measurement work.** A surrogate only pays if the gap between neighbouring configurations is larger than the noise floor, and that floor is not yet derived (row 7). What *would* change the search is not the sampler but the search space: offload and batch are swept in sequence, though `ngl` changes what batch fits, so they belong in one joint space. Step 1 of the Bayesian design (top-k interleaved confirmation, `tools/autotune/confirmation.py`) is prototyped and unit-tested off-box, including a seeded winner's-curse simulation; it is not yet wired into the sweep, and on-hardware validation is outstanding. |
 | 5 | **Hand-chosen grids** (two KV quants, three batch sizes, fixed context ladder, 55% offload threshold). | **Partly addressed.** The batch/ubatch grid is a *declared pair* per box, so a box states its own grid without unbalancing the two axes. The context ladder and the KV-quant pair are still fixed. |
 | 6 | **Thresholds are box-local** (10 tps floor, 25% spread, clock bounds), calibrated on one machine. | **Made visible, not portable.** Every row logs the thresholds in force, so a figure is never read against another box's tolerances. Calibrating the other box is unmeasured work, not a code change. |
-| 7 | **Run-to-run variance is real** (1.8x between runs at identical coordinates); we demote to `indicative` instead of knowing the noise floor. | **Open.** The data to measure it is already written per row — five sample values, their spread and the clock state — so the noise floor can be computed retrospectively rather than guessed. |
+| 7 | **Run-to-run variance is real** (1.8x between runs at identical coordinates); we demote to `indicative` instead of knowing the noise floor. | **Analysed, and the answer is not "noise".** A retrospective over the logs separates the two questions: the *second position* drifts one way (below the first in 125 of 154 rows), while the *within-row* spread is the remaining noise term. That spread is recorded on only 6 of 17 saved rows, so the floor is not yet derived — and a floor computed from the rows that happened to record it would be a floor for those rows, not for the box. |
 | 8 | **No quality axis** — speculative decoding and KV quantisation are accepted on throughput alone. | **Open, and the first thing we would fix if a quality regression were suspected.** |
 
-### The two proposals we have not implemented
+### What the retrospective says, and how to re-run it
 
-**Conditional second position.** Re-measure from a second position only when the first is *not*
-comfortable: certified with a trimmed spread above ~10%, or within ~20% of the tps floor, or with a
-clock state that did not judge `ok`. A row that certifies cleanly on a steady card would keep the
-single position and a later spot-check. Not done because it trades a known cost for an unknown blind
-spot, and we would rather measure how often the second position *disagrees* first — the logs already
-contain both positions.
+`python3 -m tools.autotune retro --registry ~/.llm/models.conf --logs ~/.llm/autotune-logs` reads
+only rows and logs the sweep has already paid for. It reports the within-row spread distribution
+(overall and per offload/size stratum), the signed second-position drift, and a replay of the
+p1-alone gate over the saved rows. Each section prints the `n` it rests on and **withholds** its
+conclusion below ten rows, because a threshold derived from two rows is a guess wearing a number.
+
+Two findings from the first run, both worth stating plainly:
+
+- **Position drift is one-sided.** The second position read below the first in 125 of 154 logged
+  rows (median −41.5%). That is not a noise floor; it is the card cooling between two measurements
+  minutes apart, which is why a clean first position is now allowed to certify on its own.
+- **The gate cannot be fully replayed yet.** It has three terms and the registry persists two: the
+  p1 in-window clock verdict is not saved per row, and the within-row spread is missing on 11 of
+  17 rows. Both are recorded in the probe's own JSON (`/tmp/at-probe-$$.json`) and then discarded,
+  so persisting that record per row is what would turn this from a partial replay into a
+  measurement.
+
+### The proposals we have not implemented
 
 **Warm start.** Begin the context ladder at the configuration a *similar* row already certified (same
 architecture family, comparable size) instead of the box default. Cheap to implement, easy to test,
 and it addresses "every row starts from scratch" without a surrogate model we cannot validate.
+
+**A modelled search.** A TPE-style sampler over a *joint* `ngl`/batch/ubatch/KV space, with the
+existing certification routine as the objective and pre-flight refusals as constraints rather than
+scored trials. Not started: it only pays once the noise floor is known, and it needs a dependency
+the shell pipeline does not otherwise carry.
 
 ### Questions we would ask a reviewer
 
