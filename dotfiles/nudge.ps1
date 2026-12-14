@@ -14,11 +14,13 @@
 # event reaches the host's input desktop.
 #
 # CALLED BY bin/standby-keeper.sh every 30 s while a measurement holds the card
-# (STANDBY_KEEPER_NUDGE_PS, default C:\models\nudge.ps1).  Exit 0 = the tap was delivered;
-# 1 = it was not, which the keeper records as `nudge rc=1` in its nudge log.
+# (STANDBY_KEEPER_NUDGE_PS overrides; the default is %LOCALAPPDATA%\qwen\nudge.ps1, placed there
+# by install.sh — C:\models was a hand-made root folder and is gone as of 2026-12-14).  Exit 0 =
+# the tap was delivered; 1 = it was not, which the keeper records as `nudge rc=1` in its log.
 #
 # -Check runs the same tap and reports the idle counter either side, so this can be verified in
-# place instead of believed:  powershell.exe -NoProfile -File C:\models\nudge.ps1 -Check
+# place instead of believed:
+#   powershell.exe -NoProfile -File "$env:LOCALAPPDATA\qwen\nudge.ps1" -Check
 param([switch]$Check)
 
 Add-Type @'

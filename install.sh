@@ -7,6 +7,11 @@
 #   FULL interpreter version.  uv writes 3.14, and the VS Code Python extension logs
 #   "Invalid version ... micro: -1" and refuses the environment, so the whole suite reads as
 #   absent (measured on this box at 11:09).
+# v1.32 (2026-12-14, the nudge leaves C:\models): dotfiles/nudge.ps1 now installs to
+#   %LOCALAPPDATA%\qwen\nudge.ps1, resolved through Windows so no username or drive letter is
+#   baked in, and C:\models can be removed.  Wayne asked what produced C:\models\nudge.ps1 and
+#   said he does not want the directory to exist; it was a hand-made root folder holding this one
+#   artifact.  bin/standby-keeper.sh resolves the same folder at run time.
 # v1.30 (2026-12-12, restart-resume panel reveal): installs tools/vscode-extensions/qwen-autofocus into
 #   ~/.vscode-server/extensions as local.qwen-autofocus-0.0.1, because the chat view can only be revealed
 #   from inside the extension host - a background palette drive was measured unable to reach the editor.
@@ -1207,34 +1212,58 @@ fi
 unset _clock_src _clock_dest _clock_sudoers _want_rule
 
 # ── Standby nudge (the host half of bin/standby-keeper.sh) ───────────────────
-# The keeper's only intervention is a synthetic F15 event, and it looks for that script at
-# C:\models\nudge.ps1 (STANDBY_KEEPER_NUDGE_PS).  Measured 2026-12-08: the file did not exist and
-# the directory did not either, so the keeper — even when started — logged `nudge rc=1` every 30 s
-# and the box still entered Modern Standby on Idle Timeout, clamping the dGPU to 27% of max clock
-# during an autotune row.  The script now lives in the repo (dotfiles/nudge.ps1) and is placed
-# here, so the defender's one dependency is versioned and installed rather than remembered.
+# The keeper's only intervention is a synthetic F15 event, and it resolves that script as
+# %LOCALAPPDATA%\qwen\nudge.ps1 (STANDBY_KEEPER_NUDGE_PS overrides).  Measured 2026-12-08: the
+# file did not exist and the keeper — even when started — logged `nudge rc=1` every 30 s and the
+# box still entered Modern Standby on Idle Timeout, clamping the dGPU to 27% of max clock during
+# an autotune row.  The script lives in the repo (dotfiles/nudge.ps1) and is placed into the
+# user-profile folder (not a hand-made C:\models, which Wayne asked to be rid of on 2026-12-14),
+# so the defender's one dependency is versioned and installed rather than remembered.
 #
 # The TIMER IS NOT ENABLED HERE.  standby-awake.timer keeps the box awake whenever a measurement
 # holds the card, which is a scheduling decision rather than an install step; the command is
 # printed instead.  `nudge.ps1 -Check` verifies the tap in place (it reports the idle counter
 # either side) — run it from Windows PowerShell if a row still reads clamped.
 _nudge_src="$REPO/dotfiles/nudge.ps1"
-_nudge_dir="/mnt/c/models"
-_nudge_dest="$_nudge_dir/nudge.ps1"
+# %LOCALAPPDATA%\qwen — resolved THROUGH the host.  C:\models existed only to hold this one file
+# and was a hand-made root directory an installer should not own (Wayne, 2026-12-14: "I dont wish
+# c:/models to exist").  Asking Windows for the folder keeps the Windows username and the drive
+# letter out of this script, and both boxes answer the same shape.
+_nudge_dir=""
+if [[ -d /mnt/c ]]
+then
+    _nudge_ps="$(command -v powershell.exe 2>/dev/null \
+        || echo /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)"
+    # swallow-ok: no PowerShell leaves the directory empty, and the branch below reports the skip
+    _nudge_win=$("$_nudge_ps" -NoProfile -NonInteractive \
+        -Command '[Environment]::GetFolderPath("LocalApplicationData")' 2>/dev/null | tr -d '\r\n')
+    if [[ -n "$_nudge_win" ]]
+    then
+        # swallow-ok: wslpath absent leaves the Windows literal, and the mkdir below then fails loudly
+        _nudge_dir="$(wslpath -u "$_nudge_win" 2>/dev/null)/qwen"
+    fi
+    unset _nudge_ps _nudge_win
+fi
 if [[ ! -f "$_nudge_src" ]]
 then
     warn "  WARNING: dotfiles/nudge.ps1 is missing — the standby keeper cannot nudge the host"
 elif [[ ! -d /mnt/c ]]
 then
-    echo "  $_nudge_dest - skipped (no /mnt/c: this is not a WSL install)"
-elif mkdir -p "$_nudge_dir" 2>/dev/null && cmp -s "$_nudge_src" "$_nudge_dest" 2>/dev/null
+    echo "  nudge.ps1 - skipped (no /mnt/c: this is not a WSL install)"
+elif [[ -z "$_nudge_dir" ]]
 then
-    echo "  $_nudge_dest - already current (skipped)"
-elif cp -f "$_nudge_src" "$_nudge_dest" 2>/dev/null
-then
-    echo "  $_nudge_dest - installed"
+    warn "  WARNING: cannot resolve %LOCALAPPDATA% — the standby keeper cannot nudge the host"
 else
-    warn "  WARNING: could not write $_nudge_dest — the standby keeper cannot nudge the host"
+    _nudge_dest="$_nudge_dir/nudge.ps1"
+    if mkdir -p "$_nudge_dir" 2>/dev/null && cmp -s "$_nudge_src" "$_nudge_dest" 2>/dev/null
+    then
+        echo "  $_nudge_dest - already current (skipped)"
+    elif cp -f "$_nudge_src" "$_nudge_dest" 2>/dev/null
+    then
+        echo "  $_nudge_dest - installed"
+    else
+        warn "  WARNING: could not write $_nudge_dest — the standby keeper cannot nudge the host"
+    fi
 fi
 if [[ -d /mnt/c ]]
 then

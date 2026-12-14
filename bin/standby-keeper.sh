@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # standby-keeper.sh — keep this box OUT of Windows Modern Standby (S0ix) while a run is in progress.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-14): the nudge script's default path is no longer C:\models\nudge.ps1.  Wayne
+#     asked what produced that file and said he does not want C:\models to exist: it was a
+#     hand-made root directory holding this one artifact.  The default is now resolved through
+#     the host as %LOCALAPPDATA%\qwen\nudge.ps1 (install.sh provisions it), so no Windows
+#     username or drive letter is baked into this script; STANDBY_KEEPER_NUDGE_PS still
+#     overrides it.  Behaviour is otherwise unchanged — one synthetic F15 tap per interval.
 #   v3 (2026-12-08): records the measured present state of the thing this defends against.
 #     powercfg now reads STANDBYIDLE 300 s on AC / 180 s on DC (the v1 header's "BOTH 0" is
 #     stale) and this box offers S0 Low Power Idle only.  Measured in the autotune-1 run of
@@ -50,7 +56,28 @@ export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}:/home/wayne/.local/bin:/usr/l
 LOG=${STANDBY_KEEPER_LOG:-/home/wayne/logs/campaign/clocks.log}
 NUDGE=${STANDBY_KEEPER_NUDGE_LOG:-/home/wayne/logs/campaign/nudge.log}
 PS=${STANDBY_KEEPER_POWERSHELL:-/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe}
-NUDGE_PS=${STANDBY_KEEPER_NUDGE_PS:-C:\\models\\nudge.ps1}
+# %LOCALAPPDATA%\qwen\nudge.ps1 — the user-scoped folder the installer provisions.  The old
+# C:\models literal was a hand-made root directory that held this one file (Wayne, 2026-12-14:
+# "I dont wish c:/models to exist").  Resolved through the host so neither the Windows username
+# nor the drive letter is baked in; STANDBY_KEEPER_NUDGE_PS still overrides it wholesale.
+NUDGE_PS=${STANDBY_KEEPER_NUDGE_PS:-}
+if [[ -z "$NUDGE_PS" ]]
+then
+    _nudge_getla='[Environment]::GetFolderPath("LocalApplicationData")'
+    # swallow-ok: an unresolvable host path is handled on the next lines by a journal record and a refusal
+    _nudge_base=$("$PS" -NoProfile -NonInteractive -Command "$_nudge_getla" 2>/dev/null | tr -d '\r\n')
+    unset _nudge_getla
+    if [[ -n "$_nudge_base" ]]
+    then
+        NUDGE_PS="${_nudge_base}\\qwen\\nudge.ps1"
+    else
+        # A keeper with no script to run is not a keeper: record it where the unit's failures are
+        # read and refuse, instead of looping on an empty path and logging `nudge rc=1` forever.
+        logger -t standby-keeper "cannot resolve %LOCALAPPDATA%; set STANDBY_KEEPER_NUDGE_PS"
+        exit 1
+    fi
+    unset _nudge_base
+fi
 INTERVAL=${STANDBY_KEEPER_INTERVAL:-30}
 SMI=${STANDBY_KEEPER_SMI:-nvidia-smi}
 # __keeper_sample <smi> — one clocks.log row: UTC timestamp, then the sampled fields.
