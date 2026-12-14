@@ -2,7 +2,10 @@
 # install-profile: intel-xe-cuda
 # CARD: CUDA (NVIDIA)   MODEL: Llama-3.2-3B-Instruct   FUNCTION: chat/serving
 # Serves the registry's DEFAULT model.  Card is CUDA — see docs/llm.md.
-Description=llama.cpp server — CUDA card, Llama-3.2-3B, chat (port 18083)
+# PORT 18081 SINCE 2026-12-14: this lane is the box's PRIMARY (TAC_HOST_PRIMARY_LANE,
+# LLM_SERVICE_PORT), because a measured A/B put the CUDA copy at 59.7-64.4 tok/s against
+# 7.5-8.4 for the OpenCL Xe copy of the same GGUF.  MiniCPM5 took 18083 for the 65k window.
+Description=llama.cpp server — CUDA card, Llama-3.2-3B, chat (port 18081)
 After=network-online.target
 Wants=network-online.target
 # HOST PROFILE, not architecture: this lane belongs to THIS box — its ExecStart
@@ -33,7 +36,7 @@ ExecStartPre=%h/.local/bin/llama-gpu-clear.sh %n
 # REF: "The Hidden Cost of LLM Routing: Why Switching Models Costs More"
 # (Nhu Hoang, TDS 2026-10-20) — https://towardsdatascience.com/the-hidden-cost-of-llm-routing-why-switching-models-costs-more/
 # CARD: SWITCH-CONSOLE-METRICS-001
-ExecStart=%h/.local/bin/llama-cuda-server -m /mnt/m/active/Llama-3.2-3B-Instruct-Q4_K_M.gguf --port 18083 --host 127.0.0.1 --ctx-size 21504 --batch-size 512 --ubatch-size 256 --threads 4 --n-gpu-layers 99 --parallel 1 --cache-ram 0 --fit off --flash-attn on --kv-offload --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off --metrics
+ExecStart=%h/.local/bin/llama-cuda-server -m /mnt/m/active/Llama-3.2-3B-Instruct-Q4_K_M.gguf --port 18081 --host 127.0.0.1 --ctx-size 21504 --batch-size 512 --ubatch-size 256 --threads 4 --n-gpu-layers 99 --parallel 1 --cache-ram 0 --fit off --flash-attn on --kv-offload --cache-type-k q8_0 --cache-type-v q8_0 --reasoning off --metrics
 Restart=on-failure
 # 15s, not the Xe lanes' 5s: a model load on the 4 GB card takes tens of seconds,
 # so a short retry would pile a second load onto a card still freeing the first.

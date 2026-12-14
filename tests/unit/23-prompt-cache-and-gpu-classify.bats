@@ -245,7 +245,10 @@ if [[ -n "${3:-}" ]]; then export __BENCH_MODE=1; else unset __BENCH_MODE; fi
 __model_use_build_command || { echo "FAIL: builder returned non-zero"; exit 1; }
 printf '%s\n' "${cmd[@]}"
 EOS
-    bash "$SANDBOX/harness.sh" "$SANDBOX/builder.sh" "$_cache_ram" "$_bench" "$_port" "$PROFILE" "$_moe"
+    # Slot 5 is the profile the harness sources for the measured table.  A caller may
+    # substitute one (arg 5) so a case can drive a fixture table instead of this box's.
+    bash "$SANDBOX/harness.sh" "$SANDBOX/builder.sh" "$_cache_ram" "$_bench" "$_port" \
+        "${5:-$PROFILE}" "$_moe"
 }
 
 # ── the prompt-cache reader ──────────────────────────────────────────────────
@@ -360,10 +363,16 @@ EOS
     default=$(sed -nE 's/.*export LLAMA_CACHE_RAM_MB="\$\{LLAMA_CACHE_RAM_MB:-([-0-9]+)\}".*/\1/p' "$CONSTANTS")
     [[ -n "$default" ]] || { echo "FAIL: 01-constants declares no LLAMA_CACHE_RAM_MB default"; return 1; }
 
-    local u exec_line port expected status=0
-    for u in "$UNIT_DIR"/llama-*.service
+    local u exec_line port expected status=0 spec
+    # The lanes this box SERVES, from the profile's own table.  Measured 2026-12-14: the
+    # loop walked every unit file, so a lane retired from this box's table but kept in the
+    # tree for another purpose (llama-xe-llama32-3b-chat.service is a watchdog fixture in
+    # tests/integration/04) still had to satisfy this box's cache budget.
+    while IFS= read -r spec
     do
-        [[ -f "$u" ]] || continue
+        [[ -n "$spec" ]] || continue
+        u="$UNIT_DIR/${spec%%|*}"
+        [[ -f "$u" ]] || { echo "FAIL: ${spec%%|*} is listed in the profile but absent"; status=1; continue; }
         # A lane is a unit that serves a port; the watchdog units do not.  The
         # assertion is on the ExecStart LINE, not the file: the explanatory comment
         # above each lane names the flags it sets AND the one it deliberately omits,
@@ -382,26 +391,49 @@ EOS
             || { echo "FAIL: ${u##*/} does not pass '--cache-ram ${expected}' (port ${port})"; status=1; }
         [[ "$exec_line" == *"--slot-save-path"* ]] \
             && { echo "FAIL: ${u##*/} sets --slot-save-path (the decision is never)"; status=1; }
-    done
+        # LLAMA_LANE_SPECS is "unit|port" per LINE — splitting on spaces would hand the
+        # whole table to one iteration (measured here on the first run).
+        # Read from the PROFILE, not the inherited environment: this suite's own later case
+        # uses `env -u LLAMA_LANE_SPECS` for exactly this reason (measured 2026-12-14 — a
+        # shell that had sourced an older profile handed this case the retired table).
+    done <<< "$(env -u LLAMA_LANE_SPECS bash -c 'source "$1"; printf "%s\n" "${LLAMA_LANE_SPECS:-}"' _ "$PROFILE")"
     [[ "$status" -eq 0 ]] || return 1
 }
 
-@test "prompt-cache: the launcher applies the MEASURED budget to the Xe lane only" {
-    # Criterion: the measured table in docs/llm.md — 768 MiB is the smallest budget
-    # that served a 4,000-token conversation from cache on :18085 (640 MiB
-    # re-prefilled it).  The expectation is that measurement, not a value read back
-    # from the code.
-    run _build_argv "" "" 18085
+@test "prompt-cache: a per-port measured budget overrides the global default" {
+    # Criterion: docs/llm.md records 768 MiB as the smallest budget that served a
+    # 4,000-token conversation from cache on the Xe 3B lane (:18085) — 640 MiB re-prefilled
+    # it.  THE LANE IS RETIRED FROM THIS BOX (2026-12-14), so that measurement has no
+    # serving port to ride on; the MECHANISM it proved — a per-port entry beats the global
+    # default — is what this case keeps under test, driven through the real override path
+    # with the port supplied by the case rather than by the profile.
+    local default
+    default=$(sed -nE 's/.*export LLAMA_CACHE_RAM_MB="\$\{LLAMA_CACHE_RAM_MB:-([-0-9]+)\}".*/\1/p' "$CONSTANTS")
+    [[ -n "$default" ]] || { echo "FAIL: 01-constants declares no LLAMA_CACHE_RAM_MB default"; return 1; }
+
+    # A measured port (fixture table, written by the case) carries its own budget...
+    local ffport=19099
+    # The launcher has grown references the harness must satisfy (row_spec_type, file,
+    # __llm_engram_detect); the real profile happened to be sourced before they were
+    # reached, so a minimal fixture has to provide them explicitly or the builder dies
+    # under `set -u` before it emits any argv.
+    # The fixture is the box's REAL profile plus one measured entry, so the builder sees
+    # every symbol the shipped file provides (it has grown row_spec_type, file and
+    # __llm_engram_detect since this case was written) and only the table differs.
+    cp "$PROFILE" "$SANDBOX/measured.conf"
+    printf 'declare -gA LLAMA_CACHE_RAM_MB_BY_PORT=( [%s]=768 )\n' "$ffport" >> "$SANDBOX/measured.conf"
+    # arg5 is the profile the harness sources (the measured table); arg6 is the moe flag.
+    run _build_argv "" "" "$ffport" "" "$SANDBOX/measured.conf" ""
     [[ "$status" -eq 0 ]]
     [[ "$output" == *$'--cache-ram\n768'* ]] \
-        || { echo "FAIL: the Xe lane's serve argv does not carry the measured 768 MiB:"; printf '%s\n' "$output"; return 1; }
+        || { echo "FAIL: a per-port measured budget did not reach the argv:"; printf '%s\n' "$output"; return 1; }
 
-    # Control: an UNMEASURED lane still follows the global default, so the table is a
-    # per-lane override rather than a silent change for every lane.
-    run _build_argv "" "" 18083
+    # ...and an UNMEASURED port still follows the global default, so the table is an
+    # override rather than a silent change for every lane.
+    run _build_argv "" "" 19098 "" "$SANDBOX/measured.conf" ""
     [[ "$status" -eq 0 ]]
-    [[ "$output" == *$'--cache-ram\n0'* ]] \
-        || { echo "FAIL: an unmeasured lane no longer follows the 0 default:"; printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"--cache-ram"$'\n'"$default"* ]] \
+        || { echo "FAIL: an unmeasured port did not fall back to the global default ${default}:"; printf '%s\n' "$output"; return 1; }
 }
 
 # ── --metrics and the prompt-cache reader (SWITCH-CONSOLE-METRICS-001) ───────
@@ -411,10 +443,12 @@ EOS
 # prefix-cache regression happened; a reader that printed 0 for an unreadable
 # endpoint would hide exactly that.  The CPU tier (:18084) left this list on
 # 2026-12-04 when it was retired.
-_LANE_SPECS='llama-xe-minicpm5-1b-chat.service|18081
+# UPDATED 2026-12-14: the CUDA 3B lane became the PRIMARY on 18081 (measured 8x the
+# OpenCL Xe copy of the same GGUF), MiniCPM5 moved to 18083 for its 65k window, and the
+# duplicate Xe 3B lane on :18085 was retired from this box's table.
+_LANE_SPECS='llama-cuda-llama32-3b-chat.service|18081
 llama-xe-embeddinggemma-embed.service|18080
-llama-xe-llama32-3b-chat.service|18085
-llama-cuda-llama32-3b-chat.service|18083'
+llama-xe-minicpm5-1b-chat.service|18083'
 
 @test "metrics: every resident lane unit passes --metrics on its loopback listener" {
     local spec unit port u exec_line count status=0
