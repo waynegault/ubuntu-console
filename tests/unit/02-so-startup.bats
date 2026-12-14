@@ -1189,6 +1189,32 @@ __so_healthy_prelude() {
     [[ "$output" != *"Daemon guard patch"* ]]
 }
 
+@test "so: the primary lane is not repeated as a second lane row" {
+    # Measured 2026-12-14 on the ProArt box: `so` printed "Local LLM … llama-cuda-qwen4-35b-
+    # a3b-chat" and then a "Llama lane … the same unit" row.  One service, two rows, which
+    # reads as two chat lanes while only the embed lane is a second one.
+    #
+    # Driven through __so_ensure_llm_running, not `so`: so's all-green path returns before
+    # this block and has no lane list, which is why a `run so` version of this case passed
+    # vacuously with zero lane rows.
+    export TAC_HOST_PRIMARY_LANE="llama-cuda-qwen4-35b-a3b-chat.service"
+    export LLM_SERVICE_PORT=18091
+    __test_port() { return 0; }
+    systemctl() { return 0; }
+    __llm_lane_rows() {
+        printf '%s running\n' "llama-cuda-qwen4-35b-a3b-chat.service"
+        printf '%s running\n' "llama-cuda-qwen3embedding-embed.service"
+    }
+
+    run __so_ensure_llm_running
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Local LLM"* ]]
+    [ "$(printf '%s\n' "$output" | grep -c 'Llama lane')" -eq 1 ]
+    [[ "$output" == *"llama-cuda-qwen3embedding-embed.service"* ]]
+    [[ "$output" != *"Llama lane"*"llama-cuda-qwen4-35b-a3b-chat.service"* ]]
+}
+
 @test "so: a start refused by the state-DB guard is named at once, not spun out" {
     # Measured 2026-10-18 (20:52-22:13 BST): openclaw.sqlite was sealed in offline
     # maintenance by an interrupted drain, and seven starts were refused over 31

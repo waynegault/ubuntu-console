@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 44
+# Module Version: 45
+#   v45 (2026-12-14): the status view no longer prints the primary lane twice.  The "Local LLM"
+#     row names the unit that owns the gateway's port, and the lane loop then listed every
+#     active llama-*.service including that same unit — measured on the ProArt box as
+#     "Local LLM … llama-cuda-qwen4-35b-a3b-chat" followed by "Llama lane … the same unit",
+#     which reads as two chat lanes.  The loop now skips the primary; every OTHER lane still
+#     gets its row, which is what the list is for.
 #   v44 (2026-12-13): classify all 36 startup/probe error suppressions with explicit
 #     `# swallow-ok:` annotations and factor multiline PowerShell/jq snippets into locals
 #     so markers sit directly above single-line commands.
@@ -423,6 +429,9 @@ function __so_ensure_llm_running() {
         while read -r _lane _lane_state
         do
             [[ -n "$_lane" ]] || continue
+            # The row above already names this unit; listing it here printed one service as
+            # two lanes (see v45).  Every other lane still gets its row.
+            [[ "$_lane" != "${TAC_HOST_PRIMARY_LANE:-}" ]] || continue
             __tac_info "Llama lane" "[RUNNING — $_lane ($_lane_state)]" "$C_Dim"
         done < <(__llm_lane_rows)
         return 0
