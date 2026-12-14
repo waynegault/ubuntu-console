@@ -18,6 +18,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -79,8 +80,13 @@ def test_roofline_refuses_a_boolean_size() -> None:
 
 
 def test_roofline_refuses_an_unknown_field() -> None:
+    # Through an Any-valued mapping, not a literal keyword: the case exists to prove
+    # Pydantic's extra="forbid" refuses the field at runtime, and mypy rejects an
+    # unknown literal keyword before the constructor is ever reached (measured
+    # 2026-12-14, run 49176990853 — the Mypy step failed on this line alone).
+    fields: dict[str, Any] = {"model_bytes": 1, "certified_tps": 1.0, "bandwidth": 1}
     with pytest.raises(ValidationError):
-        RowReading(model_bytes=1, certified_tps=1.0, bandwidth=1)
+        RowReading(**fields)
 
 
 def test_calibrate_bandwidth_is_the_max_implied() -> None:
