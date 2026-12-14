@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 46
+# Module Version: 47
+#   v47 (2026-12-14): the lane line names the DEVICE, and lists only this box's lanes.
+#     Wayne asked: "update Llama lanes to say which gpu or cpu is used".  The two lanes that
+#     read `Llama-3.2-3B chat` on 18081 and 18085 were indistinguishable — one the CUDA card,
+#     one the Intel Xe — so `__llm_lane_device` maps the unit name (`-cuda-` → CUDA,
+#     `-xe-` → Xe iGPU, `-cpu-` → CPU, else `?`) and the device is printed beside the port.
+#     `__llm_lane_rows` now also filters to LLAMA_LANE_SPECS: it walked every active
+#     `llama-*.service`, so :18085 kept appearing after the primary moved and read as a
+#     duplicate.  Measured: `so` went from 4 lanes to the 3 this box serves.
 #   v46 (2026-12-14): the status view names WHAT is resident, in one readable line.
 #     Wayne asked to see the local LLMs "(eg chat, embedding, etc.) … if we have too many
 #     running at once", and then that the line read plainly ("qwen4 chat and qwen3 embedding"):
@@ -430,17 +438,49 @@ function __llm_lane_port() {
 # stop that names one server must say which lanes are still serving rather than imply all
 # stopped.  Two fields on purpose: 09c's stop view reads them as a pair.
 function __llm_lane_rows() {
-    local _units _unit _state
+    local _units _unit _state _in_table
     local -a _u_args=(--user list-units --type=service --state=active --no-legend --plain 'llama-*.service')
     # swallow-ok: an unreadable unit list is reported as no rows rather than failing the status row it decorates
     _units=$(systemctl "${_u_args[@]}" 2>/dev/null | awk '{print $1}')
     while IFS= read -r _unit
     do
         [[ -n "$_unit" ]] || continue
+        # ONLY THE LANES THIS BOX SERVES (measured 2026-12-14).  The unit pattern above lists
+        # every active llama-*.service, so a lane RETIRED from this box's table but still
+        # enabled on the box kept appearing — :18085 did exactly that after the primary moved,
+        # and read as a duplicate of the CUDA lane.  LLAMA_LANE_SPECS is the authority; a unit
+        # outside it is not a lane of this box, whatever systemd thinks.
+        if [[ -n "${LLAMA_LANE_SPECS:-}" ]]; then
+            _in_table=0
+            while IFS='|' read -r _t_unit _t_port; do
+                [[ -n "$_t_unit" ]] || continue
+                [[ "${_t_unit%.service}.service" == "$_unit" ]] && { _in_table=1; break; }
+            done <<< "$LLAMA_LANE_SPECS"
+            (( _in_table == 1 )) || continue
+        fi
         # swallow-ok: an unreadable substate prints as unknown; the unit itself is still named
         _state=$(systemctl --user show -p SubState --value "$_unit" 2>/dev/null | tr -d ' \n')
         printf '%s %s\n' "$_unit" "${_state:-unknown}"
     done <<< "$_units"
+}
+
+# __llm_lane_device <unit> — the DEVICE a lane runs on, derived from its unit name.
+#
+# Wayne asked (2026-12-14): "update Llama lanes to say which gpu or cpu is used".  The name is
+# the only reliable source — `llama-cuda-*` units bind the NVIDIA card, `llama-xe-*` units bind
+# the Intel iGPU, and a `*-cpu-*` unit is host-only — so this maps the name rather than probing,
+# and says so when a name carries no device rather than guessing one.
+#
+# The two lanes that read `Llama-3.2-3B chat` on 18081 and 18085 were indistinguishable in that
+# line: one was the CUDA card and one the Intel Xe.  A device beside the port is what tells them
+# apart, and what a reader needs before deciding which lane to retire.
+function __llm_lane_device() {
+    case "${1:-}" in
+        *-cuda-*) printf 'CUDA' ;;
+        *-xe-*)   printf 'Xe iGPU' ;;
+        *-cpu-*)  printf 'CPU' ;;
+        *)        printf '?' ;;
+    esac
 }
 
 # __so_llm_lane_inventory — one readable line naming every resident lane and how many there are.
@@ -450,7 +490,7 @@ function __llm_lane_rows() {
 # host conf, and one summary carries the total — no per-unit rows to collate by eye, and no
 # duplicate of the gateway's own lane.
 function __so_llm_lane_inventory() {
-    local _lane _state _spec _model _role _port _total=0 _summary=""
+    local _lane _state _spec _model _role _port _dev _total=0 _summary=""
     while read -r _lane _state
     do
         [[ -n "$_lane" ]] || continue
@@ -462,11 +502,14 @@ function __so_llm_lane_inventory() {
         [[ -n "$_model" ]] || _model="${_lane%.service}"
         [[ -n "$_role" ]] || _role="lane"
         [[ -n "$_port" ]] || _port=$(__llm_lane_port "$_lane")
+        # The device sits BESIDE the port, not in place of it: a lane's identity is
+        # model + role + device + port, and two of those were the same on 18081/18085.
+        _dev=$(__llm_lane_device "$_lane")
         _total=$(( _total + 1 ))
         if [[ -n "$_port" ]]; then
-            _summary+="${_summary:+, }${_model} ${_role} (:${_port})"
+            _summary+="${_summary:+, }${_model} ${_role} [${_dev}] (:${_port})"
         else
-            _summary+="${_summary:+, }${_model} ${_role}"
+            _summary+="${_summary:+, }${_model} ${_role} [${_dev}]"
         fi
     done < <(__llm_lane_rows)
 
