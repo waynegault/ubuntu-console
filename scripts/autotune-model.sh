@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 226
+# Module Version: 227
+#   v227 (2026-12-14): a clock trend demotes only when it crosses a REGIME.  Measured 03:57 in
+#     the model-bench autotune stage: a row cleared the floor at ctx 26,112 with 33.31 tps and
+#     was stamped INDICATIVE for "P1 clock trend (drift 14 MHz, 87% of ceiling); SM clock trend
+#     15% > 10%" — the half medians were ~1,830 and ~2,100 MHz, BOTH boosted, so the 15% was
+#     their ratio rather than a change of state.  `clock_verdict` now takes the window's LOW END
+#     (10th percentile of sampled SM percentages, `__autotune_clock_low_pct`, from the same
+#     in-load rows as the bus trend) and keeps the strict refuse unless that low end is readable
+#     and at or above the clock floor: a steady bus plus a boosted window is this workload's own
+#     DVFS; a dip below the floor is still a demotion.  The helper's own `2>/dev/null` is gone —
+#     an unreadable file now returns empty at the guard above it.
 #   v226 (2026-12-13): a SUSTAINED SW-thermal cap is seen again.  v224 changed the sampler's
 #     throttle file from a boolean to "throttled|total|pct", but the probe writer still compared
 #     it to "1" — so the probe record said "not throttled" for a row with 0x20 in 100% of its
@@ -2802,7 +2812,7 @@ __autotune_clock_verdict() {
     [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-verdict \
         --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" --tol "${AUTOTUNE_PLATEAU_TOL_PCT:-10}" \
-        -- "${1:-}" "${2:-}" "${3:-}" "${4:-}"
+        -- "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"
 }
 
 # __autotune_window_clock_state — the LOADED clock state of the position just measured.
@@ -2935,11 +2945,36 @@ __autotune_bus_trend() {
 # __autotune_judge_clock <raw samples> <sm drift> <pct of max> — set _CLOCK_VERDICT for the
 # position just measured, with clamp evidence and the memory-bus trend both read from the same
 # in-load samples.
+# __autotune_clock_low_pct <raw sample file> — the LOW END of the window as a percentage of max
+# clock (10th percentile of the sampled SM percentages), or empty when the file is unusable.
+#
+# WHY THE LOW END AND NOT THE TWO HALVES.  The trend statistic is |m1-m2|/max(m1,m2) of the half
+# medians, so two halves at 1,830 and 2,100 MHz read as a 15% "trend" while BOTH are boosted —
+# measured 2026-12-14 03:57, which demoted a row holding a clean 33.31 tps figure.  What makes
+# two positions incomparable is a change of REGIME, and the question "did any part of the window
+# sit below the floor" answers it in one number.  Empty means "cannot tell", and the verdict keeps
+# its strict refuse on that.
+__autotune_clock_low_pct() {
+    [[ -r "${1:-}" ]] || return 0
+    awk -F',' '
+        { sm = $1 + 0; mx = $2 + 0; if (mx > 0) v[++n] = int(sm * 100 / mx) }
+        END {
+            if (n < 2) exit 0
+            for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }
+            k = int(n / 10) + 1
+            if (k < 1) k = 1
+            printf "%d\n", v[k]
+        }' "${1:-}"
+}
+
+# __autotune_judge_clock <raw sample file> <drift> <pct of max> — set _CLOCK_VERDICT, with
+# clamp evidence, the bus trend and the window's low end all read from the same in-load samples.
 __autotune_judge_clock() {
     local _jc_raw="${1:-}" _jc_drift="${2:-}" _jc_pct="${3:-}" _jc_ev="" _jc_bus=""
     _jc_ev=$(__autotune_clamp_evidence "$_jc_raw") || _jc_ev=""
     _jc_bus=$(__autotune_bus_trend "$_jc_raw") || _jc_bus=""
-    _CLOCK_VERDICT=$(__autotune_clock_verdict "$_jc_drift" "$_jc_pct" "$_jc_ev" "$_jc_bus")
+    _jc_low=$(__autotune_clock_low_pct "$_jc_raw") || _jc_low=""
+    _CLOCK_VERDICT=$(__autotune_clock_verdict "$_jc_drift" "$_jc_pct" "$_jc_ev" "$_jc_bus" "$_jc_low")
     if [[ "$_CLOCK_VERDICT" == "ok" && "$_jc_drift" =~ ^[0-9]+$ && "$_jc_bus" =~ ^[0-9]+$ ]] \
         && (( _jc_drift > AUTOTUNE_PLATEAU_TOL_PCT )) && (( _jc_bus <= AUTOTUNE_PLATEAU_TOL_PCT )); then
         echo "  SM clock moved ${_jc_drift}% but the memory bus held within ${_jc_bus}% —"

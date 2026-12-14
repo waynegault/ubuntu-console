@@ -162,7 +162,10 @@ def test_bus_trend_and_clock_verdict_v212(tmp_path: Path) -> None:
     )
     tr = bus_trend(steady_bus)
     assert tr is not None and tr <= 10
-    assert clock_verdict("47", "82", "0", str(tr)).verdict == "ok"
+    # v226: a steady bus alone no longer promotes a trend — the window must also have STAYED in
+    # the boosted regime (low end 82% here), because a wander that crosses the floor is a real
+    # comparability failure and a wander inside the band is not.
+    assert clock_verdict("47", "82", "0", str(tr), "82").verdict == "ok"
 
     moving_bus = tmp_path / "moving_bus.csv"
     moving_bus.write_text(
@@ -517,12 +520,12 @@ def test_cli_help_and_dispatch(capsys: pytest.CaptureFixture[str]) -> None:
     assert proc.returncode == 0
     assert "clock-verdict" in proc.stdout
 
-    rc = cli_main(["clock-verdict", "--floor", "60", "--tol", "10", "--", "47", "82", "0", "5"])
+    rc = cli_main(["clock-verdict", "--floor", "60", "--tol", "10", "--", "47", "82", "0", "5", "82"])
     assert rc == 0
     assert capsys.readouterr().out == "ok"
 
     # Malformed env-derived integer flags fall back cleanly instead of aborting argparse
-    rc_bad = cli_main(["clock-verdict", "--floor", "bad", "--tol", "nope", "--", "47", "82", "0", "5"])
+    rc_bad = cli_main(["clock-verdict", "--floor", "bad", "--tol", "nope", "--", "47", "82", "0", "5", "82"])
     assert rc_bad == 0
     assert capsys.readouterr().out == "ok"
     rc_lbl = cli_main(["failure-label", "--floor", "bad", "--", "card_clamped"])
@@ -824,3 +827,28 @@ def test_the_thermal_bit_is_judged_as_a_share_not_a_single_sample(tmp_path: Path
     sustained.write_text("\n".join(["1800,2100,88,0x0000000000000020,30.0,60"] * 40) + "\n", encoding="utf-8")
     assert clock_throttle_pct_from_samples(sustained) == 100
     assert clock_throttle_counts_from_samples(sustained) == (40, 40)
+
+
+def test_a_clock_trend_must_cross_a_regime_to_demote(tmp_path: Path) -> None:
+    """Two boosted halves are comparable however much they wiggle.
+
+    Measured 2026-12-14 03:57 in the model-bench autotune stage: a row cleared the floor at
+    ctx 26,112 with 33.31 tps and was demoted for "SM clock trend 15% > 10%", where the half
+    medians were ~1,830 and ~2,100 MHz — both boosted, so the 15% was their ratio, not a change
+    of state.
+
+    Criterion: a drift above tolerance with a steady bus demotes only when the window's LOW END
+    fell below the clock floor; an unreadable low end keeps the strict refuse.
+    """
+    from tools.autotune.clocks import clock_verdict
+
+    # boosted throughout (low 87%) and a steady bus → the figure stands
+    assert clock_verdict("15", "87", "0", "5", "87", floor_pct=60, tol_pct=10).verdict == "ok"
+    # part of the window sat in the cold regime (low 18%) → still a trend
+    assert clock_verdict("15", "87", "0", "5", "18", floor_pct=60, tol_pct=10).verdict == "trend"
+    # an unreadable low end cannot promote the row
+    assert clock_verdict("15", "87", "0", "5", "", floor_pct=60, tol_pct=10).verdict == "trend"
+    # a trending bus keeps its own refusal whatever the level
+    assert clock_verdict("15", "87", "0", "40", "87", floor_pct=60, tol_pct=10).verdict == "trend"
+    # and an in-tolerance window is still ok
+    assert clock_verdict("3", "87", "0", "5", "85", floor_pct=60, tol_pct=10).verdict == "ok"

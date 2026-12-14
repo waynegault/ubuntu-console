@@ -209,11 +209,24 @@ def clock_verdict(
     ofmax: str,
     clamp: str = "",
     bus: str = "",
+    low: str = "",
     *,
     floor_pct: int = 60,
     tol_pct: int = 10,
 ) -> ClockVerdictResult:
-    """Judge clock window stability: ``floor`` / ``trend`` / ``ok`` / ``unknown``."""
+    """Judge clock window stability: ``floor`` / ``trend`` / ``ok`` / ``unknown``.
+
+    ``low`` is the LOW END of the window as a percentage of max clock (10th percentile of the
+    sampled SM percentages).  A trend invalidates a measurement only when it crosses a REGIME —
+    when part of the window sat below ``floor_pct``.  Measured 2026-12-14 03:57 in the
+    model-bench autotune stage: a row cleared the floor at ctx 26,112 with 33.31 tps and was
+    demoted for "P1 clock trend (drift 14 MHz, 87% of ceiling); SM clock trend 15% > 10%" — the
+    half-medians were roughly 1,830 and 2,100 MHz, BOTH boosted, so the 15% was their ratio and
+    not a change of state.  The bus was steady, which is what makes it this workload's own DVFS.
+
+    An absent/unreadable ``low`` keeps the strict refuse, on the same principle as ``clamp`` and
+    ``bus``: only positive evidence may promote a row.
+    """
     if not (_INT_RE.match(drift) and _INT_RE.match(ofmax)):
         return ClockVerdictResult(verdict="unknown")
     drift_i = int(drift)
@@ -222,6 +235,8 @@ def clock_verdict(
         return ClockVerdictResult(verdict="floor")
     if drift_i > tol_pct:
         if bus == "" or not _INT_RE.match(bus) or int(bus) > tol_pct:
+            return ClockVerdictResult(verdict="trend")
+        if low == "" or not _INT_RE.match(low) or int(low) < floor_pct:
             return ClockVerdictResult(verdict="trend")
     return ClockVerdictResult(verdict="ok")
 

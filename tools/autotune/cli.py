@@ -109,6 +109,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cv.add_argument("ofmax", nargs="?", default="", help="SM pct of max")
     p_cv.add_argument("clamp", nargs="?", default="", help="Clamp flag (0/1/empty)")
     p_cv.add_argument("bus", nargs="?", default="", help="Memory bus trend percentage")
+    p_cv.add_argument(
+        "low",
+        nargs="?",
+        default="",
+        help="Low end of the window as pct of max clock (10th percentile); a trend across a "
+        "regime boundary still demotes, a wander inside the boosted band does not",
+    )
 
     p_ss = sub.add_parser("sample-spread", help="Compute full and trimmed spread pct for probe TPS values")
     p_ss.add_argument("values", nargs="*", help="Probe TPS values")
@@ -358,6 +365,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.ofmax,
             args.clamp,
             args.bus,
+            args.low,
             floor_pct=_parse_nonneg_int(args.floor, 60),
             tol_pct=_parse_nonneg_int(args.tol, 10),
         )

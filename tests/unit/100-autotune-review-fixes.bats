@@ -462,6 +462,29 @@ EOF
     [[ "$drift_blk" == *'_meas_state="indicative"'* ]]
 }
 
+@test "the trend is judged on the window's low end (v226)" {
+    # Measured 2026-12-14 03:57: a row cleared the floor at ctx 26,112 with 33.31 tps and was
+    # demoted for "SM clock trend 15% > 10%", where the half medians were ~1,830 and ~2,100 MHz
+    # — both boosted.  Catches: a window that never left the boosted band still demoting the
+    # row, and a window that dipped into the cold regime being promoted.
+    local fn="$SANDBOX/lowpct.sh"
+    sed -n '/^__autotune_clock_low_pct()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+
+    local boosted="$SANDBOX/boosted.csv" dipped="$SANDBOX/dipped.csv"
+    printf '1830,2100,70,0x0,20,60\n2050,2100,70,0x0,20,60\n2100,2100,70,0x0,20,60\n1900,2100,70,0x0,20,60\n' > "$boosted"
+    printf '390,2100,70,0x0,20,60\n1035,2100,70,0x0,20,60\n1800,2100,70,0x0,20,60\n1900,2100,70,0x0,20,60\n' > "$dipped"
+
+    local lo
+    lo=$(__autotune_clock_low_pct "$boosted")
+    [ "$lo" = "87" ] || { echo "a boosted-only window's low end should be 87%, got '$lo'"; return 1; }
+    lo=$(__autotune_clock_low_pct "$dipped")
+    [ "$lo" = "18" ] || { echo "a dipped window's low end should be 18%, got '$lo'"; return 1; }
+    lo=$(__autotune_clock_low_pct "/nonexistent.csv")
+    [ -z "$lo" ] || { echo "an unreadable file must yield no low end, got '$lo'"; return 1; }
+}
+
 @test "the spread note is a diagnostic, not a value (v225)" {
     # SOURCE-SHAPE GUARD, named as one.  Catches: an `echo` on a stream the caller captures —
     # measured 2026-12-13 21:26 in row 2, where the note became the batch field
@@ -550,8 +573,19 @@ EOF
     # The row measured at 2026-12-13 05:43: SM half-medians 47% apart while the memory bus held
     # within a few percent (util.mem 62%, clocks.mem at 100% of max, throttle 0x0).  Criterion:
     # a demotion must be evidence that the WORK changed, and a steady bus says it did not.
-    [[ "$(__autotune_clock_verdict 47 82 0 5)" == "ok" ]] \
+    # v226: a steady bus alone no longer promotes — the window must also have STAYED in the
+    # boosted regime, given here as its low end (87%).  This case keeps its v212 meaning: a
+    # wander between two boosted levels is not a trend.
+    [[ "$(__autotune_clock_verdict 47 82 0 5 87)" == "ok" ]] \
         || { echo "a steady bus must not demote on an SM wander"; return 1; }
+
+    # ...and a window that dipped into the cold regime is a demotion even on a steady bus.
+    [[ "$(__autotune_clock_verdict 47 82 0 5 18)" == "trend" ]] \
+        || { echo "a dip below the clock floor must still demote"; return 1; }
+
+    # An unreadable low end is not evidence of a steady regime either.
+    [[ "$(__autotune_clock_verdict 47 82 0 5 "")" == "trend" ]] \
+        || { echo "an absent low end must keep the strict refuse"; return 1; }
 
     # A bus that itself moved is the work changing, and that still demotes.
     [[ "$(__autotune_clock_verdict 47 82 0 40)" == "trend" ]] \
