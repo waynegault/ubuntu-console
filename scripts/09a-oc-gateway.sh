@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 45
+# Module Version: 46
+#   v46 (2026-12-14): the status view names WHAT is resident, in one readable line.
+#     Wayne asked to see the local LLMs "(eg chat, embedding, etc.) … if we have too many
+#     running at once", and then that the line read plainly ("qwen4 chat and qwen3 embedding"):
+#     the all-green path returned after one port row, and a unit-name list needed decoding.
+#     __llm_lane_spec reads each unit's authored Description ("… CUDA tier, Qwen4-35B-A3B, chat
+#     (port 18091)") for model, role and port, falling back to the unit name and the host conf's
+#     LLAMA_LANE_SPECS port; __so_llm_lane_inventory prints one line for every resident lane with
+#     the total — "2 running — harrier-oss-v1-0.6b embeddings (:18080), Qwen4-35B-A3B chat
+#     (:18091)".  One line means the primary is not listed beside its own row.
+#     __llm_lane_rows keeps its two-field contract: 09c's stop view reads it as a pair.
 #   v45 (2026-12-14): the status view no longer prints the primary lane twice.  The "Local LLM"
 #     row names the unit that owns the gateway's port, and the lane loop then listed every
 #     active llama-*.service including that same unit — measured on the ProArt box as
@@ -381,9 +391,44 @@ function __so_push_api_keys() {
 }
 
 # ---------------------------------------------------------------------------
-# __llm_lane_rows — one "<unit> <substate>" line per active fleet lane.  Reporting only:
-# `model stop` PROTECTS these lanes by design (the watchdog owns them), so a stop that
-# names one server must say which lanes are still serving rather than imply all stopped.
+# __llm_lane_spec <unit> — @stdout "<model>|<role>|<port>" read from the unit's own
+# Description, e.g. "llama.cpp server — CUDA tier, Qwen4-35B-A3B, chat (port 18091)".  The lane
+# authors write that line by hand and it is the only place the served model is named in words,
+# so the status view reads it rather than guessing from the unit name.  Fields are empty when
+# it does not parse, and the caller then falls back to the name and the host conf's port.
+function __llm_lane_spec() {
+    local _unit="$1" _desc="" _model="" _role="" _port=""
+    # swallow-ok: a unit with no readable Description falls back to its name and spec port
+    _desc=$(systemctl --user show -p Description --value "$_unit" 2>/dev/null)
+    if [[ "$_desc" == *", "*", "* ]]; then
+        _model="${_desc#*, }"
+        _model="${_model%%,*}"
+        _role="${_desc##*, }"
+        _role="${_role%% (*}"
+        _port="${_desc##*port }"
+        _port="${_port%%)*}"
+    fi
+    printf '%s|%s|%s\n' "$_model" "$_role" "$_port"
+}
+
+# __llm_lane_port <unit> — the port the host conf declares for this lane, or nothing.
+function __llm_lane_port() {
+    local _want="$1" _unit _port
+    while IFS='|' read -r _unit _port
+    do
+        [[ -n "$_unit" ]] || continue
+        if [[ "$_unit" == "$_want" ]]; then
+            printf '%s\n' "$_port"
+            return 0
+        fi
+    done <<< "${LLAMA_LANE_SPECS:-}"
+    return 0
+}
+
+# __llm_lane_rows — one "<unit> <substate>" line per active fleet lane.
+# Reporting only: `model stop` PROTECTS these lanes by design (the watchdog owns them), so a
+# stop that names one server must say which lanes are still serving rather than imply all
+# stopped.  Two fields on purpose: 09c's stop view reads them as a pair.
 function __llm_lane_rows() {
     local _units _unit _state
     local -a _u_args=(--user list-units --type=service --state=active --no-legend --plain 'llama-*.service')
@@ -396,6 +441,40 @@ function __llm_lane_rows() {
         _state=$(systemctl --user show -p SubState --value "$_unit" 2>/dev/null | tr -d ' \n')
         printf '%s %s\n' "$_unit" "${_state:-unknown}"
     done <<< "$_units"
+}
+
+# __so_llm_lane_inventory — one readable line naming every resident lane and how many there are.
+# Wayne asked (2026-12-14) to see the local LLMs "(eg chat, embedding, etc.) … if we have too
+# many running at once", and then that the line read plainly ("qwen4 chat and qwen3 embedding").
+# So: the model and role come from each unit's Description, the port from the Description or the
+# host conf, and one summary carries the total — no per-unit rows to collate by eye, and no
+# duplicate of the gateway's own lane.
+function __so_llm_lane_inventory() {
+    local _lane _state _spec _model _role _port _total=0 _summary=""
+    while read -r _lane _state
+    do
+        [[ -n "$_lane" ]] || continue
+        _spec=$(__llm_lane_spec "$_lane")
+        _model="${_spec%%|*}"
+        _role="${_spec#*|}"
+        _role="${_role%%|*}"
+        _port="${_spec##*|}"
+        [[ -n "$_model" ]] || _model="${_lane%.service}"
+        [[ -n "$_role" ]] || _role="lane"
+        [[ -n "$_port" ]] || _port=$(__llm_lane_port "$_lane")
+        _total=$(( _total + 1 ))
+        if [[ -n "$_port" ]]; then
+            _summary+="${_summary:+, }${_model} ${_role} (:${_port})"
+        else
+            _summary+="${_summary:+, }${_model} ${_role}"
+        fi
+    done < <(__llm_lane_rows)
+
+    if (( _total == 0 )); then
+        __tac_info "Llama lanes" "[none running]" "$C_Dim"
+        return 0
+    fi
+    __tac_info "Llama lanes" "[$_total running — $_summary]" "$C_Dim"
 }
 
 # __so_ensure_llm_running — Ensure local LLM is running.
@@ -425,15 +504,7 @@ function __so_ensure_llm_running() {
         fi
         # One row per lane: the single row above names only the lane that owns the
         # gateway's port, which read as "the local LLM" while four other lanes ran.
-        local _lane _lane_state
-        while read -r _lane _lane_state
-        do
-            [[ -n "$_lane" ]] || continue
-            # The row above already names this unit; listing it here printed one service as
-            # two lanes (see v45).  Every other lane still gets its row.
-            [[ "$_lane" != "${TAC_HOST_PRIMARY_LANE:-}" ]] || continue
-            __tac_info "Llama lane" "[RUNNING — $_lane ($_lane_state)]" "$C_Dim"
-        done < <(__llm_lane_rows)
+        __so_llm_lane_inventory
         return 0
     fi
 
@@ -1112,6 +1183,11 @@ function so() {
         then
             __tac_info "Local LLM" "[RUNNING on PORT $_so_llm_port]" "$C_Success"
             __tac_info "Gateway" "[RUNNING on PORT $OC_PORT]" "$C_Success"
+            # This path returns at once, so without this call an all-green box showed one
+            # port and no idea what else was resident (measured 2026-12-14: two lanes up,
+            # one row).  Same inventory as the start path: other lanes by role and port,
+            # then the count.
+            __so_llm_lane_inventory
             # A reverted guard patch is a silent-reversion surface, so it is reported on
             # this all-green path too — exactly where the operator sees nothing wrong.
             # Both calls are needed: this early return is reached before the one at the

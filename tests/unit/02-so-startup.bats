@@ -1200,19 +1200,35 @@ __so_healthy_prelude() {
     export TAC_HOST_PRIMARY_LANE="llama-cuda-qwen4-35b-a3b-chat.service"
     export LLM_SERVICE_PORT=18091
     __test_port() { return 0; }
-    systemctl() { return 0; }
-    __llm_lane_rows() {
-        printf '%s running\n' "llama-cuda-qwen4-35b-a3b-chat.service"
-        printf '%s running\n' "llama-cuda-qwen3embedding-embed.service"
+    # The real enumerator on stubbed systemd: model, role and port come from each unit's
+    # Description (as the lane authors write it), so a fixture with a hand-written row would
+    # exercise none of that path.
+    systemctl() {
+        case "$*" in
+            *list-units*) printf '%s\n' \
+                "llama-cuda-qwen4-35b-a3b-chat.service" \
+                "llama-cuda-qwen3embedding-embed.service" ;;
+            *SubState*) printf 'running\n' ;;
+            *"Description --value llama-cuda-qwen4-35b-a3b-chat.service"*)
+                printf 'llama.cpp server — CUDA tier, Qwen4-35B-A3B, chat (port 18091)\n' ;;
+            *"Description --value llama-cuda-qwen3embedding-embed.service"*)
+                printf 'llama.cpp server — CUDA tier, harrier-oss-v1-0.6b, embeddings (port 18080)\n' ;;
+            *) return 0 ;;
+        esac
     }
 
     run __so_ensure_llm_running
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"Local LLM"* ]]
-    [ "$(printf '%s\n' "$output" | grep -c 'Llama lane')" -eq 1 ]
-    [[ "$output" == *"llama-cuda-qwen3embedding-embed.service"* ]]
-    [[ "$output" != *"Llama lane"*"llama-cuda-qwen4-35b-a3b-chat.service"* ]]
+    # ONE line, naming both lanes in words and counting them — Wayne's shape: "2 running —
+    # … Qwen4-35B-A3B chat (:18091), harrier-oss-v1-0.6b embeddings (:18080)".
+    [[ "$output" == *"Llama lanes"*"2 running"* ]]
+    [[ "$output" == *"Qwen4-35B-A3B chat (:18091)"* ]]
+    [[ "$output" == *"harrier-oss-v1-0.6b embeddings (:18080)"* ]]
+    local lane_lines
+    lane_lines=$(printf '%s\n' "$output" | awk '/Llama lanes/ {n++} END {print n+0}')
+    [ "$lane_lines" -eq 1 ]
 }
 
 @test "so: a start refused by the state-DB guard is named at once, not spun out" {
