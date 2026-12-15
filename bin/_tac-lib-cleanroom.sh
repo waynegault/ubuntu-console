@@ -6,6 +6,14 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 3
+#   v3 (2026-12-14): the tenant restore clears a failed state and retries once.  model bench's
+#     teardown printed `FAILED to restore llama-cuda-llama32-3b-chat.service - start it by hand`
+#     while systemd's own retry brought the same unit up a minute later (NRestarts=1,
+#     Result=success, /health 200).  A lane SIGKILLed mid-request is left `Result=exit-code`, and
+#     a plain start on a failed unit is refused, so the restore now runs reset-failed before
+#     starting, retries once after a short pause (a socket still winding down is the ordinary
+#     case right after a row), and says "restored tenant ... (on retry)" rather than warning.
 # Module Version: 2
 #   v2 (2026-12-11): the card drain's guard honours TAC_SMI_BIN.  It asked the ambient
 #     PATH (`command -v nvidia-smi`), which has no WSL nvidia-smi on the CI runner, so
@@ -385,11 +393,32 @@ _tac_cleanroom_restore() {
     _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
     for _t in "${_TAC_CLEANROOM_TENANTS_STOPPED[@]:-}"; do
         [[ -n "$_t" ]] || continue
+        # CLEAR A FAILED STATE FIRST, THEN START (measured 2026-12-14 23:28 GMT).  A lane the
+        # bench SIGKILLed mid-request is left `Result=exit-code`, and a plain start on a failed
+        # unit is refused — so the clean-room printed
+        #   clean-room: FAILED to restore llama-cuda-llama32-3b-chat.service - start it by hand
+        # while systemd's OWN retry brought the same unit up a minute later (NRestarts=1,
+        # Result=success, /health 200).  The warning was true of the call and false of the box,
+        # which is the worst shape a teardown message can take: it sends someone to do work
+        # that is not needed.  Same repair the lane restorer already carries (c8badd54).
+        # swallow-ok: reset-failed on a healthy unit is a no-op; the start below is the verdict
+        systemctl --user reset-failed "$_t" >/dev/null 2>&1 || true
         # swallow-ok: a failed restore is reported by the else branch below, never hidden
         if systemctl --user start "$_t" >/dev/null 2>&1; then
             _tac_cleanroom_msg "clean-room: restored tenant $_t"
         else
-            _tac_cleanroom_warn "clean-room: FAILED to restore $_t - start it by hand"
+            # One retry, because a start refused for a reason that has since cleared (a port
+            # still in TIME_WAIT, a stop still winding down) is the ordinary case right after a
+            # row, not a fault.  The verdict is still the second call's own exit status.
+            sleep 5 # intentional-sleep: let the stopped server release its listening socket
+            # swallow-ok: reset-failed on a healthy unit is a no-op; the retry below is the verdict
+            systemctl --user reset-failed "$_t" >/dev/null 2>&1 || true
+            # swallow-ok: a failed retry is reported by the else branch immediately below
+            if systemctl --user start "$_t" >/dev/null 2>&1; then
+                _tac_cleanroom_msg "clean-room: restored tenant $_t (on retry)"
+            else
+                _tac_cleanroom_warn "clean-room: FAILED to restore $_t - start it by hand"
+            fi
         fi
     done
     _TAC_CLEANROOM_TENANTS_STOPPED=()

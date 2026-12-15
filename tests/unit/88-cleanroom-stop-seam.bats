@@ -515,6 +515,65 @@ STUB
     grep -qx 'start llama-cuda-qwen4-35b-a3b-chat.service rc=0' "$SYSTEMCTL_LOG"
 }
 
+@test "restore: a start refused once is retried, and the warning is not printed (2026-12-14)" {
+    # Measured 2026-12-14 23:28 GMT: model bench's teardown printed
+    #   clean-room: FAILED to restore llama-cuda-llama32-3b-chat.service - start it by hand
+    # while systemd's own retry brought the same unit up a minute later (NRestarts=1,
+    # Result=success, /health 200).  The lane had been SIGKILLed mid-request, so it was left
+    # `Result=exit-code` and a plain start on a failed unit is refused.
+    #
+    # Criterion: a restore whose FIRST start fails must retry once and report success, and it
+    # must clear the failed state before either attempt.  What this case would catch: a restore
+    # that gives up on the first refusal — the message then describes the call, not the box.
+    export TAC_CLEANROOM_TEST_STOPS=1
+    export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/restore-retry.log"
+    : > "$SYSTEMCTL_LOG"
+    export START_MARK="$BATS_TEST_TMPDIR/started-once"
+    rm -f "$START_MARK"
+    mkdir -p "$SANDBOX/stub-retry"
+    cat > "$SANDBOX/stub-retry/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s
+' "$*" >> "$SYSTEMCTL_LOG"
+case "$1" in
+    --user)
+        shift
+        case "$1" in
+            # The FIRST start is refused (a failed unit / a socket still held); the second works.
+            start)
+                if [[ -e "$START_MARK" ]]; then exit 0; fi
+                : > "$START_MARK"
+                exit 1
+                ;;
+        esac
+        ;;
+esac
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub-retry/systemctl"
+    export PATH="$SANDBOX/stub-retry:/usr/bin:/bin"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_TENANTS_STOPPED=("llama-cuda-llama32-3b-chat.service")
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    # The failure must NOT be reported: the retry succeeded.
+    [[ "$output" != *"FAILED to restore"* ]] \
+        || { echo "the restore gave up on the first refusal:"; printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"restored tenant llama-cuda-llama32-3b-chat.service (on retry)"* ]] \
+        || { echo "the retry's success was not reported:"; printf '%s\n' "$output"; return 1; }
+    # A failed state is cleared before the attempts — a plain start on a failed unit is refused.
+    # Line-anchored: the stub logs "$*", so each line is the argument string in full.
+    [ "$(grep -c '^--user reset-failed llama-cuda-llama32-3b-chat.service$' "$SYSTEMCTL_LOG")" -ge 1 ] \
+        || { echo "the failed state was never cleared:"; cat "$SYSTEMCTL_LOG"; return 1; }
+    [ "$(grep -c '^--user start llama-cuda-llama32-3b-chat.service$' "$SYSTEMCTL_LOG")" -eq 2 ] \
+        || { echo "expected exactly two start attempts:"; cat "$SYSTEMCTL_LOG"; return 1; }
+}
+
 @test "stop-lane: non-census lane stopped by clean-room is recorded and restarted on restore (F7)" {
     export TAC_CLEANROOM_TEST_STOPS=1
     export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/lane-restore.log"
