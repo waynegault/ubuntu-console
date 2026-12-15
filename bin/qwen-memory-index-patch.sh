@@ -150,6 +150,9 @@
 #   threading `skipped` through to assembleIndex. Same class as v26/0.29.0, and the same lesson it
 #   recorded: an anchor that drifts reports success, so both new stock bodies also join the
 #   post-condition loop that refuses a result still carrying a stock body.
+#   The 0.30.1 pair below came from a parallel local fix of the same defect (98542b01) and is
+#   kept: the ladder carries every shape that has shipped, and 0.30.1's builders differ from
+#   0.30.2/0.30.3's only in the team builder's arity.
 #   v29 (2026-12-11): only the NEWEST version of each companion tree is scanned. A
 #   superseded extension directory is never loaded, and scanning it costs a full pass over
 #   /mnt/c (drvfs: ~28 s WARM for two trees of 1,775 files; the cold boot tick hit its 900 s
@@ -228,6 +231,18 @@
 #   fragments joined by a continuation, so the line fits the §18.3 120-column bound.  The
 #   VALUE is unchanged (108 chars, verified by digest) — 0.25.1's builder text is compared
 #   against the bundle, so a reformat that altered it would silently stop matching.
+# Module Version: 17
+#   v17 (2026-12-15): the corefilter hunk gains a CLI 0.30.1 anchor pair. Upstream added a SIXTH
+#   parameter, `skipped=[]`, to BOTH auto-memory index builders and threads it to assembleIndex as
+#   the sixth argument. Measured on this box: both 0.30.1 trees reported `corefilter: stock` on
+#   every tick since Dec 07 00:47:42 and the patch was never attempted, so qwen-guard-selfheal
+#   exited 1 forever. The short stock prefixes still matched, so the stock VERDICT was right; only
+#   the byte-exact builder anchors had drifted. The 0.30.1 patched forms PRESERVE `skipped` into
+#   assembleIndex rather than dropping it -- it is upstream's own scan-omission channel, and
+#   discarding it would re-introduce the omission the array reports. The applied/counterfeit guard
+#   now also tests the 0.30.1 stock bodies: a chunk with the team builder patched and the managed
+#   builder stock would otherwise read `applied` while the managed builder (which writes the user
+#   and project indexes) kept enumerating every note -- the same defect v15 fixed for 0.29.
 # Module Version: 16
 #   v16 (2026-11-17): the corefilter hunk gains a CLI 0.25.1 anchor. Measured on this box: the
 #   global npm CLI is 0.25.1, whose builders take no `omitted` parameter, have no
@@ -1700,11 +1715,15 @@ for f in "${files[@]}"; do
     # text instead of the PROPERTY the patch installs.
     if grep -qF 'memoryCoreSplit' "$f" \
         && ! grep -qF 'includeNoticeInBudget=false){const ordered=[...docs]' "$f" \
-        && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex' "$f"; then
+        && ! grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex' "$f" \
+        && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
         st_core="applied"
     elif grep -qF "$MARKER_CORE" "$f"; then st_core="counterfeit"
     elif grep -qF "$STOCK_MANAGED_BUILDER" "$f" || grep -qF "$STOCK_TEAM_BUILDER" "$f" \
-        || grep -qF "$STOCK_MANAGED_BUILDER_0251" "$f"; then
+        || grep -qF "$STOCK_MANAGED_BUILDER_0251" "$f" \
+        || grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        || grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
         st_core="stock"
     fi
 
@@ -1792,6 +1811,30 @@ STOCK_MANAGED_029 = (
     '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
 )
 
+# 0.30.1 (measured 2026-12-15) added a SIXTH parameter, `skipped=[]`, and threads it to
+# assembleIndex. Both builders changed at once, so both 0.29 anchors matched nothing and the
+# hunk reported `corefilter: stock` on every 0.30.1 tree -- the 30-minute self-heal then refused
+# with "no known auto-memory index builder body (UNKNOWN shape)" and had failed on every tick
+# since Dec 07 00:47:42. Byte-for-byte from chunk-RY3XCV7P.js. `skipped` is PRESERVED into
+# assembleIndex as the sixth argument rather than dropped: it is upstream's own scan-omission
+# channel, and discarding it would silently re-introduce the omission the array reports.
+STOCK_MANAGED_0301 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+STOCK_TEAM_0301 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped)}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
 # CLI 0.25.1's builders, byte-for-byte. A DIFFERENT SHAPE, not a variant of the above: 0.25.1
 # has no `omitted` parameter, no `isImportedMemoryDocument` and no `describeScanOmissions`, and
 # its `assembleIndex` takes ONE argument. Measured 2026-11-17: the global npm CLI on this box is
@@ -1855,6 +1898,37 @@ NEW_TEAM = (
     "const emit=fallback?docs:core;"
     "const content=assembleIndex(groupTeamDocsByDescription(emit).map(({primary,others})=>"
     "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
+# The 0.30.1 patched forms: the same PROPERTY as NEW_MANAGED_029, with upstream's sixth
+# parameter `skipped` carried through to assembleIndex rather than dropped.
+NEW_MANAGED_0301 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+NEW_TEAM_0301 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const content=assembleIndex(groupTeamDocsByDescription(emit).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped);"
     "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
     "const more=hidden.length+omitted.length;"
     "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
@@ -1960,6 +2034,8 @@ NEW_TEAM_030 = (
 
 hits = 0
 for stock, new in ((STOCK_MANAGED_030, NEW_MANAGED_030), (STOCK_TEAM_030, NEW_TEAM_030),
+                   (STOCK_MANAGED_0301, NEW_MANAGED_0301),
+                   (STOCK_TEAM_0301, NEW_TEAM_0301),
                    (STOCK_MANAGED_029, NEW_MANAGED_029),
                    (STOCK_MANAGED, NEW_MANAGED), (STOCK_TEAM, NEW_TEAM),
                    (STOCK_MANAGED_0251, NEW_MANAGED_0251), (STOCK_TEAM_0251, NEW_TEAM_0251)):
@@ -2002,7 +2078,8 @@ if src.count("function memoryCoreSplit(") != 1:
 # two, so a fixed `>= 3` refused a correct patch — measured 2026-11-17.
 if src.count("memoryCorePointerLine(") < hits + 1:
     raise SystemExit("refusing to patch: the pointer line is not wired into every patched builder")
-for stock in (STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
+for stock in (STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_0301, STOCK_TEAM_0301,
+              STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
               STOCK_MANAGED_0251, STOCK_TEAM_0251):
     if stock in src:
         raise SystemExit("refusing to patch: a stock builder body is still present in the result")
