@@ -189,6 +189,44 @@ def clamp_evidence(path: Path, *, floor_pct: int = 60, clamp_power_w: int = 0) -
     return ClampEvidenceResult(clamped=False, sample_count=seen)
 
 
+def _power_draw_values(lines: Sequence[str]) -> list[float]:
+    """Return the ``power.draw`` readings (column 5) from sample rows, in file order."""
+    vals: list[float] = []
+    for line in lines:
+        parts = line.split(",")
+        if len(parts) >= 5:
+            raw = re.sub(r"\s+", "", parts[4])
+            if _FLOAT_RE.match(raw):
+                vals.append(float(raw))
+    return vals
+
+
+def power_trend(path: Path) -> int | None:
+    """Half-median spread (%) of ``power.draw`` over a bench window, or ``None`` if unreadable.
+
+    THE TREND SIGNAL WHERE THE BUS AND THE MEMORY CLOCK ARE UNREADABLE, and the readiness
+    signal the warm-up waits on there.  ``utilization.memory`` answers 0 in every sample on this
+    box's unified-memory RTX Spark and ``clocks.mem`` is ``N/A`` (measured 2026-12-15: 0 while
+    ``utilization.gpu`` read 90 through a 13.6 tps decode), so neither can say whether two
+    positions ran in the same state.  Power draw can, because it is the workload's own energy
+    per token: the same request read 44.97 tps at 2567 MHz / ~48 W and 18.3-20.6 tps at
+    663-780 MHz / 3.3 W.
+
+    Same statistic as :func:`bus_trend` — half-median spread — so one tolerance reads both, and
+    an oscillating card does not demote a row whose two halves sat at the same level.
+    """
+    lines = _read_lines(path)
+    if lines is None:
+        return None
+    vals = _power_draw_values(lines)
+    if len(vals) < 2:
+        return None
+    # Rescale to integers for the shared median helper without losing the tenth of a watt the
+    # clamp/boost difference lives in (3.35 W vs 48.14 W).
+    milliw = [int(round(v * 1000)) for v in vals]
+    return _half_median_spread_pct(milliw)
+
+
 def bus_trend(path: Path) -> int | None:
     """Compute half-median spread (%) over ``utilization.memory`` (column 6) or ``None`` if absent."""
     lines = _read_lines(path)
@@ -202,6 +240,71 @@ def bus_trend(path: Path) -> int | None:
     if len(vals) < 2:
         return None
     return _half_median_spread_pct(vals)
+
+
+def probe_regime(low: str, *, floor_pct: int = 60) -> str:
+    """Name ONE probe window's clock regime: ``boosted`` / ``clamped`` / ``unknown``.
+
+    THE COLLAPSE GUARD'S QUESTION IS NOT THE ROW'S QUESTION.  ``clock_verdict`` asks whether a
+    window was steady and boosted enough to certify; the collapse guard asks whether TWO probes,
+    one earlier and one later in the same row, ran in the same regime — because only then is
+    their tps ratio attributable to the configuration or to a degradation.  A per-window answer
+    is all that is needed for that: compare the two.  Measured 2026-12-14 22:06 (row 4,
+    Qwen4-35B-A3B): the card read 48.14 W and SM 2587 MHz at 22:09, fell to 3.4 W and P8 at
+    22:12, and its probes split 37.30 / 13.20 tps.  No dxgkrnl line existed and the die held
+    42 C, yet the figure was discarded as "GPU may be degraded".  Re-measured 2026-12-15 on the
+    idle lane: the same request reads 44.97 tps at 2567 MHz and 18.3-20.6 tps at 663-780 MHz
+    (P8, 3.3 W), so the 13 was the idle clock and the 37 was the boosted outlier.
+
+    ``low`` is the window's low end as a percentage of ``clocks.max.sm`` (the 10th percentile
+    ``__autotune_clock_low_pct`` already computes).  An unreadable low end is ``unknown``: the
+    caller must not claim a regime change on evidence it does not have.
+    """
+    if not _INT_RE.match(low):
+        return "unknown"
+    return "clamped" if int(low) < floor_pct else "boosted"
+
+
+def regime_change(earlier: str, later: str) -> str:
+    """Compare two probes' regimes: ``same`` / ``changed`` / ``floor`` / ``unknown``.
+
+    The two arguments are :func:`probe_regime` answers, one per probe.  ``changed`` is the
+    answer that makes a tps ratio between the probes meaningless without meaning anything is
+    wrong with the GPU.
+    """
+    if earlier == "unknown" or later == "unknown":
+        return "unknown"
+    early_clamped = earlier == "clamped"
+    late_clamped = later == "clamped"
+    if early_clamped and late_clamped:
+        return "floor"
+    if early_clamped != late_clamped:
+        return "changed"
+    return "same"
+
+
+def collapse_cause(earlier: str, later: str) -> str:
+    """Decide WHY two probes of one row differ by >=2x: ``clock`` / ``degraded`` / ``unattributable``.
+
+    The collapse guard's whole judgement, in one place so it can be tested without a GPU:
+
+    - ``clock``          the two probes ran in different regimes, or both sat clamped.  Their
+                         ratio is not a measurement and the GPU has not failed.  Measured
+                         2026-12-14 22:06: row 4 split 37.30 / 13.20 tps while the card moved
+                         between P0 (2587 MHz, 48 W) and P8 (663-780 MHz, 3.3 W); the log
+                         called it "GPU may be degraded (WSL2 dxgkrnl leak)" and told Wayne to
+                         restart WSL, which cannot help a card that is merely idle-clocked.
+    - ``degraded``       both probes held the clock floor and the tps still halved: the one
+                         reading that fits an adapter degradation, and the only one that
+                         justifies the restart advice.
+    - ``unattributable`` either window's clock state is unreadable, so neither a regime change
+                         nor a degradation may be claimed from the ratio.
+    """
+    if any(r not in ("boosted", "clamped") for r in (earlier, later)):
+        return "unattributable"
+    # `changed` (one clamped, one boosted) and `floor` (both clamped) are two shapes of the
+    # same fact: the clock, not the adapter, explains the ratio.
+    return "degraded" if regime_change(earlier, later) == "same" else "clock"
 
 
 def clock_verdict(
@@ -225,7 +328,11 @@ def clock_verdict(
     not a change of state.  The bus was steady, which is what makes it this workload's own DVFS.
 
     An absent/unreadable ``low`` keeps the strict refuse, on the same principle as ``clamp`` and
-    ``bus``: only positive evidence may promote a row.
+    ``bus``: only positive evidence may promote a row.  An unreadable ``bus`` does NOT refuse on
+    its own (v228): on this box's unified memory the column reads 0 or is absent, so testing
+    ``bus == ""`` as a demotion made every trend a demotion there.  The bus is a licence to
+    PASS only when it is readable and steady; otherwise the low end decides, and a low end that
+    crossed below the floor demotes without waiting for a bus that cannot answer.
     """
     if not (_INT_RE.match(drift) and _INT_RE.match(ofmax)):
         return ClockVerdictResult(verdict="unknown")
@@ -234,9 +341,9 @@ def clock_verdict(
     if ofmax_i < floor_pct and clamp != "0":
         return ClockVerdictResult(verdict="floor")
     if drift_i > tol_pct:
-        if bus == "" or not _INT_RE.match(bus) or int(bus) > tol_pct:
-            return ClockVerdictResult(verdict="trend")
         if low == "" or not _INT_RE.match(low) or int(low) < floor_pct:
+            return ClockVerdictResult(verdict="trend")
+        if _INT_RE.match(bus) and int(bus) > tol_pct:
             return ClockVerdictResult(verdict="trend")
     return ClockVerdictResult(verdict="ok")
 

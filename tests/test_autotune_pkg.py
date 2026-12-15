@@ -36,6 +36,7 @@ from tools.autotune import (
     clock_state_from_samples,
     clock_throttle_from_samples,
     clock_verdict,
+    collapse_cause,
     collapse_verdict,
     combos,
     engram_off_fits,
@@ -45,7 +46,10 @@ from tools.autotune import (
     moe_descent_next,
     oom_remedy,
     position_drift,
+    power_trend,
+    probe_regime,
     reasoning_flags,
+    regime_change,
     render_autotune_result,
     sample_spread,
     spec_monotonic_stop,
@@ -175,9 +179,82 @@ def test_bus_trend_and_clock_verdict_v212(tmp_path: Path) -> None:
     tr2 = bus_trend(moving_bus)
     assert tr2 is not None and tr2 > 10
     assert clock_verdict("47", "82", "0", str(tr2)).verdict == "trend"
-    assert clock_verdict("47", "82", "0", "").verdict == "trend"
+    # v228 CHANGES THIS EXPECTATION, and the change is the defect it fixes.  v212 pinned
+    # `""` (unreadable bus) -> trend, but this box's unified memory reports 0 in EVERY sample
+    # (measured 2026-12-15: 0 while utilization.gpu read 90 through a 13.6 tps decode) and
+    # the sampler's column is empty when the driver omits it — so an absent bus forced a
+    # demotion on every row here by construction.  Criterion: an unreadable bus is neutral; a
+    # low end that crossed below the floor demotes on its own; a readable bus that moved
+    # demotes; a boosted window with a steady bus stands.
+    assert clock_verdict("47", "82", "0", "", "82").verdict == "ok"
+    assert clock_verdict("47", "82", "0", "3", "82").verdict == "ok"
+    assert clock_verdict("47", "82", "0", "abc", "82").verdict == "ok"
+    assert clock_verdict("47", "82", "0", "", "20").verdict == "trend"
     assert clock_verdict("5", "30", "1", "3").verdict == "floor"
     assert clock_verdict("bad", "80").verdict == "unknown"
+
+
+def test_power_trend_reads_the_state_a_decode_ran_in_v228(tmp_path: Path) -> None:
+    """Catches: a readiness/trend signal that cannot see the card change state on unified memory.
+
+    Criterion (2026-12-15, this box): ``utilization.memory`` is 0 and ``clocks.mem`` is N/A, so
+    the bus cannot answer.  Per-token power can: the same request read 44.97 tps at 2567 MHz /
+    ~48 W and 18.3-20.6 tps at 663-780 MHz / 3.3 W.  A window whose halves sat in ONE state
+    must read a high band share; one that spans both must read low.
+    """
+    one_state = tmp_path / "one_state.csv"
+    one_state.write_text(
+        "663,3003,42,0x0,3.35\n670,3003,42,0x0,3.36\n700,3003,42,0x0,3.40\n720,3003,42,0x0,3.44\n",
+        encoding="utf-8",
+    )
+    one = power_trend(one_state)
+    assert one is not None and one <= 5
+
+    two_states = tmp_path / "two_states.csv"
+    two_states.write_text(
+        "663,3003,42,0x0,3.35\n2100,3003,42,0x0,38.10\n2550,3003,42,0x0,47.00\n2587,3003,42,0x0,48.14\n",
+        encoding="utf-8",
+    )
+    # The halves sat at ~3.4 W and ~42 W: a spread that no tolerance could mistake for one state.
+    two = power_trend(two_states)
+    assert two is not None and two > 50
+
+    # Fewer than 2 readable readings in a half is "cannot tell", not a number.
+    thin = tmp_path / "thin.csv"
+    thin.write_text("663,3003,42,0x0,3.35\n", encoding="utf-8")
+    assert power_trend(thin) is None
+    assert power_trend(tmp_path / "absent.csv") is None
+
+
+def test_collapse_cause_asks_whether_the_clock_moved_v228() -> None:
+    """Catches the 2026-12-14 halt: a >=2x ratio called an adapter degradation on a card that
+    only changed clock regime, with the operator told to restart WSL.
+
+    Criterion: a ratio is attributable only when both probes held one regime.
+    """
+    # The incident's own shape: boosted baseline (2587 MHz, low end 86%) then a clamped probe
+    # (663-780 MHz, low end 22%) at 13.20 tps.  Not a collapse.
+    assert probe_regime("86") == "boosted"
+    assert probe_regime("22") == "clamped"
+    assert regime_change("boosted", "clamped") == "changed"
+    assert collapse_cause("boosted", "clamped") == "clock"
+
+    # Both probes clamped: neither figure is a measurement, and the GPU has still not failed.
+    assert regime_change("clamped", "clamped") == "floor"
+    assert collapse_cause("clamped", "clamped") == "clock"
+
+    # Both probes at or above the floor and the tps halved: the only shape that fits an adapter
+    # degradation, and the only one that licenses the restart advice.
+    assert regime_change("boosted", "boosted") == "same"
+    assert collapse_cause("boosted", "boosted") == "degraded"
+
+    # An unreadable window claims neither cause: 0.0-1.0 has no "floor" fallback here, because a
+    # silent fallback would be the same defect one level down.
+    assert probe_regime("") == "unknown"
+    assert probe_regime("abc") == "unknown"
+    assert regime_change("unknown", "boosted") == "unknown"
+    assert collapse_cause("unknown", "boosted") == "unattributable"
+    assert collapse_cause("", "") == "unattributable"
 
 
 def test_sample_spread_and_position_drift() -> None:

@@ -1303,6 +1303,13 @@ STUB
     declare -f __autotune_capture_cert_spread >/dev/null
     declare -f record_best >/dev/null
 
+    # v228: record_best reads the finished probe's regime.  The helpers are STUBBED here because
+    # this case is about the arm (two same-regime probes that halve must collapse); the regime
+    # decisions themselves are pinned in tests/test_autotune_pkg.py.  Without them the fixture
+    # calls functions it does not have and fails 127 — the stale-fixture trap.
+    __autotune_clock_low_pct() { printf '86\n'; }
+    __autotune_probe_regime() { printf 'boosted\n'; }
+
     MIN_TPS=10
     BEST_TPS=0; BEST_COMBO=""; BEST_CTX=0; ANY_OK=false
     P2_TPS=0; P2_CTX=0; P2_B=""; P2_U=""
@@ -1691,6 +1698,7 @@ EOS
     # case extracts all four — a single-function extraction would leave the subshell calling an
     # undefined helper and the red would look like a behaviour change.
     eval "$(for _f in __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired \
+                       __autotune_warm_expired_clock __autotune_warm_signal \
                        __autotune_warm_card; do
                 sed -n "/^${_f}()/,/^}/p" "$REPO_ROOT/scripts/autotune-model.sh"
             done)"
@@ -1701,10 +1709,11 @@ EOS
     run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
         LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
         LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
-        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p1"
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p1"
     [ "$status" -eq 0 ]
     [[ "$output" == *"memory bus 70% busy"* ]] || { echo "must report the bus level it reached (got '$output')"; return 1; }
-    [[ "$output" == *"SM stayed under the 80% clock floor"* ]] || { echo "must say the SM was below the clock floor while the bus was busy (got '$output')"; return 1; }
+    [[ "$output" == *"SM under the floor: bandwidth-bound, so the bus is the signal"* ]] \
+        || { echo "must say the SM was below the clock floor while the bus was busy (got '$output')"; return 1; }
     [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "must send one warm-up request before the second read"; return 1; }
 
     # A decode that never reaches the bus is reported as such, and the helper answers 1.  The
@@ -1719,7 +1728,7 @@ EOS
     run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
         LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
         LLM_AUTOTUNE_WARM_MAX_SECONDS=0 \
-        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p2"
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p2"
     [ "$status" -eq 1 ]
     [[ "$output" == *"warm-up p2: decoder never reached"* || "$output" == *"the decode did not reach 50% memory-bus utilisation"* ]] \
         || { echo "a bus that is never reached must be named (got '$output')"; return 1; }
@@ -1737,7 +1746,7 @@ if (( n == 1 )); then echo "650, 3003, 0, 5"; else echo "650, 3003, 30, 70"; fi
 EOS
     chmod +x "$bin/nvidia-smi"
     run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" WARM_UNREADABLE=1 \
-        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p1"
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p1"
     [ "$status" -eq 0 ]
     [[ "$output" == *"clocks unreadable"* ]] || { echo "an unreadable clock must be named (got '$output')"; return 1; }
 
@@ -1763,7 +1772,7 @@ EOS
     run env PATH="$bin:$PATH" WARM_CURL="$dir/curl" WARM_INFLIGHT="$dir/inflight" \
         LLM_AUTOTUNE_WARM_FLOOR_PCT=60 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
         LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
-        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_card); __autotune_warm_card p1"
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p1"
     [ "$status" -eq 0 ] || { echo "a decode that reaches the bus must pass (got '$output')"; return 1; }
     [[ "$output" == *"memory bus 80% busy"* ]] || { echo "the bus peak found during the decode must be reported (got '$output')"; return 1; }
     [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "one request is enough once the bus clears the floor"; return 1; }
@@ -2284,4 +2293,124 @@ _am_nested_fn() {
     (( guard_line < save_line ))
     # The row's OWN state must be read (col 45) or the guard can never see "certified".
     grep -qF '$3 == f {print $45; exit}' "$am"
+}
+
+# ── v228 (2026-12-15): a ratio is not a cause ────────────────────────────────
+# Measured 2026-12-14 22:06 on row 4: the probes split 37.30 / 13.20 tps while the card moved
+# between P0 (2587 MHz, 48 W) and P8 (663-780 MHz, 3.3 W).  The guard called it "GPU may be
+# degraded (WSL2 dxgkrnl leak)" and told the operator to restart WSL, which cannot lift an idle
+# clock.  These cases pin the three answers the arm must be able to give.
+
+@test "v228: a clock-regime change is not a tps collapse, and a real collapse still is" {
+    # Catches: a >=2x ratio setting the sticky collapse flag no matter what the clock did —
+    # the shape that threw away the only row of the 22:06 run.
+    eval "$(sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^record_best()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^__autotune_capture_cert_spread()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f record_best >/dev/null
+
+    # The DECISIONS are pinned in tests/test_autotune_pkg.py (collapse_cause).  Here the point
+    # is the WIRING: which cause reaches the sticky flag and the log.
+    __autotune_clock_low_pct() { printf '%s\n' "${STUB_LOW:-86}"; }
+    __autotune_probe_regime() { printf '%s\n' "${STUB_REGIME:-boosted}"; }
+    __autotune_collapse_cause() { printf '%s\n' "${STUB_CAUSE:-degraded}"; }
+    # `run` executes in a subshell, so the globals record_best sets would be lost; capture the
+    # warning through a file and call the function in THIS shell (as the v144 case does).
+    WARN_LOG="$BATS_TEST_TMPDIR/warn.log"
+    warn() { printf 'WARN: %s\n' "$*" >> "$WARN_LOG"; }
+
+    MIN_TPS=10
+    TAC_HOST_PROFILE_SHARED_MEMORY=1
+    reset_row() {
+        BEST_TPS=0; BEST_COMBO=""; BEST_CTX=0; ANY_OK=false
+        P2_TPS=0; P2_CTX=0; P2_B=""; P2_U=""
+        _ROW_BEST_QUICK_TPS=0; _meas_collapse=0; _COLLAPSE_CAUSE=""
+        _ROW_BEST_REGIME="unknown"; _ROW_BEST_REGIME_LOW=""
+    }
+
+    # (1) The incident: 37.30 then 13.20 on a card that changed regime.  The row must NOT be
+    # discarded as a collapse — the figures are simply not comparable.
+    reset_row
+    record_best 4096 37.30 2048 512
+    STUB_CAUSE=clock STUB_REGIME=clamped
+    : > "$WARN_LOG"
+    record_best 4096 13.20 1024 256
+    local _warned; _warned=$(cat "$WARN_LOG")
+    [[ "$_COLLAPSE_CAUSE" == "clock" ]] || { echo "cause=$_COLLAPSE_CAUSE"; return 1; }
+    [[ "$_warned" == *"not a collapse"* ]] || { echo "warn=$_warned"; return 1; }
+    [[ "$_warned" != *"WSL2 dxgkrnl leak"* ]] || { echo "a clock cause must not name dxgkrnl: $_warned"; return 1; }
+    # The baseline is still the BOOSTED 37.30 probe (it outranks 13.20), so the recorded regime
+    # must keep describing that probe — not the trough that just failed to beat it.  A regime
+    # stamp taken from the losing probe would mislabel every later comparison.
+    [[ "$_ROW_BEST_REGIME" == "boosted" ]] || { echo "regime=$_ROW_BEST_REGIME"; return 1; }
+    [[ "$_ROW_BEST_QUICK_TPS" == "37.30" ]] || { echo "baseline=$_ROW_BEST_QUICK_TPS"; return 1; }
+
+    # A probe that DOES beat the baseline takes over its regime stamp, so the next ratio is
+    # compared against the probe it is measured against.
+    STUB_CAUSE=degraded STUB_REGIME=boosted STUB_LOW=86
+    record_best 4096 41.00 2048 512
+    [[ "$_ROW_BEST_QUICK_TPS" == "41.00" && "$_ROW_BEST_REGIME" == "boosted" ]] \
+        || { echo "baseline/regime not updated: $_ROW_BEST_QUICK_TPS/$_ROW_BEST_REGIME"; return 1; }
+
+    # (2) Two boosted probes that halve: a real degradation, and the flag must be set.
+    reset_row
+    record_best 4096 37.30 2048 512
+    STUB_CAUSE=degraded STUB_REGIME=boosted STUB_LOW=86
+    : > "$WARN_LOG"
+    record_best 4096 13.20 1024 256
+    _warned=$(cat "$WARN_LOG")
+    [[ "$_meas_collapse" -eq 1 ]] || { echo "both-boosted halving must collapse"; return 1; }
+    [[ "$_warned" == *"degradation, not a regime change"* ]] || { echo "warn=$_warned"; return 1; }
+
+    # (3) CONTROL, the pre-v228 behaviour that must survive: a normal few-percent re-measure is
+    # not a collapse at all.
+    reset_row
+    record_best 4096 37.30 2048 512
+    record_best 4096 36.90 2048 512
+    [[ "$_meas_collapse" -eq 0 ]] || { echo "a 1% re-measure must not collapse"; return 1; }
+}
+
+@test "v228: the warm-up falls back to the clock where the bus cannot report" {
+    # Catches the 2026-12-14 22:20-22:24 expiries: both attempts stopped at "bus util 0%" on a
+    # card doing 13.6 tps of real work, because utilization.memory reads 0 in every sample on
+    # this box's unified memory (measured 2026-12-15) and never reaches the 50% floor.
+    eval "$(sed -n '/^__autotune_warm_signal()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_warm_signal >/dev/null
+
+    # A silent bus and a boosted clock: the clock is the readiness signal.
+    [[ "$(__autotune_warm_signal 0 85 60 50)" == "clock" ]] \
+        || { echo "a silent bus with a boosted clock must read clock"; return 1; }
+    # A silent bus and a clamped clock: nothing has answered yet, so keep sampling.
+    [[ "$(__autotune_warm_signal 0 22 60 50)" == "wait" ]] \
+        || { echo "a silent bus under the clock floor must wait"; return 1; }
+    # A readable bus at the floor still wins, even with the clock low (v212's bandwidth-bound
+    # case must not regress).
+    [[ "$(__autotune_warm_signal 62 22 60 50)" == "bus" ]] \
+        || { echo "a bus at its floor must still be the signal"; return 1; }
+    # An unreadable bus value is not a reading.
+    [[ "$(__autotune_warm_signal "" 85 60 50)" == "clock" ]] \
+        || { echo "an absent bus value must fall through to the clock"; return 1; }
+
+    # The loop must actually consult it, and the expiry must say which signal was missing.
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    grep -qF '_sig=$(__autotune_warm_signal' "$am" \
+        || { echo "the warm-up loop must use the helper"; return 1; }
+    grep -qF 'utilization.memory never reported above 0% on this card' "$am" \
+        || { echo "a silent-bus expiry must say the bus never reported"; return 1; }
+}
+
+@test "v228: only a degraded cause advises a WSL restart" {
+    # Catches the halt text that told the operator to reboot for a clock-regime change.
+    eval "$(sed -n '/^__rab_collapse_policy()/,/^}/p' "$REPO_ROOT/scripts/run-autotune-batch.sh")"
+    declare -f __rab_collapse_policy >/dev/null
+
+    [[ "$(__rab_collapse_policy 'certified 13.60 tps vs 37.30 tps earlier (>=2x drop; cause: clock)')" == "0" ]] \
+        || { echo "a clock cause must not ask for a restart"; return 1; }
+    [[ "$(__rab_collapse_policy 'certified 13.60 tps vs 37.30 tps earlier (>=2x drop; cause: degraded)')" == "1" ]] \
+        || { echo "a degraded cause must ask for a restart"; return 1; }
+    [[ "$(__rab_collapse_policy 'certified 13.60 tps vs 37.30 tps earlier (>=2x drop; cause: unattributable)')" == "1" ]] \
+        || { echo "an unread cause keeps the conservative reading"; return 1; }
+    # A detail from an older row (no cause field) must not silently lose the restart advice.
+    [[ "$(__rab_collapse_policy 'certified 9 tps vs 30 tps earlier (>=2x drop)')" == "1" ]] \
+        || { echo "an absent cause must keep the restart advice"; return 1; }
 }

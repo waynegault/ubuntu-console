@@ -137,9 +137,17 @@ def test_no_tracked_python_calls_the_api_without_local_dir() -> None:
     fixtures — both are out of scope.
     """
     offenders = []
+    # GENERATED TREES ARE NOT SOURCE (2026-12-15).  The name says "tracked", and the scan must
+    # mean it: `build/lib/tools/hf_local.py` is a COPY setuptools leaves behind (gitignored at
+    # .gitignore:56), so its bare `snapshot_download(...)` call is this gate's own file seen
+    # twice — measured on this box, where a two-day-old `build/` redded the suite while the
+    # tree was clean.  Deleting the artifact would only red it again after the next build, on
+    # either box, so the scan skips what a build emits.
     for path in sorted(REPO_ROOT.rglob("*.py")):
         rel = path.relative_to(REPO_ROOT)
-        if rel.parts[0] in {".venv", "tests"} or rel.as_posix() == "tools/hf_local.py":
+        if rel.parts[0] in {"build", "dist", ".eggs", ".venv", "tests"}:
+            continue
+        if rel.as_posix() == "tools/hf_local.py":
             continue
         try:
             source = path.read_text(encoding="utf-8")

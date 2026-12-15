@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 44
+# Module Version: 45
+#   v45 (2026-12-15): a tps-collapse halt reads the CAUSE the row recorded, not the exit code.
+#     A collapse used to mean "restart WSL" whatever produced it.  Measured 2026-12-14 22:30:
+#     the row's >=2x ratios came from the card moving between its idle clock (P8, 663-780 MHz,
+#     3.3 W) and its boost (P0, 2587 MHz, 48 W), with no dxgkrnl line and 42 C; the halt still
+#     told the operator to restart WSL, which cannot help.  The row now ends its detail with
+#     `cause: clock|degraded|unattributable`; `clock` halts WITHOUT the restart advice (re-run
+#     on a boosting card), `degraded` and anything unread keep it.  Exit stays 3 for every
+#     cause — v44's note still holds: a collapse is not a reboot, it is a re-measure.
 #   v44 (2026-12-12): a VRAM-drift halt exits EXIT_BUDGET (4), so the restart arms.  The branch
 #     already said "restart WSL" (HALT_NEEDS_WSL_RESTART=1) and returned EXIT_ADAPTER (3), which
 #     `bin/autotune-rows.sh` never arms on — so post-boot dxgkrnl drift, whose only remedy is the
@@ -148,6 +156,24 @@
 #===============================================================================
 
 set -uo pipefail
+
+# __rab_collapse_policy <exit3 detail> — set HALT_NEEDS_WSL_RESTART from the CAUSE the row
+# recorded, for a tps-collapse halt (v45, defect (d) of 2026-12-15).
+#
+# A collapse used to mean "restart WSL" for every cause.  Measured 2026-12-14 22:30: the row's
+# >=2x ratios came from the card moving between its idle clock (P8, 663-780 MHz, 3.3 W) and its
+# boost (P0, 2587 MHz, 48 W) — no dxgkrnl line, die at 42 C — and the halt still told the
+# operator to restart WSL, which cannot lift an idle clock.  autotune-model.sh now ends the
+# detail with `cause: clock|degraded|unattributable`; only a degraded card justifies the
+# restart, and an unread cause keeps the conservative reading.  Exit stays 3 for every cause:
+# a collapse is a re-measure, not a reboot (v44).
+__rab_collapse_policy() {
+    local _detail="${1:-}"
+    case "$_detail" in
+        *"cause: clock"*) printf '0\n' ;;
+        *)                printf '1\n' ;;
+    esac
+}
 
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
 # At most ONE heavy job runs on this box at a time: two of them oversubscribe all
@@ -556,8 +582,16 @@ for ((i = 0; i < TOTAL; i++)); do
             elif [[ "$_e3_reason" == "tps_collapse" ]]; then
                 HALT_REASON="model #${m} halted (exit 3) at ${_cyc_now:-?}/${CUDA_CYCLE_BUDGET}"
                 HALT_REASON+=": tps collapse${_e3_detail:+ — $_e3_detail}"
+                # The row's own cause decides the next step (v45): see __rab_collapse_policy.
+                HALT_NEEDS_WSL_RESTART=$(__rab_collapse_policy "${_e3_detail:-}")
+                # Anything but a clean 0 keeps the restart advice: an unreadable policy must not
+                # silently drop it.
+                [[ "$HALT_NEEDS_WSL_RESTART" =~ ^[01]$ ]] || HALT_NEEDS_WSL_RESTART=1
                 HALT_EXIT="$EXIT_ADAPTER"
-                HALT_NEEDS_WSL_RESTART=1
+                if [[ "$HALT_NEEDS_WSL_RESTART" == "0" ]]; then
+                    HALT_REASON+=" — the card's clock changed mid-row, not a GPU fault;" \
+                        "re-run when it is boosting"
+                fi
             elif [[ "$_e3_reason" == "vram_drift" ]]; then
                 HALT_REASON="model #${m} halted (exit 3) at ${_cyc_now:-?}/${CUDA_CYCLE_BUDGET}"
                 HALT_REASON+=": VRAM drift${_e3_detail:+ — $_e3_detail}"

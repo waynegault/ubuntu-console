@@ -198,9 +198,13 @@ EOS
         # carry the tool's own dependencies.
         _fn __autotune_warm_card
         _fn __autotune_warm_expired
+        # v228 adds the signal selector and the silent-bus expiry note; a fixture that extracts
+        # only the caller calls functions it does not have ("command not found", NOTES empty).
+        _fn __autotune_warm_signal
+        _fn __autotune_warm_expired_clock
         echo "LLM_AUTOTUNE_WARM_FLOOR_PCT=80"
-        # Explicit, because v212's readiness signal is the BUS, not the clock: the stub reports no
-        # util.memory, so the floor is never reached and the window expires on its first read.
+        # Explicit, and now READ as a limitation of the stub: it prints no util.memory, so the
+        # bus can never answer and v228's selector falls back to the clock floor.
         echo "LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50"
         echo "LLM_AUTOTUNE_WARM_MAX_SECONDS=0"
         echo '__AUTOTUNE_WARM_NOTES=""'
@@ -212,16 +216,19 @@ EOS
     } > "$SANDBOX/warm.sh"
     run bash "$SANDBOX/warm.sh"
     [ "$status" -eq 0 ]
-    # v212's contract, quoted from the function's own docstring: readiness is the memory bus, and
-    # an expiring note names BOTH utilisations because "gpu idle, bus idle" (the decode ran
-    # elsewhere) is a different fault from "gpu busy, bus busy" (the card cannot go faster).
-    [[ "$output" == *"SM clock 656/3003 MHz (21%), peak 656/3003 MHz (21%), gpu util ?%, bus util 0% after 0s"* ]] \
+    # A STUB WITH NO BUS COLUMN CANNOT MISS A BUS FLOOR (v228).  v212's note named the bus floor
+    # it "did not reach" on this stub too — on this box that is every row, because
+    # utilization.memory reads 0 through a real decode (measured 2026-12-15).  The expiry now
+    # names the signal that could not answer, and still names the clocks it stopped at.
+    [[ "$output" == *"SM clock 656/3003 MHz (21%), peak 656/3003 MHz (21%), gpu util ?% after 0s"* ]] \
         || { echo "out: $output"; return 1; }
-    [[ "$output" == *"the decode did not reach 50% memory-bus utilisation before the launch"* ]] \
-        || { echo "the note must name the bus floor it missed: $output"; return 1; }
+    [[ "$output" == *"the clock did not reach the 80% floor"* ]] \
+        || { echo "the note must name the clock floor it missed: $output"; return 1; }
+    [[ "$output" != *"memory-bus utilisation"* ]] \
+        || { echo "a stub with no bus must not be told it missed a bus floor: $output"; return 1; }
     [[ "$output" != *"required arguments were not provided"* ]]
     [[ "$output" == *"RC=1"* ]]
-    [[ "$output" == *"NOTES=p1 stopped at 656/3003 MHz (21%), peak 656 MHz (21%), gpu util ?%, bus util 0% after 0s"* ]] \
+    [[ "$output" == *"NOTES=p1 stopped at 656/3003 MHz (21%), peak 656 MHz (21%), gpu util ?% after 0s"* ]] \
         || { echo "the note was not recorded: $output"; return 1; }
     # A CONTINUATION AFTER AN ASSIGNMENT IS A COMMAND, NOT MORE VALUE (2026-12-13).  The note
     # once read `__AUTOTUNE_WARM_NOTES+="..." \` followed by `" peak ..."`, which bash ran as the
@@ -230,6 +237,19 @@ EOS
     [[ "$output" != *"command not found"* ]] || { echo "out: $output"; return 1; }
     # The claim the code is no longer allowed to make about a position it has not measured.
     [[ "$output" != *"was measured below the clock floor"* ]]
+
+    # A CARD WHOSE BUS DOES REPORT keeps v212's note: the decode really did miss a bus floor the
+    # instrument could have seen, which is a different fact from a silent column.
+    cat > "$SANDBOX/smi" <<'EOS'
+#!/usr/bin/env bash
+printf '656, 3003, 40, 3\n'
+EOS
+    chmod +x "$SANDBOX/smi"
+    run bash "$SANDBOX/warm.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"the decode did not reach 50% memory-bus utilisation before the launch"* ]] \
+        || { echo "a readable-but-low bus must keep the bus note: $output"; return 1; }
+    [[ "$output" == *"bus util 3%"* ]] || { echo "out: $output"; return 1; }
 }
 
 @test "batch tally: the finished line counts meas_state, and an unreadable row is unverified" {

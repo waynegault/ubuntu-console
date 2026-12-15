@@ -1,6 +1,37 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 227
+# Module Version: 228
+#   v228 (2026-12-15): a ratio is not a cause, and a signal that cannot answer is not evidence.
+#     Measured 2026-12-14 22:06 on row 4 (Qwen4-35B-A3B), reproducing Wayne's "still isn't
+#     working properly": the row read 36.55 / 37.30 tps, then 18.43, then 13-14 for every later
+#     probe, and the save-time guard refused it as "GPU may be degraded (WSL2 dxgkrnl leak)".
+#     Nothing was degraded: no dxgkrnl line existed, the die held 42 C, and Windows had entered
+#     Modern Standby at 22:09:36 (Kernel-Power 506) while the keeper logged nudge rc=0 every
+#     30 s.  Re-measured 2026-12-15 on the idle lane: the same request reads 44.97 tps at
+#     2567 MHz (P0) and 18.3-20.6 tps at 663-780 MHz (P8, 3.3 W) — the 13 was the idle clock
+#     and the 37 was the boosted outlier.  Four defects, one per letter:
+#       (a) record_best reads the finished probe's own clock window and names the cause: a
+#           regime change, a clamped window, or a degraded card that held its clock while the
+#           tps halved.  Only the last one says "restart WSL".  The save-time guard prints the
+#           host's power evidence and the loaded clock state beside the verdict.
+#       (b) utilization.memory reads 0 in every sample on this box's unified memory (and
+#           clocks.mem is N/A), so a bus-based warm-up expired on every row and a 0 bus reading
+#           turned every trend into a demotion.  The warm-up selects its readiness signal from
+#           the column as it is read and falls back to the clock floor where the bus cannot
+#           report; clock_verdict no longer demotes on an unreadable bus, and a low end below
+#           the floor still demotes on its own.  The clock trend term reads power-draw-per-token
+#           (tools.autotune power-trend) where the bus is absent.
+#       (c) a guard firing now reads as a guard firing: the verdict names its cause in words,
+#           prints the host's power evidence and the loaded clock state beside the figures, and
+#           the row is refused for the CLOCK (re-run on a boosting card) rather than discarded
+#           as a broken GPU.  The row is still refused — a certification taken at 22% of the
+#           clock is not a measurement, and saving 13.60 tps would retire a good row's 42.15.
+#       (d) every non-ok clock verdict prints the host's Modern Standby count for the last 6 h,
+#           its last transition, and the card's lowest draw from this box's clocks.log, so the
+#           operator no longer has to read the Windows log after the fact to learn the cause.
+#       Two silent-abort hazards went with it: a `(( pct > peak )) && { ...; }` brace list
+#           returns the last assignment's status, and a false one under the script's `set -e`
+#           scope aborted the warm-up; and a `${class}:` expansion no longer expands the class.
 #   v227 (2026-12-14): a clock trend demotes only when it crosses a REGIME.  Measured 03:57 in
 #     the model-bench autotune stage: a row cleared the floor at ctx 26,112 with 33.31 tps and
 #     was stamped INDICATIVE for "P1 clock trend (drift 14 MHz, 87% of ceiling); SM clock trend
@@ -2544,6 +2575,26 @@ __autotune_warm_expired() {
          "— the decode did not reach ${mem_floor}% memory-bus utilisation before the launch"
 }
 
+# __autotune_warm_expired_clock <label> <sm> <max> <pct> <peak sm> <peak pct> <util> <waited>
+# <floor> — record and print a window that expired with the BUS SILENT and the clock under its
+# floor.  A separate note from __autotune_warm_expired on purpose: that one reports a bus floor
+# the decode missed, and on a card whose utilization.memory never leaves 0 there is no bus floor
+# to miss — claiming one would send the reader after an instrument that cannot answer (v228).
+__autotune_warm_expired_clock() {
+    local label="$1" sm="$2" max="$3" pct="$4" _peak_sm="$5" _peak_pct="$6"
+    local _util="$7" waited="$8" floor_pct="$9"
+    if [[ -n "${__AUTOTUNE_WARM_NOTES:-}" ]]; then
+        __AUTOTUNE_WARM_NOTES+="; "
+    fi
+    __AUTOTUNE_WARM_NOTES+="${label} stopped at ${sm}/${max} MHz (${pct}%),"
+    __AUTOTUNE_WARM_NOTES+=" peak ${_peak_sm} MHz (${_peak_pct}%),"
+    __AUTOTUNE_WARM_NOTES+=" gpu util ${_util}% after ${waited}s"
+    echo "  warm-up ${label}: SM clock ${sm}/${max} MHz (${pct}%), peak ${_peak_sm}/${max} MHz" \
+         "(${_peak_pct}%), gpu util ${_util}% after ${waited}s — the clock did not reach the" \
+         "${floor_pct}% floor, and utilization.memory never reported above 0% on this card, so" \
+         "there is no bus signal to fall back on"
+}
+
 # __autotune_warm_card <label> — wait until the decode is actually running on the card, before
 # a drift position is measured.
 #
@@ -2569,6 +2620,34 @@ __autotune_warm_expired() {
 # assignment PREFIX to the command `peak 656 MHz (21%)...`, so the note was never recorded and
 # every expiring warm-up printed "command not found".  Three plain appends instead.
 
+# __autotune_warm_signal <peak bus %|""> <peak sm %|""> <floor_pct> <mem_floor_pct> —
+# which signal says the decode is on the card: `bus`, `clock`, or `wait` (v228).
+#
+# A SIGNAL THAT CANNOT ANSWER IS NOT A READINESS TEST.  v212 made readiness the memory bus,
+# which is right on a discrete card (a 2 GB decode is bandwidth-bound and may never boost).
+# On this box's unified memory `utilization.memory` reads 0 through a decode at 90%
+# utilization.gpu (measured 2026-12-15) and the column is absent when the driver omits it, so
+# the bus can never answer and every warm-up expired on that floor alone: 2026-12-14
+# 22:20-22:24, both attempts stopped at "bus util 0% after 62s/125s" on a card doing 13.6 tps
+# — the warm-up was failing a test the instrument could not pass, and its failure then fed the
+# clock terms a "cold position" the card had not earned.
+#
+#   bus    the bus answered at or above the floor: use it (v212's contract).
+#   clock  the bus cannot answer but the clock reached the floor: readiness by boost.
+#   wait   neither: keep sampling.
+__autotune_warm_signal() {
+    local _bus="${1:-}" _pct="${2:-}" _floor="${3:-60}" _mem_floor="${4:-50}"
+    if [[ "$_bus" =~ ^[0-9]+$ ]] && (( _bus >= _mem_floor )); then
+        printf 'bus\n'
+        return 0
+    fi
+    if [[ "$_pct" =~ ^[0-9]+$ ]] && (( _pct >= _floor )); then
+        printf 'clock\n'
+        return 0
+    fi
+    printf 'wait\n'
+}
+
 # Measured 2026-11-30/12-01: Calme's p1 read 25.47 and 26.30 while p2 read 39.59 and 44.48, so
 # the position-drift guard stamped INDICATIVE at 35.67% and 40.87% on a box whose own log said
 # "load 2.04 was under 20 cores" (and, on the second run, three clean CI-quiet checks before it
@@ -2592,10 +2671,17 @@ __autotune_warm_card() {
     local _payload='{"messages":[{"role":"user","content":"Warmup"}],"max_tokens":96,"temperature":0}'
     local _smi="${TAC_SMI_BIN:-nvidia-smi}"
     local sm="" max="" pct=0 waited=0 _fail_streak=0 _curl_rc=0 _t0=0 _dt=0
-    local _util="" _peak_sm=0 _peak_pct=0 _peak_util="" _p=0 _s="" _m="" _u=""
-    local _mu="" _peak_mem_util=0
+    local _util="" _peak_sm=0 _peak_pct=0 _peak_util="" _mu="" _peak_mem_util=0 _sig=""
     local _sample_f="" _sampler=""
     __AUTOTUNE_WARM_UNREACHABLE=0
+    # WHICH SIGNAL DECIDES READINESS IS A LIMITATION OF THE INSTRUMENT (v228).  On a discrete
+    # card utilization.memory is a real reading and the decode is bandwidth-bound (v212).  On
+    # this box's unified-memory RTX Spark it reads 0 in EVERY sample, including a decode at
+    # 90 % utilization.gpu (measured 2026-12-15), so waiting for it expires on every row by
+    # construction: measured 2026-12-14 22:20-22:24, both warm-ups stopped at "bus util 0 %
+    # after 62 s / 125 s" on a card doing 13.6 tps of real work.  Where the bus cannot report,
+    # the clock floor is the readiness signal it already was before v212 — audio invalid
+    # samples no longer outrank a signal that can answer.
     while :; do
         # swallow-ok: clocks unreadable is the branch directly below (marker must be adjacent)
         IFS=',' read -r sm max _util _mu < <(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" 2>/dev/null \
@@ -2613,20 +2699,34 @@ __autotune_warm_card() {
         if (( pct > _peak_pct )); then
             _peak_pct="$pct"
             _peak_sm="$sm"
+            _peak_util="${_util:-?}"
         fi
-        if (( _peak_mem_util >= mem_floor )); then
-            echo "  warm-up ${label}: memory bus ${_peak_mem_util}% busy (floor ${mem_floor}%)," \
-                 "SM ${sm}/${max} MHz (${pct}%), peak SM ${_peak_sm}/${max} MHz (${_peak_pct}%)," \
-                 " — the decode is on the card"
-            if (( _peak_pct < floor_pct )); then
-                echo "    SM stayed under the ${floor_pct}% clock floor: this row is bandwidth-bound," \
-                     "so the bus is the readiness signal (v212)"
-            fi
-            return 0
-        fi
+        # ONE decision, from the helper, so "the bus cannot answer here" is a stated fact rather
+        # than an accident of two hand-copied branches (v228).
+        _sig=$(__autotune_warm_signal "${_peak_mem_util:-}" "${_peak_pct:-}" "$floor_pct" "$mem_floor")
+        case "$_sig" in
+            bus)
+                echo "  warm-up ${label}: memory bus ${_peak_mem_util}% busy (floor ${mem_floor}%)," \
+                     "SM ${sm}/${max} MHz (${pct}%), peak ${_peak_sm}/${max} MHz (${_peak_pct}%)"
+                (( _peak_pct < floor_pct )) \
+                    && echo "    SM under the floor: bandwidth-bound, so the bus is the signal (v212)"
+                return 0
+                ;;
+            clock)
+                echo "  warm-up ${label}: SM ${_peak_sm}/${max} MHz (${_peak_pct}%) reached the" \
+                     "${floor_pct}% clock floor after ${waited}s — the clock is the signal here"
+                return 0
+                ;;
+            *) ;;
+        esac
         if (( waited >= max_s )); then
-            __autotune_warm_expired "$label" "$sm" "$max" "$pct" \
-                "$_peak_sm" "$_peak_pct" "${_util:-?}" "$_peak_mem_util" "$waited" "$mem_floor"
+            if [[ "${_peak_mem_util:-0}" =~ ^[0-9]+$ ]] && (( _peak_mem_util == 0 )); then
+                __autotune_warm_expired_clock "$label" "$sm" "$max" "$pct" \
+                    "$_peak_sm" "$_peak_pct" "${_util:-?}" "$waited" "$floor_pct"
+            else
+                __autotune_warm_expired "$label" "$sm" "$max" "$pct" \
+                    "$_peak_sm" "$_peak_pct" "${_util:-?}" "$_peak_mem_util" "$waited" "$mem_floor"
+            fi
             return 1
         fi
         _t0=$(date +%s)
@@ -2645,20 +2745,6 @@ __autotune_warm_card() {
             _sampler=""
         fi
         __autotune_warm_fold "$_sample_f" _peak_pct _peak_sm _peak_util _peak_mem_util
-        if [[ -r "$_sample_f" ]]; then
-            while IFS=',' read -r _s _m _u _mu; do
-                _s="${_s// /}"; _m="${_m// /}"; _u="${_u// /}"; _mu="${_mu// /}"
-                [[ "$_s" =~ ^[0-9]+$ && "$_m" =~ ^[0-9]+$ ]] || continue
-                (( _m > 0 )) || continue
-                _p=$(( _s * 100 / _m ))
-                if (( _p > _peak_pct )); then
-                    _peak_pct="$_p"; _peak_sm="$_s"; _peak_util="$_u"
-                fi
-                if [[ "$_mu" =~ ^[0-9]+$ ]] && (( _mu > _peak_mem_util )); then
-                    _peak_mem_util="$_mu"
-                fi
-            done < "$_sample_f"
-        fi
         rm -f "$_sample_f"
         if (( _curl_rc == 0 )); then
             _fail_streak=0
@@ -2942,6 +3028,115 @@ __autotune_bus_trend() {
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune bus-trend -- "${1:-}"
 }
 
+# __autotune_power_trend <raw sample file> — half-median spread of power.draw (v228), the
+# trend signal used where the memory bus cannot answer.
+__autotune_power_trend() {
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune power-trend -- "${1:-}"
+}
+
+# __autotune_clock_signal <raw sample file> — the per-token draw as a percentage, or the bus
+# trend when the bus is readable.  Sets _CLOCK_SIGNAL_KIND to bus|draw so the caller can say
+# which quantity it judged (v228).
+__autotune_clock_signal() {
+    _CLOCK_SIGNAL_KIND=""
+    local _bus="" _draw=""
+    _bus=$(__autotune_bus_trend "${1:-}") || _bus=""
+    if [[ "$_bus" =~ ^[0-9]+$ ]]; then
+        _CLOCK_SIGNAL_KIND="bus"
+        printf '%s\n' "$_bus"
+        return 0
+    fi
+    _draw=$(__autotune_power_trend "${1:-}") || _draw=""
+    [[ "$_draw" =~ ^[0-9]+$ ]] || return 0
+    _CLOCK_SIGNAL_KIND="draw"
+    printf '%s\n' "$_draw"
+}
+
+# __autotune_host_power_evidence — record Modern Standby entries, the last transition, and the
+# card's lowest wattage in the last 6 h, for a run that needs the WSL restart.  Defect (d),
+# measured 2026-12-15: the 2026-12-14 row's halt said "restart WSL" while the actual cause was
+# three Modern Standby entries that the log never named.  Every read here is the HOST's and
+# optional (no powershell, no Windows, no journal — every reading becomes "unreadable").
+# Prints ONE line.  Degrades token by token, never aborting the run: it is evidence, not a gate.
+__autotune_host_power_evidence() {
+    local _ps="${TAC_POWERSHELL_BIN:-}"
+    if [[ -z "$_ps" ]]; then
+        if [[ -x /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ]]; then
+            _ps=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+        else
+            # swallow-ok: no powershell on PATH is a box without the Windows host; "unreadable" is the answer
+            _ps="$(command -v powershell.exe 2>/dev/null || true)"
+        fi
+    fi
+    local _s0="unreadable" _last="unreadable" _minw="unreadable" _out="" _rc=0
+    if [[ -n "$_ps" ]]; then
+        local _q="\$e=@(Get-WinEvent -FilterHashtable @{LogName='System'; Id=506;"
+        _q+=" StartTime=(Get-Date).AddHours(-6)} -EA SilentlyContinue);"
+        _q+="Write-Output ('S0=' + \$e.Count);"
+        _q+="\$x=Get-WinEvent -FilterHashtable @{LogName='System';"
+        _q+=" ProviderName='Microsoft-Windows-Kernel-Power';"
+        _q+=" StartTime=(Get-Date).AddHours(-6)} -EA SilentlyContinue"
+        _q+=" | Where-Object {\$_.Id -in 566,507} | Select-Object -First 1;"
+        _q+="if(\$x){Write-Output ('LAST=' + \$x.Message -replace '\s+',' ')}"
+        # swallow-ok: the host event log is optional evidence; an unreadable one keeps "unreadable"
+        _out=$(timeout -k 5 45 "$_ps" -NoProfile -NonInteractive -Command "$_q" 2>/dev/null) || _rc=$?
+        if (( _rc != 0 )); then
+            warn "  host power: the Windows event log was unreadable (powershell exit ${_rc}) —" \
+                 "Modern Standby cannot be ruled out"
+        fi
+    else
+        warn "  host power: no powershell on this box — Modern Standby cannot be ruled out"
+    fi
+    while IFS= read -r _line; do
+        case "$_line" in
+            S0=[0-9]*) _s0="${_line#S0=}" ;;
+            LAST=*) _last="${_line#LAST=}" ;;
+            *) ;;  # the boot id and blank lines carry no fact this line reports
+        esac
+    done <<< "$_out"
+    # The card's lowest draw in the same 6 h, from this box's own clocks.log: an idle-clock
+    # decode reads 3.35 W where a boosted one reads 30-48 W, so the minimum separates them.
+    local _cl="${STANDBY_KEEPER_LOG:-${HOME}/logs/campaign/clocks.log}" _since=""
+    # swallow-ok: a date without -d yields an empty window, which skips the draw read rather than guessing
+    _since=$(date -u -d '-6 hours' '+%Y-%m-%dT%H:%M' 2>/dev/null) || _since=""
+    if [[ -n "$_since" && -r "$_cl" ]]; then
+        _minw=$(awk -F',' -v since="$_since" '
+            $1 >= since { w = $3 + 0; if (w > 0 && (minw == "" || w < minw)) minw = w }
+            # swallow-ok: an unreadable clocks.log IS the answer "unreadable"; the caller prints it
+            END { if (minw == "") print "unreadable"; else print minw "W" }' "$_cl" 2>/dev/null) || _minw="unreadable"
+    fi
+    printf 'S0 entries (6h) %s; %s; lowest draw %s\n' "$_s0" "$_last" "$_minw"
+}
+
+# __autotune_collapse_cause <earlier regime> <later regime> — print clock|degraded|unattributable,
+# the COLLAPSE arm's decision for a >=2x ratio between two probes (v228).
+#
+# This is the arm's whole judgement, and it is a separate command so a case can drive it:
+# two same-regime probes may halve (a degradation), two probes in different regimes may not
+# be compared at all (a regime change), and an unreadable window claims neither.
+__autotune_collapse_cause() {
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune collapse-cause \
+        -- "${1:-}" "${2:-}"
+}
+
+# __autotune_probe_regime <low pct> — one probe window's regime (v228): boosted/clamped/unknown.
+__autotune_probe_regime() {
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune probe-regime \
+        --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" -- "${1:-}"
+}
+
 # __autotune_judge_clock <raw samples> <sm drift> <pct of max> — set _CLOCK_VERDICT for the
 # position just measured, with clamp evidence and the memory-bus trend both read from the same
 # in-load samples.
@@ -2972,13 +3167,22 @@ __autotune_clock_low_pct() {
 __autotune_judge_clock() {
     local _jc_raw="${1:-}" _jc_drift="${2:-}" _jc_pct="${3:-}" _jc_ev="" _jc_bus=""
     _jc_ev=$(__autotune_clamp_evidence "$_jc_raw") || _jc_ev=""
-    _jc_bus=$(__autotune_bus_trend "$_jc_raw") || _jc_bus=""
+    _jc_bus=$(__autotune_clock_signal "$_jc_raw") || _jc_bus=""
     _jc_low=$(__autotune_clock_low_pct "$_jc_raw") || _jc_low=""
     _CLOCK_VERDICT=$(__autotune_clock_verdict "$_jc_drift" "$_jc_pct" "$_jc_ev" "$_jc_bus" "$_jc_low")
+    # A JUDGEMENT THAT DOES NOT NAME ITS EVIDENCE IS A GUESS (v228, defect (d)).  Every verdict
+    # that is not plain `ok` now prints the host's own power state beside it, so "the clock
+    # moved" and "Windows put the box in Modern Standby" are one reading instead of a post-mortem.
+    if [[ "$_CLOCK_VERDICT" != "ok" ]]; then
+        echo "  host power at this window: $(__autotune_host_power_evidence)"
+        echo "  clock signal: ${_CLOCK_SIGNAL_KIND:-unreadable} trend ${_jc_bus:-unreadable}%, low end" \
+             "${_jc_low:-unreadable}% of max"
+    fi
     if [[ "$_CLOCK_VERDICT" == "ok" && "$_jc_drift" =~ ^[0-9]+$ && "$_jc_bus" =~ ^[0-9]+$ ]] \
         && (( _jc_drift > AUTOTUNE_PLATEAU_TOL_PCT )) && (( _jc_bus <= AUTOTUNE_PLATEAU_TOL_PCT )); then
-        echo "  SM clock moved ${_jc_drift}% but the memory bus held within ${_jc_bus}% —"
-        echo "  bandwidth-bound DVFS, so the figure stands (the trend term is on the bus, v212)."
+        echo "  SM clock moved ${_jc_drift}% but the ${_CLOCK_SIGNAL_KIND:-memory bus} held within" \
+             "${_jc_bus}% — bandwidth-bound DVFS, so the figure stands (the trend term is on the"
+        echo "  ${_CLOCK_SIGNAL_KIND:-bus}, v212/v228)."
     fi
     if [[ "$_CLOCK_VERDICT" != "floor" && "$_jc_pct" =~ ^[0-9]+$ ]] \
         && (( _jc_pct < AUTOTUNE_CLOCK_FLOOR_PCT )) && [[ "$_jc_ev" == "0" ]]; then
@@ -4118,6 +4322,12 @@ bench_once_multi() {
 
     local _clk_pid="" _clk_stat=""
     if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v "${TAC_SMI_BIN:-nvidia-smi}" >/dev/null 2>&1; then
+        # WHAT THE HOST WAS DOING DURING THE WINDOW, captured BEFORE it, so a window the clock
+        # term demotes travels with the evidence that explains it (v228, defect (d)).  Every
+        # previous clamp verdict made an OPERATOR read the Windows event log after the fact —
+        # 2026-12-14's "13.60 vs 37.30, restart WSL, likely a dxgkrnl leak" had no dxgkrnl line
+        # and three Kernel-Power 506 entries, and saying so costs one call here.
+        __autotune_host_power_evidence >&2
         _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
@@ -4431,6 +4641,10 @@ BEST_TPS="0"; BEST_COMBO=""; BEST_CTX=0; ANY_OK=false
 # Within-row collapse baseline (v144): the best quick probe this row has seen.  A fresh
 # row has registry tps=0, so this is the only baseline the collapse guard can use there.
 _ROW_BEST_QUICK_TPS="0"; _meas_collapse=0
+# WHY a >=2x ratio was flagged, and the clock state that said so (v228).  clock = the card
+# changed regime or sat clamped (not a collapse); degraded = the card held its clock and the
+# tps still halved; unattributable = the clock state could not be read.
+_COLLAPSE_CAUSE=""; _ROW_BEST_REGIME="unknown"; _ROW_BEST_REGIME_LOW=""
 # Profile 1's prefill tok/s (filled-cache certification) and profile 2.
 BEST_PREFILL="0"
 # Profile 2 (interactive): config with the highest decode TPS anywhere in the
@@ -4452,11 +4666,59 @@ record_best() {
     # partial offload, which is legitimately slower, so a within-row drop there is not
     # evidence of degradation.  On a unified-memory box the ladder is skipped and the
     # KV sweep is the like-for-like comparison that caught the 2026-11-16 collapse.
+    #
+    # A RATIO IS NOT A CAUSE (v228, defect (a)).  The two probes are only comparable if they
+    # ran in one clock regime, and this box's card does not stay in one: the row below read
+    # 36.55 / 37.30 tps, then 18.43, then 13-14 for every later probe.  The 37 was the
+    # boosted outlier and the 13s were the clamp.  Leaving the discrepancy to the save-time
+    # guard is not enough: it flags the row and never reaches a SAVE, so the whole run is
+    # thrown away.  The clock state of the probe that just finished is read here, and the
+    # collapse flag is only set for a ratio the evidence actually supports.
+    local _cl_low="" _cl_regime="" _cl_base_regime=""
+    # THIS probe's own window, read once and used by both the guard and the baseline update.
+    # A sample file that is gone yields an empty low end, which answers `unknown` — the
+    # unattributable reading — rather than being assumed boosted.
+    _cl_low=$(__autotune_clock_low_pct "/tmp/at-clock-raw-$$") || _cl_low=""
+    _cl_regime=$(__autotune_probe_regime "${_cl_low:-}")
     if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] \
         && __autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "$tps"; then
-        _meas_collapse=1
-        warn "  ⚠ tps collapse within this row — ${tps} tps vs" \
-             "${_ROW_BEST_QUICK_TPS} tps earlier (>=2x drop)."
+        # The regime of the probe that set the baseline, compared with this one's.  A
+        # baseline with no recorded regime (an older code path) is `unknown` — the
+        # unattributable reading — never assumed boosted.
+        _cl_base_regime="${_ROW_BEST_REGIME:-unknown}"
+        _COLLAPSE_CAUSE=$(__autotune_collapse_cause "${_cl_base_regime}" "${_cl_regime}") \
+            || _COLLAPSE_CAUSE="unattributable"
+        _ROW_BEST_REGIME_LOW="$_cl_low"
+        case "$_COLLAPSE_CAUSE" in
+            clock)
+                _meas_collapse=1
+                warn "  ⚠ tps moved ${tps} tps vs ${_ROW_BEST_QUICK_TPS} tps earlier (>=2x) —" \
+                     "the card's clock regime moved between them (earlier ${_cl_base_regime}," \
+                     "this probe ${_cl_regime} at low end ${_cl_low:-unreadable}% of max, floor" \
+                     "${AUTOTUNE_CLOCK_FLOOR_PCT}%): not a collapse, not a model property."
+                ;;
+            degraded)
+                _meas_collapse=1
+                warn "  ⚠ tps collapse within this row — ${tps} tps vs" \
+                     "${_ROW_BEST_QUICK_TPS} tps earlier (>=2x drop), and BOTH probes held the" \
+                     "clock floor (low end ${_cl_low}% of max): the card held its clock, so this is" \
+                     "a degradation, not a regime change."
+                ;;
+            *)
+                _meas_collapse=1
+                warn "  ⚠ tps moved ${tps} tps vs ${_ROW_BEST_QUICK_TPS} tps earlier (>=2x) —" \
+                     "the clock state of the probes could not be read (earlier" \
+                     "${_cl_base_regime}, this probe ${_cl_regime}), so neither a collapse nor a" \
+                     "regime change can be claimed."
+                ;;
+        esac
+    fi
+    # Every probe records its own regime, so the NEXT ratio has the like-for-like half it needs.
+    # Best-tps only: the baseline is the probe the guard compares against.
+    # swallow-ok: bc unavailable or unparseable reads 0, which leaves the baseline's regime untouched
+    if [[ "$(echo "$tps >= ${_ROW_BEST_QUICK_TPS:-0}" | bc 2>/dev/null || echo 0)" == "1" ]]; then
+        _ROW_BEST_REGIME="$_cl_regime"
+        _ROW_BEST_REGIME_LOW="$_cl_low"
     fi
     # swallow-ok: an unusable bc leaves the baseline unchanged, which is the no-improvement answer
     if [[ $(echo "$tps > ${_ROW_BEST_QUICK_TPS:-0}" | bc 2>/dev/null || echo "0") == 1 ]]; then
@@ -5609,23 +5871,37 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
              "SM ${_gt_sm:-?} MHz"
     fi
 
-    # tps-collapse guard (WSL2 dxgkrnl degradation).  Two baselines: the row's own best
-    # quick probe (v144, works on a fresh row) and the registry's recorded figure (a
-    # re-tune).  A transient mid-sweep dip that RECOVERED before certification (e.g. thermal
-    # or power throttle during beam search, then certified 8.05 vs 8.38 tps) is NOT a
-    # collapsed certification: clear _meas_collapse when certified BEST_TPS is healthy
-    # against both baselines, and only refuse/exit 3 when certification itself collapsed.
+    # tps-collapse guard.  Two baselines: the row's own best quick probe (v144, works on a
+    # fresh row) and the registry's recorded figure (a re-tune).  A transient mid-sweep dip
+    # that RECOVERED before certification (e.g. thermal or power throttle during beam search,
+    # then certified 8.05 vs 8.38 tps) is NOT a collapsed certification: clear _meas_collapse
+    # when certified BEST_TPS is healthy against both baselines, and only refuse/exit 3 when
+    # certification itself collapsed.
+    #
+    # THE CAUSE IS NAMED FROM EVIDENCE, NOT ASSUMED (v228, defect (a)).  This guard used to
+    # print "GPU may be degraded (WSL2 dxgkrnl leak)" for ANY >=2x ratio.  Measured 2026-12-14
+    # 22:06: the row's ratios came from the card moving between its idle clock (P8, 663-780
+    # MHz, 3.3 W) and its boost (P0, 2587 MHz, 48 W); there was no dxgkrnl line and the die
+    # held 42 C.  A regime change says the probes were never comparable; it does not say the
+    # GPU failed, and it does not make the model slow.  The arm that saw the clocks records
+    # which cause it found (_COLLAPSE_CAUSE), and each cause names its own next step.
     if [[ "${_meas_collapse:-0}" == "1" ]] \
         && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
         && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
         echo "  note: transient mid-sweep tps dip recovered by certification" \
              "(certified ${BEST_TPS} tps vs peak ${_ROW_BEST_QUICK_TPS} tps) — keeping row."
         _meas_collapse=0
+        _COLLAPSE_CAUSE=""
     fi
     if [[ "${_meas_collapse:-0}" == "1" ]] \
         || __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
         || __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
         _meas_collapse=1
+        if [[ -z "${_COLLAPSE_CAUSE:-}" ]]; then
+            # Reached only when the BASELINE (not a mid-row drop) moved: no probe pair to read a
+            # regime from, so the honest answer is that the cause is unread.
+            _COLLAPSE_CAUSE="unattributable"
+        fi
         echo ""
         if __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}"; then
             echo "  ⚠ WARN: tps collapse — certified ${BEST_TPS} tps vs" \
@@ -5634,13 +5910,38 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             echo "  ⚠ WARN: tps collapse — certified ${BEST_TPS} tps vs" \
                  "recorded ${_tps} tps (>=2x drop)."
         fi
-        echo "           GPU may be degraded (WSL2 dxgkrnl leak); the re-certified numbers are untrustworthy."
-        echo "           Restart WSL (bin/wsl-restart.sh --restart --now) before trusting this re-tune."
+        echo "           host power during this row: $(__autotune_host_power_evidence)"
+        # swallow-ok: an unreadable sample file prints "unreadable", which is the fact being reported
+        _loaded_clk=$(__autotune_clock_state_from_samples /tmp/at-clock-raw-$$ 2>/dev/null) \
+            || _loaded_clk="unreadable"
+        echo "           the card's loaded clock state: ${_loaded_clk}"
+        case "$_COLLAPSE_CAUSE" in
+            clock)
+                echo "           CAUSE: the card's clock regime moved inside this row — one probe sat" \
+                     "below the ${AUTOTUNE_CLOCK_FLOOR_PCT}% clock floor and the other did not (this" \
+                     "probe's low end ${_ROW_BEST_REGIME_LOW:-unreadable}% of max)."
+                echo "           Nothing is wrong with the model or the GPU: the probes are simply not"
+                echo "           comparable, so no tps ratio is a measurement."
+                echo "           Re-run when the card is boosting (P0); a WSL restart does not fix an"
+                echo "           idle clock — the awake re-measure of this same row reads 2-3x these."
+                ;;
+            degraded)
+                echo "           CAUSE: both probes held the clock floor and the tps still halved" \
+                     "— an adapter degradation is the reading that fits."
+                echo "           GPU may be degraded (WSL2 dxgkrnl leak); the re-certified numbers are untrustworthy."
+                echo "           Restart WSL (bin/wsl-restart.sh --restart --now) before trusting this re-tune."
+                ;;
+            *)
+                echo "           CAUSE: unread — the probes' clock state was not recoverable, so neither a" \
+                     "collapse nor a regime change is claimed."
+                echo "           Re-run the row before drawing a conclusion from these figures."
+                ;;
+        esac
         _EXIT3_REASON="tps_collapse"
         echo ""
         echo "  ⚠ NOT SAVING this row: a collapsed measurement is not a measurement."
         _COLLAPSE_DETAIL="certified ${BEST_TPS} tps vs"
-        _COLLAPSE_DETAIL+=" ${_ROW_BEST_QUICK_TPS:-${_tps:-?}} tps earlier (>=2x drop)"
+        _COLLAPSE_DETAIL+=" ${_ROW_BEST_QUICK_TPS:-${_tps:-?}} tps earlier (>=2x drop; cause: ${_COLLAPSE_CAUSE})"
         # 3 = the adapter backstop: the bench restarts WSL, the batch halts for a restart.
         exit 3
     fi

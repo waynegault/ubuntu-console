@@ -17,7 +17,11 @@ from tools.autotune.clocks import (
     clock_throttle_from_samples,
     clock_throttle_pct_from_samples,
     clock_verdict,
+    collapse_cause,
     position_drift,
+    power_trend,
+    probe_regime,
+    regime_change,
     sample_spread,
 )
 from tools.autotune.estimate import (
@@ -101,6 +105,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_bt = sub.add_parser("bus-trend", help="Compute memory-bus utilization half-median spread pct")
     p_bt.add_argument("file", nargs="?", default="", help="Sample CSV path")
+
+    p_pt = sub.add_parser("power-trend", help="Half-median spread pct of power.draw over a window")
+    p_pt.add_argument("file", nargs="?", default="", help="Sample CSV path")
+
+    p_pr = sub.add_parser("probe-regime", help="Name one probe window's clock regime")
+    p_pr.add_argument("--floor", default="60", help="SM clock floor percentage")
+    p_pr.add_argument("low", nargs="?", default="", help="Low end of the window (%% of max)")
+
+    p_rc = sub.add_parser("regime-change", help="Compare two probes' regimes")
+    p_rc.add_argument("earlier", nargs="?", default="", help="probe-regime of the earlier probe")
+    p_rc.add_argument("later", nargs="?", default="", help="probe-regime of the later probe")
+
+    p_cc = sub.add_parser("collapse-cause", help="Judge a >=2x tps ratio from the probes' regimes")
+    p_cc.add_argument("earlier", nargs="?", default="", help="regime of the earlier probe")
+    p_cc.add_argument("later", nargs="?", default="", help="regime of the later probe")
 
     p_cv = sub.add_parser("clock-verdict", help="Evaluate clock floor / trend / ok / unknown verdict")
     p_cv.add_argument("--floor", default="60", help="SM clock floor percentage")
@@ -357,6 +376,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         tr = bus_trend(Path(args.file))
         if tr is not None:
             print(tr)
+        return 0
+
+    if cmd == "power-trend":
+        if not args.file:
+            return 0
+        trend = power_trend(Path(args.file))
+        if trend is not None:
+            print(trend)
+        return 0
+
+    if cmd == "probe-regime":
+        print(probe_regime(args.low, floor_pct=_parse_nonneg_int(args.floor, 60)), end="")
+        return 0
+
+    if cmd == "regime-change":
+        print(regime_change(args.earlier, args.later), end="")
+        return 0
+
+    if cmd == "collapse-cause":
+        print(collapse_cause(args.earlier, args.later), end="")
         return 0
 
     if cmd == "clock-verdict":
