@@ -1222,10 +1222,12 @@ __so_healthy_prelude() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"Local LLM"* ]]
     # ONE line, naming both lanes in words and counting them — Wayne's shape: "2 running —
-    # … Qwen4-35B-A3B chat (:18091), harrier-oss-v1-0.6b embeddings (:18080)".
+    # … Qwen4-35B-A3B chat [CUDA] (:18091), harrier-oss-v1-0.6b embeddings [CUDA] (:18080)".
+    # The device tag is 81f44da7's criterion ("update Llama lanes to say which gpu or cpu is
+    # used"): it sits between the role and the port, never in place of it.
     [[ "$output" == *"Llama lanes"*"2 running"* ]]
-    [[ "$output" == *"Qwen4-35B-A3B chat (:18091)"* ]]
-    [[ "$output" == *"harrier-oss-v1-0.6b embeddings (:18080)"* ]]
+    [[ "$output" == *"Qwen4-35B-A3B chat [CUDA] (:18091)"* ]]
+    [[ "$output" == *"harrier-oss-v1-0.6b embeddings [CUDA] (:18080)"* ]]
     local lane_lines
     lane_lines=$(printf '%s\n' "$output" | awk '/Llama lanes/ {n++} END {print n+0}')
     [ "$lane_lines" -eq 1 ]
