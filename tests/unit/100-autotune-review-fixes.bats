@@ -499,6 +499,36 @@ EOF
     [ -z "$lo" ] || { echo "an unreadable file must yield no low end, got '$lo'"; return 1; }
 }
 
+@test "a below-floor line claims min ctx only when the walk reached it (v234)" {
+    # Measured 2026-12-15 19:15-19:37, row 4: the walk took the row to ctx 46,080 and measured
+    # 9.44 tps, then the summary printed "6.06 tps < 10 even at min ctx" — the figure from the
+    # FAILED capacity ctx, and a claim that the search reached min ctx (4,096) which it never
+    # did.  Catches: the sentence asserting a floor the walk did not reach, which makes a row
+    # that ran out of windows indistinguishable from one that is simply slow.
+    local fn="$SANDBOX/floor_miss.sh"
+    sed -n '/^__autotune_floor_miss_note()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+    fmt() { printf '%d' "${1:-0}"; }
+
+    local note
+    note=$(__autotune_floor_miss_note 46080 4096)
+    case "$note" in
+        *"even at min ctx"*)
+            echo "a walk that stopped at 46,080 must not claim min ctx, got '$note'"; return 1 ;;
+        *46080*)
+            : ;;
+        *)
+            echo "the note must name the window it measured, got '$note'"; return 1 ;;
+    esac
+
+    note=$(__autotune_floor_miss_note 4096 4096)
+    case "$note" in
+        *"even at min ctx"*) : ;;
+        *) echo "a walk that really reached min ctx should say so, got '$note'"; return 1 ;;
+    esac
+}
+
 @test "the ctx ceiling is bounded by what the KV cache can hold (v233)" {
     # Measured 2026-12-15 19:15-19:37, `model autotune 4` on intel-xe-cuda: the preflight
     # printed "kv budget 1840 MiB" and "59.36 MiB/1k", then climbed to ctx 61,440 — where the

@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 233
+# Module Version: 234
+#   v234 (2026-12-15): a below-floor row reports the window it measured, and no walk ends
+#     silently.
+#     Measured 19:15-19:37, `model autotune 4`: the post-certification descent took the row to
+#     ctx 46,080 and measured 9.44 tps, visiting ONE of the ten windows its ladder offered and
+#     printing no reason for stopping.  The summary then read "6.06 tps < 10 even at min ctx"
+#     — the figure from the FAILED capacity ctx, and a claim that the search reached min ctx
+#     (4,096) which that run never established.  So the row reported its worst rung as its
+#     verdict and asserted a floor it had not reached.
+#     The walk now counts what it was offered, visits and measures; every exit names itself
+#     (floor met / flat across ctx / "the ladder ran out") and a post-loop line states where
+#     it stopped; the best filled figure it saw becomes BEST_TPS, because the summary below
+#     says it is "recording best-effort config (max TPS)".  __autotune_floor_miss_note says
+#     "even at min ctx" only when the reported ctx really is MIN_CTX, and otherwise names the
+#     smallest window measured.  Phase 4's own below-floor line uses the same helper.
 #   v233 (2026-12-15): the ctx ceiling is what the KV cache can HOLD, not what the model
 #     supports.
 #     Measured 19:15-19:37, `model autotune 4` on intel-xe-cuda.  The preflight printed
@@ -3326,6 +3340,24 @@ __autotune_clock_low_pct() {
         --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" -- "${1:-}"
 }
 
+# __autotune_floor_miss_note <ctx_reported> <min_ctx> — the tail of a below-floor line.
+#
+# ONLY CLAIM "even at min ctx" WHEN IT IS TRUE (v234).  Measured 2026-12-15 19:15, row 4: the
+# summary printed "6.06 tps < 10 even at min ctx" for a row whose walk had taken it to 46,080
+# and whose own MIN_CTX was 4,096 — so the sentence asserted a floor the search never reached,
+# and a reader had no way to tell a row that ran out of windows from one that was simply slow.
+# The window it reports is printed either way, so the claim is checkable against the line.
+__autotune_floor_miss_note() {
+    local ctx="${1:-0}" min="${2:-0}"
+    if [[ "$ctx" =~ ^[0-9]+$ ]] && (( ctx > 0 )) \
+        && [[ "$min" =~ ^[0-9]+$ ]] && (( ctx > min )); then
+        printf ' at ctx %s, the smallest window this search measured, and still above the %s floor' \
+            "$(fmt "$ctx")" "$(fmt "$min")"
+    else
+        printf ' even at min ctx %s' "$(fmt "$min")"
+    fi
+}
+
 # __autotune_judge_clock <raw sample file> <drift> <pct of max> — set _CLOCK_VERDICT, with
 # clamp evidence, the bus trend and the window's low end all read from the same in-load samples.
 __autotune_judge_clock() {
@@ -5857,7 +5889,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                         echo "  ⚠ below floor and flat across ctx — too slow (walk stopped early)"
                         echo "    recording best-effort config (max TPS) for capability profiling"
                     else
-                        echo "  ⚠ below floor even at min ctx — too slow for our purposes; recording best-effort config"
+                        echo "  ⚠ below floor$(__autotune_floor_miss_note "$BEST_CTX" "$MIN_CTX")" \
+                            "— too slow for our purposes; recording best-effort config"
                     fi
                 fi
             fi
@@ -5945,7 +5978,18 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             "— descending at the certification's sample count"
         _cert_from=$BEST_CTX
         _cert_flat=0 _cert_prev=$BEST_TPS
+        # WHAT THE WALK OFFERED, VISITED AND MEASURED (v234).  Measured 2026-12-15 19:15: the
+        # walk visited one window out of the ten its ladder offered and stopped without saying
+        # why, and the summary then reported the FAILED capacity figure as the row's verdict.
+        # Counting the three makes a short walk legible in its own log instead of a question
+        # for the operator, and lets the below-floor line quote the best window actually tried.
+        _cert_offered=0 _cert_visited=0 _cert_low=""
+        _cert_best_ctx=$BEST_CTX _cert_best_tps=$BEST_TPS
+        _cert_stop=""
         while IFS= read -r _cert_dc; do
+            _cert_offered=$((_cert_offered + 1))
+            _cert_visited=$((_cert_visited + 1))
+            _cert_low=$_cert_dc
             _cuda_guard_or_exit
             # swallow-ok: best-effort reset of transient /tmp/at-served-ctx file
             : > "/tmp/at-served-ctx-$$" 2>/dev/null || rm -f "/tmp/at-served-ctx-$$" 2>/dev/null || true
@@ -5963,6 +6007,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             # swallow-ok: missing metrics file leaves prefill at 0 cleanly
             IFS='|' read -r _cert_d _cert_p _cert_f < "/tmp/at-metrics-$$" 2>/dev/null || true
             echo "  ctx $(fmt "$_cert_dc") - filled ${_cert_t} tps (prefill $(fmtf "${_cert_p:-0}") tok/s)"
+            # The best filled figure this walk saw, floor met or not: the row's verdict may not
+            # be its worst rung (v234).
+            # swallow-ok: bc error on an unparseable figure keeps the previous best
+            if [[ $(echo "${_cert_t} > $_cert_best_tps" | bc -l 2>/dev/null || echo "0") == 1 ]]; then
+                _cert_best_ctx=$_cert_dc _cert_best_tps=$_cert_t
+            fi
             # swallow-ok: bc error keeps walking rather than prematurely declaring floor met
             if [[ $(echo "$_cert_t >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
                 BEST_CTX=$_cert_dc; BEST_TPS=$_cert_t; BEST_PREFILL="${_cert_p:-0}"
@@ -5973,6 +6023,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     AUTOTUNE_SERVED_CTX=$_cert_served
                 fi
                 echo "  ✓ floor met at ctx $(fmt "$_cert_dc") — certifying this as the usable ctx"
+                _cert_stop="floor met"
                 break
             fi
             # The same flat-curve stop Phase 4 uses: two rungs with no >10% gain means a
@@ -5986,9 +6037,26 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             _cert_prev=$_cert_t
             if (( _cert_flat >= 2 )); then
                 echo "  tps is flat across ctx at the certification's sample count — stopping the walk early"
+                _cert_stop="flat across ctx"
                 break
             fi
         done < <(__autotune_descent_candidates "$_cert_from" "$MIN_CTX" "$PREV_CERT_CTX")
+        # NO WALK ENDS SILENTLY (v234).  Every exit above names itself; an exit with no reason
+        # is the ladder running out, which is now said in those words rather than left to be
+        # inferred from an absent line.
+        [[ -z "$_cert_stop" ]] && _cert_stop="the ladder ran out"
+        echo "  descent ended at ctx $(fmt "$_cert_low") after ${_cert_visited} window(s)" \
+            "of ${_cert_offered} offered — ${_cert_stop}"
+        # THE ROW'S VERDICT IS ITS BEST MEASURED WINDOW, not its worst (v234): the summary
+        # below says "recording best-effort config (max TPS)", so the figure it records has to
+        # be the max TPS this walk actually saw.
+        # swallow-ok: bc error on an unparseable figure keeps the capacity-cfg figure
+        if [[ $(echo "$_cert_best_tps > $BEST_TPS" | bc -l 2>/dev/null || echo "0") == 1 ]]; then
+            echo "  best filled figure this walk: $(fmtf "$_cert_best_tps") tps at ctx" \
+                "$(fmt "$_cert_best_ctx") — reporting that, not the capacity ctx's"
+            BEST_CTX=$_cert_best_ctx
+            BEST_TPS=$_cert_best_tps
+        fi
     fi
     # Record GPU thermal/clock state from loaded samples (prefer under-load over post-stop idle).
     _gpu_thermal=""
@@ -7667,7 +7735,13 @@ PY
     if [[ $(echo "$BEST_TPS >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
         echo "  ✓ meets floor: ${BEST_TPS} tps >= ${MIN_TPS} at ctx $(fmt "$BEST_CTX")"
     else
-        echo "  ⚠ below floor: ${BEST_TPS} tps < ${MIN_TPS} even at min ctx — too slow for our purposes"
+        # SAY WHICH WINDOW, AND HOW LOW THE SEARCH ACTUALLY GOT (v234).  Measured 2026-12-15
+        # 19:15-19:37, row 4: the walk reached ctx 46,080 and measured 9.44 tps, then this line
+        # reported "6.06 tps < 10 even at min ctx" — the figure from the FAILED capacity ctx,
+        # and a claim that the walk reached min ctx which the run never established.  A row
+        # that reports its worst rung as its verdict reads as a slower card than it is.
+        echo "  ⚠ below floor: ${BEST_TPS} tps < ${MIN_TPS}$(__autotune_floor_miss_note "$BEST_CTX" "$MIN_CTX")" \
+            "— too slow for our purposes"
         echo "    recording best-effort config (max TPS) for capability profiling"
         # Name the ceiling the file size implies, so "slow" is read as the hardware rather
         # than as a search that gave up.  Dense only: a MoE streams its ACTIVE experts, so
