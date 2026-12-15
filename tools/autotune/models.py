@@ -44,9 +44,13 @@ class ClampEvidenceResult(BaseModel):
 
     clamped: bool
     sample_count: int = Field(ge=0)
+    #: Below-floor samples seen, and how many of them carried the card's own cap bit (v230).
+    #: The pair is what makes "3 of 138" sayable instead of a bare verdict.
+    low_clock_samples: int = Field(default=0, ge=0)
+    clamped_samples: int = Field(default=0, ge=0)
     low_clock_power_median_w: float | None = Field(default=None, ge=0.0)
 
-    @field_validator("sample_count", mode="before")
+    @field_validator("sample_count", "low_clock_samples", "clamped_samples", mode="before")
     @classmethod
     def _no_bool_int(cls, value: Any) -> Any:
         return _reject_bool_int(value)

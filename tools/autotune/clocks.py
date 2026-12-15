@@ -140,16 +140,48 @@ def clock_throttle_pct_from_samples(path: Path) -> int:
     return (throttled * 100) // total
 
 
-def clamp_evidence(path: Path, *, floor_pct: int = 60, clamp_power_w: int = 0) -> ClampEvidenceResult | None:
-    """Detect whether the GPU card reported a hardware/power clamp at low clock.
+def clamp_evidence(
+    path: Path,
+    *,
+    floor_pct: int = 60,
+    clamp_power_w: int = 0,
+    share_pct: int = 50,
+) -> ClampEvidenceResult | None:
+    """Detect whether the GPU card reported a SUSTAINED hardware/power clamp at low clock.
 
     Returns ``None`` if *path* is unreadable or contains zero numeric sample rows.
+
+    A CAP IS A SHARE, NOT A SINGLE SAMPLE (v230).  Measured 2026-12-15 10:40-11:05 in the
+    rows 10/11 sweep: both rows certified healthy figures (48.02 and 57.66 tps at 68-76% of
+    max clock) and were then VOIDed as "P1 card clamped at 35% of max clock", because a couple
+    of samples in the window sat at 735 MHz carrying ``0x4`` (SW Power Cap) — a 45 W laptop card
+    doing exactly what its power limit says during a sustained decode.  That is the same
+    single-sample-decides shape ``clock_throttle_counts_from_samples`` had until v224, where one
+    flicker of the driver's thermal bit condemned a whole bench.
+
+    TWO conditions, both from the same window, because either alone answers the wrong question:
+
+    1. **The window must be MOSTLY below the floor.**  A row that held 87% of its clock for 20
+       of 22 samples has proved the card can reach the floor; a dip at the end is not a clamp.
+       Measuring this over the below-floor samples alone is not enough — with two such samples
+       both capped the share is trivially 100%, which is how rows 10/11 were still refused on
+       the first version of this fix.
+    2. **Most of those slow samples must carry the card's own cap bit.**  This is what separates
+       a host clamp from a CPU-bound row that is simply slow: a card reporting none is the row's
+       own DVFS response, and the caller says so rather than refusing it (v202).
+
+    So a genuine Modern Standby clamp — which holds the clock low across the whole window —
+    satisfies both and the row is still refused, as Wayne's 2026-12-02 ruling requires ("there
+    is absolutely no point running bench when the pc is clamped").  A cap covering part of the
+    window no longer discards the measurement made in the rest of it.
     """
     lines = _read_lines(path)
     if lines is None:
         return None
 
     seen = 0
+    below = 0
+    capped = 0
     power_vals: list[float] = []
     for line in lines:
         if not re.match(r"^[0-9]+", line):
@@ -165,10 +197,11 @@ def clamp_evidence(path: Path, *, floor_pct: int = 60, clamp_power_w: int = 0) -
         mx = int(raw_mx)
         if mx <= 0 or (sm * 100) // mx >= floor_pct:
             continue
+        below += 1
         if len(parts) >= 4:
             mask = re.sub(r"\s+", "", parts[3])
             if _HEX_RE.match(mask) and (int(mask, 16) & ~_BENIGN_THROTTLE_BITS) != 0:
-                return ClampEvidenceResult(clamped=True, sample_count=seen)
+                capped += 1
         if len(parts) >= 5:
             p_raw = re.sub(r"\s+", "", parts[4])
             if _FLOAT_RE.match(p_raw):
@@ -177,16 +210,30 @@ def clamp_evidence(path: Path, *, floor_pct: int = 60, clamp_power_w: int = 0) -
     if seen == 0:
         return None
 
+    below_share = (below * 100) // seen if seen > 0 else 0
+    capped_share = (capped * 100) // below if below > 0 else 0
+    bits_clamp = below > 0 and below_share >= share_pct and capped_share >= share_pct
+
     if clamp_power_w > 0 and len(power_vals) >= 2:
         sp = sorted(power_vals)
         n = len(sp)
         med = sp[n // 2] if n % 2 == 1 else (sp[n // 2 - 1] + sp[n // 2]) / 2.0
         med_rounded = round(med, 2)
-        if med_rounded > 0.0 and med_rounded <= float(clamp_power_w):
-            return ClampEvidenceResult(clamped=True, sample_count=seen, low_clock_power_median_w=med_rounded)
-        return ClampEvidenceResult(clamped=False, sample_count=seen, low_clock_power_median_w=med_rounded)
+        power_clamp = med_rounded > 0.0 and med_rounded <= float(clamp_power_w)
+        return ClampEvidenceResult(
+            clamped=bits_clamp or power_clamp,
+            sample_count=seen,
+            low_clock_samples=below,
+            clamped_samples=capped,
+            low_clock_power_median_w=med_rounded,
+        )
 
-    return ClampEvidenceResult(clamped=False, sample_count=seen)
+    return ClampEvidenceResult(
+        clamped=bits_clamp,
+        sample_count=seen,
+        low_clock_samples=below,
+        clamped_samples=capped,
+    )
 
 
 def _power_draw_values(lines: Sequence[str]) -> list[float]:

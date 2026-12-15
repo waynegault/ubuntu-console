@@ -1,6 +1,29 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 229
+# Module Version: 230
+#   v230 (2026-12-15): a cap is a share of the slow samples, not one sample.
+#     Measured 10:40-11:05 on rows 10 and 11 of `model autotune 4 10 11 12 15 16 17`, both of
+#     which CERTIFIED healthy figures — 48.02 tps at 68-76% of max clock and 57.66 tps at 68% —
+#     and were then VOIDed as "P1 card clamped at 35% of max clock".  The evidence was a single
+#     sample at 735 MHz carrying 0x4 (SW Power Cap): a 45 W laptop card obeying its own limit
+#     mid-decode.  Three defects:
+#       (i)   clamp_evidence answered "clamped" from the FIRST below-floor sample carrying any
+#             non-benign bit — the exact single-sample-decides shape v224 removed from the
+#             thermal term.  It now takes the share over below-floor samples and requires
+#             AUTOTUNE_CLAMP_SHARE_PCT (50, mirroring the thermal bound).  A real Modern
+#             Standby clamp holds the clock low across the window, so its share stays near
+#             100% and the row is still refused; a cap covering part of the window no longer
+#             discards the measurement made in the rest of it.
+#       (ii)  the two re-certification arms assigned _P1_THROTTLE_SW but never the share, so a
+#             row logged "SW Thermal Slowdown held for an unknown share ... above the 50%
+#             bound" — a bound claim no absent figure can support.  __autotune_read_probe_meta
+#             now snapshots the share beside the flag, and the no-share branch says only what
+#             it knows.
+#       (iii) the host-power line carried no prefix, so when it interleaved with a warm-up
+#             note the reader got "; unreadable; lowest draw 9.87W" with no subject.
+#     Cost of the defect: each false VOID spends the 300 s clamp wait plus two full re-measures,
+#     17-18 of a 60-cycle boot — rows 10 and 11 alone took the budget from 18 to 52 and halted
+#     the sweep on 2 consecutive failures.
 #   v229 (2026-12-15): a certified figure taken at 22% of the clock is refused AS the clock, and
 #     the refusal names the baseline that fired.
 #     The v228 fixes worked and the 07:57 re-run still could not save row 4 — the row measured
@@ -2462,8 +2485,22 @@ __autotune_capture_cert_spread() {
 
 # __autotune_read_probe_meta <n_var> <sp_var> <sv_var> <clk_var> <th_var> — snapshot the
 # five per-probe metadata files into caller variables before a sibling probe overwrites them.
+#
+# THE SHARE IS PART OF THE SNAPSHOT (v230).  The flag alone was snapshotted, and the two
+# re-certification arms assigned it while leaving _P1_THROTTLE_SHARE at whatever an earlier
+# window left.  Measured 2026-12-15 10:41 and 10:55: the log printed "SW Thermal Slowdown held
+# for an unknown share of the measurement — above the 50% bound", which is a claim an absent
+# figure cannot support.  The string is built here, once, from the same evidence file the
+# flag's arithmetic reads, so the two can never disagree about what was judged.
 __autotune_read_probe_meta() {
     local __rpm_n="5" __rpm_sp="" __rpm_sv="" __rpm_clk="" __rpm_th="0" __rpm_pair __rpm_py __rpm_repo
+    _AUTOTUNE_PROBE_THROTTLE_SHARE=""
+    if [[ -r "/tmp/at-throttle-$$" ]]; then
+        _rpm0_n=0; _rpm0_d=0; _rpm0_pct=0
+        # swallow-ok: an unreadable share leaves 0|0|0, below every bound by construction
+        IFS='|' read -r _rpm0_n _rpm0_d _rpm0_pct < "/tmp/at-throttle-$$" || true
+        _AUTOTUNE_PROBE_THROTTLE_SHARE="${_rpm0_n:-0}/${_rpm0_d:-0} samples (${_rpm0_pct:-0}%)"
+    fi
     if [[ -r "/tmp/at-probe-$$.json" ]] && __rpm_pair="$(_at_record_python)"; then
         __rpm_py="${__rpm_pair%%|*}"
         __rpm_repo="${__rpm_pair#*|}"
@@ -2846,6 +2883,14 @@ AUTOTUNE_CLAMP_WAIT_SECONDS="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
 # memory with different power reporting and no measurement.  A box sets it in its own
 # config/hosts.d conf; a box that has not keeps the throttle-bits arm alone.
 AUTOTUNE_CLAMP_POWER_W="${AUTOTUNE_CLAMP_POWER_W:-0}"
+# How much of the window's SLOW samples must carry the card's own cap bit before it is called a
+# clamp (v230).  50 mirrors LLM_AUTOTUNE_THERMAL_FRACTION_PCT, and for the same measured reason:
+# a single flagged sample must not condemn a whole row.  Measured 2026-12-15 10:40-11:05 — rows
+# 10 and 11 certified 48.02 and 57.66 tps at 68-76% of max clock, then VOIDed as "P1 card
+# clamped at 35% of max clock" on ONE 735 MHz sample carrying 0x4 (SW Power Cap), which is a
+# 45 W laptop card obeying its own limit mid-decode.  A real Modern Standby clamp holds the
+# clock low across the window, so its share sits near 100% and it is still refused.
+AUTOTUNE_CLAMP_SHARE_PCT="${AUTOTUNE_CLAMP_SHARE_PCT:-50}"
 
 # __autotune_clock_state <smi> — the two clock facts a certification needs, from ONE window.
 # Prints "<half-median drift pct>,<median SM clock as pct of median max>" on stdout.  Exit 0
@@ -3028,6 +3073,7 @@ __autotune_clamp_evidence() {
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clamp-evidence \
         --floor "${2:-${AUTOTUNE_CLOCK_FLOOR_PCT:-60}}" \
         --power-w "${AUTOTUNE_CLAMP_POWER_W:-0}" \
+        --share "${AUTOTUNE_CLAMP_SHARE_PCT:-50}" \
         -- "${1:-}"
 }
 
@@ -3128,7 +3174,13 @@ __autotune_host_power_evidence() {
             # swallow-ok: an unreadable clocks.log IS the answer "unreadable"; the caller prints it
             END { if (minw == "") print "unreadable"; else print minw "W" }' "$_cl" 2>/dev/null) || _minw="unreadable"
     fi
-    printf 'S0 entries (6h) %s; %s; lowest draw %s\n' "$_s0" "$_last" "$_minw"
+    # ONE PREFIXED LINE (v230).  Measured 2026-12-15 10:40-11:05: this printed as a bare
+    # "; unreadable; lowest draw 9.87W" fragment under a warm-up line, because the evidence text
+    # and the warm-up note are written to the same stream by different writers and landed out of
+    # order — so the reader saw a sentence about a draw with no subject, and "entries (6h) 0"
+    # arrived lines later.  The prefix makes a split visible as a split instead of as a
+    # continuation of whatever line it happens to follow.
+    printf '  host power: S0 entries (6h) %s; %s; lowest draw %s\n' "$_s0" "$_last" "$_minw"
 }
 
 # __autotune_collapse_cause <earlier regime> <later regime> — print clock|degraded|unattributable,
@@ -6326,6 +6378,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     _CERT_SPREAD_VALS="${_rc_arm_sv:-}"
                     _P1_CLOCK_STATE="${_rc_arm_clk:-}"
                     _P1_THROTTLE_SW="${_rc_arm_th:-0}"
+                    _P1_THROTTLE_SHARE="${_AUTOTUNE_PROBE_THROTTLE_SHARE:-}"
                     _P1_WARM_COLD=0
                     if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
                         P2_TPS="$BEST_TPS"
@@ -6586,6 +6639,7 @@ then
                     _CERT_SPREAD_VALS="${_eg_off_sv:-}"
                     _P1_CLOCK_STATE="${_eg_off_clk:-}"
                     _P1_THROTTLE_SW="${_eg_off_th:-0}"
+                    _P1_THROTTLE_SHARE="${_AUTOTUNE_PROBE_THROTTLE_SHARE:-}"
                     _P1_WARM_COLD=0
                     if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
                         P2_TPS="$BEST_TPS"
@@ -7148,14 +7202,25 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # discarded measurement — the exact defect that made a clamped p2 look like instability.
         # v85: a thermally throttled card is NOT a comparable measurement.  The SW Thermal
         if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
-            if [[ "${_P1_THROTTLE_SW:-0}" == "1" ]]; then
+            if [[ "${_P1_THROTTLE_SW:-0}" == "1" && -n "${_P1_THROTTLE_SHARE:-}" ]]; then
                 # A SUSTAINED cap, not a blip (v224): the flag is set only when the share of
                 # flagged samples reached LLM_AUTOTUNE_THERMAL_FRACTION_PCT, and the share is
                 # printed so the reader can see what was judged.
-                echo "  SW Thermal Slowdown held for ${_P1_THROTTLE_SHARE:-an unknown share} of the measurement" \
+                echo "  SW Thermal Slowdown held for ${_P1_THROTTLE_SHARE} of the measurement" \
                      "— above the ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound; stamping this row INDICATIVE"
                 _meas_state="indicative"
-                _append_verdict_reason "SW Thermal Slowdown active for ${_P1_THROTTLE_SHARE:-an unknown share}"
+                _append_verdict_reason "SW Thermal Slowdown active for ${_P1_THROTTLE_SHARE}"
+            elif [[ "${_P1_THROTTLE_SW:-0}" == "1" ]]; then
+                # THE FLAG ARRIVED WITHOUT ITS EVIDENCE (v230).  This printed "held for an
+                # unknown share — above the 50% bound", which is a bound claim an absent figure
+                # cannot support (measured 2026-12-15 10:41 and 10:55).  The flag still stamps
+                # the row, because the arm that set it judged a share against the bound; only
+                # the phrasing may not pretend to quote one.
+                echo "  SW Thermal Slowdown crossed the ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound" \
+                     "in the probe that certified this row; the sample share was not carried over;"
+                echo "  stamping this row INDICATIVE"
+                _meas_state="indicative"
+                _append_verdict_reason "SW Thermal Slowdown above the bound (share not carried)"
             elif [[ -n "${_P1_THROTTLE_SHARE:-}" ]]; then
                 echo "  SW Thermal Slowdown was seen in ${_P1_THROTTLE_SHARE} — below the" \
                      "${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound, so it is recorded, not a verdict"

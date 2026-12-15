@@ -153,9 +153,50 @@ def test_clamp_evidence_bits_and_power(tmp_path: Path) -> None:
 
     low_w = tmp_path / "low_w.csv"
     low_w.write_text("780,2100,60,0x1,4.2,10\n780,2100,60,0x1,4.4,10\n", encoding="utf-8")
-    assert clamp_evidence(low_w, clamp_power_w=0) == ClampEvidenceResult(clamped=False, sample_count=2)
+    assert clamp_evidence(low_w, clamp_power_w=0) == ClampEvidenceResult(
+        clamped=False, sample_count=2, low_clock_samples=2, clamped_samples=0
+    )
     ev3 = clamp_evidence(low_w, clamp_power_w=5)
     assert ev3 is not None and ev3.clamped is True and ev3.low_clock_power_median_w == 4.3
+
+
+def test_clamp_evidence_needs_a_MOSTLY_slow_window_not_a_capped_dip(tmp_path: Path) -> None:
+    """A cap covering part of the window must not condemn a measurement made in the rest.
+
+    Measured 2026-12-15 10:40-11:05, `model autotune 4 10 11 12 15 16 17`: rows 10 and 11
+    certified 48.02 and 57.66 tps at 68-76% of max clock, then both VOIDed as "P1 card clamped
+    at 35% of max clock" on a couple of 735 MHz samples carrying 0x4 (SW Power Cap).  A 45 W
+    laptop card obeying its own power limit mid-decode is not a clamp: the row held 87% of its
+    clock for 20 of 22 samples, which is proof the card could reach the floor.
+
+    The criterion, from the two conditions the verdict is defined by: the window must be MOSTLY
+    below the floor, AND most of those slow samples must carry the card's own cap bit.  Both
+    halves are asserted, so this cannot pass by answering "not clamped" unconditionally — a
+    genuine clamp, which holds the clock low for the whole window, must still be refused
+    (Wayne's 2026-12-02 ruling: no point benching a clamped card).
+    """
+    dip = tmp_path / "capped_dip.csv"
+    dip.write_text(
+        "".join(["1837,2100,72,0x1\n"] * 20) + "735,2100,76,0x4\n735,2100,76,0x4\n",
+        encoding="utf-8",
+    )
+    ev = clamp_evidence(dip)
+    assert ev is not None
+    assert ev.clamped is False, "a two-sample dip must not void a window that held 87%"
+    assert (ev.sample_count, ev.low_clock_samples, ev.clamped_samples) == (22, 2, 2)
+
+    sustained = tmp_path / "capped_all.csv"
+    sustained.write_text("".join(["735,2100,76,0x4\n"] * 22), encoding="utf-8")
+    ev2 = clamp_evidence(sustained)
+    assert ev2 is not None
+    assert ev2.clamped is True, "a window held low across its whole length is a clamp"
+
+    # A CPU-bound row is slow without the card claiming anything: v202 keeps it measurable.
+    cpu_bound = tmp_path / "cpu_bound.csv"
+    cpu_bound.write_text("".join(["735,2100,76,0x1\n"] * 22), encoding="utf-8")
+    ev3 = clamp_evidence(cpu_bound)
+    assert ev3 is not None
+    assert ev3.clamped is False, "a low clock the card does not attribute to a cap is the row's own DVFS"
 
 
 def test_bus_trend_and_clock_verdict_v212(tmp_path: Path) -> None:

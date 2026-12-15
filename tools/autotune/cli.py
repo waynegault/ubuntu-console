@@ -101,6 +101,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ce = sub.add_parser("clamp-evidence", help="Detect hardware clamp evidence in low-clock samples")
     p_ce.add_argument("--floor", default="60", help="SM clock floor percentage")
     p_ce.add_argument("--power-w", default="0", help="Optional clamp wattage threshold")
+    p_ce.add_argument(
+        "--share",
+        default="50",
+        help="Percent of below-floor samples that must carry the cap bit (v230)",
+    )
     p_ce.add_argument("file", nargs="?", default="", help="Sample CSV path")
 
     p_bt = sub.add_parser("bus-trend", help="Compute memory-bus utilization half-median spread pct")
@@ -364,10 +369,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(args.file),
             floor_pct=_parse_nonneg_int(args.floor, 60),
             clamp_power_w=_parse_nonneg_int(args.power_w, 0),
+            share_pct=_parse_nonneg_int(args.share, 50),
         )
         if ev is None:
             return 2
         print("1" if ev.clamped else "0")
+        # The shares go to stderr so the verdict stays a bare 0/1 on stdout for the caller's
+        # capture, while the log can still say what was judged (v230).  BOTH shares matter: a
+        # window only 2/22 below the floor was never clamped, however capped those two were.
+        print(
+            f"clamp evidence: {ev.low_clock_samples} of {ev.sample_count} samples below the floor,"
+            f" {ev.clamped_samples} of {ev.low_clock_samples} carrying a cap bit",
+            file=sys.stderr,
+        )
         return 0
 
     if cmd == "bus-trend":
