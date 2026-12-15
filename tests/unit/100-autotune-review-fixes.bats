@@ -499,6 +499,43 @@ EOF
     [ -z "$lo" ] || { echo "an unreadable file must yield no low end, got '$lo'"; return 1; }
 }
 
+@test "the ctx ceiling is bounded by what the KV cache can hold (v233)" {
+    # Measured 2026-12-15 19:15-19:37, `model autotune 4` on intel-xe-cuda: the preflight
+    # printed "kv budget 1840 MiB" and "59.36 MiB/1k", then climbed to ctx 61,440 — where the
+    # q8_0 KV needs 3,562 MiB — and CERTIFIED 6.06 tps, while its own empty-cache probe at
+    # 30,720 read 49.41.  Catches: the budget being computed and printed while the ceiling
+    # keeps ignoring it, which is exactly the run this case records.
+    local fn="$SANDBOX/kvclamp.sh"
+    sed -n '/^__autotune_ctx_by_kv()/,/^}/p;/^__autotune_clamp_ctx_by_kv()/,/^}/p' \
+        "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+    fmt() { printf '%d' "${1:-0}"; }
+
+    local out
+    out=$(__LLM_AUTOTUNE_KV_BUDGET_MB=1840 __LLM_AUTOTUNE_KV_MB_PER_1K=59.36 \
+        __autotune_clamp_ctx_by_kv 30720 61440 4096 2>/dev/null)
+    [ "$out" = "30720 30720 4096" ] \
+        || { echo "a 61,440 ceiling on a 1,840 MiB budget must drop to 30,720, got '$out'"; return 1; }
+
+    # Start and floor follow the ceiling down: a floor above the ceiling is not a floor.
+    out=$(__LLM_AUTOTUNE_KV_BUDGET_MB=1840 __LLM_AUTOTUNE_KV_MB_PER_1K=59.36 \
+        __autotune_clamp_ctx_by_kv 61440 61440 46080 2>/dev/null)
+    [ "$out" = "30720 30720 30720" ] \
+        || { echo "start and floor must follow the ceiling, got '$out'"; return 1; }
+
+    # Unpriced stays unpriced: the caller keeps the bounds it was given, never a guess.
+    out=$(__LLM_AUTOTUNE_KV_BUDGET_MB= __LLM_AUTOTUNE_KV_MB_PER_1K= \
+        __autotune_clamp_ctx_by_kv 30720 61440 4096 2>/dev/null)
+    [ "$out" = "30720 61440 4096" ] \
+        || { echo "an unpriced pair must leave the bounds alone, got '$out'"; return 1; }
+
+    # And the run must WIRE it: the ceiling is re-read through the clamp, not left raw.
+    grep -q 'read -r START_CTX MAX_CTX MIN_CTX < <(__autotune_clamp_ctx_by_kv' \
+        "$REPO_ROOT/scripts/autotune-model.sh" \
+        || { echo "the preflight no longer clamps its ceiling with the KV budget"; return 1; }
+}
+
 @test "the spread note is a diagnostic, not a value (v225)" {
     # SOURCE-SHAPE GUARD, named as one.  Catches: an `echo` on a stream the caller captures —
     # measured 2026-12-13 21:26 in row 2, where the note became the batch field

@@ -77,6 +77,36 @@ def engram_off_fits(dev_mib: str, kv_mib: str, pool_mib: str, margin_mib: str = 
     return 1 if int(dev_mib) + int(kv_mib) + margin > int(pool_mib) else 0
 
 
+def ctx_that_kv_affords(budget_mb: str, mb_per_1k: str, quantum: str = "512") -> int:
+    """Largest context whose KV cache fits *budget_mb*, rounded DOWN to *quantum*. 0 = cannot price.
+
+    THE CEILING MUST RESPECT THE BUDGET IT PRINTS (v233).  Measured 2026-12-15 19:15-19:37,
+    row 4 (`model autotune 4`) on `intel-xe-cuda`: the preflight printed ``kv budget 1840 MiB``
+    and ``kv geometry: layers=28 kv_heads=8 head_dim=128 -> 59.36 MiB/1k`` and then the climb
+    took ctx to 61,440 anyway, because that pair was used only to raise the START floor and
+    never to bound the ceiling.  A q8_0 KV at 61,440 costs 3,562 MiB against a 1,840 MiB
+    budget, so the row could not be held on the card and certified **6.06 tps**; the same
+    row at 46,080 (2,671 MiB, also over) read 9.44.  The one ctx that fits — 30,720, at
+    1,781 MiB — was never measured filled, and its empty-cache probe read 49.41 tps.
+
+    The arithmetic the preflight already does, applied to the ceiling as well:
+
+        ctx = floor(budget_mb / mb_per_1k * 1000 / quantum) * quantum
+
+    Returns ``0`` when either figure is missing or non-positive, which the caller reads as
+    "cannot price it" and then leaves the ceiling alone rather than guessing one.
+    """
+    q = int(quantum) if _INT_RE.match(quantum) and int(quantum) > 0 else 512
+    try:
+        budget = float(budget_mb)
+        per_1k = float(mb_per_1k)
+    except (TypeError, ValueError):
+        return 0
+    if budget <= 0 or per_1k <= 0:
+        return 0
+    return int(budget / per_1k * 1000.0 / q) * q
+
+
 def reasoning_flags(row_file: str, row_arch: str = "", env_override: str = "") -> list[str]:
     """Return bounded thinking-budget flags matching ``__model_launch_reasoning_flags``."""
     budget = env_override.strip()

@@ -41,6 +41,7 @@ from tools.autotune import (
     collapse_verdict,
     combos,
     engram_off_fits,
+    ctx_that_kv_affords,
     failure_label,
     kv_bytes_per_element,
     measurement_verdict,
@@ -452,6 +453,37 @@ def test_collapse_beam_spec_and_sizing() -> None:
     assert engram_off_fits("3000", "500", "4096", "512") == 0
     assert engram_off_fits("3500", "500", "4096", "512") == 1
     assert engram_off_fits("", "500", "4096") == 2
+
+
+def test_ctx_that_kv_affords_bounds_the_ceiling_by_what_the_KV_can_hold() -> None:
+    """The ceiling must be the largest ctx the KV budget pays for, rounded down.
+
+    Measured 2026-12-15 19:15-19:37, `model autotune 4` on intel-xe-cuda.  The preflight
+    printed `kv budget 1840 MiB` and `kv geometry: layers=28 kv_heads=8 head_dim=128 ->
+    59.36 MiB/1k`, then climbed to ctx 61,440 anyway: the climb took its ceiling from
+    START_CTX x mult, never from the budget, so the row could not be held on the card and
+    CERTIFIED 6.06 tps.  Its own empty-cache probe at 30,720 read 49.41.
+
+    What each assertion would catch:
+
+    * 30,720 for (1840, 59.36): the run's own two figures.  A regression that stops pricing
+      the budget returns 0 and no longer caps anything.
+    * that 61,440 needs more than the budget: the arithmetic fact the clamp exists for, so a
+      later "just round up" cannot silently re-admit the ctx that certified 6 tps.
+    * 61,952 for the q4_0 geometry: the bound follows the quant actually in use rather than a
+      single figure — q4_0 halves the cost, so the same budget affords twice the window.
+    * 0 when either figure cannot be read: unpriced must stay unpriced, not become a guess.
+    """
+    assert ctx_that_kv_affords("1840", "59.36", "512") == 30720
+
+    budget_mib = 1840
+    needed_at_61440 = 59.36 * 61440 / 1024
+    assert needed_at_61440 > budget_mib, "the clamp exists because 61,440 does not fit"
+
+    assert ctx_that_kv_affords("1840", "29.68", "512") == 61952
+    assert ctx_that_kv_affords("", "59.36") == 0
+    assert ctx_that_kv_affords("1840", "") == 0
+    assert ctx_that_kv_affords("0", "59.36") == 0
 
 
 # ── http_probe.py + CLI ─────────────────────────────────────────────────────

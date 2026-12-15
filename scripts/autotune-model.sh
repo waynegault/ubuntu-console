@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 231
+# Module Version: 233
+#   v233 (2026-12-15): the ctx ceiling is what the KV cache can HOLD, not what the model
+#     supports.
+#     Measured 19:15-19:37, `model autotune 4` on intel-xe-cuda.  The preflight printed
+#     "kv budget 1840 MiB" and "kv geometry: layers=28 kv_heads=8 head_dim=128 -> 59.36
+#     MiB/1k" — and those two numbers were used ONLY to raise the START floor.  The climb
+#     took ctx to 61,440 where the q8_0 KV costs 3,562 MiB against that 1,840 MiB budget, so
+#     the row could not be held on the card: it CERTIFIED 6.06 tps, descended once to 46,080
+#     (2,671 MiB, also over) for 9.44, then recorded a best-effort config.  The one ctx that
+#     fits — 30,720 at 1,781 MiB — was never measured filled, and its empty-cache probe read
+#     49.41 tps.  The 6-versus-50 gap was never the card, a clamp, or bandwidth: it was a
+#     window the KV cache could not hold.
+#     MAX_CTX is now clamped by __autotune_ctx_by_kv on the pair 11b already computes and now
+#     exports (__LLM_AUTOTUNE_KV_BUDGET_MB / __LLM_AUTOTUNE_KV_MB_PER_1K), and the clamp says
+#     what it moved and why.  An unpriced pair yields 0 and the old bounds stand.  This is the
+#     measurement-backed form of "derive the ctx ceiling from the card": it uses the KV
+#     geometry llama.cpp will actually allocate, not a multiplier on the start ctx.
 #   v231 (2026-12-15): the low end reads the WORKING window, not the whole sample file.
 #     The awk it replaces took a bare 10th percentile of every sample in the file, and the file
 #     spans one bench — idle before the decode launches, the decode, and the ramp-down after the
@@ -2211,6 +2227,49 @@ if declare -f __gguf_layout_census &>/dev/null && declare -f __gguf_layout_verdi
     esac
 fi
 
+# __autotune_ctx_by_kv <budget_mb> <mb_per_1k> — largest ctx the KV budget affords, or 0.
+#
+# Defined HERE, above the preflight mainline that calls it: the ceiling clamp at ~2212 runs at
+# source time, and a helper defined further down would not exist yet (bash resolves a function
+# only once its definition has been executed).  The arithmetic is the one the preflight already
+# prints, applied to the CEILING as well as the start floor (v233): a 1,840 MiB budget at
+# 59.36 MiB/1k affords 30,720 ctx, while 61,440 needs 3,562 MiB — the row then cannot be held
+# on the card and certifies ~6 tps instead of ~50.  0 means the pair could not be priced; every
+# unreadable case lands there, so the caller keeps the bounds it was given.
+__autotune_ctx_by_kv() {
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune ctx-by-kv \
+        -- "${1:-}" "${2:-}" 512
+}
+
+# __autotune_clamp_ctx_by_kv <start> <max> <min> — print "start max min", ceiling-bounded by
+# what the KV cache can hold.  A function rather than inline mainline code so a case can
+# exercise it; the message goes to stderr so the caller's `read` stays clean.
+#
+# Nothing is changed when the pair could not be priced (0), when the ceiling already fits, or
+# when the ceiling is not above the budget's answer.  The start and the floor follow the
+# ceiling down for the same reason MIN_CTX does in __autotune_ctx_bounds: a floor above the
+# ceiling is not a floor.
+__autotune_clamp_ctx_by_kv() {
+    local start="${1:-0}" max="${2:-0}" min="${3:-0}" ceil="" need=""
+    ceil=$(__autotune_ctx_by_kv "${__LLM_AUTOTUNE_KV_BUDGET_MB:-}" \
+        "${__LLM_AUTOTUNE_KV_MB_PER_1K:-}") || ceil=""
+    if [[ "$ceil" =~ ^[0-9]+$ ]] && (( ceil > 0 )) && (( max > ceil )); then
+        need=$(awk -v k="${__LLM_AUTOTUNE_KV_MB_PER_1K}" -v c="$max" 'BEGIN{printf "%d", k*c/1024}')
+        printf '  ctx ceiling: %s -> %s — the KV cache needs %s MiB at the old ceiling' \
+            "$(fmt "$max")" "$(fmt "$ceil")" "$need" >&2
+        printf '  against a %s MiB budget, so the row would run off the card (v233)\n' \
+            "${__LLM_AUTOTUNE_KV_BUDGET_MB}" >&2
+        max=$ceil
+        (( start > max )) && start=$max
+        (( min > max )) && min=$max
+    fi
+    printf '%s %s %s\n' "$start" "$max" "$min"
+}
+
 # Probe bounds — floor AND ceiling — come from __autotune_ctx_bounds in
 if ! declare -f __autotune_ctx_bounds &>/dev/null || ! declare -f __autotune_descent_candidates &>/dev/null; then
     echo "ERROR: __autotune_ctx_bounds / __autotune_descent_candidates are not loaded (scripts/11b-llm-autotune.sh missing?) — refusing to autotune without tested ctx bounds." >&2
@@ -2226,6 +2285,17 @@ read -r START_CTX MAX_CTX MIN_CTX < <(__autotune_ctx_bounds \
 if (( _MAX_PROBE_CTX > 0 )) && (( MAX_CTX > _MAX_PROBE_CTX )); then
     MAX_CTX=$_MAX_PROBE_CTX
 fi
+
+# THE CEILING IS WHAT THE KV CACHE CAN HOLD (v233).  Measured 2026-12-15 19:15-19:37,
+# `model autotune 4` on intel-xe-cuda: the preflight printed "kv budget 1840 MiB" and
+# "kv geometry: layers=28 kv_heads=8 head_dim=128 -> 59.36 MiB/1k", and then climbed to
+# ctx 61,440 anyway — that pair was used only to raise the START floor.  A q8_0 KV at
+# 61,440 costs 3,562 MiB against a 1,840 MiB budget, so the row could not be held on the
+# card: it CERTIFIED 6.06 tps, and its descent to 46,080 (2,671 MiB, also over) read 9.44.
+# The one ctx that fits — 30,720, at 1,781 MiB — was never measured filled, and its
+# empty-cache probe read 49.41 tps.  That is the whole 6-versus-50 gap: not the card, not
+# a host clamp, a window the KV cache cannot hold.
+read -r START_CTX MAX_CTX MIN_CTX < <(__autotune_clamp_ctx_by_kv "$START_CTX" "$MAX_CTX" "$MIN_CTX")
 
 # The host verdict's clamp lands here, after the bounds: both the start AND the ceiling drop to
 if [[ "${_HOST_CTX_CLAMP:-0}" == "1" ]]; then

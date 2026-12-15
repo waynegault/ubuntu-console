@@ -49,6 +49,7 @@ from tools.autotune.sizing import (
     anchors,
     combos,
     engram_off_fits,
+    ctx_that_kv_affords,
     kv_bytes_per_element,
     moe_descent_next,
     oom_remedy,
@@ -245,6 +246,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ef.add_argument("kv_mib", nargs="?", default="", help="KV cache MiB")
     p_ef.add_argument("pool_mib", nargs="?", default="", help="Pool MiB")
     p_ef.add_argument("margin_mib", nargs="?", default="512", help="Margin MiB")
+
+    p_ck = sub.add_parser(
+        "ctx-by-kv",
+        help="Largest ctx the KV budget affords (v233): prints the ctx, or 0 when it cannot be priced",
+    )
+    p_ck.add_argument("budget_mb", nargs="?", default="", help="KV budget MiB")
+    p_ck.add_argument("mb_per_1k", nargs="?", default="", help="KV MiB per 1024 tokens")
+    p_ck.add_argument("quantum", nargs="?", default="512", help="Round the answer down to this")
 
     p_bf = sub.add_parser("beam-anchors-flat", help="Exit 0 and print min|max if anchors lie within flat_pct")
     p_bf.add_argument("flat_pct", nargs="?", default="5", help="Flatness tolerance percentage")
@@ -527,6 +536,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if cmd == "engram-fits":
         return engram_off_fits(args.dev_mib, args.kv_mib, args.pool_mib, args.margin_mib)
+
+    if cmd == "ctx-by-kv":
+        # Prints the largest ctx the KV budget affords, or 0 when it cannot be priced; the
+        # caller leaves its ceiling alone on 0 rather than guessing one (v233).
+        print(ctx_that_kv_affords(args.budget_mb, args.mb_per_1k, args.quantum), end="")
+        return 0
 
     if cmd == "beam-anchors-flat":
         pair = beam_anchors_flat(args.flat_pct, args.values)

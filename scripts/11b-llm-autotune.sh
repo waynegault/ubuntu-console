@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 62
+# Module Version: 63
+#   v63 (2026-12-15): the KV budget and the KV cost per 1k are EXPORTED, so the ceiling can
+#     use them.  They were locals feeding only the start floor; measured 2026-12-15 19:15,
+#     the preflight printed "kv budget 1840 MiB" and "59.36 MiB/1k" and the climb still took
+#     ctx to 61,440, where the q8_0 KV needs 3,562 MiB — the row certified 6.06 tps instead of
+#     the ~49 its empty-cache probe promised.  autotune-model.sh v233 now clamps MAX_CTX with
+#     the same pair; the debug line carries both so a run can be explained from its log.
 #   v62 (2026-12-11): ONE header per file.  The module's history was being kept as
 #     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
 #     version drifted from the canonical total; tests/unit/11-module-versions.bats
@@ -1679,6 +1685,15 @@ function __llm_autotune_estimate_ctx_start() {
         local kv_mb_per_1k
         kv_mb_per_1k=$(__kv_mb_per_1k "${n_layers:-0}")
 
+        # THE CEILING NEEDS THESE TOO (v233).  They were locals used only to raise the start
+        # floor, so the climb never saw them: measured 2026-12-15 19:15-19:37, the preflight
+        # printed "kv budget 1840 MiB" and "59.36 MiB/1k", then took ctx to 61,440 where the
+        # q8_0 KV costs 3,562 MiB and the row certified 6.06 tps.  Exported as globals (the
+        # debug line below already crosses this boundary) so autotune-model.sh can clamp the
+        # ceiling with the same pair.
+        __LLM_AUTOTUNE_KV_BUDGET_MB="$kv_budget_mb"
+        __LLM_AUTOTUNE_KV_MB_PER_1K="$kv_mb_per_1k"
+
         if (( kv_budget_mb > 64 ))
         then
             dynamic_start_floor=$(awk -v base="$model_baseline_ctx" -v b="$kv_budget_mb" -v k="$kv_mb_per_1k" 'BEGIN {
@@ -1719,7 +1734,7 @@ function __llm_autotune_estimate_ctx_start() {
     (( estimate < 512 )) && estimate=512
 
     # Debug surface: explain how the probe anchor was derived.
-    __LLM_AUTOTUNE_START_CTX_INFO="model_mb=${model_mb} free_vram_mb=${free_vram_mb} baseline=${model_baseline_ctx} dynamic_floor=${dynamic_start_floor} source=${start_floor_source} max_ctx=${max_ctx} min_floor=${min_ctx_floor}"
+    __LLM_AUTOTUNE_START_CTX_INFO="model_mb=${model_mb} free_vram_mb=${free_vram_mb} baseline=${model_baseline_ctx} dynamic_floor=${dynamic_start_floor} source=${start_floor_source} max_ctx=${max_ctx} min_floor=${min_ctx_floor} kv_budget_mb=${__LLM_AUTOTUNE_KV_BUDGET_MB:-} kv_mb_per_1k=${__LLM_AUTOTUNE_KV_MB_PER_1K:-}"
     printf '%s\n' "$estimate"
 }
 
