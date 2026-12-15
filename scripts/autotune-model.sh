@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 228
+# Module Version: 229
+#   v229 (2026-12-15): a certified figure taken at 22% of the clock is refused AS the clock, and
+#     the refusal names the baseline that fired.
+#     The v228 fixes worked and the 07:57 re-run still could not save row 4 — the row measured
+#     13.1-14.7 tps at SM 669-692 MHz for its whole length, both warm-ups expired saying so, and
+#     the collapse guard then refused it with "certified 14.37 tps vs 14.73 tps (>=2x drop)".
+#     That pair is not a 2x drop: the baseline that fired was the REGISTRY's 42.15, and the
+#     detail had preferred the row's own quick peak.  Three defects, all in the evidence chain:
+#       (i)   clock_verdict's floor branch needed `clamp` evidence, which this card cannot give
+#             (no throttle bit, draw under the pinned threshold), so a steady window at 22% of
+#             the clock passed as `ok` and was certified.  A level below the floor is now the
+#             finding when the bus cannot report that the workload is bandwidth-bound.
+#       (ii)  a baseline-driven collapse was stamped `unattributable` although the certification
+#             window's own regime was readable and clamped.  It now reads that window.
+#       (iii) the halt detail names the baseline that actually fired (row peak or recorded).
+#     The host evidence also stopped answering with Kernel-Power 566 (a session transition) and
+#     now reads 507, the S0 exit, truncated to the fact rather than the whole message.
 #   v228 (2026-12-15): a ratio is not a cause, and a signal that cannot answer is not evidence.
 #     Measured 2026-12-14 22:06 on row 4 (Qwen4-35B-A3B), reproducing Wayne's "still isn't
 #     working properly": the row read 36.55 / 37.30 tps, then 18.43, then 13-14 for every later
@@ -3080,8 +3096,11 @@ __autotune_host_power_evidence() {
         _q+="\$x=Get-WinEvent -FilterHashtable @{LogName='System';"
         _q+=" ProviderName='Microsoft-Windows-Kernel-Power';"
         _q+=" StartTime=(Get-Date).AddHours(-6)} -EA SilentlyContinue"
-        _q+=" | Where-Object {\$_.Id -in 566,507} | Select-Object -First 1;"
-        _q+="if(\$x){Write-Output ('LAST=' + \$x.Message -replace '\s+',' ')}"
+        _q+=" | Where-Object {\$_.Id -eq 507} | Select-Object -First 1;"
+        # 507 is the S0 EXIT; 566 is a session transition and was answering here instead
+        # (measured 2026-12-15: "Reason SessionUnlock" reported as the power event).
+        _q+="if(\$x){\$m=(\$x.Message -replace '\s+',' ');"
+        _q+="Write-Output ('LAST=' + \$m.Substring(0,[Math]::Min(120,\$m.Length)))}"
         # swallow-ok: the host event log is optional evidence; an unreadable one keeps "unreadable"
         _out=$(timeout -k 5 45 "$_ps" -NoProfile -NonInteractive -Command "$_q" 2>/dev/null) || _rc=$?
         if (( _rc != 0 )); then
@@ -5898,9 +5917,19 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         || __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
         _meas_collapse=1
         if [[ -z "${_COLLAPSE_CAUSE:-}" ]]; then
-            # Reached only when the BASELINE (not a mid-row drop) moved: no probe pair to read a
-            # regime from, so the honest answer is that the cause is unread.
-            _COLLAPSE_CAUSE="unattributable"
+            # Reached only when the BASELINE moved, not a mid-row probe pair.  The certification
+            # window's OWN regime is still readable, and it decides: a figure taken at 22% of the
+            # clock is a clock fact, not an adapter one (measured 2026-12-15 07:57 — 14.37 tps at
+            # SM 692 MHz, refused as "unattributable" while the row's own log named the clock).
+            # swallow-ok: an unreadable window leaves the regime unknown, which is the unread answer
+            _base_low=$(__autotune_clock_low_pct /tmp/at-clock-raw-$$) || _base_low=""
+            _base_regime=$(__autotune_probe_regime "${_base_low:-}")
+            if [[ "$_base_regime" == "clamped" ]]; then
+                _COLLAPSE_CAUSE="clock"
+                _ROW_BEST_REGIME_LOW="$_base_low"
+            else
+                _COLLAPSE_CAUSE="unattributable"
+            fi
         fi
         echo ""
         if __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}"; then
@@ -5940,8 +5969,15 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _EXIT3_REASON="tps_collapse"
         echo ""
         echo "  ⚠ NOT SAVING this row: a collapsed measurement is not a measurement."
-        _COLLAPSE_DETAIL="certified ${BEST_TPS} tps vs"
-        _COLLAPSE_DETAIL+=" ${_ROW_BEST_QUICK_TPS:-${_tps:-?}} tps earlier (>=2x drop; cause: ${_COLLAPSE_CAUSE})"
+        # WHICH BASELINE FIRED, NAMED (v229).  The detail preferred the row's own quick peak, so
+        # a refusal driven by the REGISTRY figure printed "14.37 tps vs 14.73 tps (>=2x drop)" —
+        # a pair that is not a 2x drop at all (measured 2026-12-15 07:57).
+        if __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}"; then
+            _COLLAPSE_BASE="row peak ${_ROW_BEST_QUICK_TPS:-?}"
+        else
+            _COLLAPSE_BASE="recorded ${_tps:-?}"
+        fi
+        _COLLAPSE_DETAIL="certified ${BEST_TPS} tps vs ${_COLLAPSE_BASE} tps (>=2x drop; cause: ${_COLLAPSE_CAUSE})"
         # 3 = the adapter backstop: the bench restarts WSL, the batch halts for a restart.
         exit 3
     fi

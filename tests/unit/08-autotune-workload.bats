@@ -1609,9 +1609,11 @@ EOF
     save_line=$(grep -nF '__llm_autotune_profile_save "$MODEL_FILE"' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
     [[ -n "$guard_line" && -n "$save_line" && "$guard_line" -lt "$save_line" ]] \
         || { echo "the collapse guard must run before the profile save (guard=$guard_line save=$save_line)"; return 1; }
-    # The guard's own block is echo, two _COLLAPSE_DETAIL assignments, a comment, `exit 3`;
-    # six lines of headroom keeps that shape pinnable without reaching the next branch.
-    sed -n "${guard_line},$((guard_line + 6))p" "$REPO_ROOT/scripts/autotune-model.sh" | grep -qF 'exit 3' \
+    # The guard's own block is echo, the baseline choice, the _COLLAPSE_DETAIL assignment, a
+    # comment, `exit 3`.  The headroom is ELEVEN because v229 made the detail name the baseline
+    # that fired (an if/else, so the printed pair can be checked against the rule it cites);
+    # it still stops well short of the next branch.
+    sed -n "${guard_line},$((guard_line + 11))p" "$REPO_ROOT/scripts/autotune-model.sh" | grep -qF 'exit 3' \
         || { echo "the collapse guard must exit 3, the adapter backstop"; return 1; }
 }
 
@@ -2413,4 +2415,30 @@ _am_nested_fn() {
     # A detail from an older row (no cause field) must not silently lose the restart advice.
     [[ "$(__rab_collapse_policy 'certified 9 tps vs 30 tps earlier (>=2x drop)')" == "1" ]] \
         || { echo "an absent cause must keep the restart advice"; return 1; }
+}
+
+@test "v229: a steady window at 22% of the clock is refused without a clamp bit" {
+    # CATCHES the 2026-12-15 07:57 certification: row 4 held SM 669-692 MHz (22-23% of 3003) for
+    # its whole length, the card reported NO clamp evidence, and a perfectly STEADY window passed
+    # the clock terms — so a 14.37 tps figure taken at the idle clock was certified, and the
+    # collapse guard then refused it with a pair that was not a 2x drop.  A level under the floor
+    # is the finding when nothing else can speak; the bus is what may defend the level, and on
+    # this box it never answers.
+    eval "$(sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_clock_verdict >/dev/null
+    AUTOTUNE_CLOCK_FLOOR_PCT=60
+    AUTOTUNE_PLATEAU_TOL_PCT=10
+
+    # drift 4 (steady), level 23%, clamp READABLE AND ABSENT ("0"), bus unreadable, low end 22.
+    [[ "$(__autotune_clock_verdict 4 23 0 "" 22)" == "floor" ]] \
+        || { echo "a steady 23% window with no clamp bit must be refused as floor"; return 1; }
+
+    # THE v212 CONTRACT SURVIVES: a READABLE bus at the same level is a bandwidth-bound row,
+    # not a clamp, so the figure stands.
+    [[ "$(__autotune_clock_verdict 4 23 0 4 22)" == "ok" ]] \
+        || { echo "a readable bus at 23% must still certify (v212)"; return 1; }
+
+    # And a boosted window is untouched by the new arm.
+    [[ "$(__autotune_clock_verdict 4 82 0 "" 80)" == "ok" ]] \
+        || { echo "a steady 82% window must certify"; return 1; }
 }

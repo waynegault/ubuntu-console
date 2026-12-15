@@ -190,6 +190,15 @@ def test_bus_trend_and_clock_verdict_v212(tmp_path: Path) -> None:
     assert clock_verdict("47", "82", "0", "3", "82").verdict == "ok"
     assert clock_verdict("47", "82", "0", "abc", "82").verdict == "ok"
     assert clock_verdict("47", "82", "0", "", "20").verdict == "trend"
+    # v229: a window whose LEVEL is under the floor, on a card that cannot report the bus, is
+    # refused.  Criterion from the 2026-12-15 07:57 run: row 4 measured 13.1-14.7 tps at SM
+    # 669-692 MHz (22% of 3003) for its whole length and was CERTIFIED at 14.37 tps, because the
+    # clamp branch above needs evidence this card cannot give.  Caught here: a steady window at
+    # 22% of the clock reading `ok`, which is what let a clamped figure reach certification.
+    assert clock_verdict("3", "22", "0", "", "22").verdict == "floor"
+    # ...and the v212 contract survives: a READABLE bus at that level is a bandwidth-bound row,
+    # not a clamp, so it must still stand.
+    assert clock_verdict("3", "22", "0", "4", "22").verdict == "ok"
     assert clock_verdict("5", "30", "1", "3").verdict == "floor"
     assert clock_verdict("bad", "80").verdict == "unknown"
 

@@ -332,13 +332,27 @@ def clock_verdict(
     its own (v228): on this box's unified memory the column reads 0 or is absent, so testing
     ``bus == ""`` as a demotion made every trend a demotion there.  The bus is a licence to
     PASS only when it is readable and steady; otherwise the low end decides, and a low end that
-    crossed below the floor demotes without waiting for a bus that cannot answer.
+    crossed below the floor demotes without waiting for a bus that cannot answer.  v229 extends
+    that to the LEVEL: a window whose own percentage of max sits below the floor, on a card
+    that cannot report the bus, is ``floor`` — the reading that would have refused row 4 at
+    07:57 instead of certifying 14.37 tps at 22% of the clock.
     """
     if not (_INT_RE.match(drift) and _INT_RE.match(ofmax)):
         return ClockVerdictResult(verdict="unknown")
     drift_i = int(drift)
     ofmax_i = int(ofmax)
     if ofmax_i < floor_pct and clamp != "0":
+        return ClockVerdictResult(verdict="floor")
+    # A LEVEL BELOW THE FLOOR IS ITSELF THE FINDING WHEN NOTHING ELSE CAN SPEAK (v229).
+    # Measured 2026-12-15 07:57 on row 4: the whole row ran at 669-692 MHz (22% of 3003), the
+    # warm-up expired twice saying so, and the window was certified at 14.37 tps — then refused
+    # by the collapse guard, whose measured pair read "14.37 vs 14.73", not a 2x drop, because
+    # the baseline that fired was the REGISTRY's 42.15.  Nothing in the row was steady-and-fast:
+    # `clamp` evidence is unusable on this box (no throttle bit, and its draw sits under the
+    # pinned threshold), so the clamp branch above could never fire and a steady window at 22%
+    # of the clock passed as `ok`.  Where the bus cannot report that the workload is
+    # bandwidth-bound, a window whose level is under the floor has no evidence to defend it.
+    if ofmax_i < floor_pct and not _INT_RE.match(bus) and _INT_RE.match(low) and int(low) < floor_pct:
         return ClockVerdictResult(verdict="floor")
     if drift_i > tol_pct:
         if low == "" or not _INT_RE.match(low) or int(low) < floor_pct:
