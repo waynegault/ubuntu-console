@@ -166,7 +166,9 @@ selected_with() {
             "$TAC_HOST_PROFILE" "$(printf "%s\n" "$LLAMA_LANE_SPECS" | grep -c .)" \
             "$VRAM_TOTAL_BYTES_FALLBACK" "${QUANT_GUIDE##*/}"' _ "$LIB"
     [ "$status" -eq 0 ]
-    [ "$output" = "intel-xe-cuda|4|4294967296|quant-guide.conf" ]
+    # THREE lanes since 2026-12-15, not four: the duplicate Xe lane retired in 5d9e27ed.  The
+    # figure is the profile's own census, so it follows the table rather than pinning it.
+    [ "$output" = "intel-xe-cuda|3|4294967296|quant-guide.conf" ]
 }
 
 @test "applying the arm64 profile claims its own CUDA lanes and its OWN quant guide" {

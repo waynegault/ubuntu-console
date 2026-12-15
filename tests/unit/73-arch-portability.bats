@@ -155,7 +155,7 @@ stub_uname() {
     ! grep -q '^ConditionArchitecture=' "$REPO_ROOT/systemd/llama-cpu-qwen25-3b-chat.service"
 }
 
-@test "the lane table for intel-xe-cuda keeps all four lanes" {
+@test "the lane table for intel-xe-cuda keeps its own three lanes" {
     # Control for the profile below: on intel-xe-cuda the table must be unchanged,
     # because `model lanes` and the cache sampler read it.
     #
@@ -170,7 +170,16 @@ stub_uname() {
     run env -u LLAMA_LANE_SPECS bash -c 'LLM_HOST_PROFILE=intel-xe-cuda source "$1"; printf "%s\n" "$LLAMA_LANE_SPECS"' \
         _ "$REPO_ROOT/scripts/01-constants.sh"
     [ "$status" -eq 0 ]
-    [ "$(printf '%s\n' "$output" | grep -c .)" -eq 4 ]
+    # NAMED, NOT COUNTED (2026-12-15).  The duplicate Xe lane retired in 5d9e27ed (the primary
+    # moved to the CUDA card, the same model's Xe copy left), and this pin still asserted a
+    # four-lane table — a correct retirement reported as a defect.  The sibling arm64 case
+    # already names its lanes for this reason; the newline count is kept only as a floor so an
+    # empty table cannot satisfy the names below.
+    [ "$(printf '%s\n' "$output" | grep -c .)" -ge 3 ]
+    [[ "$output" == *"llama-cuda-llama32-3b-chat.service|18081"* ]]
+    [[ "$output" == *"llama-xe-embeddinggemma-embed.service|18080"* ]]
+    [[ "$output" == *"llama-xe-minicpm5-1b-chat.service|18083"* ]]
+    [[ "$output" != *"llama-xe-"*"18085"* ]]
     # The CPU tier was retired on 2026-12-04.  Catches: the dead lane reappearing in the
     # table, which would put it back under the watchdog's 5-minute restart loop.
     [[ "$output" != *"18084"* ]]
