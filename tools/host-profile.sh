@@ -28,6 +28,14 @@
 #   tac_host_profile_apply
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 23
+#   v23 (2026-12-15): TAC_HOST_PROFILE_CPU accepts an `A|B` list, and matching tries each.
+#   A single-name pin is not stable on a box whose SoC is masked as one core name or the
+#   other.  Measured: a WSL restart moved this box's reported part from 0xd85 (lscpu
+#   "Cortex-X925") to 0xd87 ("Cortex-A725", all 20 vCPUs), the X925-only pin matched
+#   nothing, and the box silently fell back to generic defaults — LLM_REGISTRY resolved
+#   to a non-existent ~/.llm/models.conf, `so` reported "no models available", and the
+#   gateway's default-model lookup failed.  asus-n1n-rtx-spark now names both.
 # Module Version: 22
 #   v22 (2026-12-08): TAC_SWEEP_PRIMARY joins the cleared and exported set.  The hosted lane a
 #   sweep moves the fleet to is a per-box fact (this box's openclaw config declares the provider
@@ -310,16 +318,31 @@ tac_host_profile_match() {
     # runner may not be able to see (measured 2026-11-04: cuda=0 on the arm64 runner, so
     # no profile matched and install.sh refused).  A profile without this key keeps the
     # arch/CUDA/render match unchanged.
-    local _pcpu _cpu_lc _pcpu_lc
+    local _pcpu _cpu_lc _pcpu_lc _alt _hit=0
     if _pcpu="$(tac_host_profile_meta "$_file" TAC_HOST_PROFILE_CPU)"
     then
         [[ "$_parch" == "$_arch" ]] || return 1
         _cpu_lc="$(tac_host_cpu | tr '[:upper:]' '[:lower:]')"
-        _pcpu_lc="$(printf '%s' "$_pcpu" | tr '[:upper:]' '[:lower:]')"
         # An unreadable CPU refuses rather than falling back to the device facts: a
         # wrong profile silently applies another box's lanes and tuning.
         [[ -n "$_cpu_lc" ]] || return 1
-        [[ "$_cpu_lc" == *"$_pcpu_lc"* ]] || return 1
+        # `A|B` names the core names this box's SoC may be masked as, ANY of which
+        # identifies it.  A single-name pin is not stable here: the GB10 superchip
+        # holds 10x Cortex-X925 + 10x Cortex-A725, and the hypervisor masks all 20
+        # vCPUs as one of them — measured 2026-12-15, when a WSL restart moved the
+        # reported part from 0xd85 (X925) to 0xd87 (A725) and the X925-only pin made
+        # the whole box fall back to generic defaults (no model store, no lane).
+        while IFS= read -r _alt
+        do
+            _alt="$(printf '%s' "$_alt" | tr '[:upper:]' '[:lower:]')"
+            [[ -n "$_alt" ]] || continue
+            if [[ "$_cpu_lc" == *"$_alt"* ]]
+            then
+                _hit=1
+                break
+            fi
+        done < <(printf '%s\n' "$_pcpu" | tr '|' '\n')
+        (( _hit == 1 )) || return 1
         return 0
     fi
     _pcuda="$(tac_host_profile_meta "$_file" TAC_HOST_PROFILE_CUDA)" || _pcuda="any"

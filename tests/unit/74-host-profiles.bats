@@ -58,6 +58,28 @@ selected_with() {
     [ "$status" -eq 0 ]
 }
 
+@test "the arm64 profile identifies this box under EITHER core name its SoC is masked as" {
+    # Criterion: the GB10 superchip holds 10x Cortex-X925 + 10x Cortex-A725 and the
+    # hypervisor presents all 20 vCPUs as one of them, so either name IS this box.
+    # Catches: a single-name pin.  Measured 2026-12-15 — a WSL restart moved the
+    # reported part from 0xd85 (lscpu "Cortex-X925") to 0xd87 ("Cortex-A725"), the pin
+    # matched nothing, the box fell back to generic defaults and every model lookup
+    # pointed at a registry file that does not exist ("no models available").
+    # Each name must also still refuse a box that is neither.
+    run env TAC_HOST_PROFILE_DIR="$PROFILE_DIR" TAC_HOST_CPU_OVERRIDE="Cortex-A725" \
+        bash -c 'source "$1"; tac_host_profile_match asus-n1n-rtx-spark aarch64 1 1' _ "$LIB"
+    [ "$status" -eq 0 ]
+
+    run env TAC_HOST_PROFILE_DIR="$PROFILE_DIR" TAC_HOST_CPU_OVERRIDE="Cortex-X925" \
+        bash -c 'source "$1"; tac_host_profile_match asus-n1n-rtx-spark aarch64 1 1' _ "$LIB"
+    [ "$status" -eq 0 ]
+
+    run env TAC_HOST_PROFILE_DIR="$PROFILE_DIR" \
+        TAC_HOST_CPU_OVERRIDE="Intel(R) Core(TM) i9-12900HK" \
+        bash -c 'source "$1"; tac_host_profile_match asus-n1n-rtx-spark aarch64 1 1' _ "$LIB"
+    [ "$status" -ne 0 ]
+}
+
 @test "detection selects exactly one profile per box and refuses an unknown machine" {
     # Catches: a silent fall-through that picks a neighbour profile (or none) where
     # the caller expects a decision.
