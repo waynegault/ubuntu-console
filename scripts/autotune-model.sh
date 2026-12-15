@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 230
+# Module Version: 231
+#   v231 (2026-12-15): the low end reads the WORKING window, not the whole sample file.
+#     The awk it replaces took a bare 10th percentile of every sample in the file, and the file
+#     spans one bench — idle before the decode launches, the decode, and the ramp-down after the
+#     last token.  A percentile over that set is pinned to the row's coldest moment by
+#     construction.  Measured 10:16-11:05 across rows 4, 10 and 11: the low end read 35% on ALL
+#     THREE while their own certification windows read 87%, 68% and 68%, so the term could not
+#     distinguish a healthy window from a clamped one.  clock_verdict's regime arm (v227) and
+#     probe_regime both consumed that same 35% as "the window was already at the floor",
+#     which is what made a capped dip read as a pinned card (v230 fixed the clamp arm; this
+#     fixes the statistic both arms quote).
+#     tools/autotune/clocks.py:clock_low_pct drops the samples below the window's own median
+#     before taking the percentile — no per-box clock or wattage figure needed — and a window
+#     HELD low has its median at the clamped level, so nothing is trimmed and it still reports
+#     its true low end.  The index formula is the awk's own (k = int(n/10)+1), so an untrimmed
+#     window reads exactly as before.  A mid-window regime change stays the trend term's
+#     business: the half-median spread answers "did the level move", this answers "was the
+#     working level at the floor".
 #   v230 (2026-12-15): a cap is a share of the slow samples, not one sample.
 #     Measured 10:40-11:05 on rows 10 and 11 of `model autotune 4 10 11 12 15 16 17`, both of
 #     which CERTIFIED healthy figures — 48.02 tps at 68-76% of max clock and 57.66 tps at 68% —
@@ -3220,17 +3237,23 @@ __autotune_probe_regime() {
 # two positions incomparable is a change of REGIME, and the question "did any part of the window
 # sit below the floor" answers it in one number.  Empty means "cannot tell", and the verdict keeps
 # its strict refuse on that.
+#
+# THE WINDOW, NOT THE FILE (v231).  The awk this replaces took a 10th percentile of every sample
+# in the file, and the file spans one bench: idle before the decode, the decode, and the
+# ramp-down after the last token.  A percentile is therefore pinned to the row's coldest moment by
+# construction — measured 2026-12-15 10:16-11:05, the low end read 35% on ALL THREE rows while
+# their own certification windows read 87%, 68% and 68%, so the term could not tell a healthy
+# window from a clamped one.  `clock_verdict`'s regime arm (v227) and probe_regime both took that
+# same 35% as "the window was already at the floor".  tools/autotune/clocks.py:clock_low_pct now
+# drops the samples below the window's own median first, which needs no per-box clock or wattage
+# figure and keeps a window that was HELD low reading its true low end.
 __autotune_clock_low_pct() {
-    [[ -r "${1:-}" ]] || return 0
-    awk -F',' '
-        { sm = $1 + 0; mx = $2 + 0; if (mx > 0) v[++n] = int(sm * 100 / mx) }
-        END {
-            if (n < 2) exit 0
-            for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t }
-            k = int(n / 10) + 1
-            if (k < 1) k = 1
-            printf "%d\n", v[k]
-        }' "${1:-}"
+    local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+    _r="${_r:-$PWD}"
+    local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+    [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
+    PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clock-low \
+        --floor "${AUTOTUNE_CLOCK_FLOOR_PCT:-60}" -- "${1:-}"
 }
 
 # __autotune_judge_clock <raw sample file> <drift> <pct of max> — set _CLOCK_VERDICT, with

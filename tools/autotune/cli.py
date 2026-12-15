@@ -12,6 +12,7 @@ from pathlib import Path
 from tools.autotune.clocks import (
     bus_trend,
     clamp_evidence,
+    clock_low_pct,
     clock_state_from_samples,
     clock_throttle_counts_from_samples,
     clock_throttle_from_samples,
@@ -97,6 +98,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Share of samples carrying SW thermal slowdown bit 0x20: prints throttled|total|pct",
     )
     p_cts.add_argument("file", nargs="?", default="", help="Sample CSV path")
+
+    p_cl = sub.add_parser(
+        "clock-low",
+        help="10th percentile of SM clock as pct of max, over the working stretch (v231)",
+    )
+    p_cl.add_argument("--floor", default="60", help="SM clock floor percentage the working stretch starts at")
+    p_cl.add_argument("file", nargs="?", default="", help="Sample CSV path")
 
     p_ce = sub.add_parser("clamp-evidence", help="Detect hardware clamp evidence in low-clock samples")
     p_ce.add_argument("--floor", default="60", help="SM clock floor percentage")
@@ -360,6 +368,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         throttled, total = clock_throttle_counts_from_samples(Path(args.file))
         pct = clock_throttle_pct_from_samples(Path(args.file))
         print(f"{throttled}|{total}|{pct}")
+        return 0
+
+    if cmd == "clock-low":
+        # 2 with no output when the window is unreadable or holds fewer than two samples, so
+        # the caller keeps its strict handling rather than judging an absent signal (v231).
+        if not args.file:
+            return 2
+        low = clock_low_pct(Path(args.file), floor_pct=_parse_nonneg_int(args.floor, 60))
+        if low is None:
+            return 2
+        print(low)
         return 0
 
     if cmd == "clamp-evidence":

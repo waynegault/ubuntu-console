@@ -140,6 +140,67 @@ def clock_throttle_pct_from_samples(path: Path) -> int:
     return (throttled * 100) // total
 
 
+def clock_low_pct(path: Path, *, floor_pct: int = 60) -> int | None:
+    """10th percentile of SM clock as a percentage of ``clocks.max.sm``, over the WORKING stretch.
+
+    THE WINDOW, NOT THE FILE (v231).  The sample file covers one bench, and it OPENS ON A COLD
+    CARD: ``_bench_clock_sampler`` truncates the file when the bench spawns and starts sampling
+    immediately, while the card is still parking at its idle clock and before the decode has
+    driven it up.  A bare percentile of that set is therefore pinned to the head by
+    construction.  Measured 2026-12-15 10:16-11:05 across rows 4, 10 and 11 of one sweep: the
+    low end read 35% on ALL THREE while their own certification windows read 87%, 68% and 68%
+    — a statistic that cannot tell a healthy window from a clamped one is measuring the file,
+    not the window.  The head is only a handful of samples out of ~60-120, which is exactly why
+    a 10th percentile lands in it.
+
+    So the samples from the start of the file up to the first one at or above *floor_pct* are
+    dropped: the window begins when the card gets to work.  This adds no new threshold — the
+    cut is the same floor the verdict compares against — and it keeps both measured cases right:
+
+    * a window HELD LOW never reaches the floor, nothing is dropped, and it keeps reading its
+      true low end (the 2026-12-15 row 10 shape at 735/2100 = 35%), which is the signature the
+      clamp term and ``probe_regime`` exist to catch;
+    * a window that merely STARTED cold — 20 samples at 210 and 735, then 120 at 1837 — drops
+      the cold head and reads 87% instead of 35%.
+
+    A window that changes regime after it has warmed up is the trend term's business, not this
+    one: the half-median spread answers "did the level move", this answers "how low did the
+    working level then go".
+
+    Returns ``None`` when the file is unreadable or holds fewer than 2 usable samples, so the
+    caller keeps its own strict handling rather than judging an absent signal.
+    """
+    lines = _read_lines(path)
+    if lines is None:
+        return None
+    values: list[int] = []
+    for line in lines:
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        raw_sm, raw_mx = parts[0].strip(), parts[1].strip()
+        if not (_INT_RE.match(raw_sm) and _INT_RE.match(raw_mx)):
+            continue
+        sm = int(raw_sm)
+        mx = int(raw_mx)
+        if mx > 0:
+            values.append((sm * 100) // mx)
+    if len(values) < 2:
+        return None
+
+    # Time order matters here: the cold head is the LEADING run, so it is found before sorting.
+    start = next((i for i, v in enumerate(values) if v >= floor_pct), None)
+    working = values[start:] if start is not None else values
+    if len(working) < 2:
+        # The card touched the floor on its very last sample; there is no stretch after it, so
+        # the untrimmed set is the honest answer rather than a one-sample percentile.
+        working = values
+    working.sort()
+    # The same index the shell's awk used (k = int(n/10) + 1), so an untrimmed window reads
+    # exactly as it did before this change.
+    return working[len(working) // 10]
+
+
 def clamp_evidence(
     path: Path,
     *,

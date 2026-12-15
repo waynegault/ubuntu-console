@@ -472,16 +472,30 @@ EOF
     # shellcheck source=/dev/null
     source "$fn"
 
-    local boosted="$SANDBOX/boosted.csv" dipped="$SANDBOX/dipped.csv"
+    local boosted="$SANDBOX/boosted.csv" dipped="$SANDBOX/dipped.csv" coldstart="$SANDBOX/coldstart.csv"
     printf '1830,2100,70,0x0,20,60\n2050,2100,70,0x0,20,60\n2100,2100,70,0x0,20,60\n1900,2100,70,0x0,20,60\n' > "$boosted"
-    printf '390,2100,70,0x0,20,60\n1035,2100,70,0x0,20,60\n1800,2100,70,0x0,20,60\n1900,2100,70,0x0,20,60\n' > "$dipped"
+    # A DIP AFTER THE CARD IS WORKING (v231).  The fixture used to be a monotonic warm-up
+    # (390, 1035, 1800, 1900) and expected 18%, which is v231's own defect: the samples before
+    # the decode drives the clock up are startup, not a dip, and the low end read 35% on three
+    # healthy rows of the 2026-12-15 sweep for exactly that reason.  The property this case
+    # exists for — a window that really falls into the cold regime is not comparable — is kept,
+    # and is now expressed where it bites: the dip comes AFTER the boosted samples.
+    printf '1837,2100,70,0x0,20,60\n1800,2100,70,0x0,20,60\n390,2100,70,0x0,20,60\n1035,2100,70,0x0,20,60\n' > "$dipped"
+    printf '210,2100,45,0x1\n735,2100,60,0x4\n1837,2100,72,0x1\n1837,2100,72,0x1\n' > "$coldstart"
 
     local lo
     lo=$(__autotune_clock_low_pct "$boosted")
     [ "$lo" = "87" ] || { echo "a boosted-only window's low end should be 87%, got '$lo'"; return 1; }
     lo=$(__autotune_clock_low_pct "$dipped")
-    [ "$lo" = "18" ] || { echo "a dipped window's low end should be 18%, got '$lo'"; return 1; }
-    lo=$(__autotune_clock_low_pct "/nonexistent.csv")
+    [ "$lo" = "18" ] || { echo "a window that dips after warm-up should read 18%, got '$lo'"; return 1; }
+    lo=$(__autotune_clock_low_pct "$coldstart")
+    [ "$lo" = "87" ] || { echo "a cold START is not a dip: should read 87%, got '$lo'"; return 1; }
+    # An unreadable file is "cannot tell": no answer AND a non-zero status, which every caller
+    # already tolerates (`|| _jc_low=""`).  Asserted rather than assumed, because a wrapper that
+    # returned 0 with empty output would read as a readable window with no low end.
+    if lo=$(__autotune_clock_low_pct "/nonexistent.csv"); then
+        echo "an unreadable file must not answer (got status 0, output '$lo')"; return 1
+    fi
     [ -z "$lo" ] || { echo "an unreadable file must yield no low end, got '$lo'"; return 1; }
 }
 

@@ -33,6 +33,7 @@ from tools.autotune import (
     clamp_evidence,
     classify_and_label,
     classify_failure,
+    clock_low_pct,
     clock_state_from_samples,
     clock_throttle_from_samples,
     clock_verdict,
@@ -305,6 +306,53 @@ def test_collapse_cause_asks_whether_the_clock_moved_v228() -> None:
     assert regime_change("unknown", "boosted") == "unknown"
     assert collapse_cause("unknown", "boosted") == "unattributable"
     assert collapse_cause("", "") == "unattributable"
+
+
+def test_clock_low_pct_reads_the_working_window_not_the_files_edges(tmp_path: Path) -> None:
+    """The low end must describe the stretch the decode ran, not the row's coldest sample.
+
+    Measured 2026-12-15 10:16-11:05, `model autotune 4 10 11 12 15 16 17`: the low end read
+    35% on ALL THREE rows while their own certification windows read 87%, 68% and 68%.  The
+    sample file OPENS ON A COLD CARD — `_bench_clock_sampler` truncates it when the bench
+    spawns and samples at once, before the decode has driven the clock up — so a bare
+    percentile of the whole file is pinned to that head, and `clock_verdict`'s regime arm
+    (v227) plus `probe_regime` both read that 35% as "the window was already at the floor".
+
+    What each assertion would catch:
+
+    * the warm window reads 87%: the old whole-file 10th percentile returns 35 here, so a
+      regression to measuring the file re-reds this.
+    * the held-low window reads 35%: the trim must not launder a card that really was held at
+      the floor for its whole length — that is Wayne's 2026-12-02 ruling and the reason the
+      clamp term exists at all.
+    * the steady window keeps its own low end: a trim that simply discards the lower half
+      would report 97 here, which is no longer a low end.
+    """
+    warm = tmp_path / "warm.csv"
+    warm.write_text(
+        "".join(["210,2100,45,0x1\n"] * 10)  # cold head: the card parking before the decode
+        + "".join(["735,2100,60,0x4\n"] * 10)  # still ramping
+        + "".join(["1837,2100,72,0x1\n"] * 120),  # the decode itself
+        encoding="utf-8",
+    )
+    assert clock_low_pct(warm) == 87
+
+    held_low = tmp_path / "held_low.csv"
+    held_low.write_text("".join(["735,2100,76,0x4\n"] * 130), encoding="utf-8")
+    assert clock_low_pct(held_low) == 35
+
+    steady = tmp_path / "steady.csv"
+    steady.write_text(
+        "1830,2100,70,0x0,20,60\n2050,2100,70,0x0,20,60\n2100,2100,70,0x0,20,60\n1900,2100,70,0x0,20,60\n",
+        encoding="utf-8",
+    )
+    assert clock_low_pct(steady) == 87
+
+    # Unreadable or too short is "cannot tell", not a number: the caller keeps its strict path.
+    assert clock_low_pct(tmp_path / "missing.csv") is None
+    one = tmp_path / "one.csv"
+    one.write_text("1837,2100,72,0x1\n", encoding="utf-8")
+    assert clock_low_pct(one) is None
 
 
 def test_sample_spread_and_position_drift() -> None:

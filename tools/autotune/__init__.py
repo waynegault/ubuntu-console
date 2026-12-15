@@ -3,6 +3,7 @@
 from tools.autotune.clocks import (
     bus_trend,
     clamp_evidence,
+    clock_low_pct,
     clock_state_from_samples,
     clock_throttle_from_samples,
     clock_verdict,
@@ -125,6 +126,7 @@ __all__ = [
     "classify",
     "classify_and_label",
     "classify_failure",
+    "clock_low_pct",
     "clock_state_from_samples",
     "clock_throttle_from_samples",
     "clock_verdict",
