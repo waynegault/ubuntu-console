@@ -1199,6 +1199,16 @@ __so_healthy_prelude() {
     # vacuously with zero lane rows.
     export TAC_HOST_PRIMARY_LANE="llama-cuda-qwen4-35b-a3b-chat.service"
     export LLM_SERVICE_PORT=18091
+    # PIN THE LANE TABLE TO THIS FIXTURE'S OWN LANES (measured 2026-12-15).  __llm_lane_rows
+    # filters every active llama-*.service against LLAMA_LANE_SPECS, and that table is
+    # EXPORTED BY THE BOX PROFILE — so on the XPS this case inherited the intel-xe-cuda
+    # table (llama32-3b, embeddinggemma, minicpm5), neither stub is in it, and both rows
+    # were filtered out: the case failed here while passing on the ProArt it was written
+    # for.  The subject is the two-row reply, not which box's lanes are served, so the
+    # table is pinned to the units stubbed below.  85-model-use-sweep-ownership pins it
+    # for the same reason.
+    export LLAMA_LANE_SPECS="llama-cuda-qwen4-35b-a3b-chat.service|18091
+llama-cuda-qwen3embedding-embed.service|18080"
     __test_port() { return 0; }
     # The real enumerator on stubbed systemd: model, role and port come from each unit's
     # Description (as the lane authors write it), so a fixture with a hand-written row would
