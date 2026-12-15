@@ -861,9 +861,19 @@ EOS
         || { echo "the wrapper no longer arms on rc 4"; return 1; }
     # And the deliberate exception: a collapse keeps 3, because the field evidence of
     # 2026-12-12 is three collapses, zero dxg lines, and row 4 certifying 49.16 tps after them.
-    collapse=$(awk '/_e3_reason" == "tps_collapse"/{f=1} f{print} f&&/^[[:space:]]*HALT_NEEDS_WSL_RESTART=/{exit}' "$f")
+    # THE WINDOW ENDS AT THE NEXT BRANCH, NOT AT THE FIRST RESTART ASSIGNMENT (2026-12-15).
+    # v45 moved the restart DECISION into __rab_collapse_policy, so `HALT_NEEDS_WSL_RESTART=` is
+    # now a call and the exit code is set after it — the old end-anchor closed the window one
+    # line early and this guard read the branch as having no exit code at all.  The criterion is
+    # unchanged: a collapse halts on EXIT_ADAPTER (3) and never on the budget code.
+    # The end-anchor names the NEXT reason.  It must not be a bare `elif`, or the branch's own
+    # opening line closes the window (the print rule runs before the test) and the capture is
+    # one line long.
+    collapse=$(awk '/_e3_reason" == "tps_collapse"/{f=1} f{print} f&&/vram_drift/{exit}' "$f")
     [[ "$collapse" == *'HALT_EXIT="$EXIT_ADAPTER"'* ]] \
         || { echo "a collapse now reboots the box, which the field evidence does not support"; return 1; }
+    [[ "$collapse" != *'HALT_EXIT="$EXIT_BUDGET"'* ]] \
+        || { echo "a collapse must not return the budget code, or the restart arms on it"; return 1; }
 }
 
 @test "ci gate: 'c' settles once the cancelled job's Worker log cools, and refuses when it never does (F6)" {
