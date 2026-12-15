@@ -564,6 +564,18 @@ EOF
     grep -q 'read -r START_CTX MAX_CTX MIN_CTX < <(__autotune_clamp_ctx_by_kv' \
         "$REPO_ROOT/scripts/autotune-model.sh" \
         || { echo "the preflight no longer clamps its ceiling with the KV budget"; return 1; }
+
+    # ...AND FROM THE DERIVING SITE (v235).  Measured 2026-12-15 23:19: v233 exported the pair
+    # from an 11b local that sits on a different code path, so the clamp received nothing,
+    # returned 0, and the climb went to ctx 61,440 with no "ctx ceiling:" line in the log at
+    # all.  Catches: the export drifting away from the BUDGET and geometry it must mirror.
+    grep -q '__LLM_AUTOTUNE_KV_BUDGET_MB="${BUDGET:-}"' "$REPO_ROOT/scripts/autotune-model.sh" \
+        || { echo "the KV budget export no longer mirrors BUDGET at its deriving site"; return 1; }
+    grep -q '__LLM_AUTOTUNE_KV_MB_PER_1K="${_kv_mb:-}"' "$REPO_ROOT/scripts/autotune-model.sh" \
+        || { echo "the MiB/1k export no longer mirrors the printed geometry"; return 1; }
+    if grep -q '__LLM_AUTOTUNE_KV_BUDGET_MB=' "$REPO_ROOT/scripts/11b-llm-autotune.sh"; then
+        echo "11b still exports the pair from a local; the deriving site owns it"; return 1
+    fi
 }
 
 @test "the spread note is a diagnostic, not a value (v225)" {

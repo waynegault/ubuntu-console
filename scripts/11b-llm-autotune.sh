@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 63
+# Module Version: 64
+#   v64 (2026-12-15): v63's export is WITHDRAWN — it was the wrong site.
+#     v63 exported the KV budget and MiB/1k from this function's locals so the ctx ceiling could
+#     use them.  Measured 23:19 the same evening, the clamp saw an empty pair and returned 0, so
+#     the climb went to ctx 61,440 again and the log carried no "ctx ceiling:" line at all: these
+#     are a DIFFERENT quantity (a VRAM-derived start floor, not the printed KV budget) on a
+#     different code path.  The export now lives in autotune-model.sh where BUDGET and the
+#     geometry are derived and printed, so the clamp uses exactly the numbers a reader sees.
+#     The lesson is the one that keeps recurring: export from the deriving source, not from a
+#     local that merely looks like it.  This function's figures are unchanged.
 #   v63 (2026-12-15): the KV budget and the KV cost per 1k are EXPORTED, so the ceiling can
 #     use them.  They were locals feeding only the start floor; measured 2026-12-15 19:15,
 #     the preflight printed "kv budget 1840 MiB" and "59.36 MiB/1k" and the climb still took
@@ -1684,15 +1693,6 @@ function __llm_autotune_estimate_ctx_start() {
         kv_budget_mb=$(( free_vram_mb - model_mb - reserve_mb ))
         local kv_mb_per_1k
         kv_mb_per_1k=$(__kv_mb_per_1k "${n_layers:-0}")
-
-        # THE CEILING NEEDS THESE TOO (v233).  They were locals used only to raise the start
-        # floor, so the climb never saw them: measured 2026-12-15 19:15-19:37, the preflight
-        # printed "kv budget 1840 MiB" and "59.36 MiB/1k", then took ctx to 61,440 where the
-        # q8_0 KV costs 3,562 MiB and the row certified 6.06 tps.  Exported as globals (the
-        # debug line below already crosses this boundary) so autotune-model.sh can clamp the
-        # ceiling with the same pair.
-        __LLM_AUTOTUNE_KV_BUDGET_MB="$kv_budget_mb"
-        __LLM_AUTOTUNE_KV_MB_PER_1K="$kv_mb_per_1k"
 
         if (( kv_budget_mb > 64 ))
         then

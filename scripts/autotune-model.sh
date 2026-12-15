@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 234
+# Module Version: 235
+#   v235 (2026-12-15): the KV pair is exported from the site that DERIVES it, and the descent
+#     counts its ladder properly.
+#     Two faults in what v233/v234 shipped, both found by the 23:19 run rather than by review.
+#     (i)  v233 exported the pair from an 11b local (kv_budget_mb) — a different quantity on a
+#          different code path.  The clamp read an empty pair, returned 0, took the "cannot
+#          price it" branch and left MAX_CTX at 61,440: the run climbed to 61,440, beamed there
+#          and certified 8.63 tps, with no "ctx ceiling:" line anywhere in the log.  The export
+#          now sits beside the echo that prints "kv budget N MiB" and the geometry, mirroring
+#          BUDGET (pool - model - 200) and _kv_mb, so the clamp uses the two numbers a reader
+#          sees.  11b's v63 export is withdrawn in its v64.
+#     (ii) v234 counted "offered" candidates by incrementing inside the loop, so the post-loop
+#          line could never exceed the windows visited: a walk that broke on its first candidate
+#          printed "1 window(s) of 1 offered" for a ladder of ten, which reads as "there was only
+#          one window" — precisely the wrong impression, and it hid the very stop v234 was
+#          written to explain.  The ladder's size is now priced from the pure generator.
 #   v234 (2026-12-15): a below-floor row reports the window it measured, and no walk ends
 #     silently.
 #     Measured 19:15-19:37, `model autotune 4`: the post-certification descent took the row to
@@ -2055,6 +2070,14 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
         [[ "$_kv_dim_show" =~ ^[0-9]+$ ]] && (( _kv_dim_show > 0 )) || _kv_dim_show="unknown"
         echo "  kv geometry: layers=${_n_layers:-0} kv_heads=${_kv_heads:-0}" \
              "head_dim=${_kv_dim_show} -> ${_kv_mb} MiB/1k${_kv_note}"
+        # THE PAIR THE CEILING NEEDS, EXPORTED FROM WHERE IT IS DERIVED (v235).  v233 exported
+        # 11b's kv_budget_mb local instead; measured 2026-12-15 23:19, the clamp then saw an
+        # empty pair, returned 0, and the climb went to ctx 61,440 again — the log carried no
+        # "ctx ceiling:" line at all.  11b's figure is a different quantity AND a different
+        # code path; BUDGET (pool - model - 200) is the one this preflight prints, and _kv_mb
+        # is the geometry beside it, so the clamp now uses exactly the numbers a reader sees.
+        __LLM_AUTOTUNE_KV_BUDGET_MB="${BUDGET:-}"
+        __LLM_AUTOTUNE_KV_MB_PER_1K="${_kv_mb:-}"
         # BOTH DIRECTIONS OF THE FALLBACK, SAID.  A header without the two keys still gets the
         if [[ -n "$_kv_note" ]]; then
             warn "  kv geometry: absent from the GGUF header — falling back to the shape-agnostic" \
@@ -2275,7 +2298,7 @@ __autotune_clamp_ctx_by_kv() {
         need=$(awk -v k="${__LLM_AUTOTUNE_KV_MB_PER_1K}" -v c="$max" 'BEGIN{printf "%d", k*c/1024}')
         printf '  ctx ceiling: %s -> %s — the KV cache needs %s MiB at the old ceiling' \
             "$(fmt "$max")" "$(fmt "$ceil")" "$need" >&2
-        printf '  against a %s MiB budget, so the row would run off the card (v233)\n' \
+        printf ' against a %s MiB budget, so the row would run off the card (v233)\n' \
             "${__LLM_AUTOTUNE_KV_BUDGET_MB}" >&2
         max=$ceil
         (( start > max )) && start=$max
@@ -5986,6 +6009,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _cert_offered=0 _cert_visited=0 _cert_low=""
         _cert_best_ctx=$BEST_CTX _cert_best_tps=$BEST_TPS
         _cert_stop=""
+        # THE LADDER'S SIZE, COUNTED SEPARATELY (v235).  v234 counted "offered" by incrementing
+        # inside the loop, so it could never exceed the windows visited — measured 23:19, a walk
+        # that broke on its first candidate printed "1 window(s) of 1 offered" for a ladder of
+        # ten, which reads as "there was only one window" and is exactly the wrong impression.
+        # The generator is pure arithmetic, so pricing the ladder costs nothing.
+        _cert_total=$(__autotune_descent_candidates "$_cert_from" "$MIN_CTX" "$PREV_CERT_CTX" | wc -l)
         while IFS= read -r _cert_dc; do
             _cert_offered=$((_cert_offered + 1))
             _cert_visited=$((_cert_visited + 1))
@@ -6046,7 +6075,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # inferred from an absent line.
         [[ -z "$_cert_stop" ]] && _cert_stop="the ladder ran out"
         echo "  descent ended at ctx $(fmt "$_cert_low") after ${_cert_visited} window(s)" \
-            "of ${_cert_offered} offered — ${_cert_stop}"
+            "of ${_cert_total:-0} offered — ${_cert_stop}"
         # THE ROW'S VERDICT IS ITS BEST MEASURED WINDOW, not its worst (v234): the summary
         # below says "recording best-effort config (max TPS)", so the figure it records has to
         # be the max TPS this walk actually saw.
