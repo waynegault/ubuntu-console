@@ -28,6 +28,12 @@ A literal correct on the box it was written on is **silently** wrong on the othe
 quiet — a port nobody serves, a tree that is not there, a size against a card that box does not
 have — not a crash. Correctness on one box is not evidence of correctness on the other.
 
+**This is enforced, not just documented.** `tools/check-box-literals.sh` (run by `tools/lint.sh`,
+so on every pre-push and in CI) derives its forbidden set from `config/hosts.d` — every `*_PORT`
+the profiles declare, every profile id, both hostnames — and refuses a match in an executable line
+under `bin/`, `scripts/` or `tools/`. Comments are exempt by design: naming the box you measured
+on is required here. A justified exception carries `# box-literal-ok: <reason>` on the line.
+
 ## 2. Dependencies must install the host's own build
 
 - **One dependency mechanism per repo** — `pyproject.toml`, `package.json`, whatever the repo

@@ -597,6 +597,31 @@ __require_population() {
     grep -qF 'declared no LLM_SERVICE_PORT' "$REPO_ROOT/bin/llama-watchdog.sh"
 }
 
+@test "box-literal gate: catches a shared literal, spares a comment, honours the escape" {
+    # The gate exists because AGENTS.md §1 had no enforcement: seven shared lines carried the
+    # Dell's 18081 as LLM_SERVICE_PORT's fallback (measured 2026-12-16).  A gate that cannot fail
+    # would repeat that, so this case drives it against a fixture tree --root can point at.
+    local root="$BATS_TEST_TMPDIR/boxlit"
+    mkdir -p "$root/config/hosts.d" "$root/tools" "$root/bin" "$root/scripts"
+    cp "$REPO_ROOT"/config/hosts.d/*.conf "$root/config/hosts.d/"
+
+    # clean: a comment naming a box is allowed by design
+    printf '# measured on XPS15-9520, port 18081\nP=8081\n' > "$root/tools/clean.sh"
+    run "$REPO_ROOT/tools/check-box-literals.sh" --root "$root"
+    [ "$status" -eq 0 ] || { echo "a comment must not be a violation: $output"; return 1; }
+
+    # a code literal IS the violation, and the report must name the file and line
+    printf 'P=18081\n' > "$root/tools/dirty.sh"
+    run "$REPO_ROOT/tools/check-box-literals.sh" --root "$root"
+    [ "$status" -eq 1 ] || { echo "a code literal must fail the gate (got $status)"; return 1; }
+    [[ "$output" == *"tools/dirty.sh:1"* ]] || { echo "the report must name file:line (got: $output)"; return 1; }
+
+    # the escape marker is explicit and per-line
+    printf 'P=18081  # box-literal-ok: fixture\n' > "$root/tools/dirty.sh"
+    run "$REPO_ROOT/tools/check-box-literals.sh" --root "$root"
+    [ "$status" -eq 0 ] || { echo "the escape marker must be honoured: $output"; return 1; }
+}
+
 @test "cross-script: env.sh loads modules from the shared list" {
     # Both loaders read scripts/_module-list.sh so their module sets cannot
     # drift (env.sh previously globbed while the profile hardcoded a list).

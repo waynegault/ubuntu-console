@@ -14,6 +14,10 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 39
+#   v39 (2026-12-16): the whole-tree gate also runs tools/check-box-literals.sh, so AGENTS.md §1
+#     ("no single-box literal in shared code") is enforced rather than only written down.  On its
+#     first run it caught the Dell's 18081 in bin/gpu-passthrough-check.sh's impact message.
 # Module Version: 38
 #   v38 (2026-12-12): the census stage reads the TOOL's status instead of a pipeline's last
 #     element (`| tail -1` masks the verdict — the trap that let a red pass elsewhere), and
@@ -861,6 +865,21 @@ then
     echo "  PASS  repository boundary guard"
 else
     echo "  FAIL  repository boundary guard"
+    rc=1
+fi
+
+echo ""
+echo "=== Box-Specificity Guard ==="
+# AGENTS.md §1 says no single-box literal in shared code.  Nothing enforced it outside tools/box's
+# own unit tests until 2026-12-16, when seven shared lines were found carrying the Dell's 18081 as
+# LLM_SERVICE_PORT's fallback: with the profile unmatched on this box, `so` reported "Local LLM
+# offline" against a port nothing serves.  The gate derives its forbidden set from
+# config/hosts.d, so a new profile extends it with no edit here.
+if "$REPO_ROOT/tools/check-box-literals.sh"
+then
+    echo "  PASS  box-specificity guard"
+else
+    echo "  FAIL  box-specificity guard"
     rc=1
 fi
 
