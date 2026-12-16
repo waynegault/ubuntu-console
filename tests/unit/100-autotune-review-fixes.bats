@@ -529,6 +529,40 @@ EOF
     esac
 }
 
+@test "the thermal share is quoted from the window it describes (v236)" {
+    # Measured 2026-12-16 00:08, row 4: stamped INDICATIVE on "SW Thermal Slowdown crossed the
+    # 50% bound … the sample share was not carried over", while the clamp line three rows later
+    # read 73 samples from the same window.  Catches: an evidence string that exists in the
+    # window but does not reach the sentence, which turns a quantified verdict into an apology
+    # and leaves the reader unable to tell 51% from 95%.
+    local fn="$SANDBOX/thshare.sh"
+    sed -n '/^__autotune_throttle_share_text()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    # shellcheck source=/dev/null
+    source "$fn"
+    # The real helper shells out to the package; pin its two answers so this case stays hermetic.
+    __autotune_clock_throttle_from_samples() {
+        case "${1##*/}" in
+            window.csv) printf '42|73|57' ;;
+            *) printf '' ;;
+        esac
+    }
+
+    local win="$SANDBOX/window.csv"
+    printf '%s\n' "1837,2100,74,0x20" > "$win"
+    local got
+    got=$(__autotune_throttle_share_text "$win")
+    [ "$got" = "42/73 samples (57%)" ] \
+        || { echo "the share must be quoted as N/M samples (P%), got '$got'"; return 1; }
+
+    # An unreadable window must say nothing rather than invent a share.
+    got=$(__autotune_throttle_share_text "$SANDBOX/absent.csv")
+    [ -z "$got" ] || { echo "an unreadable window must yield no share, got '$got'"; return 1; }
+
+    # And the verdict must consult it: the empty-share branch may not be the only path.
+    grep -q '_th_share=$(__autotune_throttle_share_text' "$REPO_ROOT/scripts/autotune-model.sh" \
+        || { echo "the thermal verdict no longer re-derives its share at the point of use"; return 1; }
+}
+
 @test "the ctx ceiling is bounded by what the KV cache can hold (v233)" {
     # Measured 2026-12-15 19:15-19:37, `model autotune 4` on intel-xe-cuda: the preflight
     # printed "kv budget 1840 MiB" and "59.36 MiB/1k", then climbed to ctx 61,440 — where the

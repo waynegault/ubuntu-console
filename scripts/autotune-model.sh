@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 235
+# Module Version: 236
+#   v236 (2026-12-16): the thermal share is quoted from the window it describes, and the
+#     indicative warning stops advising the condition it had.
+#     Measured 00:08 on row 4: the row was stamped INDICATIVE on "SW Thermal Slowdown crossed
+#     the 50% bound … the sample share was not carried over", while the clamp line three rows
+#     later read 73 samples from the same window.  The evidence existed and had not travelled:
+#     _P1_THROTTLE_SHARE was snapshotted from /tmp/at-throttle-$$ beside the flag, and that file
+#     is rewritten per bench, so an arm can carry a flag whose string was read from a file that
+#     no longer held it.  __autotune_throttle_share_text now re-derives the share from the raw
+#     window at the point of use, so the sentence reads "held for 42/73 samples (57%) of the
+#     measurement" instead of apologising.  An unreadable window still says so plainly.
+#     Same run, second sentence: the box was quiet (load 1.64 on 12 cores) and the warning
+#     advised "retuning on a quiet box" — the condition it already had.  It now names the
+#     reason stamped and says the constraint is not contention.
+#     NOT changed, because it is Wayne's call: the 50% thermal bound stamped a row measured at
+#     74 °C / 52% of max clock.  That the card was throttling for most of the window is
+#     measured (14 of 73 samples below the floor, all carrying a cap bit); whether 50% is the
+#     right bound at that temperature is a threshold decision, not a defect.
 #   v235 (2026-12-15): the KV pair is exported from the site that DERIVES it, and the descent
 #     counts its ladder properly.
 #     Two faults in what v233/v234 shipped, both found by the 23:19 run rather than by review.
@@ -3335,6 +3352,25 @@ __autotune_probe_regime() {
 # __autotune_judge_clock <raw samples> <sm drift> <pct of max> — set _CLOCK_VERDICT for the
 # position just measured, with clamp evidence and the memory-bus trend both read from the same
 # in-load samples.
+# __autotune_throttle_share_text <raw-samples-file> — "N/M samples (P%)", or empty.
+#
+# THE EVIDENCE IS RE-DERIVED WHERE IT IS QUOTED (v236).  `_P1_THROTTLE_SHARE` is snapshotted
+# from /tmp/at-throttle-$$ beside the flag, but that file is rewritten per bench, so an arm can
+# carry a flag whose string was read from a file that no longer held it.  Measured 2026-12-16
+# 00:08: row 4 was stamped INDICATIVE on "SW Thermal Slowdown crossed the 50% bound … the sample
+# share was not carried over" while the clamp line three rows later read 73 samples from the
+# very same window — the figure existed, it just had not travelled.  The raw file belongs to the
+# window being judged, so the sentence can always quote it.
+__autotune_throttle_share_text() {
+    local raw="${1:-}" out="" n="" d="" p=""
+    [[ -n "$raw" && -r "$raw" ]] || return 0
+    out=$(__autotune_clock_throttle_from_samples "$raw") || return 0
+    [[ "$out" =~ ^[0-9]+\|[0-9]+\|[0-9]+$ ]] || return 0
+    IFS='|' read -r n d p _ <<< "$out"
+    (( d > 0 )) || return 0
+    printf '%s/%s samples (%s%%)' "$n" "$d" "$p"
+}
+
 # __autotune_clock_low_pct <raw sample file> — the LOW END of the window as a percentage of max
 # clock (10th percentile of the sampled SM percentages), or empty when the file is unusable.
 #
@@ -7392,14 +7428,18 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # discarded measurement — the exact defect that made a clamped p2 look like instability.
         # v85: a thermally throttled card is NOT a comparable measurement.  The SW Thermal
         if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
-            if [[ "${_P1_THROTTLE_SW:-0}" == "1" && -n "${_P1_THROTTLE_SHARE:-}" ]]; then
+            _th_share="${_P1_THROTTLE_SHARE:-}"
+            if [[ -z "$_th_share" ]]; then
+                _th_share=$(__autotune_throttle_share_text "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}")
+            fi
+            if [[ "${_P1_THROTTLE_SW:-0}" == "1" && -n "$_th_share" ]]; then
                 # A SUSTAINED cap, not a blip (v224): the flag is set only when the share of
                 # flagged samples reached LLM_AUTOTUNE_THERMAL_FRACTION_PCT, and the share is
                 # printed so the reader can see what was judged.
-                echo "  SW Thermal Slowdown held for ${_P1_THROTTLE_SHARE} of the measurement" \
+                echo "  SW Thermal Slowdown held for ${_th_share} of the measurement" \
                      "— above the ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound; stamping this row INDICATIVE"
                 _meas_state="indicative"
-                _append_verdict_reason "SW Thermal Slowdown active for ${_P1_THROTTLE_SHARE}"
+                _append_verdict_reason "SW Thermal Slowdown active for ${_th_share}"
             elif [[ "${_P1_THROTTLE_SW:-0}" == "1" ]]; then
                 # THE FLAG ARRIVED WITHOUT ITS EVIDENCE (v230).  This printed "held for an
                 # unknown share — above the 50% bound", which is a bound claim an absent figure
@@ -7825,9 +7865,13 @@ PY
         echo "  WARNING: measured at load ${_row_load} on ${_row_cores} cores — the box was CONTENDED, so this row's tps is indicative, not certified (retuning advised on a quiet box)."
     elif [[ "${_meas_state:-}" == "indicative" ]]; then
         # DEFAULT THE PARAMETER.  `_meas_state` is assigned only inside the save branch, so
+        # NAME THE ACTUAL CONSTRAINT (v236).  Measured 2026-12-16 00:08: load was 1.64 on 12
+        # cores — the box WAS quiet — yet this said "load 1.64 was under 12 cores (retuning
+        # advised on a quiet box)", which advises the exact condition it had.  The row was
+        # stamped for a thermal share; the advice must follow the reason named.
         echo "  WARNING: ${__AUTOTUNE_VERDICT_REASON:-an unstated term} — this row's tps is" \
-             "INDICATIVE, not certified, even though load ${_row_load} was under" \
-             "${_row_cores} cores (retuning advised on a quiet box)."
+             "INDICATIVE, not certified.  The box itself was quiet (load ${_row_load} on" \
+             "${_row_cores} cores), so the constraint is the reason named above, not contention."
     else
         echo "  measured at load ${_row_load} on ${_row_cores} cores"
     fi
