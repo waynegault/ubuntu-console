@@ -214,6 +214,43 @@ EOF
     [[ "$output" == *"cycle budget spent"* ]]
 }
 
+@test "card4b: a row that cannot finish is refused before it spends the remainder" {
+    # Measured 2026-12-16 14:03, `model autotune 4`: the batch started at ledger 56 of 60 —
+    # four cycles against a row that costs 13-18 — spent them on preflight, two Phase-1 probes
+    # and two beam combos, then halted with nothing certified.  Catches: the batch asking only
+    # "is the budget spent" and never "can this row finish", which turns the last few cycles
+    # into no data at all.
+    local root="$SANDBOX/tree"
+    _setup_batch_sandbox "$root" "$SANDBOX/missing.conf"
+    # A stub that records being called: the refusal must happen BEFORE any row work.
+    cat > "$root/scripts/autotune-model.sh" <<EOF
+#!/usr/bin/env bash
+: > "$SANDBOX/row_ran"
+exit 0
+EOF
+    chmod +x "$root/scripts/autotune-model.sh"
+    printf '56\n' > "$SANDBOX/cycles"
+
+    run env PATH="$SANDBOX:$PATH" HEAVY_JOB_HELD=1 \
+        CUDA_CYCLE_FILE="$SANDBOX/cycles" CUDA_CYCLE_BUDGET=60 \
+        LLM_REGISTRY="$SANDBOX/missing.conf" \
+        TAC_HOST_PRIMARY_LANE="llama-cuda-test.service" \
+        bash "$root/scripts/run-autotune-batch.sh" stub.gguf
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"only 4 cycle(s) left of 60"* ]]
+    [[ "$output" == *"not starting model #"* ]]
+    [ ! -e "$SANDBOX/row_ran" ] || { echo "the row ran despite a short budget"; return 1; }
+
+    # The override: a zero disables the check, and then the same tree proceeds to spawn.
+    run env PATH="$SANDBOX:$PATH" HEAVY_JOB_HELD=1 \
+        CUDA_CYCLE_FILE="$SANDBOX/cycles" CUDA_CYCLE_BUDGET=60 \
+        AUTOTUNE_ROW_CYCLES_MIN=0 \
+        LLM_REGISTRY="$SANDBOX/missing.conf" \
+        TAC_HOST_PRIMARY_LANE="llama-cuda-test.service" \
+        bash "$root/scripts/run-autotune-batch.sh" stub.gguf
+    [ -e "$SANDBOX/row_ran" ] || { echo "AUTOTUNE_ROW_CYCLES_MIN=0 must not refuse"; return 1; }
+}
+
 @test "card5: NVFP4 quant label, non-*moe* MoE detection, and batch draft filter" {
     # shellcheck source=/dev/null
     source "$REPO_ROOT/scripts/01-constants.sh"

@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 45
+# Module Version: 46
+#   v46 (2026-12-16): a row that cannot finish is refused BEFORE it spends the remainder.
+#     Measured 14:03, `model autotune 4`: the batch started at ledger 56 of 60 — four cycles
+#     against a row that costs 13-18 — and spent them on preflight, two Phase-1 probes (45.48
+#     and 45.87 tps at 30,720) and two beam combos (45.72, 44.41) before the budget halted it
+#     with nothing certified.  The halt gate answered "is the budget spent" and was correct;
+#     the missing question was "can this row finish", and its absence turns the last few
+#     cycles into no data at all.
+#     AUTOTUNE_ROW_CYCLES_MIN (default 13 — the smallest complete row measured, from 13, 13,
+#     16 and 17 across this session's four attempts) is compared against the remaining budget
+#     before each row.  Short budget halts with the same exit 4 and the same restart arming
+#     the spent-budget halt would produce, minus the waste; 0 disables it.
 #   v45 (2026-12-15): a tps-collapse halt reads the CAUSE the row recorded, not the exit code.
 #     A collapse used to mean "restart WSL" whatever produced it.  Measured 2026-12-14 22:30:
 #     the row's >=2x ratios came from the card moving between its idle clock (P8, 663-780 MHz,
@@ -298,6 +309,13 @@ CUDA_CYCLE_BUDGET="${CUDA_CYCLE_BUDGET:-60}"        # CUDA context create/destro
 # ~2x less VA, so ~60 is a safe margin below the ~70-100-cycle threshold at
 # that ctx. Override via env for a different GPU / WSL build.
 MAX_MODELS_PER_CHUNK="${MAX_MODELS_PER_CHUNK:-0}"   # 0 = unlimited; else halt after this many models
+# A ROW MUST BE ABLE TO FINISH (v46).  Measured 2026-12-16 14:03: the batch started row 4 at
+# ledger 56 of 60 — four cycles against a row that costs 13-18 — and spent them on preflight,
+# two Phase-1 probes and two beam combos before the budget halted it with nothing certified.
+# The halt gate below answers "is the budget spent"; this one answers "can this row finish",
+# which is the question that avoids burning the remainder for no data.  13 is the smallest
+# complete row measured (13, 13, 16, 17 across this session's four attempts); 0 disables it.
+ROW_CYCLES_MIN="${AUTOTUNE_ROW_CYCLES_MIN:-13}"
 export CUDA_CYCLE_FILE
 
 cuda_cycles() {
@@ -473,6 +491,22 @@ for ((i = 0; i < TOTAL; i++)); do
     if [[ "$MAX_MODELS_PER_CHUNK" -gt 0 && "$COUNT" -ge "$MAX_MODELS_PER_CHUNK" ]]; then
         HALT_REASON="chunk size reached (${MAX_MODELS_PER_CHUNK} models this WSL session)"
         break
+    fi
+    # CAN THIS ROW FINISH?  (v46)  A row that cannot reach its verdict spends the remainder for
+    # nothing — measured 2026-12-16 14:03, four cycles spent on preflight plus two probes and
+    # two beam combos, no certification.  Halting here instead is the same outcome the budget
+    # halt would produce, minus the waste, and it arms the same restart.
+    if [[ "$ROW_CYCLES_MIN" =~ ^[0-9]+$ ]] && (( ROW_CYCLES_MIN > 0 )) \
+        && [[ "$_cyc" =~ ^[0-9]+$ ]]; then
+        _left=$(( CUDA_CYCLE_BUDGET - _cyc ))
+        if (( _left < ROW_CYCLES_MIN )); then
+            HALT_REASON="only ${_left} cycle(s) left of ${CUDA_CYCLE_BUDGET} and a row"
+            HALT_REASON+=" costs ~${ROW_CYCLES_MIN} — not starting model #${m} to spend"
+            HALT_REASON+=" them for nothing"
+            HALT_EXIT="$EXIT_BUDGET"
+            HALT_NEEDS_WSL_RESTART=1
+            break
+        fi
     fi
     # Exclusivity bridge (BENCH-GPU-EXCLUSIVITY-001): another agent can own the
     # card through the investigator's flock.  The cleanup helper honours that
