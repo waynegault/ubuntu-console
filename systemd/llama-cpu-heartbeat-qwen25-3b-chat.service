@@ -1,4 +1,14 @@
-# install-profile: asus-n1n-rtx-spark
+# install-profile: intel-xe-cuda
+#
+# WHY THE MARKER IS intel-xe-cuda AND NOT THIS BOX (Wayne, 2026-12-16, m:6095): the CPU
+# lane is BOX-SENSITIVE — "on dell we need a cpu lane on asus we dont want a cpu lane."
+# A marker naming the ASUS shipped this lane here and the ASUS must not have one; a
+# markerless unit means `any` and would link it on every host, which is worse.  Naming
+# the Dell is the only value that expresses "this lane belongs to that box".  It is a
+# CPU-only tier, so intel-xe-cuda's card rules do not apply to it — the marker is doing
+# DUTY AS A BOX FLAG here, not as a GPU declaration.  Do not "correct" it back to this
+# host's profile.  Locally the ASUS enforces this with a mask (symlink to /dev/null), so
+# a stray link cannot start the unit even if one is created.
 #
 # llama-cpu-heartbeat-qwen25-3b-chat.service — the SMALL CPU tier used as the
 # heartbeat fallback on this box.
@@ -67,7 +77,7 @@ Environment=LLAMA_GPU=none
 # unusable.
 # --metrics (SWITCH-CONSOLE-METRICS-001): llama.cpp's Prometheus counters on the
 # SAME loopback listener; --host 127.0.0.1 is the only bind.
-ExecStart=/home/wayne/llama.cpp/build-cpu/bin/llama-server -m /home/wayne/models/active/qwen2.5-3b-instruct-q4_k_m.gguf --alias qwen2.5-3b-instruct --port 18088 --host 127.0.0.1 --ctx-size 8192 --batch-size 256 --ubatch-size 128 --threads 8 --parallel 1 --cache-ram 0 --jinja --metrics
+ExecStart=/home/wayne/llama.cpp/build-cpu/bin/llama-server -m /home/wayne/models/active/Qwen2.5-3B-Instruct/Q4_K_M/qwen2.5-3b-instruct-q4_k_m.gguf --alias qwen2.5-3b-instruct --port 18088 --host 127.0.0.1 --ctx-size 8192 --batch-size 256 --ubatch-size 128 --threads 8 --parallel 1 --cache-ram 0 --jinja --metrics
 # always rather than on-failure: this family of CPU tiers was killed four times by
 # direct signals with no systemd "Stopping" line (see the 18084 unit), and with
 # on-failure a clean exit is never undone.  `always` still honours an explicit
