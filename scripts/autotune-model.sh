@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 236
+# Module Version: 237
+#   v237 (2026-12-16): one window states its clamp evidence once.
+#     Measured 01:41 on row 4: the clamp question and the clock verdict both judge the same raw
+#     window, so the CLI's stderr line printed twice with identical numbers — "clamp evidence:
+#     27 of 91 samples below the floor, 27 of 27 carrying a cap bit" back to back.  A repeated
+#     line reads as a second measurement, which is the opposite of what evidence is for.
+#     `clamp-evidence` is now silent unless asked (--evidence), and the caller asks once per
+#     (window, floor).  The state lives at the caller because the helper runs inside $( ), so a
+#     variable it sets is discarded with the subshell — measured, not assumed.
 #   v236 (2026-12-16): the thermal share is quoted from the window it describes, and the
 #     indicative warning stops advising the condition it had.
 #     Measured 00:08 on row 4: the row was stamped INDICATIVE on "SW Thermal Slowdown crossed
@@ -3206,12 +3214,23 @@ __autotune_clock_throttle_from_samples() {
 # own keeper log, 0x400 appeared on every 1830-1837 MHz / 29-31 W sample (88% of max) and
 # on none of the 780 MHz ones.  Judging the whole window would refuse the row it belongs to.
 # __autotune_clamp_evidence <raw-samples-file> [floor_pct] — did the CARD report a clamp?
+# __autotune_clamp_evidence <raw-samples-file> [floor_pct] [ask] — did the CARD report a clamp?
 __autotune_clamp_evidence() {
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
     local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
     [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
+    # ONE EVIDENCE LINE PER WINDOW (v237).  Measured 2026-12-16 01:41: a window is judged more
+    # than once (the clamp question, then the clock verdict), so the CLI's stderr line printed
+    # twice with identical numbers — "27 of 91 samples below the floor, 27 of 27 carrying a cap
+    # bit" back to back — and a repeated line reads as a second measurement.
+    #
+    # The caller owns the "already shown" state because THIS function runs inside $( ), so a
+    # variable it sets is discarded with the subshell.  Third argument = 1 asks for the pair.
+    local _ask=()
+    [[ "${3:-}" == "1" ]] && _ask=(--evidence)
     PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune clamp-evidence \
+        "${_ask[@]}" \
         --floor "${2:-${AUTOTUNE_CLOCK_FLOOR_PCT:-60}}" \
         --power-w "${AUTOTUNE_CLAMP_POWER_W:-0}" \
         --share "${AUTOTUNE_CLAMP_SHARE_PCT:-50}" \
@@ -3421,7 +3440,16 @@ __autotune_floor_miss_note() {
 # clamp evidence, the bus trend and the window's low end all read from the same in-load samples.
 __autotune_judge_clock() {
     local _jc_raw="${1:-}" _jc_drift="${2:-}" _jc_pct="${3:-}" _jc_ev="" _jc_bus=""
-    _jc_ev=$(__autotune_clamp_evidence "$_jc_raw") || _jc_ev=""
+    _jc_ev=""
+    # One evidence line per window (v237): the clamp question and the clock verdict both judge
+    # this file, and the state lives HERE because the helper runs inside $( ) and loses it.
+    _jc_ev_key="$_jc_raw|${AUTOTUNE_CLOCK_FLOOR_PCT:-60}"
+    _jc_ev_ask=""
+    if [[ "${_AUTOTUNE_CLAMP_SHOWN:-}" != "$_jc_ev_key" ]]; then
+        _jc_ev_ask=1
+        _AUTOTUNE_CLAMP_SHOWN="$_jc_ev_key"
+    fi
+    _jc_ev=$(__autotune_clamp_evidence "$_jc_raw" "" "$_jc_ev_ask") || _jc_ev=""
     _jc_bus=$(__autotune_clock_signal "$_jc_raw") || _jc_bus=""
     _jc_low=$(__autotune_clock_low_pct "$_jc_raw") || _jc_low=""
     _CLOCK_VERDICT=$(__autotune_clock_verdict "$_jc_drift" "$_jc_pct" "$_jc_ev" "$_jc_bus" "$_jc_low")

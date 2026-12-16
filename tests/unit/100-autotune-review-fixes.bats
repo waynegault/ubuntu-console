@@ -529,6 +529,40 @@ EOF
     esac
 }
 
+@test "one window states its clamp evidence once (v237)" {
+    # Measured 2026-12-16 01:41: the clamp question and the clock verdict both judge the same
+    # window, so the CLI's stderr line printed twice with identical numbers — "27 of 91 samples
+    # below the floor, 27 of 27 carrying a cap bit" back to back — which reads as a second
+    # measurement.  Catches: the same evidence asserted twice for one window.
+    local win="$SANDBOX/ev.csv" py="$REPO_ROOT/.venv/bin/python3"
+    [ -x "$py" ] || py=python3
+    printf '1837,2100,72,0x1\n735,2100,76,0x4\n735,2100,76,0x4\n' > "$win"
+
+    # The two streams are asserted SEPARATELY: stdout is block-buffered and stderr is not, so a
+    # merged 2>&1 puts the evidence line before the verdict.  That ordering is the buffer, not
+    # the code, and a case that merges them would pin the buffer rather than the contract.
+    local errf="$SANDBOX/ev.err" out
+    out=$(cd "$REPO_ROOT" && "$py" -m tools.autotune clamp-evidence --floor 60 -- "$win" 2>"$errf")
+    [ "$out" = "1" ] \
+        || { echo "silent by default must still answer 1 on stdout, got '$out'"; return 1; }
+    [ ! -s "$errf" ] \
+        || { echo "without --evidence stderr must be empty, got '$(cat "$errf")'"; return 1; }
+
+    out=$(cd "$REPO_ROOT" && "$py" -m tools.autotune clamp-evidence --evidence --floor 60 -- "$win" 2>"$errf")
+    [ "$out" = "1" ] || { echo "the verdict must stay a bare 0/1 on stdout, got '$out'"; return 1; }
+    [ "$(wc -l < "$errf")" = "1" ] \
+        || { echo "exactly one evidence line is expected, got '$(cat "$errf")'"; return 1; }
+    case "$(cat "$errf")" in
+        *"2 of 3 samples below the floor, 2 of 2 carrying a cap bit"*) : ;;
+        *) echo "--evidence must print both shares, got '$(cat "$errf")'"; return 1 ;;
+    esac
+
+    # The caller owns the once-per-window state: the helper runs inside $( ), so a variable it
+    # sets is discarded with the subshell and every judgement would ask again.
+    grep -q '_AUTOTUNE_CLAMP_SHOWN="$_jc_ev_key"' "$REPO_ROOT/scripts/autotune-model.sh" \
+        || { echo "the once-per-window state is no longer owned by the caller"; return 1; }
+}
+
 @test "the thermal share is quoted from the window it describes (v236)" {
     # Measured 2026-12-16 00:08, row 4: stamped INDICATIVE on "SW Thermal Slowdown crossed the
     # 50% bound … the sample share was not carried over", while the clamp line three rows later

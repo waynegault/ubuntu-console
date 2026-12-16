@@ -115,6 +115,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default="50",
         help="Percent of below-floor samples that must carry the cap bit (v230)",
     )
+    p_ce.add_argument(
+        "--evidence",
+        action="store_true",
+        help="Print the two shares to stderr (the caller asks once per window, v237)",
+    )
     p_ce.add_argument("file", nargs="?", default="", help="Sample CSV path")
 
     p_bt = sub.add_parser("bus-trend", help="Compute memory-bus utilization half-median spread pct")
@@ -402,14 +407,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ev is None:
             return 2
         print("1" if ev.clamped else "0")
-        # The shares go to stderr so the verdict stays a bare 0/1 on stdout for the caller's
-        # capture, while the log can still say what was judged (v230).  BOTH shares matter: a
-        # window only 2/22 below the floor was never clamped, however capped those two were.
-        print(
-            f"clamp evidence: {ev.low_clock_samples} of {ev.sample_count} samples below the floor,"
-            f" {ev.clamped_samples} of {ev.low_clock_samples} carrying a cap bit",
-            file=sys.stderr,
-        )
+        # The shares go to stderr only when the caller asks (v237).  Measured 2026-12-16 01:41:
+        # the same window was judged twice and this line printed twice, identically, so the log
+        # read "27 of 91 samples below the floor, 27 of 27 carrying a cap bit" back to back — a
+        # repeated line looks like a second measurement, which is the opposite of evidence.
+        if args.evidence:
+            print(
+                f"clamp evidence: {ev.low_clock_samples} of {ev.sample_count} samples below the floor,"
+                f" {ev.clamped_samples} of {ev.low_clock_samples} carrying a cap bit",
+                file=sys.stderr,
+            )
         return 0
 
     if cmd == "bus-trend":
