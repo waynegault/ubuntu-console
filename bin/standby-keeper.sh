@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # standby-keeper.sh — keep this box OUT of Windows Modern Standby (S0ix) while a run is in progress.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-16): a requested stop exits 0.  v5's TERM trap exited 128+SIGTERM, and systemd
+#     recorded `Failed with result 'exit-code'` on every stop the lifecycle asks for, leaving
+#     standby-keeper.service `failed` in `is-active`.  Measured immediately after v5 landed.
 #   v5 (2026-12-16): the keeper HOLDS A SYSTEM POWER REQUEST for its lifetime instead of
 #     injecting a synthetic F15 tap every interval, and it refuses to run when the host will not
 #     accept that request.  Measured 2026-12-15: the tap is not delivered from the contexts this
@@ -150,15 +153,18 @@ function __keeper_release() {
 mkdir -p "$(dirname "$LOG")" "$(dirname "$STATE_LOG")" 2>/dev/null || true
 
 _KEEPER_HOLD_PID=""
-# 128 + SIGTERM(15): the exit status a signalled shell reports, so `systemctl stop` and `timeout`
-# both read as an expected stop rather than as a failure of the holder.
-_KEEPER_TERM_RC=143
 # A SIGNAL MUST END THE LOOP (measured 2026-12-16).  The first cut trapped TERM straight to
 # __keeper_release, which released the request and then RETURNED to the while loop — so `systemctl
 # stop` and `timeout` could not stop the keeper at all, and only SIGKILL worked.  Trapping to a
 # plain `exit` runs the EXIT trap, which is where the release belongs.
+#
+# AND A REQUESTED STOP IS SUCCESS, NOT STATUS 143 (measured 2026-12-16, immediately after the
+# first cut landed).  Exiting 128+SIGTERM made systemd record `Failed with result 'exit-code'` on
+# every unit stop: standby-keeper.service sat `failed` in `systemctl --user is-active` for a stop
+# that was exactly the lifecycle standby-awake.timer asks for.  This keeper runs until it is told
+# to stop, so a stop is its success.
 trap __keeper_release EXIT
-trap 'exit "$_KEEPER_TERM_RC"' INT TERM
+trap 'exit 0' INT TERM
 if ! __keeper_hold_check
 then
     logger -t standby-keeper "the host refused the execution-state request — not holding; see $STATE_LOG"
