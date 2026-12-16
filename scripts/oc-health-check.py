@@ -460,7 +460,16 @@ def _check_gateway_health(port: int) -> dict[str, object]:
     }
 
 
-def _check_llm_port(port: int) -> dict[str, object]:
+def _check_llm_port(port: int | None) -> dict[str, object]:
+    # None means no box profile resolved the port.  Reporting "not listening" against a guessed
+    # port is the false-offline this check used to print, so it says what it actually knows.
+    if port is None:
+        return {
+            "name": "llm_port",
+            "status": "unknown",
+            "message": "no box profile matched; set LLM_SERVICE_PORT or LLM_HOST_PROFILE",
+            "details": {"port": None, "listening": None},
+        }
     listening, evidence = _check_port_bound(port)
     return {
         "name": "llm_port",
@@ -783,11 +792,17 @@ def _check_wsl_dns() -> dict[str, object]:
 
 
 def _default_llm_service_port() -> int:
-    """Resolve the default LLM service port from the active box profile when set, else 18081."""
+    """Resolve the production lane's port from the active box profile, or None when none resolves.
+
+    NO BOX'S PORT AS A FALLBACK (2026-12-16, AGENTS.md §1).  This returned 18081 — the XPS's
+    MiniCPM lane — whenever the profile could not be read, so on the ASUS it probed a port
+    nothing served and reported the production lane down.  Measured 2026-12-16: that false
+    "offline" was the visible symptom of an unmatched profile, and it sent the diagnosis to a
+    missing model store instead.  None is the honest answer, and the llm_port check says why.
+    """
     # TAC_HOST_PROFILE is the name the profile layer EXPORTS; TAC_HOST_PROFILE_ID is the
     # conf's own variable and is never exported, so reading it alone left this empty on
-    # every box and fell through to 18081 — the XPS's MiniCPM lane — on the ASUS too
-    # (measured 2026-11-18: `TAC_HOST_PROFILE_ID` is None in a python child while
+    # every box (measured 2026-11-18: `TAC_HOST_PROFILE_ID` is None in a python child while
     # `TAC_HOST_PROFILE` reads asus-n1n-rtx-spark).  LLM_HOST_PROFILE stays first: it is
     # the explicit selector a caller may set to ask about another box.
     active_id = (
@@ -801,14 +816,13 @@ def _default_llm_service_port() -> int:
 
             return get_hardware_profile(active_id).serving.primary_port
         except (ImportError, KeyError, ValueError) as exc:
-            # The fallback is a real answer, but a silent one hid WHY the profile was
-            # unusable (inspection 11.12).  Narrow on purpose: an unexpected error is a
-            # bug in this probe, not a reason to report the default port.
+            # Naming WHY the profile is unusable matters (inspection 11.12).  Narrow on
+            # purpose: an unexpected error is a bug in this probe, not a reason to guess a port.
             print(
-                f"oc-health-check: no profile port for {active_id!r} ({exc}); using 18081",
+                f"oc-health-check: no profile port for {active_id!r} ({exc})",
                 file=sys.stderr,
             )
-    return 18081
+    return None
 
 
 def build_report() -> dict[str, object]:

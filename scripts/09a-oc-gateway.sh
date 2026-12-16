@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 47
+# Module Version: 48
+#   v48 (2026-12-16): no literal LLM_SERVICE_PORT fallback.  The production lane's port is a fact
+#     of the BOX, and the literal here was the XPS's 18081; with the profile unmatched, `so`
+#     reported "Local LLM offline" against a port nothing served on the ASUS.  Both probes now
+#     refuse with "[unknown — no box profile matched]" instead of asking the wrong port.
 #   v47 (2026-12-14): the lane line names the DEVICE, and lists only this box's lanes.
 #     Wayne asked: "update Llama lanes to say which gpu or cpu is used".  The two lanes that
 #     read `Llama-3.2-3B chat` on 18081 and 18085 were indistinguishable — one the CUDA card,
@@ -533,7 +537,9 @@ function __so_ensure_llm_running() {
     # companions such as the VSCode qwen-cli), a live LISTEN socket on
     # LLM_SERVICE_PORT still means the production server is up and must NOT be
     # stopped by the fallback start path below.
-    if __test_port "${LLM_SERVICE_PORT:-18081}"
+    # No literal fallback (2026-12-16, AGENTS.md §1): the production lane's port belongs to the
+    # box profile, so an unresolved profile probes nothing rather than the other box's lane.
+    if [[ -n "${LLM_SERVICE_PORT:-}" ]] && __test_port "$LLM_SERVICE_PORT"
     then
         if [[ -n "${TAC_HOST_PRIMARY_LANE:-}" ]]; then
             # swallow-ok: inactive or absent unit falls back to generic serving banner
@@ -1217,11 +1223,17 @@ function so() {
         # __so_health_gate; this is the wiring, and its row is what the operator acts on.
         __so_health_gate "$_svc" || return 1
         # Check if LLM is also running.  The LLM the gateway consumes is the
-        # production lane on LLM_SERVICE_PORT; testing LLM_PORT here (the legacy
-        # registry-managed fallback port) meant this early return essentially
-        # never fired.  LLM_PORT stays the fallback for a box running that path.
-        local _so_llm_port="${LLM_SERVICE_PORT:-18081}"
-        __test_port "$_so_llm_port" || _so_llm_port="${LLM_PORT:-8081}"
+        # production lane on LLM_SERVICE_PORT.
+        # No literal fallback (2026-12-16, AGENTS.md §1): the production lane's port belongs to
+        # the box profile (asus 18091, dell 18081).  Unresolved means this box has not been
+        # identified, so the row says so and `so` refuses — probing the other box's lane reported
+        # a false "offline" on 2026-12-16 and sent the diagnosis to a missing model store.
+        local _so_llm_port="${LLM_SERVICE_PORT:-}"
+        if [[ -z "$_so_llm_port" ]]
+        then
+            __tac_info "Local LLM" "[unknown — no box profile matched; set LLM_SERVICE_PORT]" "$C_Warning"
+            return 1
+        fi
         if __llm_server_running && __test_port "$_so_llm_port"
         then
             __tac_info "Local LLM" "[RUNNING on PORT $_so_llm_port]" "$C_Success"

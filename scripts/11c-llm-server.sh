@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11c-llm-server ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 21
+# Module Version: 22
+#   v22 (2026-12-16): the production-port ownership test takes the port from the box profile and
+#     answers "not owned" when it is unset, instead of probing the XPS's 18081 on every box.
 #   v21 (2026-11-11): one canonical version line; the historical entries below
 #     are changelog only, so the loader sums this file once (inspection 13.4.3).
 #   v20 (2026-11-10): __llm_health_timeout scales for a VERY large checkpoint.  Every model of
@@ -265,9 +267,15 @@ function __llm_pid_is_lane() {
         [[ "$_pbase" == "systemd" ]] && return 0
     fi
 
-    _sport_pid=$(ss -tlnp "sport = :${LLM_SERVICE_PORT:-18081}" 2>/dev/null \
-        | awk 'match($0, /pid=([0-9]+)/, m) { print m[1]; exit }')
-    [[ "$_sport_pid" == "$_pid" ]] && return 0
+    # No literal fallback (2026-12-16, AGENTS.md §1): the production lane's port belongs to the
+    # box profile.  With no profile this pid cannot be PROVEN to own the production lane, and the
+    # caller treats that as "not owned" rather than guessing the other box's port.
+    if [[ -n "${LLM_SERVICE_PORT:-}" ]]
+    then
+        _sport_pid=$(ss -tlnp "sport = :${LLM_SERVICE_PORT}" 2>/dev/null \
+            | awk 'match($0, /pid=([0-9]+)/, m) { print m[1]; exit }')
+        [[ "$_sport_pid" == "$_pid" ]] && return 0
+    fi
 
     return 1
 }

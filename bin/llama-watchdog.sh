@@ -148,7 +148,11 @@
 # not by this script; this script recovers process death / start-limit states.
 # AI: Do not add streaming, partial-offload, or auto-download logic to this script.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 35
+# Module Version: 36
+#   v36 (2026-12-16): the production port comes from the box profile, and a profile that declares
+#     none stops the watchdog.  It carried `:-18081` — the XPS's lane — in code both boxes run;
+#     with the profile unmatched that left the Dell's port on the ASUS and `so` reported a false
+#     offline (recorded in tests/tactical-console-fast.bats, which used to pin the literal).
 #   v35 (2026-12-13): classify all 37 probe, systemd query, and logged-write error
 #     suppressions with explicit `# swallow-ok:` annotations and split multiline /props
 #     pipeline in window_check cleanly.
@@ -365,9 +369,16 @@ if [[ -z "${LANE_SPECS:-}" ]]; then
     log "no resident lanes declared on profile ${TAC_HOST_PROFILE:-generic} — nothing to supervise"
     exit 0
 fi
-# Canonical port default kept in the LLM_SERVICE_PORT=... form the cross-script
-# contract check parses; the lanes themselves are read from LANE_SPECS below.
-LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-18081}"
+# Port of the production lane, taken from the BOX PROFILE (asus 18091, dell 18081).  This script
+# carries no literal of its own (2026-12-16, AGENTS.md §1): a shared default naming one box's lane
+# is silently wrong on the other, and the profile guard above already refuses an unmatched host.
+# A matched profile that declares no port is a broken profile, so say so and stop rather than
+# supervise a lane nobody serves.
+LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"
+if [[ -z "$LLM_SERVICE_PORT" ]]; then
+    log "WARNING: profile ${TAC_HOST_PROFILE:-?} declared no LLM_SERVICE_PORT — cannot tell which lane is production"
+    exit 1
+fi
 # The gated (GPU-suspendable) lane is the one the autotune/bench wrappers suspend.
 # Its strike/flap/hold/suspend markers keep the historical "cuda" namespace so the
 # suspend marker's name stays shared with bin/bench-rows.sh,

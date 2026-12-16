@@ -585,11 +585,16 @@ __require_population() {
     done
 }
 
-@test "cross-script: watchdog LLM_SERVICE_PORT default is parseable" {
-    local wd_port
-    wd_port=$(grep -oP 'LLM_SERVICE_PORT="\$\{LLM_SERVICE_PORT:-\K[0-9]+' \
-        "$REPO_ROOT/bin/llama-watchdog.sh" || true)
-    [[ "$wd_port" =~ ^[0-9]+$ ]]
+@test "cross-script: the watchdog takes the production port from the profile, not a literal" {
+    # Catches the revert to a shared literal default.  The watchdog used to carry
+    # LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-18081}" — the XPS's lane, in code both boxes run —
+    # and the case here pinned it.  Measured 2026-12-16: with the profile unmatched that literal
+    # left the Dell's port in place on the ASUS, so `so` reported "Local LLM offline" against a
+    # port nothing served.  The port now comes from the box profile, and a profile that declares
+    # none stops the watchdog rather than supervising a lane nobody serves.
+    ! grep -qE 'LLM_SERVICE_PORT="\$\{LLM_SERVICE_PORT:-[0-9]+\}"' "$REPO_ROOT/bin/llama-watchdog.sh"
+    grep -qF 'LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"' "$REPO_ROOT/bin/llama-watchdog.sh"
+    grep -qF 'declared no LLM_SERVICE_PORT' "$REPO_ROOT/bin/llama-watchdog.sh"
 }
 
 @test "cross-script: env.sh loads modules from the shared list" {

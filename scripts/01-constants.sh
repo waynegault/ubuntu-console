@@ -2,7 +2,11 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 73
+# Module Version: 74
+#   v74 (2026-12-16): LLM_SERVICE_PORT has NO literal default, because the production lane is a
+#     fact of the BOX (asus 18091, dell 18081) and this line carried the Dell's.  Measured: with
+#     the profile unmatched, `so` reported "Local LLM offline" against 18081 on this box, and that
+#     false offline is what made the CPU-mask flip look like a missing model store.
 #   v73 (2026-12-12): the build-version badge resolves LLAMA_SRC as `${LLAMA_SRC:-$LLAMA_ROOT}`
 #     through a local, never exported.  v72's header said "it defaults to LLAMA_ROOT" but the
 #     code read `$LLAMA_SRC` unguarded, and the intel-xe-cuda profile declares no LLAMA_SRC
@@ -865,11 +869,15 @@ export LLM_PORT="${LLM_PORT:-8081}"
 # (11e) and the stale-lock reaper (11d) must agree, and a test must be able to
 # sandbox it instead of skipping whenever the operator has a live model session.
 export LLM_MODELSHELL_PID_DIR="${LLM_MODELSHELL_PID_DIR:-/tmp}"
-# The lane `so` treats as the production server (gateway baseUrl target).  Which
-# lane that is belongs to the host: this box's Xe 3B lane on 18081, an empty
-# table on a box with no resident lanes yet.  The generic 18081 remains the
-# fallback so the `so` probe has something to ask about.
-export LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-18081}"
+# The lane `so` treats as the production server (gateway baseUrl target).  WHICH lane that is
+# belongs to the HOST, and every profile declares it — asus-n1n-rtx-spark 18091,
+# intel-xe-cuda 18081.  There is deliberately NO literal default here (2026-12-16, AGENTS.md §1):
+# a shared default naming one box's lane is silently right on that box and wrong on the other.
+# Measured: with the profile unmatched this line left the Dell's 18081 in place on the ASUS, so
+# `so` reported "Local LLM offline" against a port nothing served — and that misdirection is what
+# made the CPU-mask flip look like a missing model store.  Unset is the honest answer; the
+# consumers refuse rather than probe a guessed port (tools/check-box-literals.sh keeps them so).
+export LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"
 # The resident lanes, as unit|port — from the HOST PROFILE.  `model lanes` reads
 # each one's Prometheus counters (SWITCH-CONSOLE-METRICS-001); tests/unit/23-*.bats
 # pins this list and every port against the units' own ExecStart lines, so a lane

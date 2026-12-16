@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-16): the production port comes from the box profile and an empty one is skipped,
+#     so the reaper no longer protects the other box's lane (it carried `:-18081`, the XPS's).
 #   v7 (2026-12-13): classify all 40 probe/read-only error suppressions with explicit
 #     `# swallow-ok:` annotations (kill -KILL and rm -f remain unredirected) and document
 #     add_orphan() per §18.3 9.5.
@@ -234,10 +236,14 @@ done < <(pgrep -af 'sleep 3600' 2>/dev/null || true)
 # owned by a live model shell, and fail closed (skip the reaper) when the port
 # owner cannot be resolved — never risk killing a live server.
 LLM_PORT="${LLM_PORT:-8081}"
-LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-18081}"
+# No literal default (2026-12-16, AGENTS.md §1): the production lane's port belongs to the box
+# profile (asus 18091, dell 18081).  With no profile the value is empty, and the loop below skips
+# it rather than protecting a port that belongs to the other machine.
+LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"
 PORT_OWNERS=""
 if command -v ss >/dev/null 2>&1; then
     for _port in "$LLM_PORT" "$LLM_SERVICE_PORT"; do
+        [[ -n "$_port" ]] || continue
         # swallow-ok: empty ss listener match leaves PORT_OWNERS unchanged
         _o=$(ss -ltnpH "sport = :$_port" 2>/dev/null | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)
         if [[ -n "$_o" ]]; then
