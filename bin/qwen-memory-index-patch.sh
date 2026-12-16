@@ -138,7 +138,18 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 29
+# Module Version: 30
+#   v30 (2026-12-16): anchor the corefilter hunk to the 0.30.x builder arity. Upstream added a
+#   SIXTH parameter `skipped=[]` to buildManagedAutoMemoryIndex and a THIRD to
+#   buildTeamAutoMemoryIndex, so every earlier anchor matched nothing and the hunk reported
+#   `corefilter: stock` on the bundle VS Code actually loads -- while the patched 0.30.0 tree sat
+#   marked obsolete. The companion auto-updated twice in one evening (0.30.0 -> 0.30.2 -> 0.30.3)
+#   and the live chunk is byte-identical at 69,848 bytes between 0.30.2 and 0.30.3, so ONE pair
+#   anchored on ARITY serves both; an anchor on a version string would have needed writing twice
+#   in three hours. The patched forms mirror NEW_MANAGED_029/NEW_TEAM_0251 and differ only by
+#   threading `skipped` through to assembleIndex. Same class as v26/0.29.0, and the same lesson it
+#   recorded: an anchor that drifts reports success, so both new stock bodies also join the
+#   post-condition loop that refuses a result still carrying a stock body.
 #   v29 (2026-12-11): only the NEWEST version of each companion tree is scanned. A
 #   superseded extension directory is never loaded, and scanning it costs a full pass over
 #   /mnt/c (drvfs: ~28 s WARM for two trees of 1,775 files; the cold boot tick hit its 900 s
@@ -1892,8 +1903,64 @@ NEW_TEAM_0251 = (
     "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
 )
 
+# 0.30.2/0.30.3 (measured 2026-12-15T22:36Z, and again 2026-12-16T00:1xZ after the companion
+# auto-updated a SECOND time in one evening): a SIXTH parameter, `skipped=[]`, on the managed
+# builder, and a THIRD, `skipped=[]`, on the team builder. Identical class to the 0.29.0 widening
+# above -- every earlier anchor matched nothing, hits stayed 0 for this chunk, and the hunk
+# reported `corefilter: stock` on the bundle VS Code actually loads while the patched 0.30.0 tree
+# sat marked obsolete. Measured before writing this pair: the live chunk is 69,848 bytes and
+# byte-identical between 0.30.2 and 0.30.3, so ONE pair serves both.
+# The patched forms mirror NEW_MANAGED_029/NEW_TEAM_0251 exactly (same memoryCoreSplit, same
+# zero-core fallback, same single pointer line) and differ ONLY by threading `skipped` through to
+# assembleIndex, which is what makes the filter survive the new arity.
+STOCK_MANAGED_030 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+STOCK_TEAM_030 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped)}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+NEW_MANAGED_030 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+NEW_TEAM_030 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const content=assembleIndex(groupTeamDocsByDescription(emit).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
 hits = 0
-for stock, new in ((STOCK_MANAGED_029, NEW_MANAGED_029),
+for stock, new in ((STOCK_MANAGED_030, NEW_MANAGED_030), (STOCK_TEAM_030, NEW_TEAM_030),
+                   (STOCK_MANAGED_029, NEW_MANAGED_029),
                    (STOCK_MANAGED, NEW_MANAGED), (STOCK_TEAM, NEW_TEAM),
                    (STOCK_MANAGED_0251, NEW_MANAGED_0251), (STOCK_TEAM_0251, NEW_TEAM_0251)):
     n = src.count(stock)
@@ -1935,7 +2002,7 @@ if src.count("function memoryCoreSplit(") != 1:
 # two, so a fixed `>= 3` refused a correct patch — measured 2026-11-17.
 if src.count("memoryCorePointerLine(") < hits + 1:
     raise SystemExit("refusing to patch: the pointer line is not wired into every patched builder")
-for stock in (STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
+for stock in (STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
               STOCK_MANAGED_0251, STOCK_TEAM_0251):
     if stock in src:
         raise SystemExit("refusing to patch: a stock builder body is still present in the result")
