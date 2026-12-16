@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 240
+# Module Version: 241
+#   v241 (2026-12-16): the indicative warning stops asserting "the box was quiet".
+#     Measured 22:35-22:48 on row 10 (Qwen2.5 1.5B MoE, ctx 47,104): the certification's five
+#     samples were 6.55 6.06 66.42 62.83 19.27 — two populations about ten-fold apart, 89.58%
+#     spread — and every other measurement in the run scattered the same way (beam probes at one
+#     window: 19.70 31.91 42.95 84.30 110.82 118.05).  That is a co-tenant, not a slow card.
+#     The warning read "The box itself was quiet (load 7.53 on 12 cores), so the constraint is
+#     the reason named above, not contention" — but 7.53 on 12 cores is 63% of the machine, and
+#     NOTHING measured contention: the quiet gate beside it is a FLEET gate (session windows,
+#     CI) and never reads CPU load.  It now states the figure and says what it does not rule out.
+#     The contamination was this session's own test work on the same box; the refusal was right.
 #   v240 (2026-12-16): the THIRD door into the clock verdict honours the recorded thermal share.
 #     Measured 15:50: a Phase-6 run recorded "SW Thermal Slowdown held for 62/81 samples (76%)
 #     — certified WITH THAT SHARE ATTACHED", then the P2 gate voided it —
@@ -8010,9 +8020,16 @@ PY
         # cores — the box WAS quiet — yet this said "load 1.64 was under 12 cores (retuning
         # advised on a quiet box)", which advises the exact condition it had.  The row was
         # stamped for a thermal share; the advice must follow the reason named.
+        # A LOAD BELOW THE CORE COUNT IS NOT "QUIET" (v241).  The sentence here read "The box
+        # itself was quiet (load 7.53 on 12 cores), so the constraint is not contention" — but
+        # 7.53 on 12 cores is 63% of the machine, and that run's own samples were bimodal at
+        # 6.06/6.55 and 62.83/66.42 tps (89.58% spread), which is the signature of a co-tenant
+        # arriving and leaving.  Nothing measured contention: the quiet gate beside this is a
+        # FLEET gate (session windows, CI) and never reads CPU load.  So state the number and
+        # what it does not rule out, rather than asserting the conclusion.
         echo "  WARNING: ${__AUTOTUNE_VERDICT_REASON:-an unstated term} — this row's tps is" \
-             "INDICATIVE, not certified.  The box itself was quiet (load ${_row_load} on" \
-             "${_row_cores} cores), so the constraint is the reason named above, not contention."
+             "INDICATIVE, not certified.  Load was ${_row_load} on ${_row_cores} cores;" \
+             "CPU contention is NOT excluded by that figure, and nothing here measured it."
     else
         echo "  measured at load ${_row_load} on ${_row_cores} cores"
     fi
