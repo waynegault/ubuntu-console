@@ -20,8 +20,23 @@ def measurement_verdict(
     ci: str = "",
     *,
     psi_max_pct: str = "10",
+    load_frac_max_pct: str = "50",
 ) -> MeasurementVerdictResult:
-    """Evaluate load/PSI/CI contention against `--allow-contended` and `--force` policy."""
+    """Evaluate load/PSI/CI contention against `--allow-contended` and `--force` policy.
+
+    LOAD ABOVE THE CORE COUNT IS NOT THE BAR (v242).  Measured 2026-12-16 22:35-22:48: row 10
+    (Qwen2.5 1.5B MoE) certified from samples ``6.55 6.06 66.42 62.83 19.27`` — two populations
+    ten-fold apart, 89.58% spread — while this gate read ``load 7.53`` on ``12`` cores and called
+    it certified, because 7.53 does not exceed 12.  Every other measurement in that run scattered
+    the same way (beam probes at one window: 19.70 to 118.05 tps).  A load that is 63% of the
+    machine leaves a co-tenant free to halve a small model's throughput, and PSI does not see it:
+    ``some avg10`` counts STALL time, and a spinning tenant barely stalls.
+
+    The two measured anchors on this box: load 2.28 on 12 cores certified at 31.62 tps with 5.83%
+    spread; load 7.53 scattered ten-fold.  50% of the cores sits between them — above the sweep's
+    own server and samplers, below a tenant that would distort the figure.  ``load_frac_max_pct``
+    is the knob; 0 disables the fraction test and leaves the absolute one.
+    """
     if force == "1" and allow == "1":
         return MeasurementVerdictResult(verdict="indicative", reason="")
 
@@ -38,12 +53,24 @@ def measurement_verdict(
             reason=contended,
         )
 
-    if _FLOAT_RE.match(load) and _INT_RE.match(cores):
+    if _FLOAT_RE.match(load) and _INT_RE.match(cores) and int(cores) > 0:
+        # The absolute test keeps its meaning: more runnable work than cores is saturated.
         if float(load) > int(cores):
             return MeasurementVerdictResult(
                 verdict="indicative" if allow == "1" else "refuse",
                 reason=f"load {load} on {cores} cores",
             )
+        frac_max = float(load_frac_max_pct) if _FLOAT_RE.match(load_frac_max_pct) else 50.0
+        if frac_max > 0:
+            frac = float(load) * 100.0 / int(cores)
+            if frac > frac_max:
+                return MeasurementVerdictResult(
+                    verdict="indicative" if allow == "1" else "refuse",
+                    reason=(
+                        f"load {load} on {cores} cores is {frac:.0f}% of the machine"
+                        f" (bound {frac_max:.0f}%) — a co-tenant can distort the figure"
+                    ),
+                )
         return MeasurementVerdictResult(verdict="certified", reason="")
 
     return MeasurementVerdictResult(

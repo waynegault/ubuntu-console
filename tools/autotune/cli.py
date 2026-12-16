@@ -164,6 +164,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_mv = sub.add_parser("measurement-verdict", help="Evaluate load/PSI/CI certification gate")
     p_mv.add_argument("--psi-max", default="10", help="CPU pressure threshold percentage")
+    p_mv.add_argument(
+        "--load-frac-max",
+        default="50",
+        help="Refuse when load exceeds this percent of the cores (v242); 0 disables it",
+    )
     p_mv.add_argument("load", nargs="?", default="", help="1-minute load average")
     p_mv.add_argument("cores", nargs="?", default="", help="CPU core count")
     p_mv.add_argument("allow", nargs="?", default="0", help="Allow contended (0/1)")
@@ -492,6 +497,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.psi,
             args.ci,
             psi_max_pct=args.psi_max,
+            load_frac_max_pct=args.load_frac_max,
         )
         print(f"{mv.verdict}\n{mv.reason}")
         return 0

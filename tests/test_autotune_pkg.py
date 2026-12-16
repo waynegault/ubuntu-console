@@ -420,6 +420,37 @@ def test_measurement_verdict_matrix() -> None:
     assert measurement_verdict("?", "16", "0").verdict == "refuse"
 
 
+def test_measurement_verdict_refuses_a_load_that_is_most_of_the_machine() -> None:
+    """Load below the core count is not "quiet" — 63% of the box certified a 10x scatter.
+
+    Measured 2026-12-16 22:35-22:48, row 10 (Qwen2.5 1.5B MoE): the certification's five samples
+    were 6.55 6.06 66.42 62.83 19.27 — two populations ten-fold apart, 89.58% spread — while the
+    old rule (`load > cores`) passed it, because 7.53 does not exceed 12.  The same run's beam
+    probes at one window scattered 19.70 to 118.05 tps.
+
+    What each assertion would catch:
+
+    * 7.53 on 12 cores refused: the row that actually happened.  A regression to `load > cores`
+      returns certified here.
+    * 2.28 on 12 cores certified: the run that DID certify cleanly at 31.62 tps with 5.83%
+      spread.  A bound set too tight would refuse the sweep's own overhead and block every row.
+    * the reason names the fraction and the bound, so the operator can see which side of it
+      they are on rather than reading a bare verdict.
+    * `load_frac_max_pct="0"` disables the test and leaves the absolute one, so the knob is a
+      knob and not a trap.
+    """
+    r = measurement_verdict("7.53", "12", "0")
+    assert r.verdict == "refuse", "63% of the machine must not certify a figure"
+    assert "63% of the machine" in r.reason and "bound 50%" in r.reason
+
+    assert measurement_verdict("2.28", "12", "0").verdict == "certified"
+
+    # The knob: disabled, the absolute test alone decides, so 7.53 passes as it did before.
+    assert measurement_verdict("7.53", "12", "0", load_frac_max_pct="0").verdict == "certified"
+    # And a load above the cores is still refused with the fraction test off.
+    assert measurement_verdict("13.0", "12", "0", load_frac_max_pct="0").verdict == "refuse"
+
+
 def test_collapse_beam_spec_and_sizing() -> None:
     assert collapse_verdict("50.0", "20.0") is True
     assert collapse_verdict("1200.0", "20.0") is False

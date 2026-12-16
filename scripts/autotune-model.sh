@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 241
+# Module Version: 242
 #   v241 (2026-12-16): the indicative warning stops asserting "the box was quiet".
 #     Measured 22:35-22:48 on row 10 (Qwen2.5 1.5B MoE, ctx 47,104): the certification's five
 #     samples were 6.55 6.06 66.42 62.83 19.27 — two populations about ten-fold apart, 89.58%
@@ -2429,7 +2429,8 @@ __autotune_measurement_verdict() {
         IFS= read -r __AUTOTUNE_VERDICT
         IFS= read -r __AUTOTUNE_VERDICT_REASON
     } < <(PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" -m tools.autotune measurement-verdict \
-        --psi-max "${LLM_AUTOTUNE_PSI_MAX_PCT:-10}" -- \
+        --psi-max "${LLM_AUTOTUNE_PSI_MAX_PCT:-10}" \
+        --load-frac-max "${LLM_AUTOTUNE_LOAD_FRAC_MAX_PCT:-50}" -- \
         "${1:-}" "${2:-}" "${3:-0}" "${4:-0}" "${5:-}" "${6:-}")
     if [[ -z "$__AUTOTUNE_VERDICT" ]]; then
         __AUTOTUNE_VERDICT="refuse"
