@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 237
+# Module Version: 238
+#   v238 (2026-12-16): a row measured on a throttling card CERTIFIES with the share attached,
+#     the host-power line is one atomic write, and the log stops repeating itself.
+#     Wayne's ruling: "a row measured at a recorded thermal share should certify with that share
+#     attached, rather than being refused."  Row 4 read 34.65 tps — 2.9x the certified 12.11 —
+#     with the card at 73% thermal and 74 C, and was discarded on that share alone.
+#       (i)   The sustained-thermal branch no longer sets `indicative`: it records the percentage
+#             and certifies.  The share travels into the measurement record as `thermal_pct`
+#             (history.jsonl) and into the summary as "[thermal 73%]", so what the figure was
+#             taken under is attached to it rather than implied by a log line.
+#       (ii)  The clock-trend refusal consults that share: a 17% slide between half-windows IS
+#             the throttling, so refusing the trend after accepting the share would undo the
+#             ruling.  An UNEXPLAINED trend still stamps INDICATIVE, and a HOST CLAMP still
+#             refuses outright — the box being unable to run is not the card getting hot.
+#       (iii) An unparseable share certifies with a reason saying none was attached, rather
+#             than implying one was.
+#     The host-power line printed its own "host power:" prefix and two callers wrapped it in
+#     $() with a second prefix — `host power at this window:   host power: S0 entries …` — and
+#     the halves could flush either side of another writer, which is the order-reversed fragment
+#     measured at 01:41.  It now emits facts only, as one `printf '%s\n'` (one write), and each
+#     caller owns its label.
+#     Layout: the warm-up line drops "— the clock is the signal here" (printed on every bench),
+#     the spread note drops its fixed explanation, and the clock note is one line instead of two.
 #   v237 (2026-12-16): one window states its clamp evidence once.
 #     Measured 01:41 on row 4: the clamp question and the clock verdict both judge the same raw
 #     window, so the CLI's stderr line printed twice with identical numbers — "clamp evidence:
@@ -2915,8 +2937,10 @@ __autotune_warm_card() {
                 return 0
                 ;;
             clock)
-                echo "  warm-up ${label}: SM ${_peak_sm}/${max} MHz (${_peak_pct}%) reached the" \
-                     "${floor_pct}% clock floor after ${waited}s — the clock is the signal here"
+                # Compact by default (v238): this printed "— the clock is the signal here" on
+                # every warm-up of every bench — four-plus identical clauses per row — which is
+                # the kind of repetition that stops a reader seeing the numbers.
+                echo "  warm-up ${label}: SM ${_peak_sm}/${max} MHz (${_peak_pct}%) after ${waited}s"
                 return 0
                 ;;
             *) ;;
@@ -3334,13 +3358,15 @@ __autotune_host_power_evidence() {
             # swallow-ok: an unreadable clocks.log IS the answer "unreadable"; the caller prints it
             END { if (minw == "") print "unreadable"; else print minw "W" }' "$_cl" 2>/dev/null) || _minw="unreadable"
     fi
-    # ONE PREFIXED LINE (v230).  Measured 2026-12-15 10:40-11:05: this printed as a bare
-    # "; unreadable; lowest draw 9.87W" fragment under a warm-up line, because the evidence text
-    # and the warm-up note are written to the same stream by different writers and landed out of
-    # order — so the reader saw a sentence about a draw with no subject, and "entries (6h) 0"
-    # arrived lines later.  The prefix makes a split visible as a split instead of as a
-    # continuation of whatever line it happens to follow.
-    printf '  host power: S0 entries (6h) %s; %s; lowest draw %s\n' "$_s0" "$_last" "$_minw"
+    # THE FACTS ONLY, ONE WRITE (v238).  This used to print its own "host power:" prefix, and two
+    # of its three callers capture it with $( ) and add a prefix of their own — so the line read
+    # "host power at this window:   host power: S0 entries (6h) 0; …", and when the two halves
+    # were flushed separately against the row's own output it appeared as the order-reversed
+    # "; unreadable; lowest draw 3.73Whost power: S0 entries (6h) 0" measured 2026-12-16 01:41.
+    # A single printf of one argument is one write(), which cannot be split by another writer
+    # under PIPE_BUF, and the caller owns the label.
+    local _hp_line="S0 entries (6h) ${_s0}; ${_last}; lowest draw ${_minw}"
+    printf '%s\n' "$_hp_line"
 }
 
 # __autotune_collapse_cause <earlier regime> <later regime> — print clock|degraded|unattributable,
@@ -3457,9 +3483,9 @@ __autotune_judge_clock() {
     # that is not plain `ok` now prints the host's own power state beside it, so "the clock
     # moved" and "Windows put the box in Modern Standby" are one reading instead of a post-mortem.
     if [[ "$_CLOCK_VERDICT" != "ok" ]]; then
-        echo "  host power at this window: $(__autotune_host_power_evidence)"
-        echo "  clock signal: ${_CLOCK_SIGNAL_KIND:-unreadable} trend ${_jc_bus:-unreadable}%, low end" \
-             "${_jc_low:-unreadable}% of max"
+        printf '  host power at this window: %s\n' "$(__autotune_host_power_evidence)"
+        printf '  clock: %s; bus trend %s%%; low end %s%% of max\n' \
+            "${_CLOCK_SIGNAL_KIND:-unreadable}" "${_jc_bus:-unreadable}" "${_jc_low:-unreadable}"
     fi
     if [[ "$_CLOCK_VERDICT" == "ok" && "$_jc_drift" =~ ^[0-9]+$ && "$_jc_bus" =~ ^[0-9]+$ ]] \
         && (( _jc_drift > AUTOTUNE_PLATEAU_TOL_PCT )) && (( _jc_bus <= AUTOTUNE_PLATEAU_TOL_PCT )); then
@@ -4610,7 +4636,7 @@ bench_once_multi() {
         # previous clamp verdict made an OPERATOR read the Windows event log after the fact —
         # 2026-12-14's "13.60 vs 37.30, restart WSL, likely a dxgkrnl leak" had no dxgkrnl line
         # and three Kernel-Power 506 entries, and saying so costs one call here.
-        __autotune_host_power_evidence >&2
+        warn "  host power at this clamp verdict: $(__autotune_host_power_evidence)"
         _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
@@ -4672,8 +4698,7 @@ bench_once_multi() {
         # could never see a spread it could compare and every row fell through to "second
         # position failed".  `warn` writes to stderr and joins its arguments.
         warn "  note: sample spread ${_spread_full}% over all ${#vals[@]} samples," \
-             "${_spread}% over the middle $(( ${#vals[@]} - 2 )) — the single high and single" \
-             "low sample are excluded, as the median already excludes one of them"
+             "${_spread}% over the middle $(( ${#vals[@]} - 2 )) (extremes excluded)"
     fi
     printf '%s\n' "$_spread" > "/tmp/at-spread-$$"
     printf '%s\n' "${vals[*]}" > "/tmp/at-spread-vals-$$"
@@ -6245,7 +6270,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             echo "  ⚠ WARN: tps collapse — certified ${BEST_TPS} tps vs" \
                  "recorded ${_tps} tps (>=2x drop)."
         fi
-        echo "           host power during this row: $(__autotune_host_power_evidence)"
+        printf '           host power during this row: %s\n' "$(__autotune_host_power_evidence)"
         # swallow-ok: an unreadable sample file prints "unreadable", which is the fact being reported
         _loaded_clk=$(__autotune_clock_state_from_samples /tmp/at-clock-raw-$$ 2>/dev/null) \
             || _loaded_clk="unreadable"
@@ -7461,13 +7486,29 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 _th_share=$(__autotune_throttle_share_text "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}")
             fi
             if [[ "${_P1_THROTTLE_SW:-0}" == "1" && -n "$_th_share" ]]; then
-                # A SUSTAINED cap, not a blip (v224): the flag is set only when the share of
-                # flagged samples reached LLM_AUTOTUNE_THERMAL_FRACTION_PCT, and the share is
-                # printed so the reader can see what was judged.
-                echo "  SW Thermal Slowdown held for ${_th_share} of the measurement" \
-                     "— above the ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50}% bound; stamping this row INDICATIVE"
-                _meas_state="indicative"
-                _append_verdict_reason "SW Thermal Slowdown active for ${_th_share}"
+                # CERTIFY WITH THE SHARE ATTACHED (v238, Wayne 2026-12-16).  A sustained thermal
+                # share used to stamp the row INDICATIVE, so a real measurement was discarded:
+                # row 4 read 34.65 tps — 2.9x the certified 12.11 — with the card at 73% and 74 C,
+                # and nothing was saved.  Wayne's ruling: "a row measured at a recorded thermal
+                # share should certify with that share attached, rather than being refused."
+                # The share travels into the measurement record (history --thermal-pct) and into
+                # the summary, so the reader knows what was traded for the figure.  A HOST CLAMP
+                # still refuses — that is the box not being able to run, not the card getting hot.
+                _THERMAL_PCT="$(printf '%s' "$_th_share" | sed -n 's/.*(\([0-9][0-9]*\)%).*/\1/p')"
+                if [[ "$_THERMAL_PCT" =~ ^[0-9]+$ ]]; then
+                    _THERMAL_EXPLAINS=1
+                    _THERMAL_TAG="  [thermal ${_THERMAL_PCT}%]"
+                    echo "  SW Thermal Slowdown held for ${_th_share} of the measurement —" \
+                         "certified WITH THAT SHARE ATTACHED (v238)"
+                    _append_verdict_reason "certified with SW Thermal Slowdown for ${_th_share}"
+                else
+                    # The share string did not parse, so the percentage cannot be attached.  The
+                    # row is still certified, but the reason says the figure is missing rather
+                    # than implying a share was recorded.
+                    echo "  SW Thermal Slowdown was flagged for this row, but its sample share" \
+                         "could not be parsed — certifying WITHOUT a share attached"
+                    _append_verdict_reason "certified; SW Thermal Slowdown share unparseable"
+                fi
             elif [[ "${_P1_THROTTLE_SW:-0}" == "1" ]]; then
                 # THE FLAG ARRIVED WITHOUT ITS EVIDENCE (v230).  This printed "held for an
                 # unknown share — above the 50% bound", which is a bound claim an absent figure
@@ -7562,11 +7603,21 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                fi
                                case "$_clk_verdict" in
                                    floor) echo "  the clamp did NOT lift within ${_clamp_wait}s" ;;
-                                   trend) echo "  the clamp lifted, but the clock now trends" \
-                                                "${_clock_trend_pct}% — stamping this row INDICATIVE"
-                                          _meas_state="indicative"
-                                          _tr_after="SM clock trend ${_clock_trend_pct}% > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
-                                          _append_verdict_reason "$_tr_after (after the clamp wait)" ;;
+                                   trend) if [[ "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
+                                              # The slide is the thermal share already recorded
+                                              # above, so it explains the trend rather than
+                                              # condemning the figure (v238).
+                                              echo "  the clamp lifted; the clock trends" \
+                                                   "${_clock_trend_pct}%, accounted for by the" \
+                                                   "thermal share recorded above — certified"
+                                          else
+                                              echo "  the clamp lifted, but the clock now trends" \
+                                                   "${_clock_trend_pct}% — stamping this row INDICATIVE"
+                                              _meas_state="indicative"
+                                              _tr_after="SM clock trend ${_clock_trend_pct}%"
+                                              _tr_after+=" > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
+                                              _append_verdict_reason "$_tr_after (after the clamp wait)"
+                                          fi ;;
                                    # ok, or unknown (unreadable): the re-measure stands and the
                                    # drift term below judges the position it produced.
                                    *) echo "  the clamp lifted: the second position re-measured at" \
@@ -7586,12 +7637,22 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                _clamp_detail+=" via standby-awake.timer (nudge.ps1) and re-run"
                                _preflight_refuse card_clamped 1 "$_clamp_detail"
                            fi ;;
-                    trend) echo "  SM clock still trending ${_clock_trend_pct}% between the halves of its sample"
-                           echo "  window (tolerance ${AUTOTUNE_PLATEAU_TOL_PCT}%) — stamping this row INDICATIVE:"
-                           echo "  the card was not at a steady clock, so the number is not comparable."
-                           _meas_state="indicative"
-                           _tr_msg="SM clock trend ${_clock_trend_pct}% > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
-                           _append_verdict_reason "$_tr_msg" ;;
+                    trend) if [[ "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
+                               # The same physical fact the share above records: the card slid
+                               # because it was hot.  Wayne's 2026-12-16 ruling — certify with
+                               # the share attached rather than refuse — would be undone if the
+                               # trend refused instead, since the slide IS the throttling (v238).
+                               echo "  SM clock slid ${_clock_trend_pct}% between the halves of its" \
+                                    "window — accounted for by the thermal share recorded above;"
+                               echo "  the figure stands with that share attached (v238)."
+                           else
+                               echo "  SM clock still trending ${_clock_trend_pct}% between the halves of its sample"
+                               echo "  window (tolerance ${AUTOTUNE_PLATEAU_TOL_PCT}%) — stamping this row INDICATIVE:"
+                               echo "  the card was not at a steady clock, so the number is not comparable."
+                               _meas_state="indicative"
+                               _tr_msg="SM clock trend ${_clock_trend_pct}% > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
+                               _append_verdict_reason "$_tr_msg"
+                           fi ;;
                     # ok, and unknown (the rc-2 path already reported an unreadable clock)
                     *) ;;
                 esac
@@ -7737,6 +7798,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 --clock-pct-of-max "${_clock_of_max:-}" \
                 --p2-state "$_hist_p2" \
                 --p2-tps "${_meas_pos2:-}" --drift-pct "${_meas_drift_pct:-}" \
+                --thermal-pct "${_THERMAL_PCT:-}" \
                 --meas-state "${_meas_state:-indicative}" \
                 || echo "  WARNING: the measurement history record was NOT written (history-append failed)"
         else
@@ -7830,7 +7892,9 @@ PY
     # Capability verdict relative to the floor (filled-cache decode TPS). We
     # swallow-ok: bc fallback 0 treats unparseable BEST_TPS conservatively as below floor
     if [[ $(echo "$BEST_TPS >= $MIN_TPS" | bc 2>/dev/null || echo "0") == 1 ]]; then
-        echo "  ✓ meets floor: ${BEST_TPS} tps >= ${MIN_TPS} at ctx $(fmt "$BEST_CTX")"
+        # THE SHARE IS PART OF THE VERDICT (v238): a certified figure taken on a throttling card
+        # is only honest if the reader can see what it was taken under.
+        echo "  ✓ meets floor: ${BEST_TPS} tps >= ${MIN_TPS} at ctx $(fmt "$BEST_CTX")${_THERMAL_TAG:-}"
     else
         # SAY WHICH WINDOW, AND HOW LOW THE SEARCH ACTUALLY GOT (v234).  Measured 2026-12-15
         # 19:15-19:37, row 4: the walk reached ctx 46,080 and measured 9.44 tps, then this line

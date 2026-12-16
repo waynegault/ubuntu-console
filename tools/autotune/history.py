@@ -81,10 +81,16 @@ class MeasurementRecord(BaseModel):
     full_spread_pct: float | None = Field(default=None, ge=0)
     clock_verdict: str = ""
     clock_pct_of_max: int | None = Field(default=None, ge=0, le=100)
+    #: Share of the window's samples the card reported SW Thermal Slowdown for, in percent.
+    #: Measured 2026-12-16: a sustained filled decode on this box sat at 73% and the clock slid
+    #: 17% between the halves of its own window — the figure is real but it was taken on a
+    #: throttling card, so Wayne ruled it CERTIFIES with this share attached rather than being
+    #: refused.  None means the row carried no thermal evidence.
+    thermal_pct: int | None = Field(default=None, ge=0, le=100)
     second_position: SecondPosition
     meas_state: Literal["certified", "indicative"]
 
-    @field_validator("ctx", "batch", "ubatch", "clock_pct_of_max", "median", "spread_pct", mode="before")
+    @field_validator("ctx", "batch", "ubatch", "clock_pct_of_max", "thermal_pct", "median", "spread_pct", mode="before")
     @classmethod
     def _no_bool(cls, value: Any) -> Any:
         return _reject_bool(value)
@@ -123,6 +129,7 @@ def build_record(
     spread_pct: float | None = None,
     clock_verdict: str = "",
     clock_pct_of_max: int | None = None,
+    thermal_pct: int | None = None,
     ts_utc: str | None = None,
 ) -> MeasurementRecord:
     """Build a record, deriving the median and the full spread from *samples*."""
@@ -142,6 +149,7 @@ def build_record(
         full_spread_pct=full_spread_pct(samples),
         clock_verdict=clock_verdict,
         clock_pct_of_max=clock_pct_of_max,
+        thermal_pct=thermal_pct,
         second_position=second_position,
         meas_state=meas_state,
     )

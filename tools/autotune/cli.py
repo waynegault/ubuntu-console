@@ -243,6 +243,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ha.add_argument("--p2-state", required=True, choices=["measured", "no-figure", "skipped-budget", "not-run"])
     p_ha.add_argument("--p2-tps", default="")
     p_ha.add_argument("--drift-pct", default="")
+    p_ha.add_argument("--thermal-pct", default="", help="SW Thermal Slowdown share, percent (v238)")
     p_ha.add_argument("--meas-state", required=True, choices=["certified", "indicative"])
     p_ha.add_argument("--workload", default="")
 
@@ -722,6 +723,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             spread_pct=float(args.spread_pct) if args.spread_pct else None,
             clock_verdict=args.clock_verdict,
             clock_pct_of_max=int(args.clock_pct_of_max) if args.clock_pct_of_max else None,
+            thermal_pct=int(args.thermal_pct) if args.thermal_pct else None,
             second_position=second,
             meas_state=args.meas_state,
         )

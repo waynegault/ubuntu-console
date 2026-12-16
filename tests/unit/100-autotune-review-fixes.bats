@@ -529,6 +529,40 @@ EOF
     esac
 }
 
+@test "a recorded thermal share certifies with the share attached (v238)" {
+    # Wayne's ruling 2026-12-16: "a row measured at a recorded thermal share should certify with
+    # that share attached, rather than being refused."  Row 4 read 34.65 tps — 2.9x the certified
+    # 12.11 — with the card at 73% thermal / 74 C, and was discarded on that share alone.
+    #
+    # Catches three ways this can silently regress: the thermal branch stamping indicative again;
+    # the trend refusal ignoring a share that explains the very slide it measures; and the share
+    # never reaching the record, so the figure loses what it was taken under.
+    local src="$REPO_ROOT/scripts/autotune-model.sh"
+
+    # (i) the sustained-thermal branch must not stamp indicative.  The scan runs from the
+    #     branch's own marker to the next arm, so it tests that arm and not the one beside it.
+    local offender
+    offender=$(awk '
+        /_THERMAL_EXPLAINS=1/            { inside = 1; next }
+        inside && /_P1_THROTTLE_SW:-0/   { inside = 0 }
+        inside && /_meas_state="indicative"/ { print "OFFENDER"; exit }
+    ' "$src")
+    [ -z "$offender" ] \
+        || { echo "the recorded thermal share must not stamp the row INDICATIVE"; return 1; }
+    grep -q 'certified WITH THAT SHARE ATTACHED' "$src" \
+        || { echo "the thermal branch no longer certifies with the share"; return 1; }
+
+    # (ii) both trend sites must consult the share before refusing, and still refuse without it.
+    [ "$(grep -c '_THERMAL_EXPLAINS:-0' "$src")" -ge 2 ] \
+        || { echo "a trend site no longer consults the thermal share"; return 1; }
+    [ "$(grep -c '_meas_state="indicative"' "$src")" -ge 1 ] \
+        || { echo "an unexplained trend must still stamp INDICATIVE"; return 1; }
+
+    # (iii) the share must reach the measurement record.
+    grep -q -- '--thermal-pct "${_THERMAL_PCT:-}"' "$src" \
+        || { echo "the thermal percentage is no longer passed to history-append"; return 1; }
+}
+
 @test "one window states its clamp evidence once (v237)" {
     # Measured 2026-12-16 01:41: the clamp question and the clock verdict both judge the same
     # window, so the CLI's stderr line printed twice with identical numbers — "27 of 91 samples
