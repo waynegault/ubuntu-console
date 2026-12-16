@@ -179,6 +179,7 @@ def _setup_e2e_sandbox(
     max_clock: int = 1500,
     pstate: str = "P0",
     throttle_hex: str = "0x0000000000000000",
+    mem_bus_pct: int = 62,
     initial_row: str | None = None,
     fake_tps: str = "55.0",
 ) -> tuple[dict[str, str], Path, Path]:
@@ -223,6 +224,19 @@ def _setup_e2e_sandbox(
         bin_dir / "nvidia-smi",
         f"""#!/bin/sh
 case "$*" in
+    # THE SAMPLER'S QUERY IS SIX FIELDS, AND THIS FIXTURE MODELLED FOUR (measured 2026-12-16).
+    # scripts/autotune-model.sh builds it by concatenating two strings —
+    # clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active then
+    # ,power.draw,utilization.memory — and this stub answered only the first with four columns.
+    # That pattern is a PREFIX of the real query, so it matched the sampler's too, and
+    # `utilization.memory` (column 6, which tools.autotune bus-trend reads) was never modelled.
+    # Every row in this file therefore looked like a card that CANNOT report the memory bus —
+    # which is this repo's ASUS box on unified memory, not the XPS these cases describe.  With
+    # the bus silent, tools.autotune clocks.clock_verdict's v229 rule refuses any window whose
+    # level sits under the floor, so a row that the XPS criterion says must certify was VOIDed.
+    # 62% is this repo's own measured decode reading (autotune-model.sh v212 header, 2026-12-13).
+    *clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active,power.draw,utilization.memory*)
+        printf '%s, %s, 45, %s, 25.0, %s\\n' '{sm_clock}' '{max_clock}' '{throttle_hex}' '{mem_bus_pct}' ;;
     *clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active*)
         printf '%s, %s, 45, %s\\n' '{sm_clock}' '{max_clock}' '{throttle_hex}' ;;
     *pstate*clocks_throttle_reasons.active*)
