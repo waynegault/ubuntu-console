@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 238
+# Module Version: 239
 #   v238 (2026-12-16): a row measured on a throttling card CERTIFIES with the share attached,
 #     the host-power line is one atomic write, and the log stops repeating itself.
 #     Wayne's ruling: "a row measured at a recorded thermal share should certify with that share
@@ -3515,6 +3515,20 @@ __autotune_eval_p1_clock() {
     _P1_CLK_VERDICT="$_p1_verdict"
     case "$_p1_verdict" in
         floor)
+            if [[ "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
+                # THE SAME FACT ARRIVES THROUGH A SECOND DOOR (v239).  v238 certified a recorded
+                # thermal share and this arm voided the very same window — measured 2026-12-16
+                # 14:49, "SW Thermal Slowdown held for 98/100 samples (98%) — certified WITH
+                # THAT SHARE ATTACHED" followed three lines later by "VOID: P1 card clamped at
+                # 54% of max clock".  A card held at 54% because it is throttling IS the share
+                # already recorded, so refusing it here would undo the ruling.  The wait is
+                # pointless too: the collapse is inside each decode, so it only costs cycles.
+                echo "  P1 read ${_p1_pct}% of max clock, below the ${AUTOTUNE_CLOCK_FLOOR_PCT}%"
+                echo "  floor, and the thermal share recorded above accounts for it — the figure"
+                echo "  stands with that share attached (v239); no clamp wait."
+                _p1_verdict="ok"
+                _P1_CLK_VERDICT="ok"
+            else
             echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
             _p1_wait="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
             if [[ "$_p1_wait" =~ ^[0-9]+$ ]] && (( _p1_wait > 0 )) && _cuda_budget_has_headroom 2; then
@@ -3565,6 +3579,7 @@ __autotune_eval_p1_clock() {
                 _PREFLIGHT_STAGE="clock"
                 _preflight_refuse card_clamped 1 \
                     "P1 card clamped at ${_p1_pct}% of ceiling (drift ${_p1_drift} MHz)"
+            fi
             fi
             ;;
         trend)

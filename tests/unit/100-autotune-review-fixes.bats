@@ -598,6 +598,19 @@ EOF
     # (iii) the share must reach the measurement record.
     grep -q -- '--thermal-pct "${_THERMAL_PCT:-}"' "$src" \
         || { echo "the thermal percentage is no longer passed to history-append"; return 1; }
+
+    # (iv) the FLOOR arm must honour the same share (v239).  Measured 2026-12-16 14:49: the gate
+    # certified "98/100 samples (98%) — certified WITH THAT SHARE ATTACHED" and three lines later
+    # voided the same window as "P1 card clamped at 54%".  Catches: one of the two doors into the
+    # verdict refusing a fact the other has already accepted, which wastes the row AND the wait.
+    awk '/^    case "\$_p1_verdict" in$/{inselect=1; next}
+         inselect && /^        floor\)$/{inside=1; next}
+         inside && /^            ;;$/{exit}
+         inside' "$src" > "$SANDBOX/floor_arm.txt"
+    grep -q '_THERMAL_EXPLAINS:-0' "$SANDBOX/floor_arm.txt" \
+        || { echo "the P1 floor arm still refuses a recorded thermal share"; return 1; }
+    grep -q 'no clamp wait' "$SANDBOX/floor_arm.txt" \
+        || { echo "a thermally-explained floor must not spend the clamp wait"; return 1; }
 }
 
 @test "one window states its clamp evidence once (v237)" {
