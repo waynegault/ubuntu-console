@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 239
+# Module Version: 240
+#   v240 (2026-12-16): the THIRD door into the clock verdict honours the recorded thermal share.
+#     Measured 15:50: a Phase-6 run recorded "SW Thermal Slowdown held for 62/81 samples (76%)
+#     — certified WITH THAT SHARE ATTACHED", then the P2 gate voided it —
+#     "VOID: card clamped at 55% of max clock (floor 60%) — a clamp is not measured" — spent
+#     300 s waiting for a host lift that was never the cause, and failed exit 1 on 15 cycles.
+#     That gate's premise ("the clamp is the HOST's power state (Modern Standby)") is an
+#     assumption; a recorded thermal share is the evidence that says otherwise.  v239 patched
+#     the P1 form; this is the Phase-6 P2 form.  An UNEXPLAINED floor still refuses as before.
+#     The case's guard count is now exact (>= 4) because a loose ">= 2" was satisfied by the
+#     guards elsewhere while this door was open.
+#   v239 (2026-12-16): the thermal share is honoured at BOTH doors into the clock verdict.
+#     Measured 14:49 on the resumed row 4, three lines apart:
+#       SW Thermal Slowdown held for 98/100 samples (98%) — certified WITH THAT SHARE ATTACHED
+#       VOID: P1 card clamped at 54% of max clock (floor 60%)
+#     v238 taught the TREND arms to accept a recorded share; the FLOOR arm — a second door into
+#     the same verdict, from the same evidence — still refused it.  __autotune_eval_p1_clock's
+#     floor arm now accepts when _THERMAL_EXPLAINS is set: it prints the level and the reason,
+#     settles P1's verdict as ok, and skips the 300 s clamp wait.  An UNEXPLAINED floor still
+#     voids exactly as before, and the wait survives for that case.
 #   v238 (2026-12-16): a row measured on a throttling card CERTIFIES with the share attached,
 #     the host-power line is one atomic write, and the log stops repeating itself.
 #     Wayne's ruling: "a row measured at a recorded thermal share should certify with that share
@@ -7560,6 +7579,21 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
                 __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max"
                 _clk_verdict="$_CLOCK_VERDICT"
+                # THE THIRD DOOR, SAME FACT (v240).  Measured 2026-12-16 15:50: this gate voided
+                # a row that had already certified "SW Thermal Slowdown held for 62/81 samples
+                # (76%) — certified WITH THAT SHARE ATTACHED", and spent 300 s waiting for a
+                # host lift that was never the cause.  Its premise — "the clamp is the HOST's
+                # power state (Modern Standby)" — is an assumption, and a recorded thermal share
+                # is the evidence that says otherwise.  v239 fixed the P1 form of this; this is
+                # the Phase-6 P2 form.  An UNEXPLAINED floor still refuses exactly as before.
+                if [[ "${_THERMAL_EXPLAINS:-0}" == "1" && "$_clk_verdict" == "floor" ]]; then
+                    echo "  card at ${_clock_of_max}% of max clock, below the"
+                    echo "  ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor, and the thermal share recorded above"
+                    echo "  accounts for it — the figure stands with that share attached (v240);"
+                    echo "  no clamp wait."
+                    _clk_verdict="ok"
+                    _CLOCK_VERDICT="ok"
+                fi
                 case "$_clk_verdict" in
                     floor)
                            # A CLAMPED CARD IS NOT A MEASUREMENT (v187, 2026-12-08).  Wayne ruled
