@@ -162,6 +162,40 @@ teardown() {
     [[ -n "${SANDBOX:-}" ]] && rm -rf "$SANDBOX"
 }
 
+@test "autotune-resume: a stored plan naming a row that has since certified is narrowed, not replayed" {
+    # Measured 2026-12-16: row 4 was in the plan as untuned when a run started; it certified
+    # during that run; the stored plan still named it, so the replay re-ran the same model for
+    # 15 more cycles and failed.  `derive_rows` would never have selected it — the replay path
+    # never asked.
+    # Fails if: run_plan hands a completed row to the entry point again, or narrows away the row
+    # that is still owed (a filter that dropped everything would otherwise pass).
+    printf '%s\n' 'certified.gguf' 'uncertified.gguf' > "$TAC_RESUME_PLAN"
+
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 0 ]
+
+    # The completed row is named as dropped, so a skip cannot read as a silent loss.
+    [[ "$output" == *"plan row certified.gguf"*"already done"* ]]
+    # It reached the entry point exactly once, with the OWED row only.
+    [ "$(wc -l < "$ARGV_LOG")" -eq 1 ]
+    grep -qx 'uncertified.gguf' "$ARGV_LOG"
+    ! grep -qx 'certified.gguf' "$ARGV_LOG"
+}
+
+@test "autotune-resume: a stored plan that names only completed rows reports the campaign complete" {
+    # The other half of the same rule: when nothing owed remains, the plan is REMOVED and the run
+    # says so — it does not hand an empty list to the entry point and fail as "nothing runnable".
+    # Fails if: the narrowing leaves the plan in place, or the entry point is called with no rows.
+    printf '%s\n' 'certified.gguf' > "$TAC_RESUME_PLAN"
+
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 0 ]
+
+    [[ "$output" == *"only completed rows"*"nothing to resume"* ]]
+    [ ! -f "$TAC_RESUME_PLAN" ]
+    [ ! -s "$ARGV_LOG" ] || { echo "the entry point ran with: $(cat "$ARGV_LOG")"; return 1; }
+}
+
 @test "autotune-resume: with no plan a boot does nothing, says so, and calls nothing" {
     run "$SCRIPT" 2>&1
     [ "$status" -eq 0 ]
@@ -618,9 +652,13 @@ EOS
 
 @test "autotune-resume: a CI job on this box PAUSES the loop rather than being cancelled" {
     printf 'uncertified.gguf\nflagged.gguf\n' > "$TAC_RESUME_PLAN"
+    # These rows are OWED BY STATE, not merely by name: `_row` stops before the provenance
+    # columns, so meas_state is EMPTY and `autotuned=yes` would make both terminal — and since
+    # v38 a stored plan is narrowed to what is still owed, which would empty it before the PAUSE
+    # could be observed.  `indicative` is the state the plan's own derivation keeps (v21).
     {
-        _row 1 uncertified.gguf 2.00 yes 1.00
-        _row 2 flagged.gguf     1.00 yes 5.00
+        _row_state indicative 1 uncertified.gguf 2.00 yes 1.00
+        _row_state indicative 2 flagged.gguf     1.00 yes 5.00
     } > "$TAC_RESUME_REGISTRY"
     printf '4\n' > "$ENTRY_RC_FILE"
     _write_ci_workers 2

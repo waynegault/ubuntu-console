@@ -60,7 +60,19 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 37
+# Module Version: 38
+#   v38 (2026-12-16): a STORED PLAN is narrowed before it replays.
+#     Measured: row 4 was in the plan as untuned when a run started at 15:23; it certified during
+#     that run in 10 cycles; the stored plan still named it, so the replay at 15:50 re-ran the
+#     same model by file name for 15 more cycles and failed.  `derive_rows` would never have
+#     selected it (`autotuned=yes`, certified, p2_tps not above tps) — `run_plan` replayed the
+#     plan as written (`if [[ ! -f "$PLAN" ]]` …) and never asked.
+#     `narrow_plan_to_owed` now applies derive_rows' own terminal-state rule to the rows a plan
+#     already carries: `unacceptable` is done, `indicative` is owed, `yes`/`slow` is done unless
+#     p2 outranks tps.  A NUMBER resolves to its file name once, exactly as the row loop does.
+#     A registry that cannot be read KEEPS the row — keeping it re-measures one row, dropping it
+#     loses work silently.  A plan that empties is removed and said so, so the campaign reports
+#     complete instead of handing an empty list to the entry point.
 #   v37 (2026-12-10): pause cleanly on transient contention refusals (`rc=7` CI in flight and
 #     `rc=5` foreign tenant) in `continue_after` BEFORE `apply_indicative_cap` so unmeasured
 #     contention never burns the indicative retry cap (and `rc=7` schedules retry); export
@@ -1115,6 +1127,59 @@ _on_signal() {
     exit "$EXIT_PAUSED"
 }
 
+# narrow_plan_to_owed — drop plan rows the registry now reports as DONE, in place.
+#
+# Measured 2026-12-16: row 4 was in the plan as untuned when a run started at 15:23; it certified
+# during that run (10 cycles); the stored plan still named it, so the replay at 15:50 re-ran the
+# same model by name for 15 more cycles and failed.  derive_rows would never have selected it —
+# the replay path never asked.  The terminal-state test here is derive_rows' own: `unacceptable`
+# is done, `indicative` is owed, and `yes`/`slow` is done unless p2 outranks tps.
+#
+# A row is keyed the way the row loop keys it: a NUMBER resolves to its registry file name once.
+# When the registry cannot be read the row is KEPT — keeping it re-measures one row, dropping it
+# loses the work silently.  A plan that empties is REMOVED and said so, so the caller reports
+# "nothing to resume" instead of handing an empty list to the entry point.
+narrow_plan_to_owed() {
+    [[ -r "$REGISTRY" && -s "$PLAN" ]] || return 0
+    local _owed _narrowed="" _dropped=0 _p_row _p_file
+    # THE CANONICAL SELECTION, NOT A SECOND COPY OF IT.  A hand-written copy of the owed/terminal
+    # rule drifts from derive_rows the moment either changes, and on 2026-12-16 it dropped a row
+    # derive_rows keeps — which is the same two-copies-one-patched failure this session kept
+    # finding.  Ask the derivation itself which rows are owed.
+    # swallow-ok: a failed derivation leaves _owed empty, and the test below keeps the plan
+    _owed="$(derive_rows 2>/dev/null)" || _owed=""
+    # Nothing derived means the question cannot be answered (unreadable registry, unparseable
+    # fields).  Keep the plan: re-measuring one row costs cycles, silently dropping it costs the
+    # work and reads as a completed campaign.
+    [[ -n "$_owed" ]] || return 0
+    while IFS= read -r _p_row; do
+        [[ -n "$_p_row" ]] || continue
+        _p_file="$_p_row"
+        if [[ "$_p_row" =~ ^[0-9]+$ ]]; then
+            # swallow-ok: an unresolvable number keeps its NUMBER; the row loop reports it by name
+            _p_file="$(awk -F'|' -v n="$_p_row" '$1 == n {print $3; exit}' "$REGISTRY" 2>/dev/null)"
+            [[ -n "$_p_file" ]] || { _narrowed+="$_p_row"$'\n'; continue; }
+        fi
+        if grep -qxF -- "$_p_file" <<< "$_owed"; then
+            _narrowed+="$_p_row"$'\n'
+        else
+            printf 'plan row %s (%s) is already done — dropping it from the replay\n' \
+                "$_p_row" "$_p_file"
+            _dropped=$(( _dropped + 1 ))
+        fi
+    done < "$PLAN"
+    (( _dropped > 0 )) || return 0
+    if [[ -z "${_narrowed//[$'\n']/}" ]]; then
+        printf 'the plan named only completed rows (%s dropped) — nothing to resume\n' "$_dropped"
+        printf '  the plan is removed; re-derive with --plan when you want more measured\n'
+        rm -f -- "$PLAN"
+        return 0
+    fi
+    printf '%s\n' "${_narrowed%$'\n'}" > "$PLAN"
+    printf 'narrowed the plan to %s row(s) — %s completed row(s) dropped\n' \
+        "$(wc -l < "$PLAN")" "$_dropped"
+}
+
 # Run the plan: drop a row whose model file is gone (an unloadable row still burns
 # CUDA cycles walking ctx - see the load-failure note), claim the plan, hand over.
 run_plan() {
@@ -1155,6 +1220,14 @@ run_plan() {
     if [[ ! -x "$ENTRY" ]]; then
         printf 'ERROR: entry point not executable: %s\n' "$ENTRY"
         return "$EXIT_FAILED"
+    fi
+    # A STORED PLAN IS NARROWED BEFORE IT REPLAYS (v38) — see narrow_plan_to_owed, which owns the
+    # terminal-state rule and the reasons it exists.  A plan that empties is removed there, so the
+    # check below reports "nothing to resume" rather than handing an empty list onward.
+    narrow_plan_to_owed
+    if [[ ! -f "$PLAN" ]]; then
+        printf 'the plan named only completed rows — the campaign is complete\n'
+        return 0
     fi
     while IFS= read -r _row; do
         [[ -n "$_row" ]] || continue
