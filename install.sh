@@ -3,6 +3,12 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.33 (2026-12-16, the standby defender holds a power request): dotfiles/hold-awake.ps1 joins
+#   the installed pair and both land in %LOCALAPPDATA%\qwen from one loop.  The keeper's F15 tap
+#   was measured NOT to arrive from a process with no Windows input desktop (an agent shell and
+#   `systemd-run --user --scope` both read RESULT=NOT DELIVERED) while it reported `nudge rc=0`,
+#   and the box sat in Modern Standby for a whole autotune row.  nudge.ps1 stays installed for an
+#   interactive check and now exits 1 when the tap did not land.
 # v1.31 (2026-12-12, venv version metadata): deps_install normalises .venv/pyvenv.cfg to the
 #   FULL interpreter version.  uv writes 3.14, and the VS Code Python extension logs
 #   "Invalid version ... micro: -1" and refuses the environment, so the whole suite reads as
@@ -1212,20 +1218,27 @@ fi
 unset _clock_src _clock_dest _clock_sudoers _want_rule
 
 # ── Standby nudge (the host half of bin/standby-keeper.sh) ───────────────────
-# The keeper's only intervention is a synthetic F15 event, and it resolves that script as
-# %LOCALAPPDATA%\qwen\nudge.ps1 (STANDBY_KEEPER_NUDGE_PS overrides).  Measured 2026-12-08: the
-# file did not exist and the keeper — even when started — logged `nudge rc=1` every 30 s and the
-# box still entered Modern Standby on Idle Timeout, clamping the dGPU to 27% of max clock during
-# an autotune row.  The script lives in the repo (dotfiles/nudge.ps1) and is placed into the
-# user-profile folder (not a hand-made C:\models, which Wayne asked to be rid of on 2026-12-14),
-# so the defender's one dependency is versioned and installed rather than remembered.
+# The keeper HOLDS ONE SYSTEM POWER REQUEST for its lifetime, and resolves that script as
+# %LOCALAPPDATA%\qwen\hold-awake.ps1 (STANDBY_KEEPER_HOLD_PS overrides).  Its previous
+# intervention was a synthetic F15 event (dotfiles/nudge.ps1, still installed below because an
+# interactive check of the tap is still worth having): measured 2026-12-15 that tap does NOT
+# arrive from the contexts the keeper runs in — an agent shell and `systemd-run --user --scope`
+# both read RESULT=NOT DELIVERED because neither is on the Windows input desktop — while it
+# reported `nudge rc=0` (it exited 0 without testing delivery, and PowerShell returns 0 even for
+# a -File that does not exist).  The box entered Modern Standby and stayed there for a whole
+# autotune row.  A power request needs no desktop; synthetic input does.
+#
+# Both scripts live in the repo (dotfiles/) and are placed into the user-profile folder (not a
+# hand-made C:\models, which Wayne asked to be rid of on 2026-12-14), so the defender's
+# dependencies are versioned and installed rather than remembered.
 #
 # The TIMER IS NOT ENABLED HERE.  standby-awake.timer keeps the box awake whenever a measurement
 # holds the card, which is a scheduling decision rather than an install step; the command is
-# printed instead.  `nudge.ps1 -Check` verifies the tap in place (it reports the idle counter
-# either side) — run it from Windows PowerShell if a row still reads clamped.
+# printed instead.  `hold-awake.ps1 -Check` proves the host accepts the request (rc 0 held, rc 1
+# refused) — that is the check the keeper runs before it holds anything.
 _nudge_src="$REPO/dotfiles/nudge.ps1"
-# %LOCALAPPDATA%\qwen — resolved THROUGH the host.  C:\models existed only to hold this one file
+_hold_src="$REPO/dotfiles/hold-awake.ps1"
+# %LOCALAPPDATA%\qwen — resolved THROUGH the host.  C:\models existed only to hold these files
 # and was a hand-made root directory an installer should not own (Wayne, 2026-12-14: "I dont wish
 # c:/models to exist").  Asking Windows for the folder keeps the Windows username and the drive
 # letter out of this script, and both boxes answer the same shape.
@@ -1244,33 +1257,37 @@ then
     fi
     unset _nudge_ps _nudge_win
 fi
-if [[ ! -f "$_nudge_src" ]]
-then
-    warn "  WARNING: dotfiles/nudge.ps1 is missing — the standby keeper cannot nudge the host"
-elif [[ ! -d /mnt/c ]]
-then
-    echo "  nudge.ps1 - skipped (no /mnt/c: this is not a WSL install)"
-elif [[ -z "$_nudge_dir" ]]
-then
-    warn "  WARNING: cannot resolve %LOCALAPPDATA% — the standby keeper cannot nudge the host"
-else
-    _nudge_dest="$_nudge_dir/nudge.ps1"
-    if mkdir -p "$_nudge_dir" 2>/dev/null && cmp -s "$_nudge_src" "$_nudge_dest" 2>/dev/null
+for _ps_src in "$_hold_src" "$_nudge_src"
+do
+    _ps_name="${_ps_src##*/}"
+    if [[ ! -f "$_ps_src" ]]
     then
-        echo "  $_nudge_dest - already current (skipped)"
-    elif cp -f "$_nudge_src" "$_nudge_dest" 2>/dev/null
+        warn "  WARNING: dotfiles/$_ps_name is missing — the standby keeper cannot hold the card"
+    elif [[ ! -d /mnt/c ]]
     then
-        echo "  $_nudge_dest - installed"
+        echo "  $_ps_name - skipped (no /mnt/c: this is not a WSL install)"
+    elif [[ -z "$_nudge_dir" ]]
+    then
+        warn "  WARNING: cannot resolve %LOCALAPPDATA% — the standby keeper cannot hold the card"
     else
-        warn "  WARNING: could not write $_nudge_dest — the standby keeper cannot nudge the host"
+        _ps_dest="$_nudge_dir/$_ps_name"
+        if mkdir -p "$_nudge_dir" 2>/dev/null && cmp -s "$_ps_src" "$_ps_dest" 2>/dev/null
+        then
+            echo "  $_ps_dest - already current (skipped)"
+        elif cp -f "$_ps_src" "$_ps_dest" 2>/dev/null
+        then
+            echo "  $_ps_dest - installed"
+        else
+            warn "  WARNING: could not write $_ps_dest — the standby keeper cannot hold the card"
+        fi
     fi
-fi
+done
 if [[ -d /mnt/c ]]
 then
     echo "  NOTE: standby-awake.timer is NOT enabled by this installer (it holds the box awake" \
          "during runs). Arm it with: systemctl --user enable --now standby-awake.timer"
 fi
-unset _nudge_src _nudge_dir _nudge_dest
+unset _nudge_src _nudge_dir _ps_src _ps_name _ps_dest
 
 # ── System drop-ins (/etc/systemd/system/<unit>.service.d) ───────────────────
 # The same declarations, at the root-owned destinations: `system/<unit> <name>`.

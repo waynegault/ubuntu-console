@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # standby-keeper.sh — keep this box OUT of Windows Modern Standby (S0ix) while a run is in progress.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-16): the keeper HOLDS A SYSTEM POWER REQUEST for its lifetime instead of
+#     injecting a synthetic F15 tap every interval, and it refuses to run when the host will not
+#     accept that request.  Measured 2026-12-15: the tap is not delivered from the contexts this
+#     keeper actually runs in — from an agent shell AND from `systemd-run --user --scope` the host
+#     idle counter went 135969 -> 136281 ms and 137391 -> 137703 ms (RESULT=NOT DELIVERED),
+#     because neither process is on the Windows input desktop.  The keeper meanwhile logged
+#     `nudge rc=0` every 30 s for 24 minutes while the box sat in Modern Standby from 22:09:36 to
+#     22:47:30 and an autotune row decayed 37.30 -> 18.43 -> ~13.5 tps at SM 669-754 MHz, 3-4 W,
+#     utilization.gpu 85-96%.  `nudge rc=0` only ever meant "PowerShell ran": dotfiles/nudge.ps1
+#     exits 0 without testing delivery, and PowerShell returns 0 even for a -File that does not
+#     exist.  A power request needs no desktop; synthetic input does.
 #   v4 (2026-12-14): the nudge script's default path is no longer C:\models\nudge.ps1.  Wayne
 #     asked what produced that file and said he does not want C:\models to exist: it was a
 #     hand-made root directory holding this one artifact.  The default is now resolved through
@@ -31,21 +42,22 @@
 #   A3  (standby) single 10.85  c=4 25.10  c=16 39.91
 #   A3R (awake)   single 39.27  c=4 62.75  c=16 90.02
 #
-# WHY INJECTED INPUT AND NOT A POWER SETTING. When this was written, VIDEOIDLE and STANDBYIDLE were
-# BOTH 0 on this machine (verified with powercfg /query SCHEME_CURRENT) and the box still entered
-# Modern Standby 3m47s later with Reason: Idle Timeout. The display timer is not the governing timer,
-# so the only intervention with a measurement behind it is a synthetic input event. The keeper also
-# samples pstate / SM clock / power / utilisation every 30 s, so no benchmark row can be quoted
-# without knowing the card was awake.
+# WHY A POWER REQUEST AND NOT INJECTED INPUT (v5).  Injecting a synthetic input event and holding
+# an execution-state request both work by keeping the host's idle timer from expiring, but only the
+# request is available to a process with no Windows desktop.  The keeper is started by a systemd
+# user timer, so it has none, and the tap it used to send was measured not to arrive — while
+# reporting success.  dotfiles/hold-awake.ps1 holds ES_CONTINUOUS|ES_SYSTEM_REQUIRED and is
+# installed beside the nudge by install.sh; an elevated `powercfg /requests` on this box has
+# already shown a SYSTEM request inhibiting Modern Standby outright (measured 2026-12-08).
 #
 # THE TIMEOUTS ARE NO LONGER 0 (measured 2026-12-08).  powercfg now reads STANDBYIDLE at 0x12c
 # (300 s) on AC and 0xb4 (180 s) on DC, and `powercfg /a` reports this box offers S0 Low Power Idle
-# ONLY — S1/S2/S3 are unavailable, so there is no classic sleep to fall back on.  That is exactly the
-# 10:36 onset of the autotune-1 clamp: Kernel-Power 506 "entering Modern Standby, Reason: Idle
-# Timeout" once per minute, woken only by a mouse move at 10:41:53.  Two links were missing and both
-# are still owed: this unit had never run (standby-awake.timer was linked but never enabled) and
-# C:\models\nudge.ps1 does not exist, so even an armed keeper logs `nudge rc=1` and nothing wakes the
-# box.  A comment cannot fix either; the install has to.
+# ONLY — S1/S2/S3 are unavailable, so there is no classic sleep to fall back on.  That is exactly
+# the 10:36 onset of the autotune-1 clamp: Kernel-Power 506 "entering Modern Standby, Reason: Idle
+# Timeout" once per minute, woken only by a mouse move at 10:41:53.
+#
+# THE KEEPER ALSO SAMPLES the pstate / SM clock / power / temperature / throttle reasons every
+# interval, so no benchmark row can be quoted without knowing the card was awake.
 #
 # LIFECYCLE (Wayne, 2026-11-04: "standby-keeper.service should only operate during runs"). This unit
 # has NO [Install] section and is deliberately STATIC: `systemctl --user enable` fails, so it cannot
@@ -54,29 +66,28 @@
 set -u
 export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}:/home/wayne/.local/bin:/usr/lib/wsl/lib"
 LOG=${STANDBY_KEEPER_LOG:-/home/wayne/logs/campaign/clocks.log}
-NUDGE=${STANDBY_KEEPER_NUDGE_LOG:-/home/wayne/logs/campaign/nudge.log}
+STATE_LOG=${STANDBY_KEEPER_STATE_LOG:-/home/wayne/logs/campaign/standby-keeper.log}
 PS=${STANDBY_KEEPER_POWERSHELL:-/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe}
-# %LOCALAPPDATA%\qwen\nudge.ps1 — the user-scoped folder the installer provisions.  The old
-# C:\models literal was a hand-made root directory that held this one file (Wayne, 2026-12-14:
-# "I dont wish c:/models to exist").  Resolved through the host so neither the Windows username
-# nor the drive letter is baked in; STANDBY_KEEPER_NUDGE_PS still overrides it wholesale.
-NUDGE_PS=${STANDBY_KEEPER_NUDGE_PS:-}
-if [[ -z "$NUDGE_PS" ]]
+# %LOCALAPPDATA%\qwen\hold-awake.ps1 — the user-scoped folder install.sh provisions.  Resolved
+# through the host so neither the Windows username nor the drive letter is baked in;
+# STANDBY_KEEPER_HOLD_PS still overrides it wholesale.
+HOLD_PS=${STANDBY_KEEPER_HOLD_PS:-}
+if [[ -z "$HOLD_PS" ]]
 then
-    _nudge_getla='[Environment]::GetFolderPath("LocalApplicationData")'
+    _hold_getla='[Environment]::GetFolderPath("LocalApplicationData")'
     # swallow-ok: an unresolvable host path is handled on the next lines by a journal record and a refusal
-    _nudge_base=$("$PS" -NoProfile -NonInteractive -Command "$_nudge_getla" 2>/dev/null | tr -d '\r\n')
-    unset _nudge_getla
-    if [[ -n "$_nudge_base" ]]
+    _hold_base=$("$PS" -NoProfile -NonInteractive -Command "$_hold_getla" 2>/dev/null | tr -d '\r\n')
+    unset _hold_getla
+    if [[ -n "$_hold_base" ]]
     then
-        NUDGE_PS="${_nudge_base}\\qwen\\nudge.ps1"
+        HOLD_PS="${_hold_base}\\qwen\\hold-awake.ps1"
     else
-        # A keeper with no script to run is not a keeper: record it where the unit's failures are
-        # read and refuse, instead of looping on an empty path and logging `nudge rc=1` forever.
-        logger -t standby-keeper "cannot resolve %LOCALAPPDATA%; set STANDBY_KEEPER_NUDGE_PS"
+        # A keeper with no holder is not a keeper: record it where the unit's failures are read and
+        # refuse, instead of looping on an empty path forever.
+        logger -t standby-keeper "cannot resolve %LOCALAPPDATA%; set STANDBY_KEEPER_HOLD_PS"
         exit 1
     fi
-    unset _nudge_base
+    unset _hold_base
 fi
 INTERVAL=${STANDBY_KEEPER_INTERVAL:-30}
 SMI=${STANDBY_KEEPER_SMI:-nvidia-smi}
@@ -94,15 +105,92 @@ function __keeper_sample() {
   s=$("$smi" --query-gpu="$fields" --format=csv,noheader 2>/dev/null | tr -d " ")
   printf '%s,%s\n' "$ts" "$s"
 }
-# Creating the log directory is best-effort by design — on failure the appends below fail loudly in
-# the journal, where a keeper that cannot record is worth reading about.
+# __keeper_state <message> — append one timestamped line to the keeper's own log.
+function __keeper_state() {
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" >> "$STATE_LOG"
+}
+# __keeper_hold_check — prove the host ACCEPTS an execution-state request, and record the answer.
+# The request is taken and released again by hold-awake.ps1 -Check; a refusal exits 1 and the
+# keeper refuses with it, because a keeper that cannot hold is a keeper that only looks alive.
+function __keeper_hold_check() {
+    local out rc
+    # swallow-ok: the refusal is classified on the next line and both outcomes are logged
+    out=$("$PS" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$HOLD_PS" -Check 2>&1)
+    rc=$?
+    __keeper_state "hold-check rc=${rc}: $(printf '%s' "$out" | tr '\n' ' ')"
+    (( rc == 0 ))
+}
+# __keeper_hold_start — start the long-lived holder and echo its pid.
+function __keeper_hold_start() {
+    "$PS" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$HOLD_PS" >/dev/null 2>&1 &
+    printf '%s\n' "$!"
+}
+# __keeper_hold_alive <pid> — rc 0 while the holder process is running.
+function __keeper_hold_alive() {
+    local pid="${1:-}"
+    # swallow-ok: a pid that is already gone is the NO answer this predicate exists to return
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+# __keeper_release — drop the request by ending the holder; a power request is per-thread and is
+# released when its thread exits, so killing the process IS the release.
+function __keeper_release() {
+    local pid="${_KEEPER_HOLD_PID:-}"
+    if [[ -n "$pid" ]]
+    then
+        # swallow-ok: an already-dead holder IS the released state, and the log line below records it
+        kill "$pid" 2>/dev/null
+        # swallow-ok: reaping a holder that has already been reaped has nothing to report
+        wait "$pid" 2>/dev/null
+        __keeper_state "holder stopped (pid $pid) — request released"
+    fi
+}
+# Creating the log directories is best-effort by design — on failure the appends below fail loudly
+# in the journal, where a keeper that cannot record is worth reading about.
 # swallow-ok: a directory that cannot be created must not stop the defender before its first sample.
-mkdir -p "$(dirname "$LOG")" "$(dirname "$NUDGE")" 2>/dev/null || true
+mkdir -p "$(dirname "$LOG")" "$(dirname "$STATE_LOG")" 2>/dev/null || true
+
+_KEEPER_HOLD_PID=""
+# 128 + SIGTERM(15): the exit status a signalled shell reports, so `systemctl stop` and `timeout`
+# both read as an expected stop rather than as a failure of the holder.
+_KEEPER_TERM_RC=143
+# A SIGNAL MUST END THE LOOP (measured 2026-12-16).  The first cut trapped TERM straight to
+# __keeper_release, which released the request and then RETURNED to the while loop — so `systemctl
+# stop` and `timeout` could not stop the keeper at all, and only SIGKILL worked.  Trapping to a
+# plain `exit` runs the EXIT trap, which is where the release belongs.
+trap __keeper_release EXIT
+trap 'exit "$_KEEPER_TERM_RC"' INT TERM
+if ! __keeper_hold_check
+then
+    logger -t standby-keeper "the host refused the execution-state request — not holding; see $STATE_LOG"
+    exit 1
+fi
+_KEEPER_HOLD_PID="$(__keeper_hold_start)"
+sleep 2
+if ! __keeper_hold_alive "$_KEEPER_HOLD_PID"
+then
+    logger -t standby-keeper "holder exited immediately (pid $_KEEPER_HOLD_PID) — not holding"
+    __keeper_state "holder died at startup (pid $_KEEPER_HOLD_PID)"
+    _KEEPER_HOLD_PID=""
+    exit 1
+fi
+__keeper_state "holder started (pid $_KEEPER_HOLD_PID) — SYSTEM_REQUIRED held"
 while true; do
-  # A PowerShell failure must not kill the keeper — the nudge log records the rc on the next line, so
-  # the failure is visible there, and the loop's job is to keep trying.
-  "$PS" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$NUDGE_PS" >/dev/null 2>&1
-  echo "$(date -u +%FT%TZ) nudge rc=$?" >> "$NUDGE"
+  # The holder is the defence, so its death is an EVENT, not a retry to hide: restart it, and
+  # record both the death and the restart with the pids.
+  if ! __keeper_hold_alive "$_KEEPER_HOLD_PID"
+  then
+    __keeper_state "holder DIED (pid $_KEEPER_HOLD_PID) — restarting"
+    logger -t standby-keeper "holder pid $_KEEPER_HOLD_PID died; restarting"
+    _KEEPER_HOLD_PID="$(__keeper_hold_start)"
+    sleep 2
+    if __keeper_hold_alive "$_KEEPER_HOLD_PID"
+    then
+      __keeper_state "holder restarted (pid $_KEEPER_HOLD_PID)"
+    else
+      __keeper_state "holder could not be restarted — the card may clamp"
+      logger -t standby-keeper "holder could not be restarted; the card may clamp"
+    fi
+  fi
   __keeper_sample "$SMI" >> "$LOG"
   sleep "$INTERVAL"
 done

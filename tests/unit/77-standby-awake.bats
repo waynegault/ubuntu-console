@@ -181,3 +181,117 @@ EOF
     # Wiring: the loop appends through the tested function, not a second copy of the query.
     grep -qF '__keeper_sample "$SMI" >> "$LOG"' "$REPO_ROOT/bin/standby-keeper.sh"
 }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The keeper's DEFENCE (v5).  A keeper that runs but holds nothing is the worst
+# shape here: standby-awake.timer reports active, the unit exits 0, and the card
+# clamps anyway.  Measured 2026-12-15: the F15 tap it used to send is not
+# delivered from a process with no Windows input desktop — which is every context
+# this unit runs in — while it logged `nudge rc=0` for 24 minutes.
+# ─────────────────────────────────────────────────────────────────────────────
+# keeper_with <check-rc> <seconds> — run the real keeper against a stub host.
+# The stub answers `-Check` with the verdict the case chooses and, for the
+# long-lived call, records its own pid and sleeps.  Sets KEEPER_PID: a command
+# substitution would return only when the backgrounded keeper exited, and `wait`
+# on a pid captured that way is not a child of this shell.
+keeper_with() {
+    printf '%s\n' "$1" > "$STUB_STATE/hold_check_rc"
+    local secs="$2"
+    STANDBY_KEEPER_POWERSHELL="$STUB_STATE/stub/powershell.exe" \
+    STANDBY_KEEPER_HOLD_PS="hold-awake.ps1" \
+    STANDBY_KEEPER_INTERVAL=1 \
+    STANDBY_KEEPER_SMI="$STUB_STATE/stub/nvidia-smi" \
+    STANDBY_KEEPER_LOG="$STUB_STATE/clocks.log" \
+    STANDBY_KEEPER_STATE_LOG="$STUB_STATE/keeper.log" \
+        timeout -k 5 "$secs" bash "$REPO_ROOT/bin/standby-keeper.sh" >/dev/null 2>&1 &
+    KEEPER_PID=$!
+}
+
+# teardown — never leave a keeper or a holder behind, whatever the case asserted.
+# It asserts nothing: the recorded holder list includes pids the case already killed, and a
+# `kill` that finds nothing to do is not a failure.
+teardown() {
+    local p
+    [ -n "${KEEPER_PID:-}" ] && kill "$KEEPER_PID" 2>/dev/null
+    if [ -s "${STUB_STATE:-/nonexistent}/holder_pids" ]; then
+        while read -r p; do kill "$p" 2>/dev/null; done < "$STUB_STATE/holder_pids"
+    fi
+    return 0
+}
+
+# wait_for <file> <greppable> <seconds> — poll for a line, up to a bound.
+wait_for() {
+    local f="$1" pat="$2" bound="$3" i=0
+    while (( i < bound * 10 )); do
+        grep -qE "$pat" "$f" 2>/dev/null && return 0
+        sleep 0.1
+        i=$(( i + 1 ))
+    done
+    return 1
+}
+
+setup_keeper_stubs() {
+    printf '0\n' > "$STUB_STATE/hold_check_rc"
+    : > "$STUB_STATE/holder_pids"
+    cat > "$STUB_STATE/stub/powershell.exe" <<'SH'
+#!/usr/bin/env bash
+# stub host: -Check answers the case's verdict; the long-lived call records a pid and sleeps.
+for a in "$@"; do [ "$a" = "-Check" ] && check=1; done
+if [ "${check:-0}" = "1" ]; then
+    rc=$(cat "$STUB_STATE/hold_check_rc")
+    echo "hold-awake: stub check rc=$rc"
+    exit "$rc"
+fi
+echo "$$" >> "$STUB_STATE/holder_pids"
+exec sleep 300
+SH
+    chmod +x "$STUB_STATE/stub/powershell.exe"
+}
+
+@test "the keeper refuses to run when the host will not accept the request" {
+    # Catches: a keeper that stays up, logs nothing, and holds no request at all — the
+    # exact shape of the F15 tap, which reported success while doing nothing.
+    setup_keeper_stubs
+    local status=0
+    keeper_with 1 10
+    wait "$KEEPER_PID" || status=$?
+    [ "$status" -ne 0 ] || { echo "the keeper must exit non-zero when the request is refused"; return 1; }
+    grep -q "hold-check rc=1" "$STUB_STATE/keeper.log" \
+        || { echo "the refusal must be recorded (got: $(cat "$STUB_STATE/keeper.log" 2>/dev/null))"; return 1; }
+    ! grep -q "holder started" "$STUB_STATE/keeper.log" \
+        || { echo "no holder may be started after a refusal"; return 1; }
+    [ ! -s "$STUB_STATE/holder_pids" ] || { echo "the holder was started despite the refusal"; return 1; }
+}
+
+@test "the keeper holds a request, and a holder that dies is recorded and restarted" {
+    # Catches: the holder dying silently — the card then clamps with the unit still "active".
+    setup_keeper_stubs
+    local pid newpid
+    keeper_with 0 25
+    wait_for "$STUB_STATE/keeper.log" "holder started" 5 \
+        || { echo "the keeper never reported a started holder (got: $(cat "$STUB_STATE/keeper.log"))"; return 1; }
+    grep -q "SYSTEM_REQUIRED held" "$STUB_STATE/keeper.log" || { echo "the started holder must name what it holds"; return 1; }
+
+    pid=$(head -1 "$STUB_STATE/holder_pids")
+    kill "$pid" 2>/dev/null
+    wait_for "$STUB_STATE/keeper.log" "holder DIED" 5 \
+        || { echo "a dead holder must be recorded (got: $(cat "$STUB_STATE/keeper.log"))"; return 1; }
+    wait_for "$STUB_STATE/keeper.log" "holder restarted" 5 \
+        || { echo "a dead holder must be restarted (got: $(cat "$STUB_STATE/keeper.log"))"; return 1; }
+    newpid=$(tail -1 "$STUB_STATE/holder_pids")
+    [ "$newpid" != "$pid" ] || { echo "the restart must be a NEW process (pid $pid again)"; return 1; }
+
+    kill "$KEEPER_PID" 2>/dev/null
+    wait_for "$STUB_STATE/keeper.log" "holder stopped" 5 \
+        || { echo "stopping the keeper must release the request"; return 1; }
+}
+
+@test "the synthetic tap is no longer the keeper's defence" {
+    # Catches: the inert mechanism coming back. The tap exits 0 whether or not it landed, so
+    # any keeper that relies on it is a keeper that cannot tell you it is doing nothing.
+    # Comments are excluded: the changelog MUST name the tap to record why it was dropped.
+    ! grep -vE '^[[:space:]]*#' "$REPO_ROOT/bin/standby-keeper.sh" | grep -qE 'nudge' \
+        || { echo "the keeper must not drive the F15 tap (it does not reach the host from a unit)"; return 1; }
+    grep -q 'hold-awake\.ps1' "$REPO_ROOT/bin/standby-keeper.sh" \
+        || { echo "the keeper must name the holder it depends on"; return 1; }
+}

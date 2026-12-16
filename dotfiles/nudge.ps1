@@ -16,7 +16,10 @@
 # CALLED BY bin/standby-keeper.sh every 30 s while a measurement holds the card
 # (STANDBY_KEEPER_NUDGE_PS overrides; the default is %LOCALAPPDATA%\qwen\nudge.ps1, placed there
 # by install.sh — C:\models was a hand-made root folder and is gone as of 2026-12-14).  Exit 0 =
-# the tap was delivered; 1 = it was not, which the keeper records as `nudge rc=1` in its log.
+# the tap was delivered; 1 = it was not; 2 = the host saw other input under a second before the
+# tap, so the reset cannot be attributed to it.  The keeper no longer calls this at all: it holds
+# a SYSTEM power request (dotfiles/hold-awake.ps1), because the tap was measured not to arrive
+# from a process with no Windows input desktop.
 #
 # -Check runs the same tap and reports the idle counter either side, so this can be verified in
 # place instead of believed:
@@ -56,6 +59,16 @@ if ($before -eq 0xFFFFFFFF) {
     exit 1
 }
 
+# AN ALREADY-RECENT INPUT IS NOT EVIDENCE OF THE TAP (measured 2026-12-16).  The verdict below is
+# `after < 1000 ms`, which is equally true when the OPERATOR typed a moment earlier — running this
+# plain on a busy box returned 0 without the tap being tested at all.  A verdict that cannot be
+# attributed is reported as such (exit 2, this fleet's cannot-verify), never as delivered.
+if ($before -lt 1000) {
+    Write-Output ("nudge: cannot attribute - the host saw other input " + $before +
+                  " ms ago, so a reset after the tap proves nothing")
+    exit 2
+}
+
 [TacNudge]::TapF15()
 Start-Sleep -Milliseconds 300
 $after = [TacNudge]::IdleMs()
@@ -67,4 +80,14 @@ if ($Check) {
     Write-Output "result=NOT delivered (the idle counter did not reset)"
     exit 1
 }
-exit 0
+
+# THE SAME VERDICT WITHOUT -Check (measured 2026-12-15).  This exited 0 unconditionally, so the
+# keeper's `nudge rc=0` meant only "PowerShell ran" — and PowerShell returns 0 even for a -File
+# that does not exist.  The tap is measured NOT to arrive from a process with no Windows input
+# desktop (an agent shell, and `systemd-run --user --scope`: the idle counter went 135969 ->
+# 136281 ms and 137391 -> 137703 ms), which is every context bin/standby-keeper.sh runs in, so
+# the keeper now holds a SYSTEM power request instead (dotfiles/hold-awake.ps1).  This script
+# stays for an interactive check, and says plainly whether the tap arrived.
+if ($after -lt 1000) { exit 0 }
+Write-Output ("nudge: NOT delivered - the idle counter did not reset (" + $after + " ms)")
+exit 1
