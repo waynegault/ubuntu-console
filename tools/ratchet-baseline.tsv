@@ -298,11 +298,17 @@
 # Hand-edited, not --update.
 # 2026-12-13 (v3): 8.1.8 284 -> 279, 9.5 118 -> 117 — tightened after scripts/autotune-model.sh
 # v215 wrapped long smi/warmup lines and documented _cuda_stall_reset(). Hand-edited, not --update.
+# 2026-12-17: 8.1.8 279 -> 280 — CORPUS GROWTH from a PEER lane's two commits (aeba9f49 and
+# 7f299637, author Finn), not drift from this change-set: the re-baseline commit touches no
+# shell code.  scripts/02-error-handling.sh gained a 148-char `sed -e 's|(net…` line and
+# tests/unit/49-error-handling-redaction.bats a 124-char `run bash -c "…` line; the counter rose
+# by exactly one across those two, and the gate refused every push stacked on top until this
+# row moved.  Hand-edited, not --update.
 4.2.4	24
 4.2.6	8
 4.3.6	31
 6.7	106
-8.1.8	279
+8.1.8	280
 9.5	117
 9.7	87
 10.4	43
