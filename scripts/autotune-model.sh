@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 242
+# Module Version: 243
+#   v243 (2026-12-16): v242's entry, recorded.  The header went to 242 by sed without its
+#     changelog text, and the version gate refuses a modified file whose version does not move —
+#     correctly, because 242 shipped with no account of why.  This entry is that account: the
+#     row-10 measurement (samples 6.55 6.06 66.42 62.83 19.27, 89.58% spread, while beam probes
+#     at one window scattered 19.70 to 118.05 tps), the old `load > cores` rule it defeated at
+#     7.53 of 12, the two anchors the new `load_frac_max_pct` bound sits between (2.28 clean,
+#     7.53 ten-fold messy), and the knob that disables it.
+#   v242 (2026-12-16): a load that is most of the machine no longer certifies a figure.
+#     Measured 22:35-22:48, row 10 (Qwen2.5 1.5B MoE, ctx 47,104): the certification's five
+#     samples were 6.55 6.06 66.42 62.83 19.27 — two populations ten-fold apart, 89.58% spread.
+#     The measurement-verdict gate passed it because its only load test was `load > cores`, and
+#     7.53 does not exceed 12.  PSI cannot see it either: `some avg10` counts STALL time, and a
+#     spinning co-tenant barely stalls.  In that run the co-tenant was this session's own tests.
+#     measurement_verdict now also refuses when load exceeds `load_frac_max_pct` (default 50,
+#     LLM_AUTOTUNE_LOAD_FRAC_MAX_PCT) percent of the cores — between the two measured anchors,
+#     load 2.28 on 12 cores certified at 31.62 tps with 5.83% spread, and 7.53 scattering
+#     ten-fold — and above the sweep's own server and samplers.  The absolute test is unchanged;
+#     0 disables the fraction test.
 #   v241 (2026-12-16): the indicative warning stops asserting "the box was quiet".
 #     Measured 22:35-22:48 on row 10 (Qwen2.5 1.5B MoE, ctx 47,104): the certification's five
 #     samples were 6.55 6.06 66.42 62.83 19.27 — two populations about ten-fold apart, 89.58%
