@@ -2,7 +2,8 @@
 # ─── Module: 02-error-handling ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-17): MISSING-TOOL derives its token from the REDACTED command.
 #   v13 (2026-12-17): mask a `net use` password — the one credential shape with no flag.
 #   v12 (2026-12-13): classify all ERR-trap logging/dedup swallows so trap never recurses.
 # ==============================================================================
@@ -351,7 +352,24 @@ function __tac_err_handler() {
     if (( __tac_last_err == 127 ))
     then
         local _missing
-        _missing="${_raw_cmd%% *}"
+        # Derived from the REDACTED command, not `_raw_cmd`: this value is written to the log on
+        # the [MISSING-TOOL] line below, so reading the raw form made this a second writer that
+        # the mask never reached. Measured 2026-12-17 (Sarah): `SSHPASS=hunter2 nosuchcmd --flag`
+        # at rc 127 would log `Command not found: SSHPASS=hunter2` verbatim while the [EXIT 127]
+        # line right after it was correctly masked -- a mask that is correct and not wired to
+        # every writer.
+        #
+        # Leading `VAR=value` tokens are skipped rather than reported: the tool that is missing is
+        # `nosuchcmd`, not `SSHPASS=<redacted>`. That also removes the old bug where
+        # `FOO=1 mycmd` reported `Command not found: FOO=1`.
+        _missing="${_cmd%% *}"
+        while [[ "$_missing" == *=* ]] && [[ "$_missing" != */* ]]
+        do
+            local _rest="${_cmd#* }"
+            [[ "$_rest" == "$_cmd" ]] && break
+            _cmd="$_rest"
+            _missing="${_cmd%% *}"
+        done
         if [[ -n "$_missing" ]] && [[ "$_missing" != *"/"* ]] && ! command -v "$_missing" >/dev/null 2>&1
         then
             local _miss_file="/dev/shm/tac_missing_cmd_once"

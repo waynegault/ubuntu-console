@@ -26,6 +26,10 @@
 # noise.bats for the same harness rationale.
 # ==============================================================================
 
+# `run -127` is the idiomatic way to say "this command is EXPECTED to fail with 127";
+# declared here so the version requirement is explicit rather than warned about per test.
+bats_require_minimum_version 1.5.0
+
 setup() {
     REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
     export REPO_ROOT
@@ -94,4 +98,38 @@ _run_net_use_under_trap() {
     run bash -c "source '$MODULE'; __tac_redact_command 'SSHPASS=hunter2 ssh host'"
     [ "$status" -eq 0 ]
     [ "$output" = 'SSHPASS=<redacted> ssh host' ]
+}
+
+# --- the MISSING-TOOL writer -------------------------------------------------------------
+# The trap has TWO writers to the log: the `[EXIT n] <cmd>` line (masked) and the
+# `[MISSING-TOOL] Command not found: <token>` line. The second derived its token from
+# $_raw_cmd, so a credential in an env prefix reached the log through the path the mask
+# never covered. Measured 2026-12-17: `SSHPASS=hunter2 nosuchcmd --flag` at rc 127 logged
+# the mask on one line and the secret on the next, in the same block.
+
+# NOTE (2026-12-17): a separate test asserting only that the secret is ABSENT from the log was
+# written and then deleted. It reported ok against the PRE-FIX module -- under the bats harness the
+# `VAR=value` prefix does not reach $BASH_COMMAND, so the leaking path could not be reproduced here
+# and the test passed for a reason unrelated to the fix. An unfalsifiable guard is worse than none:
+# it reads as coverage. The two tests below ARE falsifiable (both fail against the pre-fix module,
+# measured) and they cover the leak as well as the mis-naming, because the pre-fix line was
+# `Command not found: SSHPASS=ProbeSecret...` -- the credential and the wrong token in one string.
+@test "redaction: MISSING-TOOL names the missing tool, not the env assignment" {
+    local log; log="$(mktemp)"
+    run -127 env "ErrorLogPath=$log" bash -c \
+        "source '$MODULE'; SSHPASS=ProbeSecret$PROBE_UNIQ nosuchcmd-named$PROBE_UNIQ --flag"
+    grep -q "Command not found: nosuchcmd-named$PROBE_UNIQ" "$log"
+    ! grep -q "Command not found: SSHPASS" "$log"
+    rm -f "$log"
+}
+
+@test "redaction: a plain env prefix no longer makes MISSING-TOOL name the assignment" {
+    # Pre-existing bug, fixed by the same change: `FOO=1 mycmd` reported "FOO=1" as the
+    # missing command, which is never the tool the reader needs named.
+    local log; log="$(mktemp)"
+    run -127 env "ErrorLogPath=$log" bash -c \
+        "source '$MODULE'; FOO=1 nosuchcmd-env$PROBE_UNIQ --flag"
+    grep -q "Command not found: nosuchcmd-env$PROBE_UNIQ" "$log"
+    ! grep -q "Command not found: FOO=1" "$log"
+    rm -f "$log"
 }
