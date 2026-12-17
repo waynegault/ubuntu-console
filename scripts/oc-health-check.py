@@ -791,7 +791,7 @@ def _check_wsl_dns() -> dict[str, object]:
     }
 
 
-def _default_llm_service_port() -> int:
+def _default_llm_service_port() -> int | None:
     """Resolve the production lane's port from the active box profile, or None when none resolves.
 
     NO BOX'S PORT AS A FALLBACK (2026-12-16, AGENTS.md §1).  This returned 18081 — the XPS's
