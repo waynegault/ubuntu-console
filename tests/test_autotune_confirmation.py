@@ -167,3 +167,36 @@ def test_simulation_confirmation_recovers_true_best_more_often() -> None:
     assert single_wins / trials == pytest.approx(0.612, abs=0.02)
     assert confirmed_wins / trials > single_wins / trials + 0.15
     assert confirmed_wins / trials > 0.75
+
+
+def test_candidate_records_carry_depth_mean_and_stddev() -> None:
+    probe, _ = _scripted({"a": [100.0, 110.0, 90.0], "b": [80.0, 80.0, 80.0]})
+    result = confirm_top_k(["a", "b"], probe, rounds=3, depth=8192)
+    assert result.depth == 8192
+    by_name = {c.name: c for c in result.candidates}
+    assert by_name["a"].depth == 8192
+    assert by_name["a"].mean_tps == pytest.approx(100.0)
+    assert by_name["a"].stddev_tps == pytest.approx(8.165, abs=0.01)
+    assert by_name["b"].stddev_tps == 0.0
+
+
+def test_depths_scored_separately_never_pooled() -> None:
+    from tools.autotune import DEFAULT_PROBE_DEPTHS, confirm_top_k_at_depths
+
+    assert DEFAULT_PROBE_DEPTHS == (0, 8192)
+    rates = {("a", 0): 120.0, ("b", 0): 100.0, ("a", 8192): 60.0, ("b", 8192): 90.0}
+    results = confirm_top_k_at_depths(["a", "b"], lambda name, depth: rates[(name, depth)], rounds=3)
+    assert results[0].winner == "a"
+    assert results[8192].winner == "b"
+    assert all(c.depth == d for d, r in results.items() for c in r.candidates)
+
+
+def test_depth_validation() -> None:
+    from tools.autotune import confirm_top_k_at_depths
+
+    with pytest.raises(ValueError, match="depth"):
+        confirm_top_k(["a"], lambda name: 1.0, depth=-1)
+    with pytest.raises(ValueError, match="depths"):
+        confirm_top_k_at_depths(["a"], lambda name, depth: 1.0, depths=[])
+    with pytest.raises(ValueError, match="unique"):
+        confirm_top_k_at_depths(["a"], lambda name, depth: 1.0, depths=[0, 0])
