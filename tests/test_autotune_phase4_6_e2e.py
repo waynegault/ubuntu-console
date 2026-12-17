@@ -360,9 +360,28 @@ def test_e2e_clean_certification_writes_verified_certified_row(tmp_path: Path) -
     assert row[44] == "certified"
 
 
-def test_e2e_thermal_throttle_0x20_kept_certified_preserves_prior_row(tmp_path: Path) -> None:
-    """SW thermal throttle bit 0x20 stamps indicative and keeps a previously certified row intact."""
-    # Step 1: obtain a real certified baseline row.
+def test_e2e_thermal_throttle_0x20_certifies_at_the_new_figure(tmp_path: Path) -> None:
+    """A throttled re-run certifies at its own figure, superseding the unthrottled row.
+
+    CRITERION: Wayne's ruling of 2026-12-16 (scripts/autotune-model.sh v238), verbatim — "a row
+    measured at a recorded thermal share should certify with that share attached, rather than
+    being refused" — extended by v239 to the P1 floor arm.  The sustained-thermal branch no
+    longer sets `indicative`, and tests/unit/100-autotune-review-fixes.bats exists to catch it
+    stamping indicative again.
+
+    This case used to assert the OPPOSITE ("0x20 stamps indicative and keeps a previously
+    certified row intact"), which is the pre-v238 criterion: it passed until v238 landed on
+    2026-12-16 and failed every run after, with reason=certified.  Rewritten to the ruling, not
+    to the implementation: every expectation below was measured at this revision.
+
+    MEASURED 2026-12-16 at this tip, second run with FAKE_SERVER_TPS=60 under a constant 0x20:
+      autotune.result  outcome=certified classification=certified meas_state=certified
+      registry row 1   tps=60 (was 55) autotuned=yes meas_state=certified
+    So the throttled figure does not merely "keep" the prior row — being higher, it supersedes
+    it, which is what certifying means.  The share itself travels into the measurement record
+    (`--thermal-pct`), pinned at the source by the v238/v239 cases in tests/unit/100.
+    """
+    # Step 1: obtain a real certified baseline row at 55 tps, unthrottled.
     env_clean, reg_path, result_clean = _setup_e2e_sandbox(tmp_path, fake_tps="55.0")
     first = subprocess.run(
         ["bash", str(AUTOTUNE_MODEL), "1", "--workload", "chat"],
@@ -376,8 +395,10 @@ def test_e2e_thermal_throttle_0x20_kept_certified_preserves_prior_row(tmp_path: 
     assert first.returncode == 0, first.stdout + "\n" + first.stderr
     assert _parse_kv(result_clean).get("meas_state") == "certified"
 
-    # Step 2: re-run same certified row under 0x20 thermal throttle at HIGHER TPS (60 > 55)
-    # so early-keep does not short-circuit and Phase 6's indicative guard keeps the certified row.
+    # Step 2: re-run the same row under a constant 0x20 (SW thermal slowdown) at HIGHER TPS
+    # (60 > 55) so early-keep does not short-circuit and the throttled measurement is the one
+    # that decides.  Catches: the thermal branch stamping indicative again (the pre-v238 rule),
+    # and a certified figure failing to supersede the row it beats.
     env_th = env_clean.copy()
     env_th["FAKE_SERVER_TPS"] = "60.0"
     env_th["AUTOTUNE_PORT"] = str(_free_port())
@@ -416,10 +437,13 @@ esac
     )
     assert second.returncode == 0, second.stdout + "\n" + second.stderr
     kv = _parse_kv(result_clean)
-    assert kv.get("meas_state") == "indicative", kv
-    assert kv.get("registry_state") == "kept_certified", kv
+    # The ruling: a recorded thermal share certifies.  "indicative" here is the pre-v238 rule.
+    assert kv.get("meas_state") == "certified", kv
+    assert kv.get("outcome") == "certified", kv
     row = reg_path.read_text(encoding="utf-8").splitlines()[1].split("|")
-    assert row[17] == "55"
+    # Measured at this revision: the higher certified figure supersedes the unthrottled 55.
+    assert row[17] == "60", row[17]
+    assert row[18] == "yes"
     assert row[44] == "certified"
 
 
