@@ -2,7 +2,8 @@
 # ─── Module: 02-error-handling ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-17): mask a `net use` password — the one credential shape with no flag.
 #   v12 (2026-12-13): classify all ERR-trap logging/dedup swallows so trap never recurses.
 # ==============================================================================
 # 2. ERROR HANDLING
@@ -52,6 +53,21 @@ function __tac_redact_command() {
 
     # Mask redis-style password arg (redis-cli -a secret).
     _cmd=$(printf '%s' "$_cmd" | sed -E 's/([[:space:]]-a[[:space:]]+)[^[:space:]]+/\1<redacted>/g')
+
+    # Mask a `net use` password. This is the one credential shape with NO flag: the
+    # password is a bare positional argument between the share and `/user:`.
+    # `net use W: \\host\share <password> /user:<user> /persistent:yes` is what
+    # workspace/Jarvis/scripts/nas-windows-drive-map.py:352,375 emits, and the ERR trap
+    # wrote two live NAS passwords into bash-errors.log at exactly this shape (found
+    # 2026-12-17; the copy in ~/.bash_history:2014,2016 is the same form).
+    #
+    # Anchored on the `/user:` that must FOLLOW the value, so the credential-free forms
+    # — `net use W: \\host\share /persistent:yes`, `net use W: /delete /y`, bare
+    # `net use`, and an already-`<redacted>` value — are left alone. Pinned by
+    # tests/unit/49-error-handling-redaction.bats.
+    _cmd=$(printf '%s' "$_cmd" | sed -E \
+        -e 's|(net[[:space:]]+use[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+)[^[:space:]]+([[:space:]]+/user:)|\1<redacted>\2|g')
+
     printf '%s' "$_cmd"
 }
 
