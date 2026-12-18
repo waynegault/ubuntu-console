@@ -493,6 +493,7 @@ jobs:
                tests/unit/107-staged-artefacts.bats \
                tests/unit/108-stub-seams.bats \
                tests/unit/109-hermetic-umbrella.bats \
+               tests/unit/110-basalt-lane.bats \
             2>&1 | tee "$RUNNER_TEMP/unit-tests.tap"
 
       - name: Upload the unit suite's output

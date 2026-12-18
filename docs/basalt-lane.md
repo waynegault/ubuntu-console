@@ -1,0 +1,56 @@
+# The Basalt engine on this box
+
+Basalt ([`jesdga95/basalt`](https://github.com/jesdga95/basalt), MIT) is a C++/CUDA engine for
+Blackwell GPUs. `docs/arm64.md` there builds Arm64 for "an integrated Blackwell GPU of compute
+capability 12.1", which is this machine: `RTX Spark N1X`, `compute_cap 12.1`.
+
+Measured **2026-12-18** on `asus-n1n-rtx-spark`:
+
+| | |
+|---|---|
+| prerequisites | driver 621.47 (CUDA 13.5), cuBLAS 13.2.1, glibc 2.43, GCC 15.2, CMake 4.2.3, Ninja, uv — `bin/basalt doctor` ends **"no problems found"** |
+| binary | `basalt-v0.8.0-linux-arm64.tar.gz` (89 MB) at `/home/wayne/basalt/v0.8.0`, symlinked as `/home/wayne/basalt/current`; `uv sync` once in that folder |
+| model | its **own** `.basalt` container — `jesdga/Qwen4-35B-A3B-NVFP4.basalt`, 32.0 GiB, in the store at `qwen4-35b-a3b/basalt-NVFP4/` |
+| load | 30.3 GiB in 24.5 s (6195 MB/s): cuda0 19.1 GiB, RAM 0.5 GiB, n-gram table 10.7 GiB |
+| decode | 97.0 tok/s (96 tok in 824 ms), prompt 170.7 tok/s, drafts 26/43 |
+
+## It loads only its own container
+
+`nvidia/Qwen4-35B-A3B-NVFP4` (the 46.9 GB NVFP4 safetensors bundle also in the store) **cannot** be
+fed to Basalt: the only documented converter is GGUF → `.basalt`
+(`tools/convert/convert.py`), and there is no safetensors → `.basalt` path. `model scan` does not see
+either pack, because it discovers GGUF only.
+
+## The card has to be Basalt's alone
+
+The carve is 24,576 MiB and the production Qwen4 lane holds 20,616 of it. Basalt reserves ~3.8 GiB of
+non-expert weights first and then needs ≥ 529 MiB for its expert cache, so beside the lane it found
+~160 MiB free and refused to load — it does not share the card at this carve size.
+
+`bin/basalt-lane.sh` therefore takes the card the same way the benches do: the shared
+`_tac_measurement_window_enter` / `_exit` window (suspend hold, CI gate, clean-room stand-down,
+clear-VRAM baseline) with a restore trap.
+
+```bash
+bin/basalt-lane.sh --smoke                 # load, one generation, print timings, restore
+bin/basalt-lane.sh --hold 600              # serve for ten minutes, then restore
+bin/basalt-lane.sh --smoke --ctx 8192      # a smaller session when VRAM is tight
+```
+
+Refusals it will give, each before anything is stood down: no `.basalt` pack (`BASALT_PACK`), no
+engine binary (`BASALT_BIN`), no resolved lane / unmatched host profile, another tenant's GPU lock
+(rc 5), and CI in flight (rc 7 — a row beside a CI job is contended, measured 8–15×).
+
+## Two flags are not the defaults you would guess
+
+- **`--ple-io ram` is required here.** The store is on `/dev/sdd`, which reports `ROTA=1`, and
+  `direct` reads the n-gram table at random; Basalt warns it "can stall a prompt for minutes". The
+  table then costs 10.73 GiB of RAM.
+- **`--vram-reserve-mib` does not exist in v0.8.0** (its `serve --help` carries `--gpu-share`,
+  `--config`, `--port`, `--kv-pool`, `--kv-resident`), although `docs/arm64.md` describes it.
+
+## Stopping it needs the process group
+
+`bin/basalt serve` spawns a python `serve.server` plus a child `bin/basalt --serve`. Killing the
+launcher alone left the engine holding 19 GiB and stranded the returning lane at `503 Loading model`
+for five minutes. The switch starts the pair in its own session and signals the **group**.

@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
+# Module Version: 2
+#   v2 (2026-12-18): every literal exit code is classified in place (2 usage, 5 another tenant's
+#     card, 130/143 signal) so the §18.3 code-count ratchet reads them rather than re-baselining
+#     them; no behaviour change.
+#   v1 (2026-12-18): first cut, from the measured trial on asus-n1n-rtx-spark.  Basalt v0.8.0
+#     loads 30.3 GiB in 24.5 s and decoded at 97.0 tok/s, but it REFUSED to start beside the
+#     production lane: the carve is 24,576 MiB, the Qwen4 lane holds 20,616 of it, and Basalt
+#     needs 529 MiB for its expert cache after reserving its own ~3.8 GiB of non-expert weights
+#     — it found ~160 MiB free.  So this is a card-taking switch, not a second server: it uses
+#     the SAME hardened window as bench-rows.sh (suspend hold, CI gate, clean-room stand-down,
+#     clear-VRAM baseline, and a restore trap), because a hand-rolled stop/start is exactly how
+#     the lane gets left down.
+#
+# WHY THE FLAGS ARE NOT DEFAULTS OF OURS.
+#   --ple-io ram is required HERE, not optional: the store is on /dev/sdd, which reports
+#   ROTA=1, and `direct` reads the n-gram table at random — Basalt itself warns it "can stall a
+#   prompt for minutes".  It costs 10.73 GiB of RAM, which this box has.
+#   --vram-reserve-mib does NOT exist in v0.8.0 (docs/arm64.md describes a newer revision), so
+#   the reservation cannot be tuned here.
+#
+# STOPPING IT NEEDS THE PROCESS GROUP.  `bin/basalt serve` spawns a python `serve.server` and a
+# child `bin/basalt --serve`; killing the launcher alone left the engine holding 19 GiB and made
+# the returning lane sit at 503 "Loading model" for five minutes.  This script starts the pair in
+# its own session and signals the GROUP.
+#
+# usage: basalt-lane.sh [--smoke] [--hold SECONDS] [--pack PATH] [--port N] [--ctx N]
+#   --smoke          load, run ONE generation, print its timings, and restore
+#   --hold SECONDS   serve for SECONDS (default 0 = until interrupted), then restore
+#   Any failure still runs the restore trap: the lane is put back before this script exits.
+set -uo pipefail
+
+__basalt_usage() {
+    sed -n '/^# usage:/,/^#   Any failure/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+case "${1:-}" in
+    -h|--help) __basalt_usage; exit 0 ;;
+esac
+
+__basalt_warn() { printf '%s\n' "$*" >&2; }
+
+# TAC_HARNESS_SNAPSHOT support, then shared helpers — the same preamble as bench-rows.sh, by
+# realpath so the ~/.local/bin symlink, worktrees and secondary clones all resolve.
+# shellcheck source=_tac-freeze.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_tac-freeze.sh"
+__tac_freeze_reexec "$@"
+
+_SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+_SCRIPT_REPO="$(cd "$_SCRIPT_DIR/.." && pwd)"
+
+# One heavy job at a time on this box; re-entrant through HEAVY_JOB_HELD.
+if [[ -z "${HEAVY_JOB_HELD:-}" ]]
+then
+    exec "$_SCRIPT_REPO/bin/heavy-job" "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
+fi
+
+REPO="${REPO:-$_SCRIPT_REPO}"
+# The host profile supplies this box's store and lane, so neither is pasted here.
+# shellcheck source=01-constants.sh
+source "$REPO/scripts/01-constants.sh"
+# shellcheck source=_tac-bin-lib.sh
+source "$_SCRIPT_DIR/_tac-bin-lib.sh"
+SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
+LANE="$(_tac_cuda_lane_unit)"
+if [[ -z "$LANE" ]]
+then
+    __basalt_warn "basalt-lane: REFUSING — no CUDA lane resolved (host profile not loaded)"
+    exit 1
+fi
+
+# ---- arguments ------------------------------------------------------------
+SMOKE=0
+HOLD_S=0
+PACK="${BASALT_PACK:-${LLAMA_MODEL_DIR:-}/qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt}"
+PORT="${BASALT_PORT:-18095}"
+CTX="${BASALT_MAX_CONTEXT:-32768}"
+KV="${BASALT_KV:-int8}"
+PLE_IO="${BASALT_PLE_IO:-ram}"
+while (( $# ))
+do
+    case "$1" in
+        --smoke) SMOKE=1; shift ;;
+        --hold) HOLD_S="${2:?--hold needs seconds}"; shift 2 ;;
+        --pack) PACK="${2:?--pack needs a path}"; shift 2 ;;
+        --port) PORT="${2:?--port needs a number}"; shift 2 ;;
+        --ctx) CTX="${2:?--ctx needs a number}"; shift 2 ;;
+        *) __basalt_warn "basalt-lane: unknown argument: $1"; exit 2 ;;   # 2 = usage error
+    esac
+done
+
+BASALT_BIN="${BASALT_BIN:-$HOME/basalt/current/bin/basalt}"
+if [[ ! -x "$BASALT_BIN" ]]
+then
+    __basalt_warn "basalt-lane: REFUSING — no Basalt binary at $BASALT_BIN (set BASALT_BIN)"
+    exit 1
+fi
+if [[ ! -f "$PACK" ]]
+then
+    __basalt_warn "basalt-lane: REFUSING — no .basalt pack at $PACK (set BASALT_PACK or --pack)"
+    exit 1
+fi
+if [[ -n "${TAC_HOST_PROFILE_MATCHED:-}" && "$TAC_HOST_PROFILE_MATCHED" != "1" ]]
+then
+    __basalt_warn "basalt-lane: REFUSING — the host profile did not match; nothing was stood down"
+    exit 1
+fi
+
+LOGDIR="${LLM_STATE_DIR:-$HOME/.llm}/autotune-logs"
+mkdir -p "$LOGDIR"
+LOG="$LOGDIR/basalt-lane-$(date -u +%Y%m%d-%H%M%S).log"
+SERVER_LOG="$LOGDIR/basalt-lane-server-$(date -u +%Y%m%d-%H%M%S).log"
+
+# ---- state this script owns, so the trap can undo exactly it --------------
+_BASALT_PGID=""
+_KEEPER_STARTED=0
+
+# __basalt_serve_pids — the server's pids, read from the wheel/engine command lines; used only
+# for the report, because the stop signals the process GROUP.
+__basalt_serve_pids() {
+    pgrep -f "basalt.*--model $PACK" | tr '\n' ' '
+}
+
+# __basalt_stop — signal the session this script started, then PROVE it is gone.
+# A group kill is the only reliable stop: the wrapper and the engine are two processes, and
+# leaving the engine alive keeps 19 GiB of the carve and strands the returning lane at 503.
+__basalt_stop() {
+    local _i
+    if [[ -z "$_BASALT_PGID" ]]
+    then
+        return 0
+    fi
+    # swallow-ok: the group may already be gone; that IS the state this function seeks
+    kill -- "-$_BASALT_PGID" 2>/dev/null
+    for (( _i = 1; _i <= 30; _i++ ))
+    do
+        # swallow-ok: rc 1 from this probe means the group is gone, which ends the wait
+        kill -0 -- "-$_BASALT_PGID" 2>/dev/null || break
+        sleep 1
+    done
+    # swallow-ok: this probe decides only whether a SIGKILL is needed; its stderr says nothing
+    if kill -0 -- "-$_BASALT_PGID" 2>/dev/null
+    then
+        __basalt_warn "basalt-lane: the server group $_BASALT_PGID outlived SIGTERM — sending SIGKILL"
+        # swallow-ok: an already-dead group is the desired end state; nothing is reported twice
+        kill -9 -- "-$_BASALT_PGID" 2>/dev/null
+    fi
+    _BASALT_PGID=""
+}
+
+# __basalt_release — undo everything in reverse order: server, keeper, window (which restores
+# the production lane).  Idempotent, so the EXIT trap can run it after a signal trap.
+__basalt_release() {
+    __basalt_stop
+    if (( _KEEPER_STARTED == 1 ))
+    then
+        # swallow-ok: a keeper that already stopped is the state sought; the window still restores
+        systemctl --user stop standby-keeper.service >/dev/null 2>&1
+        _KEEPER_STARTED=0
+    fi
+    _tac_measurement_window_exit
+}
+
+# __basalt_health — echo the /health body; rc 0 when it reports loaded.
+__basalt_health() {
+    local _h
+    # swallow-ok: "connection refused" while the engine boots is the not-yet-loaded answer
+    _h="$(curl -s --max-time 4 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
+    printf '%s' "$_h"
+    [[ "$_h" == *'"loaded":true'* ]]
+}
+
+# __basalt_wait_loaded <seconds> — poll until the engine reports loaded.
+__basalt_wait_loaded() {
+    local _bound="${1:-180}" _i
+    for (( _i = 1; _i <= _bound; _i++ ))
+    do
+        __basalt_health >/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# __basalt_smoke — one generation through the OpenAI surface, printing its own timings.
+# The JSON the engine returns carries `timings` with prompt_per_second / predicted_per_second,
+# which is what a figure has to be quoted from — not a wall clock around the curl.
+__basalt_smoke() {
+    local _out
+    _out="$(mktemp)"
+    if ! curl -sS --max-time 180 "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H 'Content-Type: application/json' \
+        -d '{"messages":[{"role":"user","content":"In two sentences, what is a GPU memory carve?"}],"max_tokens":96,"temperature":0.2,"stream":false}' \
+        -o "$_out" 2>>"$LOG"
+    then
+        rm -f "$_out"
+        return 1
+    fi
+    # The repo's own interpreter (AGENTS §2): TAC_PYTHON from the profile layer, never a bare
+    # python3 that may resolve to a different 3.x than the one this repo is provisioned against.
+    "${TAC_PYTHON:-$REPO/.venv/bin/python3}" - "$_out" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+t = d.get("timings") or {}
+print("prompt  %d tok @ %.1f tok/s" % (t.get("prompt_n", 0), t.get("prompt_per_second", 0.0)))
+print("decode  %d tok in %.0f ms -> %.1f tok/s"
+      % (t.get("predicted_n", 0), t.get("predicted_ms", 0.0), t.get("predicted_per_second", 0.0)))
+print("drafts  %d accepted of %d" % (t.get("draft_n_accepted", 0), t.get("draft_n", 0)))
+PY
+    local _rc=$?
+    rm -f "$_out"
+    return "$_rc"
+}
+
+trap '__basalt_release' EXIT
+trap 'exit 143' TERM   # 143 = 128 + SIGTERM: run the EXIT restore trap, then die
+trap 'exit 130' INT    # 130 = 128 + SIGINT: the same, for Ctrl-C
+
+{
+    echo "=== basalt-lane started $(date -Iseconds)"
+    echo "=== pack   : $PACK"
+    echo "=== binary : $BASALT_BIN"
+    echo "=== lane held down: $LANE   suspend: $SUSPEND   port: $PORT"
+    echo "=== kv=$KV ctx=$CTX ple-io=$PLE_IO"
+    echo "=== log    : $LOG"
+    echo "=== server log: $SERVER_LOG"
+} | tee -a "$LOG"
+
+# Another tenant's GPU lock is not ours to stand down for — same rule and exit code as
+# bench-rows.sh (5 = the card belongs to someone else).
+if _tac_gpu_foreign_owner
+then
+    __basalt_warn "basalt-lane: REFUSING — the GPU belongs to another agent's run; nothing was stood down"
+    exit 5   # 5 = another tenant owns the card: not ours to take, and not a restart's to fix
+fi
+
+# The hardened window: suspend hold, CI gate (rc 7), clean-room stand-down, clear-VRAM baseline.
+_win_rc=0
+_tac_measurement_window_enter "basalt-lane" "$SUSPEND" "$REPO" "$LANE" "$LOG" 90 2 || _win_rc=$?
+if (( _win_rc != 0 ))
+then
+    echo "=== basalt-lane refusing (window rc=$_win_rc)" >> "$LOG"
+    exit "$_win_rc"
+fi
+echo "=== card at start: $(_tac_gpu_used_mib) MiB used" | tee -a "$LOG"
+
+# The card must not clamp mid-serve: Basalt holds a wake request only on Windows, so under WSL
+# the keeper is the only thing standing between a load and a 3 W card (measured 2026-12-15/16).
+# swallow-ok: a keeper that will not start is reported on the next line and the run continues
+if systemctl --user start standby-keeper.service >/dev/null 2>&1
+then
+    _KEEPER_STARTED=1
+else
+    __basalt_warn "basalt-lane: WARNING — standby-keeper did not start; the card may clamp"
+fi
+
+# Own session, so the wrapper AND the engine go down together.
+setsid "$BASALT_BIN" serve "$PACK" --kv "$KV" --max-context "$CTX" --ple-io "$PLE_IO" \
+    --port "$PORT" >"$SERVER_LOG" 2>&1 &
+_BASALT_PGID=$!
+echo "=== server group $_BASALT_PGID; pids: $(__basalt_serve_pids)" | tee -a "$LOG"
+
+if ! __basalt_wait_loaded 240
+then
+    __basalt_warn "basalt-lane: the engine did not report loaded within 240 s — see $SERVER_LOG"
+    tail -20 "$SERVER_LOG" >> "$LOG"
+    exit 1
+fi
+echo "=== loaded: $(__basalt_health)" | tee -a "$LOG"
+
+if (( SMOKE == 1 ))
+then
+    if __basalt_smoke
+    then
+        echo "=== smoke: ok" | tee -a "$LOG"
+    else
+        __basalt_warn "basalt-lane: the smoke generation failed — see $LOG"
+        exit 1
+    fi
+else
+    echo "=== serving http://127.0.0.1:$PORT/v1 — Ctrl-C restores the lane" | tee -a "$LOG"
+    if (( HOLD_S > 0 ))
+    then
+        sleep "$HOLD_S"
+    else
+        while :; do sleep 5; done
+    fi
+fi
+
+# The EXIT trap stops the server, the keeper, and restores the lane.  Nothing to do here.
+exit 0
+
+# end of file
