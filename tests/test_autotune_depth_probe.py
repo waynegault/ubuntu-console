@@ -95,3 +95,27 @@ def test_depth_callable_feeds_confirmation_per_depth() -> None:
     deep = {c.name: c for c in results[8192].candidates}
     assert deep["deep-steady"].depth == 8192
     assert deep["deep-steady"].stddev_tps == 0.0
+
+
+def test_malformed_rows_never_crash_or_fabricate_depth_zero() -> None:
+    rows = [
+        {"n_prompt": "512", "n_gen": 0, "n_depth": 0, "avg_ts": 900.0},
+        {"n_prompt": 0, "n_gen": 128, "n_depth": -1, "avg_ts": 100.0},
+        {"n_prompt": 0, "n_gen": 128, "avg_ts": 100.0},
+        {"n_prompt": 0, "n_gen": 128, "n_depth": 0, "avg_ts": float("nan")},
+        {"n_prompt": 0, "n_gen": 128, "n_depth": 0, "avg_ts": 100.0, "stddev_ts": float("inf")},
+        {"n_prompt": 0, "n_gen": 128, "n_depth": 0, "avg_ts": 999.0},
+    ]
+    records = parse_llama_bench_rows(rows)
+    assert [(r.test, r.depth, r.mean_tps, r.stddev_tps) for r in records] == [("tg", 0, 100.0, 0.0)]
+
+
+def test_build_args_rejects_bad_model_reps_ngl_extra() -> None:
+    for kwargs in ({"model": "  "}, {"model": "m", "reps": True}, {"model": "m", "ngl": -1}, {"model": "m", "extra": "'unclosed"}):
+        with pytest.raises(ValueError):
+            build_llama_bench_args(**kwargs)
+
+
+def test_run_depth_probe_rejects_bad_timeout() -> None:
+    with pytest.raises(ValueError):
+        run_depth_probe("m.gguf", runner=lambda argv: "[]", timeout_s=0)
