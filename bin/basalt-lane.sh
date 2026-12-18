@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-18): sampler subshell redirected >/dev/null 2>&1 — under
+#     command substitution it inherited the pipe and $(...) never returned,
+#     hanging autotune 40+ min with the engine loaded. Probe/confirm output
+#     teed to terminal as well as log (progress, no silent waits).
 #   v4 (2026-12-18): --serve is not a measurement: model use passes it, the
 #     window skips the CI contention gate/runner hold (still suspend, lane
 #     stand-down, drain), and stdin is /dev/null so no /dev/tty prompt can
@@ -306,7 +310,7 @@ __basalt_sample_clocks() {
                 2>/dev/null | tr -d ' ' >> "$_csv" # swallow-ok: missing row
             sleep 1
         done
-    ) &
+    ) >/dev/null 2>&1 &
     printf '%s\n' "$!"
 }
 
@@ -332,7 +336,7 @@ then
         _sampler="$(__basalt_sample_clocks "$_work/$_kv.csv")"
         if PYTHONPATH="$REPO" "$_py" -m tools.autotune basalt-probe \
             --port "$PORT" --depths 0,8192 --reps "${BASALT_REPS:-3}" \
-            --out "$_work/$_kv.json" >>"$LOG" 2>&1
+            --out "$_work/$_kv.json" 2>&1 | tee -a "$LOG"
         then
             _confirm_args+=(--candidate "$_kv=$_work/$_kv.json,$_work/$_kv.csv")
         else
@@ -351,7 +355,7 @@ then
     _rc=0
     PYTHONPATH="$REPO" "$_py" -m tools.autotune basalt-confirm \
         "${_confirm_args[@]}" --ctx "$CTX" --out "${OUT:-$LOGDIR/basalt-autotune.json}" \
-        >>"$LOG" 2>&1 || _rc=$?
+        2>&1 | tee -a "$LOG" || _rc=$?
     rm -rf "$_work"
     # 0 certified, 3 provisional: both are records; only failure is 1.
     if (( _rc == 0 || _rc == 3 )); then exit 0; fi

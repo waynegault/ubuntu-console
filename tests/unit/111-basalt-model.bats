@@ -383,3 +383,20 @@ STUB
     [ "$(__model_basalt_row_kv "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt")" = "nvfp4" ] \
         || { echo "tuned kv not read back: $(basalt_row)"; return 1; }
 }
+
+@test "basalt: clock sampler start returns promptly under command substitution" {
+    # 2026-12-18 hang: sampler subshell inherited the $(...) pipe, so the
+    # substitution never returned and autotune sat 40+ min, engine loaded.
+    mkdir -p "$TMP/bin"
+    printf '#!/bin/sh\necho "1000,2000,50"\n' > "$TMP/bin/nvidia-smi"
+    chmod +x "$TMP/bin/nvidia-smi"
+    sed -n '/^__basalt_sample_clocks()/,/^}/p' "$REPO_ROOT/bin/basalt-lane.sh" > "$TMP/sampler.sh"
+    run timeout 5 env PATH="$TMP/bin:$PATH" bash -c '
+        source "$1"
+        pid="$(__basalt_sample_clocks "$2")"
+        kill "$pid" 2>/dev/null
+        printf "%s\n" "$pid"
+    ' _ "$TMP/sampler.sh" "$TMP/clocks.csv"
+    [ "$status" -eq 0 ] || { echo "sampler start hung/failed: $output"; return 1; }
+    [[ "$output" =~ ^[0-9]+$ ]] || { echo "no sampler pid: $output"; return 1; }
+}

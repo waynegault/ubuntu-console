@@ -129,7 +129,7 @@ def probe_endpoint(
     depths: Sequence[int] = (0, 8192),
     reps: int = 3,
     transport: Transport | None = None,
-    timeout_s: float = 600.0,
+    timeout_s: float = 120.0,
 ) -> list[DepthProbeRecord]:
     """pp/tg records per depth from the serving endpoint, reps each."""
     if reps < 1:
@@ -140,7 +140,7 @@ def probe_endpoint(
         pp: list[float] = []
         tg: list[float] = []
         prompt_n = predicted_n = 0
-        for _ in range(reps):
+        for rep in range(1, reps + 1):
             body = send(
                 "/v1/chat/completions",
                 {
@@ -151,6 +151,11 @@ def probe_endpoint(
                 },
             )
             pp_tps, tg_tps, prompt_n, predicted_n = parse_timings(body, depth=depth)
+            print(
+                f"=== basalt-probe depth={depth} rep {rep}/{reps}: "
+                f"pp {pp_tps:.1f} tok/s tg {tg_tps:.1f} tok/s",
+                flush=True,
+            )
             pp.append(pp_tps)
             tg.append(tg_tps)
         for test, values, n_prompt, n_gen in (
