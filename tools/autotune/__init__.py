@@ -30,6 +30,7 @@ from tools.autotune.depth_confirm import (
     find_llama_bench,
     parse_finalist,
 )
+from tools.autotune.telemetry import ProbeTelemetry, telemetry_from_samples
 from tools.autotune.depth_probe import (
     DepthProbeError,
     DepthProbeRecord,
@@ -152,6 +153,8 @@ __all__ = [
     "DepthProbeError",
     "DepthProbeRecord",
     "DepthRecordError",
+    "ProbeTelemetry",
+    "telemetry_from_samples",
     "FailureClassificationResult",
     "Finalist",
     "GateBacktest",
