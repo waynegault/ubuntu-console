@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 7
+# Module Version: 8
 #   v4 (2026-12-18): --serve is not a measurement: model use passes it, the
 #     window skips the CI contention gate/runner hold (still suspend, lane
 #     stand-down, drain), and stdin is /dev/null so no /dev/tty prompt can
@@ -33,9 +33,12 @@
 # the returning lane sit at 503 "Loading model" for five minutes.  This script starts the pair in
 # its own session and signals the GROUP.
 #
-# usage: basalt-lane.sh [--smoke] [--serve] [--hold SECONDS] [--pack PATH] [--port N] [--ctx N]
+# usage: basalt-lane.sh [--smoke] [--serve] [--autotune] [--hold SECONDS]
+#        [--pack PATH] [--port N] [--ctx N] [--kv TYPE] [--out RECORD.json]
 #   --serve          serving, not measuring: no CI contention gate/prompt
 #   --smoke          load, run ONE generation, print its timings, and restore
+#   --autotune       sweep KV types in ONE window, endpoint-probe each at
+#                    depth 0/8192, write the depth-confirm record to --out
 #   --hold SECONDS   serve for SECONDS (default 0 = until interrupted), then restore
 #   Any failure still runs the restore trap: the lane is put back before this script exits.
 set -uo pipefail
@@ -83,6 +86,8 @@ fi
 # ---- arguments ------------------------------------------------------------
 SMOKE=0
 SERVE=0
+AUTOTUNE=0
+OUT=""
 HOLD_S=0
 PACK="${BASALT_PACK:-${LLAMA_MODEL_DIR:-}/qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt}"
 PORT="${BASALT_PORT:-18095}"
@@ -93,6 +98,9 @@ while (( $# ))
 do
     case "$1" in
         --smoke) SMOKE=1; shift ;;
+        --autotune) AUTOTUNE=1; shift ;;
+        --kv) KV="${2:?--kv needs a type}"; shift 2 ;;
+        --out) OUT="${2:?--out needs a path}"; shift 2 ;;
         --serve) SERVE=1; shift ;;
         --hold) HOLD_S="${2:?--hold needs seconds}"; shift 2 ;;
         --pack) PACK="${2:?--pack needs a path}"; shift 2 ;;
@@ -254,8 +262,8 @@ fi
 # number that is never taken, so --serve (and plain hold) skips the CI gate
 # and runner hold; --smoke quotes timings, so it keeps them. Either way the
 # lane never prompts: stdin is detached before the window opens.
-if (( SMOKE == 0 )); then SERVE=1; fi
-if (( SERVE == 1 && SMOKE == 0 )); then export TAC_WINDOW_PURPOSE=serve; fi
+if (( SMOKE == 0 && AUTOTUNE == 0 )); then SERVE=1; fi
+if (( SERVE == 1 && SMOKE == 0 && AUTOTUNE == 0 )); then export TAC_WINDOW_PURPOSE=serve; fi
 exec </dev/null
 # The hardened window: suspend hold, CI gate (rc 7, measurement only),
 # clean-room stand-down, clear-VRAM baseline.
@@ -278,10 +286,79 @@ else
     __basalt_warn "basalt-lane: WARNING — standby-keeper did not start; the card may clamp"
 fi
 
-# Own session, so the wrapper AND the engine go down together.
-setsid "$BASALT_BIN" serve "$PACK" --kv "$KV" --max-context "$CTX" --ple-io "$PLE_IO" \
-    --port "$PORT" >"$SERVER_LOG" 2>&1 &
-_BASALT_PGID=$!
+# __basalt_start <kv> — own session, so wrapper AND engine go down together.
+__basalt_start() {
+    setsid "$BASALT_BIN" serve "$PACK" --kv "$1" --max-context "$CTX" \
+        --ple-io "$PLE_IO" --port "$PORT" >"$SERVER_LOG" 2>&1 &
+    _BASALT_PGID=$!
+}
+
+# __basalt_sample_clocks <csv> — background SM clock sampler for the
+# thermal clamp gate; echoes its pid.  Absent nvidia-smi = no samples,
+# which telemetry reads as unknown, never fabricated.
+__basalt_sample_clocks() {
+    local _csv="$1"
+    : > "$_csv"
+    (
+        while :; do
+            nvidia-smi --query-gpu=clocks.sm,clocks.max.sm,temperature.gpu \
+                --format=csv,noheader,nounits \
+                2>/dev/null | tr -d ' ' >> "$_csv" # swallow-ok: missing row
+            sleep 1
+        done
+    ) &
+    printf '%s\n' "$!"
+}
+
+if (( AUTOTUNE == 1 ))
+then
+    # One window, every KV candidate: restoring production between
+    # candidates would cost a multi-minute reload each.  basalt-bench
+    # format is undocumented, so candidates are endpoint-probed
+    # (tools/autotune/basalt_bench.py) at depth 0 and 8192.
+    _py="${TAC_PYTHON:-$REPO/.venv/bin/python3}"
+    _work="$(mktemp -d)"
+    _confirm_args=()
+    for _kv in ${BASALT_KV_LIST:-int8 fp16 nvfp4 k8v4}
+    do
+        echo "=== autotune candidate kv=$_kv ctx=$CTX" | tee -a "$LOG"
+        __basalt_start "$_kv"
+        if ! __basalt_wait_loaded 240
+        then
+            __basalt_warn "basalt-lane: kv=$_kv did not load; candidate unmeasured"
+            __basalt_stop
+            continue
+        fi
+        _sampler="$(__basalt_sample_clocks "$_work/$_kv.csv")"
+        if PYTHONPATH="$REPO" "$_py" -m tools.autotune basalt-probe \
+            --port "$PORT" --depths 0,8192 --reps "${BASALT_REPS:-3}" \
+            --out "$_work/$_kv.json" >>"$LOG" 2>&1
+        then
+            _confirm_args+=(--candidate "$_kv=$_work/$_kv.json,$_work/$_kv.csv")
+        else
+            __basalt_warn "basalt-lane: kv=$_kv probe failed; candidate unmeasured"
+        fi
+        # swallow-ok: sampler may already be gone; its csv is what matters
+        kill "$_sampler" 2>/dev/null # swallow-ok: sampler may already be gone
+        __basalt_stop
+    done
+    if (( ${#_confirm_args[@]} == 0 ))
+    then
+        __basalt_warn "basalt-lane: no KV candidate measured; nothing recorded"
+        rm -rf "$_work"
+        exit 1
+    fi
+    _rc=0
+    PYTHONPATH="$REPO" "$_py" -m tools.autotune basalt-confirm \
+        "${_confirm_args[@]}" --ctx "$CTX" --out "${OUT:-$LOGDIR/basalt-autotune.json}" \
+        >>"$LOG" 2>&1 || _rc=$?
+    rm -rf "$_work"
+    # 0 certified, 3 provisional: both are records; only failure is 1.
+    if (( _rc == 0 || _rc == 3 )); then exit 0; fi
+    exit "$_rc"
+fi
+
+__basalt_start "$KV"
 echo "=== server group $_BASALT_PGID; pids: $(__basalt_serve_pids)" | tee -a "$LOG"
 
 if ! __basalt_wait_loaded 240

@@ -1,5 +1,11 @@
 """Typed Pydantic v2 decision math and HTTP/SSE probing for LLM autotune."""
 
+from tools.autotune.basalt_bench import (
+    BASALT_KV_CANDIDATES,
+    BasaltBenchError,
+    confirm_basalt_candidates,
+    probe_endpoint,
+)
 from tools.autotune.basalt_lane import (
     QWEN4_BASALT_NVFP4,
     BasaltLaneError,
@@ -137,6 +143,10 @@ from tools.autotune.verdicts import (
 )
 
 __all__ = [
+    "probe_endpoint",
+    "confirm_basalt_candidates",
+    "BasaltBenchError",
+    "BASALT_KV_CANDIDATES",
     "DEFAULT_PROBE_DEPTHS",
     "QWEN4_BASALT_NVFP4",
     "AutotuneResult",

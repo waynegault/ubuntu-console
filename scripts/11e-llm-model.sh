@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 214
+# Module Version: 215
 #   v214 (2026-12-18): Basalt /health probe matches the real json.dumps
 #     shape ('"loaded": true', space after colon) and rejects loading.
 #     PR #16 validation 4: server loaded in 11.7 s, probe waited 240 s.
@@ -1446,7 +1446,8 @@ function __model_use_basalt() {
     setsid "${BASH:-bash}" -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
         _ "$(__model_basalt_lane_pid_file)" "${_lane_cmd[@]}" \
         --pack "$LLAMA_MODEL_DIR/$file" \
-        --serve --port "${BASALT_PORT:-18095}" --ctx "$_ctx" >> "$_log" 2>&1 </dev/null &
+        --serve --port "${BASALT_PORT:-18095}" --ctx "$_ctx" \
+        --kv "${BASALT_KV:-$(__model_basalt_row_kv "$file")}" >> "$_log" 2>&1 </dev/null &
     local _pid="" _pw=0
     while (( _pw < 50 ))
     do
@@ -1495,6 +1496,89 @@ function __model_use_basalt() {
     tail -20 "$_log" >&2
     __model_basalt_stop_lane
     return 1
+}
+
+# __model_basalt_row_is <num> — true when registry row N is a pack.
+function __model_basalt_row_is() {
+    awk -F'|' -v n="$1" \
+        '$1 == n && ($15 == "basalt" || $3 ~ /\.basalt$/) {f=1} END {exit !f}' \
+        "$LLM_REGISTRY"
+}
+
+# __model_basalt_row_kv <file> — tuned KV type from quant_cache
+# (basalt/<kv>/<kv>), default int8 (the captured serving config).
+function __model_basalt_row_kv() {
+    local _qc=""
+    # swallow-ok: absent row reads empty and defaults below
+    _qc=$(__llm_registry_field "$1" quant_cache 2>/dev/null || true) # swallow-ok: see note above
+    local _kv="${_qc#*/}"; _kv="${_kv%%/*}"
+    case "$_kv" in int8|fp16|nvfp4|k8v4) printf '%s\n' "$_kv" ;; *) printf 'int8\n' ;; esac
+}
+
+# __model_basalt_autotune <num> [kv-list] — sweep KV types through the
+# lane's one-window autotune, then save the depth-confirm record into
+# the registry row (tps/prefill/meas_state), so model list shows a
+# measured TOK/S and verdict instead of untuned.  basalt-bench format
+# is undocumented; candidates are endpoint-probed at depth 0/8192.
+function __model_basalt_autotune() {
+    local _num="$1" _kv_list="${2:-}"
+    local _row=""
+    _row=$(awk -F'|' -v n="$_num" '$1 == n {print; exit}' "$LLM_REGISTRY")
+    [[ -n "$_row" ]] || return 1
+    local _name _file _ctx _backend
+    IFS='|' read -r _ _name _file _ _ _ _ _ _ctx _ _ _ _ _ _backend _ <<< "$_row"
+    __model_is_basalt_row "$_backend" "$_file" || return 1
+    local _recorded=""
+    # swallow-ok: absent hash reads empty, i.e. nothing to verify
+    _recorded=$(__llm_registry_field "$_file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above
+    __model_basalt_validate "$_file" "$_recorded" || return 1
+    __model_basalt_lock_preflight || return 1
+    __model_basalt_stop_lane || return 1
+    local _lane="${BASALT_LANE_BIN:-}"
+    if [[ -z "$_lane" ]]
+    then
+        local _src; _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _lane="${_src%/*}/../bin/basalt-lane.sh"
+    fi
+    local -a _lane_cmd=("$_lane")
+    [[ -x "$_lane" ]] || _lane_cmd=("${BASH:-bash}" "$_lane")
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"; mkdir -p "$_state"
+    local _record="$_state/basalt-autotune-${_num}.json"
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    __tac_info "Basalt" \
+        "[autotuning #${_num} ${_name}: KV sweep at ctx ${_ctx}, depth 0/8192]" \
+        "$C_Highlight"
+    if [[ -n "$_kv_list" ]]
+    then
+        BASALT_KV_LIST="$_kv_list" "${_lane_cmd[@]}" --autotune \
+            --pack "$LLAMA_MODEL_DIR/$_file" --port "${BASALT_PORT:-18095}" \
+            --ctx "$_ctx" --out "$_record" || return 1
+    else
+        "${_lane_cmd[@]}" --autotune \
+            --pack "$LLAMA_MODEL_DIR/$_file" --port "${BASALT_PORT:-18095}" \
+            --ctx "$_ctx" --out "$_record" || return 1
+    fi
+    [[ -s "$_record" ]] || return 1
+    local _py="${TAC_PYTHON:-python3}" _vals=""
+    _vals=$("$_py" - "$_record" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+print("|".join(str(r.get(k) if r.get(k) is not None else "") for k in
+      ("serving_kv", "tps", "prefill_tps", "meas_spread_pct",
+       "meas_drift_pct", "meas_state", "status")))
+PYEOF
+    ) || return 1
+    local _kv _tps _prefill _spread _drift _state_v _status
+    IFS='|' read -r _kv _tps _prefill _spread _drift _state_v _status <<< "$_vals"
+    [[ -n "$_kv" && -n "$_tps" ]] || return 1
+    # batch/ubatch/fit are llama.cpp knobs with no Basalt meaning: 0.
+    __llm_autotune_profile_save "$_file" basalt "$_ctx" 0 0 1 0 "$_tps" "" \
+        "$_prefill" "" "" "" "" "" "basalt/$_kv/$_kv" "" "" "" "" "" "" "" \
+        "chat" "" "" 3 "$_spread" "$_drift" "$_state_v" || return 1
+    __tac_info "Basalt" \
+        "[#${_num} ${_name}: kv=$_kv ${_tps} tok/s, $_status ($_state_v) — record $_record]" \
+        "$C_Success"
+    return 0
 }
 
 function __model_scan() {
@@ -2765,7 +2849,7 @@ function __model_list() {
         "GPU      \"all\" = every layer runs on the card; a number = the rest runs on the CPU."
         "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
         "ENGINE   llama = a GGUF served by llama.cpp; basalt = a .basalt pack served"
-        "         through bin/basalt-lane.sh (Spark/aarch64 only, never autotuned)."
+        "         through bin/basalt-lane.sh (Spark/aarch64 only; KV autotune)."
         ""
         "> loaded now"
         "*  default"
@@ -6704,6 +6788,14 @@ function model() {
                     ;;
                 *) ;;
             esac
+            if (( $# == 1 )) && [[ "$1" =~ ^[0-9]+$ ]] \
+                && __model_basalt_row_is "$1"
+            then
+                local _bfile=""
+                _bfile=$(awk -F'|' -v n="$1" '$1 == n {print $3; exit}' "$LLM_REGISTRY")
+                __model_basalt_autotune "$1" "$(__model_basalt_row_kv "$_bfile")"
+                return $?
+            fi
             __model_bench "$@"
             ;;
 
@@ -6757,6 +6849,14 @@ function model() {
                     __tac_info "Autotune" "[RETIRED row — ${_at_why}]" "$C_Warning"
                     __tac_info "Autotune" "[running it because you named it explicitly; a sweep skips it]" "$C_Warning"
                 fi
+            fi
+            if [[ "${1:-}" =~ ^[0-9]+$ ]] && __model_basalt_autotune "$1"
+            then
+                return 0
+            elif [[ "${1:-}" =~ ^[0-9]+$ ]] \
+                && __model_basalt_row_is "$1"
+            then
+                return 1
             fi
             __model_autotune_clean_room "$@"
             ;;
