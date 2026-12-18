@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 212
+# Module Version: 213
 #   v209 (2026-12-18): model use on a Basalt row passes --serve and stdin
 #     /dev/null; GGUF card claim stamps purpose=serve in the suspend marker.
 #   v208 (2026-12-18): Basalt use preflights the heavy-job lock and records
@@ -1209,7 +1209,7 @@ function __model_is_basalt_row() {
 # or any aarch64 shared-memory CUDA profile (the shape a successor Spark
 # profile would declare).  An unmatched/absent profile is unsupported.
 function __model_basalt_host_supported() {
-    [[ "${TAC_HOST_PROFILE_ID:-}" == "asus-n1n-rtx-spark" ]] && return 0 # box-literal-ok: Basalt pack is Spark-only by design
+    [[ "${TAC_HOST_PROFILE_ID:-}" == "asus-n1n-rtx-spark" ]] && return 0 # box-literal-ok: Spark-only pack
     [[ "${TAC_HOST_PROFILE_ARCH:-}" == "aarch64" \
         && "${TAC_HOST_PROFILE_SHARED_MEMORY:-}" == "1" \
         && "${TAC_HOST_PROFILE_CUDA:-}" == "1" ]]
@@ -1238,7 +1238,7 @@ function __model_basalt_validate() {
     local _rel="$1" _recorded="${2:-}"
     if ! __model_basalt_host_supported
     then
-        local _msg="[Basalt packs need the Spark/aarch64 host (asus-n1n-rtx-spark);" # box-literal-ok: Basalt pack is Spark-only by design
+        local _msg="[Basalt packs need the Spark/aarch64 host (asus-n1n-rtx-spark);" # box-literal-ok: Spark-only pack
         _msg+=" this profile is ${TAC_HOST_PROFILE_ID:-unmatched} — active model unchanged]"
         __tac_info "Error" "$_msg" "$C_Error"
         return 1
