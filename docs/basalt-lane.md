@@ -68,7 +68,15 @@ previous row's hash, or leaves the column empty. `model scan --hash-basalt`
 computes it; `BASALT_VERIFY_SHA256=1 model use N` re-reads the pack and
 refuses on a mismatch.
 
+`model` is a shell function sourced when the shell starts, so a
+`git checkout`/`git pull` alone does **not** change the running shell's
+copy: run `reload` (or `exec bash`) first, or the old scan/list runs and
+the pack stays invisible with no ENGINE column (measured on the ASUS
+2026-12-18, PR #16 validation). A reloaded scan names its Basalt outcome:
+registered count, or the skip reason per pack.
+
 ```bash
+reload                # exec bash — pick up checked-out/pulled scripts
 model scan            # registers the pack
 model list            # ENGINE column: basalt vs llama
 model use N           # validate, then serve through bin/basalt-lane.sh

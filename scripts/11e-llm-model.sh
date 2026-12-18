@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 206
+# Module Version: 207
+#   v207 (2026-12-18): scan reports its .basalt outcome visibly — registered
+#     count, or each skip reason (host profile, in-flight, flat duplicate,
+#     unreadable size) — never silence.  PR #16 hardware validation: Wayne
+#     checked out the branch in a shell whose `model` function was sourced
+#     before the checkout, so the old scan ran and the pack stayed invisible
+#     with no line explaining anything; docs now state the reload step
+#     (`reload` / exec bash) after checkout/pull, and a reloaded scan names
+#     what it did with every pack it found.
 #   v206 (2026-12-18): .basalt packs are first-class registry rows (Wayne:
 #     "model scan should see .basalt packs and be able to set it as an active
 #     model").  Scan discovers *.basalt under the store on the Spark/aarch64
@@ -1049,7 +1057,13 @@ function __model_is_embedding() {
     # from a plain shell found 3).  Read the whole window first: no early close, no SIGPIPE.
     local _window=""
     # swallow-ok: an unreadable file yields an empty window, i.e. "not an embedding export"
-    _window="$(dd if="$fpath" bs=262144 count=1 2>/dev/null)" || return 1
+    # tr -d strips the header's NUL bytes before command substitution sees
+    # them: raw binary in $() printed "ignored null byte in input" once per
+    # GGUF per scan (measured 2026-12-18).  The pooling_type key is ASCII,
+    # so deleting NULs cannot hide or fabricate it.
+    # swallow-ok: an unreadable file yields an empty window, i.e. not an embedding export
+    _window="$(dd if="$fpath" bs=262144 count=1 2>/dev/null \
+        | tr -d '\000')" || return 1
     [[ "$_window" == *pooling_type* ]]
 }
 
@@ -1715,11 +1729,12 @@ function __model_scan() {
     # model that box can never load, so there it is counted as skipped, by
     # name, and no row is written.  No 300 MB floor and no GGUF metadata
     # read: a .basalt file IS the pack, and its header is Basalt's own.
-    local _skip_basalt_host=0
+    local _skip_basalt_host=0 _basalt_found=0 _basalt_registered=0 _skip_basalt_other=0
     local _pack _prel _pfname
     while IFS= read -r _pack
     do
         [[ -f "$_pack" ]] || continue
+        ((++_basalt_found))
         _prel="${_pack#"$LLAMA_MODEL_DIR"/}"
         _pfname="${_prel##*/}"
         if ! __model_basalt_host_supported
@@ -1732,10 +1747,20 @@ function __model_scan() {
             __tac_info "Skipping" "possibly in-flight $_prel (mtime inside LLM_SCAN_WRITE_GUARD_SEC)" "$C_Warning"
             continue
         fi
-        [[ "$_prel" == */* && -e "$LLAMA_MODEL_DIR/$_pfname" ]] && continue
+        if [[ "$_prel" == */* && -e "$LLAMA_MODEL_DIR/$_pfname" ]]
+        then
+            ((++_skip_basalt_other))
+            __tac_info "Skipping" "nested duplicate pack $_prel — flat copy at store root registers" "$C_Dim"
+            continue
+        fi
         local _pbytes
         _pbytes=$(__model_scan_row_bytes "$LLAMA_MODEL_DIR" "$_prel")
-        [[ -n "$_pbytes" ]] && (( _pbytes > 0 )) || continue
+        if [[ -z "$_pbytes" ]] || (( _pbytes <= 0 ))
+        then
+            ((++_skip_basalt_other))
+            __tac_info "Skipping" "pack $_prel — size unreadable or zero" "$C_Warning"
+            continue
+        fi
         local _psize_gb
         _psize_gb=$(awk "BEGIN{printf \"%.1f\", $_pbytes/1024/1024/1024}")
         # Previous row, by file identity: name/default/active/ctx/hash carry.
@@ -1787,6 +1812,7 @@ function __model_scan() {
         local _pline
         _pline=$(IFS='|'; printf '%s' "${_pf[*]}")
         echo "$_pline" >> "$tmpconf"
+        ((++_basalt_registered))
     # swallow-ok: an unreadable store is reported by the caller's own mount/store check
     done < <(find -L "$LLAMA_MODEL_DIR" -name '*.basalt' 2>/dev/null | sort)
     if (( _skip_basalt_host > 0 ))
@@ -1794,6 +1820,13 @@ function __model_scan() {
         __tac_info "Skipped" \
             "${_skip_basalt_host} .basalt pack(s) — needs Spark/aarch64, not ${TAC_HOST_PROFILE_ID:-unmatched}" \
             "$C_Dim"
+    fi
+    if (( _basalt_found > 0 ))
+    then
+        local _basalt_msg="${_basalt_registered} pack(s) registered as engine=basalt rows"
+        _basalt_msg+=" (${_basalt_found} found, ${_skip_basalt_host} host-skipped,"
+        _basalt_msg+=" ${_skip_basalt_other} other-skipped)"
+        __tac_info "Basalt" "$_basalt_msg" "$C_Dim"
     fi
 
     local _skip_total=$(( _skip_floor + _skip_projector + _skip_draft + _skip_embedding ))

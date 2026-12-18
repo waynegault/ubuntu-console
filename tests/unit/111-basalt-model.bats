@@ -219,3 +219,33 @@ basalt_num() { awk -F'|' '$15 == "basalt" {print $1; exit}' "$LLM_REGISTRY"; }
     grep -q '\$15 != "basalt"' "$REPO_ROOT/bin/autotune-rows.sh" \
         || { echo "derived scopes no longer exclude backend=basalt"; return 1; }
 }
+
+@test "basalt: scan names its Basalt outcome, never silence (PR #16 validation)" {
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [[ "$output" == *"1 pack(s) registered as engine=basalt"* ]] \
+        || { echo "scan did not name the registered pack: $output"; return 1; }
+}
+
+@test "gguf metadata: NUL bytes in a name emit no null-byte warning" {
+    # Restore the real reader (setup stubs it) and feed it a GGUF whose
+    # general.name carries a NUL byte: awk sprintf("%c",0) used to emit the
+    # NUL into command substitution (repeated bash warnings on every scan).
+    source "$REPO_ROOT/scripts/11d-llm-gpu.sh"
+    python3 - "$TMP/nul.gguf" <<'PY'
+import struct, sys
+def kv_str(key, val):
+    kb, vb = key.encode(), val
+    return struct.pack('<Q', len(kb)) + kb + struct.pack('<I', 8) + struct.pack('<Q', len(vb)) + vb
+data = b'GGUF' + struct.pack('<I', 3) + struct.pack('<Q', 0) + struct.pack('<Q', 2)
+data += kv_str('general.architecture', b'qwen2')
+data += kv_str('general.name', b'Alpha\x00Beta')
+open(sys.argv[1], 'wb').write(data)
+PY
+    run bash -c 'source "$1/scripts/11d-llm-gpu.sh"; meta=$(__gguf_metadata "$2"); printf "%s\n" "$meta"' _ "$REPO_ROOT" "$TMP/nul.gguf"
+    [ "$status" -eq 0 ] || { echo "metadata read failed: $output"; return 1; }
+    [[ "$output" != *"ignored null byte"* ]] \
+        || { echo "null-byte warning still emitted: $output"; return 1; }
+    [[ "$output" == *"AlphaBeta|qwen2|"* ]] \
+        || { echo "name/arch not parsed past the NUL: $output"; return 1; }
+}
