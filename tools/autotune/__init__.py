@@ -1,5 +1,14 @@
 """Typed Pydantic v2 decision math and HTTP/SSE probing for LLM autotune."""
 
+from tools.autotune.basalt_lane import (
+    QWEN4_BASALT_NVFP4,
+    BasaltLaneError,
+    BasaltRegistryEntry,
+    build_basalt_config,
+    find_basalt,
+    parse_basalt_bench,
+    parse_doctor,
+)
 from tools.autotune.clocks import (
     bus_trend,
     clamp_evidence,
@@ -106,7 +115,10 @@ from tools.autotune.verdicts import (
 
 __all__ = [
     "DEFAULT_PROBE_DEPTHS",
+    "QWEN4_BASALT_NVFP4",
     "AutotuneResult",
+    "BasaltLaneError",
+    "BasaltRegistryEntry",
     "ClampEvidenceResult",
     "ClockSampleStats",
     "ClockVerdictResult",
@@ -138,6 +150,7 @@ __all__ = [
     "bench_preflight_step",
     "bench_request_once",
     "build_autotune_result",
+    "build_basalt_config",
     "build_llama_bench_args",
     "build_sizing_plan",
     "build_ttft_payload",
@@ -163,6 +176,7 @@ __all__ = [
     "depth_probe_callable",
     "engram_off_fits",
     "failure_label",
+    "find_basalt",
     "find_llama_bench",
     "gib_to_bytes",
     "kv_bytes_per_element",
@@ -171,7 +185,9 @@ __all__ = [
     "measurement_verdict",
     "moe_descent_next",
     "oom_remedy",
+    "parse_basalt_bench",
     "parse_depths",
+    "parse_doctor",
     "parse_finalist",
     "parse_llama_bench_rows",
     "parse_recipe_id",
