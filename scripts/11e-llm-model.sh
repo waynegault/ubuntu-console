@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 210
+# Module Version: 211
 #   v209 (2026-12-18): model use on a Basalt row passes --serve and stdin
 #     /dev/null; GGUF card claim stamps purpose=serve in the suspend marker.
 #   v208 (2026-12-18): Basalt use preflights the heavy-job lock and records
@@ -1372,9 +1372,9 @@ function __model_basalt_lock_preflight() {
     _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above
     if [[ "$_status" == *"BUSY"* ]]
     then
-        __tac_info "Error" \
-            "[Basalt lane not started — $_status; active model unchanged. Wait for it to clear (bin/heavy-job --status), then retry]" \
-            "$C_Error"
+        local _msg="[Basalt lane not started — $_status; active model unchanged."
+        _msg+=" Wait for it to clear (bin/heavy-job --status), then retry]"
+        __tac_info "Error" "$_msg" "$C_Error"
         return 1
     fi
     return 0
@@ -2716,7 +2716,9 @@ function __model_list() {
     done < "$LLM_REGISTRY"
 
     local _col_spec _list_rule _rule_w _line
-    _col_spec="%s%2s  %-${_w_name}s  %-${_w_engine}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
+    _col_spec="%s%2s  %-${_w_name}s  %-${_w_engine}s  %${_w_size}s  %${_w_tps}s"
+    _col_spec+="  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s"
+    _col_spec+="  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
     _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_engine + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
         + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
     printf -v _list_rule '%*s' "$_rule_w" ''
