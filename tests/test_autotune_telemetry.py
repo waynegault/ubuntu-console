@@ -23,7 +23,8 @@ def test_clamped_samples_flagged(tmp_path):
 
 def test_absent_and_malformed_unknown_never_fabricated(tmp_path):
     assert telemetry_from_samples(None).status == "unknown"
-    bad = tmp_path / "bad.csv"; bad.write_text("nonsense\n")
+    bad = tmp_path / "bad.csv"
+    bad.write_text("nonsense\n")
     t = telemetry_from_samples(bad)
     assert t.status == "unknown" and t.pct_of_max is None
     with pytest.raises(ValueError):
