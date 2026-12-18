@@ -39,6 +39,13 @@ from tools.autotune.depth_probe import (
     parse_llama_bench_rows,
     run_depth_probe,
 )
+from tools.autotune.depth_record import (
+    DepthRecordError,
+    certified_winner,
+    read_depth_record,
+    validate_depth_record,
+    write_depth_record,
+)
 from tools.autotune.estimate import (
     ReadingClass,
     RooflineCeiling,
@@ -126,6 +133,7 @@ __all__ = [
     "ConfirmationResult",
     "DepthProbeError",
     "DepthProbeRecord",
+    "DepthRecordError",
     "FailureClassificationResult",
     "Finalist",
     "GateBacktest",
@@ -156,6 +164,7 @@ __all__ = [
     "build_ttft_payload",
     "bus_trend",
     "calibrate_bandwidth",
+    "certified_winner",
     "clamp_evidence",
     "classify",
     "classify_and_label",
@@ -194,6 +203,7 @@ __all__ = [
     "position_drift",
     "power_trend",
     "probe_regime",
+    "read_depth_record",
     "reasoning_flags",
     "regime_change",
     "render_autotune_result",
@@ -208,5 +218,7 @@ __all__ = [
     "task_quality_probe",
     "ttft_preflight",
     "ttft_stream_probe",
+    "validate_depth_record",
     "write_autotune_result",
+    "write_depth_record",
 ]
