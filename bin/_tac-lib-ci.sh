@@ -6,7 +6,7 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 19
+# Module Version: 20
 #   v18 (2026-12-18): a setsid background lane inherits a tty stdin but has
 #     no controlling terminal; /dev/tty must actually open or the gate refuses
 #     immediately instead of prompting into the void and defaulting to WAIT.
@@ -831,7 +831,7 @@ _tac_ci_gate_ask() {
     # setsid background lanes inherit a tty stdin but lose the controlling
     # terminal: -t lies, opening /dev/tty tells the truth (2026-12-18).
     if [[ -z "${TAC_CI_PROMPT_FD:-}" ]] \
-        && { [[ ! -t 0 && ! -t 2 ]] || ! ( exec 9<>/dev/tty ) 2>/dev/null; } # swallow-ok: no tty
+        && { [[ ! -t 0 && ! -t 2 ]] || ! ( exec 9<>/dev/tty ) 2>/dev/null; } # swallow-ok: no controlling terminal is the refusal answer
     then
         _tac_cleanroom_warn \
             "=== CI is IN FLIGHT on this box — REFUSING.  A bench or a sweep beside a CI" \

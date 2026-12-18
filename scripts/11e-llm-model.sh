@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 209
+# Module Version: 210
 #   v209 (2026-12-18): model use on a Basalt row passes --serve and stdin
 #     /dev/null; GGUF card claim stamps purpose=serve in the suspend marker.
 #   v208 (2026-12-18): Basalt use preflights the heavy-job lock and records
@@ -1182,7 +1182,7 @@ function __model_in_flight() {
     (( _guard > 0 )) || return 1
     local _mt=0 _now
     # swallow-ok: an unreadable mtime reads 0, which is never recent, so the file is judged on merit
-    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0) # swallow-ok: see note above
     [[ "$_mt" =~ ^[0-9]+$ ]] || return 1
     _now=$(date +%s)
     (( _now - _mt < _guard ))
@@ -1262,7 +1262,7 @@ function __model_basalt_validate() {
     then
         local _actual=""
         # swallow-ok: an unreadable pack yields no hash, which the mismatch arm below refuses by name
-        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1) # swallow-ok: see note above
         if [[ "$_actual" != "$_recorded" ]]
         then
             local _msg="[Basalt pack hash mismatch for $_rel: recorded $_recorded,"
@@ -1288,7 +1288,7 @@ function __model_basalt_lane_pid() {
     read -r _pid < "$_pf" || _pid=""
     [[ "$_pid" =~ ^[0-9]+$ ]] || return 0
     # swallow-ok: a dead pid has no cmdline, which is the not-running answer
-    kill -0 "$_pid" 2>/dev/null || return 0 # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    kill -0 "$_pid" 2>/dev/null || return 0 # swallow-ok: see note above
     if [[ -r "/proc/$_pid/cmdline" ]]
     then
         _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline")
@@ -1301,7 +1301,7 @@ function __model_basalt_lane_pid() {
 function __model_basalt_health_ok() {
     local _h=""
     # swallow-ok: connection refused while the engine loads is the not-yet answer
-    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above
     [[ "$_h" == *'"loaded":true'* ]]
 }
 
@@ -1321,29 +1321,29 @@ function __model_basalt_stop_lane() {
     # waiting on the lock must die with it — signalling one pid orphaned
     # exactly that wrapper on the ASUS (2026-12-18).
     # swallow-ok: a lane/group that already exited is the state sought
-    if ! kill -TERM -- "-$_pid" 2>/dev/null # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    if ! kill -TERM -- "-$_pid" 2>/dev/null # swallow-ok: see note above
     then
         # swallow-ok: single-pid fallback for a leader that is not a group
-        kill -TERM "$_pid" 2>/dev/null || true # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        kill -TERM "$_pid" 2>/dev/null || true # swallow-ok: see note above
     fi
     local _bound="${BASALT_STOP_TIMEOUT_S:-120}" _i=0
     [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=120
     while (( _i < _bound ))
     do
         # swallow-ok: rc 1 from this probe means the lane is gone, which ends the wait
-        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
         sleep 1
         ((++_i))
     done
     # swallow-ok: this probe decides only whether a SIGKILL is needed
-    if kill -0 "$_pid" 2>/dev/null # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    if kill -0 "$_pid" 2>/dev/null # swallow-ok: see note above
     then
         __tac_info "Basalt" "[lane pid $_pid outlived SIGTERM — sending SIGKILL]" "$C_Warning"
         # swallow-ok: an already-dead lane/group is the desired end state
-        if ! kill -KILL -- "-$_pid" 2>/dev/null # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        if ! kill -KILL -- "-$_pid" 2>/dev/null # swallow-ok: see note above
         then
             # swallow-ok: single-pid fallback for a leader that is not a group
-            kill -KILL "$_pid" 2>/dev/null || true # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+            kill -KILL "$_pid" 2>/dev/null || true # swallow-ok: see note above
         fi
     fi
     rm -f "$(__model_basalt_lane_pid_file)"
@@ -1369,7 +1369,7 @@ function __model_basalt_lock_preflight() {
     local _status=""
     # swallow-ok: an unreadable status is not proof of BUSY; the lane's own
     # bounded lock wait is the backstop
-    _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above
     if [[ "$_status" == *"BUSY"* ]]
     then
         __tac_info "Error" \
@@ -1389,7 +1389,7 @@ function __model_basalt_lock_preflight() {
 function __model_use_basalt() {
     local _recorded=""
     # swallow-ok: an absent hash column reads empty, i.e. no recorded hash to verify
-    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above
     __model_basalt_validate "$file" "$_recorded" || return 1
     __model_basalt_lock_preflight || return 1
 
@@ -1448,7 +1448,7 @@ function __model_use_basalt() {
         ((++_pw))
     done
     # swallow-ok: a missing pid file reads empty and the wait below ends on it
-    read -r _pid < "$(__model_basalt_lane_pid_file)" 2>/dev/null || _pid="" # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    read -r _pid < "$(__model_basalt_lane_pid_file)" 2>/dev/null || _pid="" # swallow-ok: see note above
     [[ "$_pid" =~ ^[0-9]+$ ]] || _pid=$!
 
     local _bound="${BASALT_LOAD_TIMEOUT_S:-240}" _poll="${BASALT_HEALTH_POLL_S:-1}" _waited=0
@@ -1466,14 +1466,14 @@ function __model_use_basalt() {
                 return 1
             fi
             # swallow-ok: best-effort registry sync: the health answer above is the witness
-            __llm_registry_sync_state >/dev/null 2>&1 || true # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+            __llm_registry_sync_state >/dev/null 2>&1 || true # swallow-ok: see note above
             local _ok="[#${num} ${name} is the active model —"
             _ok+=" http://127.0.0.1:${BASALT_PORT:-18095}/v1 (model stop restores the lane)]"
             __tac_info "Basalt" "$_ok" "$C_Success"
             return 0
         fi
         # swallow-ok: a dead lane pid ends the wait; the log tail below names why
-        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
         sleep "$_poll"
         ((++_waited))
     done
@@ -1481,7 +1481,7 @@ function __model_use_basalt() {
     if [[ -z "${HEAVY_JOB_HELD:-}" ]]
     then
         # swallow-ok: status is diagnostic only; the log tail follows regardless
-        _lock_note="$("${BASALT_HEAVY_JOB_BIN:-${TACTICAL_REPO_ROOT:-.}/bin/heavy-job}" --status 2>/dev/null || true)" # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        _lock_note="$("${BASALT_HEAVY_JOB_BIN:-${TACTICAL_REPO_ROOT:-.}/bin/heavy-job}" --status 2>/dev/null || true)"
     fi
     __tac_info "Error" \
         "[Basalt lane did not report loaded within ${_bound}s${_lock_note:+ — $_lock_note} — see $_log]" "$C_Error"
