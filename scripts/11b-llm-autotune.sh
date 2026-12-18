@@ -709,6 +709,52 @@ function __llm_autotune_record_python() {
 }
 
 # ---------------------------------------------------------------------------
+# __autotune_depth_confirm_finalists — depth confirmation for sweep finalists.
+# The sweep explores at empty context; a finalist fastest at depth 0 can
+# collapse at working depth (ASUS Llama-3.2-1B: tg 276.0 -> 197.3 tps,
+# depth 0 -> 8192). After the sweep picks top-k finalists, call this to
+# probe each at depths 0,8192 via llama-bench and confirm a winner per
+# depth (tools.autotune depth-confirm). llama-bench discovery is the
+# Python side's job ($AUTOTUNE_LLAMA_BENCH, PATH, ~/llama.cpp builds);
+# AUTOTUNE_LLAMA_BENCH may be set by the host profile.
+# Signature: __autotune_depth_confirm_finalists <model> <out.json> <finalist>...
+#   finalist = NAME[=EXTRA llama-bench args], e.g. 'q8kv=-ctk q8_0 -ctv q8_0'
+# @returns 0 certified at depth, 3 provisional (JSON record still written;
+#   caller must not certify), 1 could not run (no record; fail soft, warn).
+# ---------------------------------------------------------------------------
+function __autotune_depth_confirm_finalists() {
+    local _model="${1:-}" _out="${2:-}"
+    if [[ -z "$_model" || -z "$_out" || $# -lt 3 ]]; then
+        warn "autotune: depth-confirm needs <model> <out.json> <finalist>..."
+        return 1
+    fi
+    shift 2
+    local _py_repo _py _repo
+    _py_repo="$(__llm_autotune_record_python)" || {
+        warn "autotune: depth-confirm skipped — no .venv Python located; result stays provisional"
+        return 1
+    }
+    _py="${_py_repo%%|*}"
+    _repo="${_py_repo#*|}"
+    local -a _args=(--model "$_model" --depths "${AUTOTUNE_DEPTH_CONFIRM_DEPTHS:-0,8192}"
+        --reps "${AUTOTUNE_DEPTH_CONFIRM_REPS:-3}" --out "$_out")
+    local _f
+    for _f in "$@"; do
+        _args+=(--finalist "$_f")
+    done
+    [[ -n "${AUTOTUNE_LLAMA_BENCH:-}" ]] && _args+=(--llama-bench "$AUTOTUNE_LLAMA_BENCH")
+    PYTHONPATH="$_repo" "$_py" -m tools.autotune depth-confirm "${_args[@]}"
+    local _rc=$?
+    if [[ $_rc -eq 3 ]]; then
+        warn "autotune: depth confirmation PROVISIONAL (see $_out) — do not certify on empty-context probes alone"
+    elif [[ $_rc -ne 0 ]]; then
+        warn "autotune: depth confirmation could not run (rc=$_rc) — result stays provisional"
+        return 1
+    fi
+    return $_rc
+}
+
+# ---------------------------------------------------------------------------
 # __llm_autotune_profile_save — Persist latest winning autotune as defaults.
 # Registry schema v6 (37 columns): the v5 32 columns plus the AUTOTUNE-001/003
 # measurement columns workload(33), ttft_ms(34) and the AUTOTUNE-005

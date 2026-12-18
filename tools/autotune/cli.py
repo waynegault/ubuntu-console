@@ -26,6 +26,11 @@ from tools.autotune.clocks import (
     regime_change,
     sample_spread,
 )
+from tools.autotune.depth_confirm import (
+    confirm_finalists_at_depth,
+    find_llama_bench,
+    parse_finalist,
+)
 from tools.autotune.depth_probe import DepthProbeError, parse_depths, run_depth_probe
 from tools.autotune.estimate import (
     RowReading,
@@ -333,6 +338,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--ngl", type=int, default=99)
     p_dp.add_argument("--extra", default="")
     p_dp.add_argument("--llama-bench", default="llama-bench")
+
+    p_dc = sub.add_parser(
+        "depth-confirm",
+        help="Probe sweep finalists at context depths and confirm a winner per depth; JSON out",
+    )
+    p_dc.add_argument("--model", required=True)
+    p_dc.add_argument(
+        "--finalist", action="append", required=True,
+        help="NAME[=EXTRA llama-bench args], repeatable, e.g. 'q8kv=-ctk q8_0 -ctv q8_0'",
+    )
+    p_dc.add_argument("--depths", default="0,8192")
+    p_dc.add_argument("--reps", type=int, default=3)
+    p_dc.add_argument("--rounds", type=int, default=1)
+    p_dc.add_argument("--ngl", type=int, default=99)
+    p_dc.add_argument("--llama-bench", default="", help="default: $AUTOTUNE_LLAMA_BENCH, PATH, ~/llama.cpp builds")
+    p_dc.add_argument("--out", default="", help="also write the JSON record to this file")
 
     p_wr = sub.add_parser("write-result", help="Atomically write a validated per-row autotune result file")
     p_wr.add_argument("--out", required=True)
@@ -661,6 +682,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         for record in records:
             print(json.dumps(record.as_dict(), sort_keys=True))
         return 0
+
+    if cmd == "depth-confirm":
+        try:
+            record = confirm_finalists_at_depth(
+                args.model,
+                [parse_finalist(f) for f in args.finalist],
+                depths=parse_depths(args.depths),
+                reps=args.reps,
+                rounds=args.rounds,
+                ngl=args.ngl,
+                executable=find_llama_bench(args.llama_bench),
+            )
+        except (DepthProbeError, ValueError) as exc:
+            print(f"[autotune] depth-confirm failed: {exc}", file=sys.stderr)
+            return 1
+        text = json.dumps(record, sort_keys=True)
+        print(text)
+        if args.out:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        # 0 = certified at depth; 3 = provisional (see provisional_reasons).
+        # The sweep must not treat 3 as certification.
+        return 0 if record["status"] == "certified" else 3
 
     if cmd == "roofline":
         reading = RowReading(

@@ -15,6 +15,12 @@ from tools.autotune.clocks import (
     sample_spread,
 )
 from tools.autotune.confirmation import DEFAULT_PROBE_DEPTHS, confirm_top_k, confirm_top_k_at_depths
+from tools.autotune.depth_confirm import (
+    Finalist,
+    confirm_finalists_at_depth,
+    find_llama_bench,
+    parse_finalist,
+)
 from tools.autotune.depth_probe import (
     DepthProbeError,
     DepthProbeRecord,
@@ -109,6 +115,7 @@ __all__ = [
     "DepthProbeError",
     "DepthProbeRecord",
     "FailureClassificationResult",
+    "Finalist",
     "GateBacktest",
     "HttpProbeMetrics",
     "LogMeasurement",
@@ -148,6 +155,7 @@ __all__ = [
     "collapse_cause",
     "collapse_verdict",
     "combos",
+    "confirm_finalists_at_depth",
     "confirm_top_k",
     "confirm_top_k_at_depths",
     "ctx_that_kv_affords",
@@ -155,6 +163,7 @@ __all__ = [
     "depth_probe_callable",
     "engram_off_fits",
     "failure_label",
+    "find_llama_bench",
     "gib_to_bytes",
     "kv_bytes_per_element",
     "kv_ceiling_tokens",
@@ -163,6 +172,7 @@ __all__ = [
     "moe_descent_next",
     "oom_remedy",
     "parse_depths",
+    "parse_finalist",
     "parse_llama_bench_rows",
     "parse_recipe_id",
     "position_drift",
