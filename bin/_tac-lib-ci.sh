@@ -6,7 +6,10 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-18): a setsid background lane inherits a tty stdin but has
+#     no controlling terminal; /dev/tty must actually open or the gate refuses
+#     immediately instead of prompting into the void and defaulting to WAIT.
 #   v17 (2026-12-13): v14's record corrected at the owner's instruction (Wayne, 2026-12-13).
 #     v14 claimed "v13's queue work rewrote the refusal and dropped `gh run cancel <run-id>`",
 #     and that the case "ci gate: CI in flight REFUSES by default and measures nothing" was red
@@ -825,7 +828,10 @@ _tac_ci_gate_ask() {
     local _prompt_tty="${TAC_CI_PROMPT_FD:-/dev/tty}"
     local _prompt_timeout="${TAC_CI_PROMPT_TIMEOUT:-60}"
     local _choice="" _read_rc=0
-    if [[ -z "${TAC_CI_PROMPT_FD:-}" ]] && [[ ! -t 0 && ! -t 2 ]]
+    # setsid background lanes inherit a tty stdin but lose the controlling
+    # terminal: -t lies, opening /dev/tty tells the truth (2026-12-18).
+    if [[ -z "${TAC_CI_PROMPT_FD:-}" ]] \
+        && { [[ ! -t 0 && ! -t 2 ]] || ! ( exec 9<>/dev/tty ) 2>/dev/null; } # swallow-ok: no tty
     then
         _tac_cleanroom_warn \
             "=== CI is IN FLIGHT on this box — REFUSING.  A bench or a sweep beside a CI" \

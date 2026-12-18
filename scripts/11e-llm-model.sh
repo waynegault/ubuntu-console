@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 208
+# Module Version: 209
+#   v209 (2026-12-18): model use on a Basalt row passes --serve and stdin
+#     /dev/null; GGUF card claim stamps purpose=serve in the suspend marker.
 #   v208 (2026-12-18): Basalt use preflights the heavy-job lock and records
 #     the real session-leader pid.  PR #16 hardware validation 2: the lane
 #     waited behind an unrelated heavy-job holder until the 240 s load
@@ -1412,11 +1414,15 @@ function __model_use_basalt() {
         _src="$(readlink -f "${BASH_SOURCE[0]}")"
         _lane="${_src%/*}/../bin/basalt-lane.sh"
     fi
-    if [[ ! -x "$_lane" ]]
+    if [[ ! -r "$_lane" ]]
     then
-        __tac_info "Error" "[Basalt lane script is not executable: $_lane — active model unchanged]" "$C_Error"
+        __tac_info "Error" "[Basalt lane script is not readable: $_lane — active model unchanged]" "$C_Error"
         return 1
     fi
+    # A snapshot push cannot carry file modes (measured 2026-12-18: the lane
+    # arrived 100644), so a lost +x must not wedge model use: run via bash.
+    local -a _lane_cmd=("$_lane")
+    [[ -x "$_lane" ]] || _lane_cmd=("${BASH:-bash}" "$_lane")
     local _state="${LLM_STATE_DIR:-$HOME/.llm}"
     mkdir -p "$_state"
     local _log="$_state/basalt-lane-model-use.log"
@@ -1431,9 +1437,9 @@ function __model_use_basalt() {
     # pid, then execs the lane (same pid, group == pid for stop/timeout).
     rm -f "$(__model_basalt_lane_pid_file)"
     setsid "${BASH:-bash}" -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
-        _ "$(__model_basalt_lane_pid_file)" "$_lane" \
+        _ "$(__model_basalt_lane_pid_file)" "${_lane_cmd[@]}" \
         --pack "$LLAMA_MODEL_DIR/$file" \
-        --port "${BASALT_PORT:-18095}" --ctx "$_ctx" >> "$_log" 2>&1 &
+        --serve --port "${BASALT_PORT:-18095}" --ctx "$_ctx" >> "$_log" 2>&1 </dev/null &
     local _pid="" _pw=0
     while (( _pw < 50 ))
     do
@@ -3513,7 +3519,7 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
     #    is killed without running its trap no longer wedges the lane — the readers
     #    see a dead owner and treat the mark as not held.
     if (( _ancestor_suspend_held == 0 )) \
-       && ! _tac_suspend_acquire "$_cuda_suspend" \
+       && ! TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$_cuda_suspend" \
        && [[ "$(_tac_suspend_pid "$_cuda_suspend")" != "$$" ]]
     then
         __tac_info "Warning" "[could not mark the CUDA card as taken ($_cuda_suspend)]" "$C_Warning"

@@ -6,7 +6,10 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-18): TAC_WINDOW_PURPOSE=serve (model use) is serving, not a
+#     measurement row: skip CI gate and runner hold/refusal, keep suspend,
+#     tenant/lane stand-down and drain. Smoke/bench keep every gate.
 #   v3 (2026-12-14): the tenant restore clears a failed state and retries once.  model bench's
 #     teardown printed `FAILED to restore llama-cuda-llama32-3b-chat.service - start it by hand`
 #     while systemd's own retry brought the same unit up a minute later (NRestarts=1,
@@ -277,8 +280,8 @@ _tac_cleanroom_enter() {
     # stopped, the runner hold then named a busy runner, and the entry refused with 7 —
     # a serving outage for a sweep that measured nothing.  An EXIT trap loses the restore on
     # SIGKILL/OOM, so the exposure is not always recovered.
-    if (( _stops_allowed == 1 )) && [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]] \
-        && _tac_cleanroom_runners_in_flight; then
+    if [[ "${TAC_WINDOW_PURPOSE:-measure}" != serve ]] && (( _stops_allowed == 1 )) \
+        && [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]] && _tac_cleanroom_runners_in_flight; then
         _tac_cleanroom_warn \
             "=== clean-room: REFUSING — a CI runner has a job IN FLIGHT; a row taken beside it" \
             "is CONTENDED (measured 8-15x).  Nothing was stood down and nothing will be" \
@@ -295,9 +298,8 @@ _tac_cleanroom_enter() {
     # below only because every stop does; reading /proc and REPORTING is not a stop, and
     # leaving it out there would make a box with a job in flight read "not surveyed" — the
     # same false all-clear, one reason over.  A busy runner returns 7 like any other entry.
-    if (( _stops_allowed == 0 )) && declare -F systemctl >/dev/null \
-        && [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]]
-    then
+    if [[ "${TAC_WINDOW_PURPOSE:-measure}" != serve ]] && (( _stops_allowed == 0 )) \
+        && declare -F systemctl >/dev/null && [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]]; then
         # propagates 0 (proceed) or 7 (CI in flight), the same codes the measuring path returns
         _tac_cleanroom_runner_refusal || return $?
     fi
@@ -334,7 +336,8 @@ _tac_cleanroom_enter() {
         done
         # Codes, not words (v38): the file-state column is OFFSET from `first` and
         # 7 = CI in flight, propagated exactly as the census-only path above returns it
-        _tac_cleanroom_runner_refusal || return $?
+        [[ "${TAC_WINDOW_PURPOSE:-measure}" == serve ]] \
+            || _tac_cleanroom_runner_refusal || return $?
         # The reap is NOT covered by the seam: a stop is restorable and recorded in the
         # stopped-list, a kill is neither, and no systemctl stub can cover a `kill`.
         if [[ "${AUTOTUNE_CLEAN_ROOM_REAP_UNSUPERVISED:-1}" == "1" ]]; then
@@ -507,7 +510,9 @@ _tac_measurement_window_enter() {
         return 1
     fi
     _TAC_WINDOW_SUSPEND_HELD=1
-    if ! _tac_ci_gate; then
+    if [[ "${TAC_WINDOW_PURPOSE:-measure}" == "serve" ]]; then
+        _tac_cleanroom_msg "${_caller}: serving, not measuring — CI contention gate skipped"
+    elif ! _tac_ci_gate; then
         _tac_cleanroom_warn \
             "${_caller}: REFUSING — CI is in flight on this box (rc=7); a row beside it" \
             "would be CONTENDED.  Nothing was measured; re-run when CI is idle."

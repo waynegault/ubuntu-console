@@ -93,3 +93,12 @@ flagged active only once `/health` reports `loaded:true`, on
 `BASALT_PORT` (default 18095). Bench, eval, autotune and recommend never
 select a Basalt row: they drive llama.cpp/llama-bench, which cannot read
 the container.
+
+
+Serving vs measuring (2026-12-18): `model use` passes `--serve`; serving is
+not a measurement row, so the CI contention gate and runner hold are skipped
+(suspend, lane stand-down and drain still apply), and the lane's stdin is
+/dev/null so it can never prompt on /dev/tty. `--smoke` quotes timings and
+keeps every gate. Suspend markers record pid, start-time, purpose and cmd;
+aged legacy bare-shell markers and recycled pids read stale, while
+purpose=serve/measure holds are protected.

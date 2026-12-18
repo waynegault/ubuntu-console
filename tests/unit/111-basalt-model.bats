@@ -154,6 +154,8 @@ basalt_num() { awk -F'|' '$15 == "basalt" {print $1; exit}' "$LLM_REGISTRY"; }
     [ "$(cat "$ACTIVE_LLM_FILE")" = "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt" ]
     grep -q -- "--pack" "$BASALT_STUB_ARGV" \
         || { echo "lane was not given --pack: $(cat "$BASALT_STUB_ARGV")"; return 1; }
+    grep -qx -- "--serve" "$BASALT_STUB_ARGV" \
+        || { echo "lane was not given --serve (CI gate would prompt): $(cat "$BASALT_STUB_ARGV")"; return 1; }
     [ "$(awk -F'|' '$15 == "basalt" {print $21}' "$LLM_REGISTRY")" = "yes" ] \
         || { echo "row not flagged in_vram/active"; cat "$LLM_REGISTRY"; return 1; }
     run __model_status --plain
@@ -292,4 +294,47 @@ STUB
         kill -KILL "$child" 2>/dev/null || true
         echo "orphan lane child $child survived timeout cleanup"; return 1
     fi
+}
+
+@test "suspend: aged legacy bare-shell marker is stale; purpose markers protected" {
+    # 2026-12-18: marker owned by Wayne's interactive bash (aged 1h01m) wedged
+    # model use 5. Legacy pid-only + bare shell + aged => stale; a v59
+    # purpose=serve marker of the same age is a deliberate hold.
+    source "$REPO_ROOT/bin/_tac-bin-lib.sh"
+    local f="$TMP/legacy.suspend"
+    printf '%s\n' "$$" > "$f"
+    touch -d "@$(( $(date +%s) - 7200 ))" "$f"
+    run _tac_suspend_held "$f"
+    [ "$status" -ne 0 ] || { echo "aged legacy shell marker read HELD: $output"; return 1; }
+    [[ "$output" == *"bare shell"* && ! -e "$f" ]] \
+        || { echo "stale shell marker not named/cleared: $output"; return 1; }
+    TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$f"
+    touch -d "@$(( $(date +%s) - 7200 ))" "$f"
+    _tac_suspend_held "$f" \
+        || { echo "purpose=serve marker wrongly stale"; return 1; }
+    [ "$(_tac_suspend_pid "$f")" = "$$" ]
+    _tac_suspend_release "$f"
+}
+
+@test "suspend: recycled pid (start-time mismatch) is stale" {
+    source "$REPO_ROOT/bin/_tac-bin-lib.sh"
+    local f="$TMP/recycled.suspend"
+    printf '%s 1 measure bash\n' "$$" > "$f"
+    run _tac_suspend_held "$f"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"recycled"* && ! -e "$f" ]] \
+        || { echo "pid reuse not named/cleared: $output"; return 1; }
+}
+
+@test "ci gate: no controlling terminal refuses at once, never prompts" {
+    # setsid lane: stdin may be a tty, /dev/tty does not open. The gate must
+    # refuse rc7 immediately, not prompt 60s and default to WAIT (2026-12-18).
+    run setsid bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_cleanroom_runners_in_flight() { return 0; }
+        TAC_GH_BIN=/bin/true _tac_ci_gate
+    ' _ "$REPO_ROOT" </dev/null
+    [ "$status" -eq 7 ] || { echo "gate status $status: $output"; return 1; }
+    [[ "$output" == *"REFUSING"* && "$output" != *"choice:"* && "$output" != *"defaulting to WAIT"* ]] \
+        || { echo "gate prompted or waited: $output"; return 1; }
 }
