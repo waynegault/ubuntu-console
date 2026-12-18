@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 6
+# Module Version: 7
 #   v4 (2026-12-18): --serve is not a measurement: model use passes it, the
 #     window skips the CI contention gate/runner hold (still suspend, lane
 #     stand-down, drain), and stdin is /dev/null so no /dev/tty prompt can
