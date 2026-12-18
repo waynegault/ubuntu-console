@@ -6,7 +6,7 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
 #   v4 (2026-12-18): TAC_WINDOW_PURPOSE=serve (model use) is serving, not a
 #     measurement row: skip CI gate and runner hold/refusal, keep suspend,
 #     tenant/lane stand-down and drain. Smoke/bench keep every gate.

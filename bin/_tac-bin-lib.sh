@@ -16,7 +16,7 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 59
+# Module Version: 60
 #   v59 (2026-12-18): suspend marker records pid, /proc start-time, purpose
 #     and cmd; pid-reuse and aged legacy bare-shell markers read stale, while
 #     purpose=serve/measure live owners remain protected.

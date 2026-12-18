@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 47
+# Module Version: 48
 #   v47 (2026-12-18): .basalt rows (backend=basalt, col 15) are excluded
 #     from the derived scopes and refused when named explicitly — the sweep
 #     drives llama-bench/llama.cpp, which cannot read a Basalt container.

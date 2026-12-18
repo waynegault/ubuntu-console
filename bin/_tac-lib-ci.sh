@@ -6,7 +6,7 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 18
+# Module Version: 19
 #   v18 (2026-12-18): a setsid background lane inherits a tty stdin but has
 #     no controlling terminal; /dev/tty must actually open or the gate refuses
 #     immediately instead of prompting into the void and defaulting to WAIT.

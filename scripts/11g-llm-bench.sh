@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
 #   v8 (2026-12-18): a .basalt row (backend=basalt) is never selected for
 #     bench/eval — the harness launches llama.cpp, which cannot read the
 #     container.  Naming one explicitly gets a named refusal, not a burn.
