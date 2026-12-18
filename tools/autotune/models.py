@@ -279,3 +279,107 @@ class RecipePriorAssessment(BaseModel):
     @classmethod
     def _no_bool_float(cls, value: Any) -> Any:
         return _reject_bool_float(value)
+
+
+class SurrogateCandidate(BaseModel):
+    """One flag combination the Bayesian surrogate may recommend probing.
+
+    ``features`` is the numeric flag vector (0/1 for switches, log-scaled
+    values for sizes such as batch/ubatch). ``prior_mean_tps`` is an
+    external claim — typically a recipe figure — and ``prior_weight`` is
+    the similarity weight from :func:`assess_recipe_prior`: weight 0 (a
+    model mismatch) means the claim contributes nothing at all.
+    ``probe_cost_s`` is the expected wall-clock cost of one probe, so
+    acquisition can be ranked per second spent, not per probe.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    features: dict[str, float] = Field(default_factory=dict)
+    prior_mean_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    prior_weight: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    prior_sd_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    probe_cost_s: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+
+    @field_validator("prior_mean_tps", "prior_weight", "prior_sd_tps", "probe_cost_s", mode="before")
+    @classmethod
+    def _no_bool_float(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_float(value)
+
+    @field_validator("features", mode="before")
+    @classmethod
+    def _no_bool_features(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            for feature_value in value.values():
+                _reject_bool_float(feature_value)
+        return value
+
+
+class SurrogateObservation(BaseModel):
+    """One measured (or failed) probe row offered to the surrogate.
+
+    ``mean_tps`` is ``None`` — or a non-positive/NaN sentinel from a
+    failed probe — for unmeasured: the seam ignores such rows and counts
+    them, it never reads them as zero performance. ``certified`` rows
+    (depth confirmation passed) enter at full weight; provisional rows
+    are discounted by inflating their noise variance, or excluded when
+    the caller sets the provisional weight to zero.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    mean_tps: float | None = None
+    stddev_tps: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    certified: bool = False
+
+    @field_validator("mean_tps", "stddev_tps", mode="before")
+    @classmethod
+    def _no_bool_float(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_float(value)
+
+
+class SurrogatePrediction(BaseModel):
+    """Prior and posterior for one candidate, with its acquisition score."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    prior_mean_tps: float
+    prior_sd_tps: float = Field(ge=0.0)
+    posterior_mean_tps: float
+    posterior_sd_tps: float = Field(ge=0.0)
+    acquisition: float
+    acquisition_per_cost: float
+    probe_cost_s: float = Field(gt=0.0)
+    measured: bool
+    certified_observations: int = Field(ge=0)
+    provisional_observations: int = Field(ge=0)
+
+
+class SurrogateRanking(BaseModel):
+    """A full surrogate ranking: predictions, recommendation, and honesty counts.
+
+    The counts state exactly what the posterior was allowed to learn
+    from — certified rows used, provisional rows discounted or excluded,
+    unmeasured rows ignored — so a recommendation can be audited rather
+    than trusted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    acquisition: Literal["ei", "ucb"]
+    baseline_tps: float
+    incumbent_tps: float
+    predictions: list[SurrogatePrediction]
+    recommended: str | None = None
+    certified_used: int = Field(ge=0)
+    provisional_discounted: int = Field(ge=0)
+    provisional_excluded: int = Field(ge=0)
+    unmeasured_ignored: int = Field(ge=0)
+    notes: list[str] = Field(default_factory=list)

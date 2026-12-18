@@ -79,6 +79,10 @@ from tools.autotune.models import (
     RecipeRequest,
     SampleSpreadResult,
     SizingPlan,
+    SurrogateCandidate,
+    SurrogateObservation,
+    SurrogatePrediction,
+    SurrogateRanking,
     TtftStreamResult,
 )
 from tools.autotune.recipe_prior import assess_recipe_prior, parse_recipe_id
@@ -112,6 +116,7 @@ from tools.autotune.sizing import (
     oom_remedy,
     reasoning_flags,
 )
+from tools.autotune.surrogate import rank_candidates, recommend_next
 from tools.autotune.verdicts import (
     beam_anchors_flat,
     beam_round_improved,
@@ -149,6 +154,10 @@ __all__ = [
     "RowReading",
     "SampleSpreadResult",
     "SizingPlan",
+    "SurrogateCandidate",
+    "SurrogateObservation",
+    "SurrogatePrediction",
+    "SurrogateRanking",
     "TtftStreamResult",
     "anchors",
     "assess_recipe_prior",
@@ -203,7 +212,9 @@ __all__ = [
     "position_drift",
     "power_trend",
     "probe_regime",
+    "rank_candidates",
     "read_depth_record",
+    "recommend_next",
     "reasoning_flags",
     "regime_change",
     "render_autotune_result",
