@@ -249,3 +249,47 @@ PY
     [[ "$output" == *"AlphaBeta|qwen2|"* ]] \
         || { echo "name/arch not parsed past the NUL: $output"; return 1; }
 }
+
+@test "basalt: busy heavy-job lock refuses up front naming the holder, no lane started" {
+    __model_scan >/dev/null
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    export BASALT_HEAVY_JOB_BIN="$TMP/heavy-job-stub"
+    printf '#!/bin/sh\necho "heavy-job: BUSY — pid=4242 cmd=pytest tests/gpu"\n' > "$BASALT_HEAVY_JOB_BIN"
+    chmod +x "$BASALT_HEAVY_JOB_BIN"
+    run __model_use "$(basalt_num)"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"BUSY"* && "$output" == *"pid=4242"* && "$output" == *"active model unchanged"* ]] \
+        || { echo "lock refusal did not name holder: $output"; return 1; }
+    [ ! -f "$BASALT_STUB_ARGV" ] || { echo "lane was started behind a busy lock"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+}
+
+@test "basalt: load timeout kills the whole lane group, no orphan wrapper" {
+    __model_scan >/dev/null
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    # Lane stub that never serves health and spawns a child, like the
+    # heavy-job wrapper waiting on the lock.
+    cat > "$BASALT_LANE_BIN" <<'STUB'
+#!/usr/bin/env bash
+sleep 60 &
+echo $! > "$BASALT_STUB_CHILD_PID"
+wait
+STUB
+    chmod +x "$BASALT_LANE_BIN"
+    export BASALT_STUB_CHILD_PID="$TMP/lane-child.pid"
+    export BASALT_LOAD_TIMEOUT_S=2
+    export BASALT_STOP_TIMEOUT_S=5
+    run __model_use "$(basalt_num)"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"did not report loaded"* ]] \
+        || { echo "timeout not named: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+    [ ! -f "$LLM_STATE_DIR/basalt-lane.pid" ] \
+        || { echo "pid file survived timeout cleanup"; return 1; }
+    local child; child="$(cat "$BASALT_STUB_CHILD_PID")"
+    sleep 1
+    if kill -0 "$child" 2>/dev/null; then
+        kill -KILL "$child" 2>/dev/null || true
+        echo "orphan lane child $child survived timeout cleanup"; return 1
+    fi
+}

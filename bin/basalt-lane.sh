@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-18): bounded heavy-job wait (BASALT_LOCK_WAIT_S, default
+#     120 s, exit 3 naming the holder) instead of queueing forever behind
+#     an unrelated holder while model use burns its load timeout.
 #   v2 (2026-12-18): every literal exit code is classified in place (2 usage, 5 another tenant's
 #     card, 130/143 signal) so the §18.3 code-count ratchet reads them rather than re-baselining
 #     them; no behaviour change.
@@ -54,7 +57,8 @@ _SCRIPT_REPO="$(cd "$_SCRIPT_DIR/.." && pwd)"
 # One heavy job at a time on this box; re-entrant through HEAVY_JOB_HELD.
 if [[ -z "${HEAVY_JOB_HELD:-}" ]]
 then
-    exec "$_SCRIPT_REPO/bin/heavy-job" "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
+    exec "$_SCRIPT_REPO/bin/heavy-job" --timeout "${BASALT_LOCK_WAIT_S:-120}" \
+        "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"   # exit 3 = lock still busy, holder named
 fi
 
 REPO="${REPO:-$_SCRIPT_REPO}"

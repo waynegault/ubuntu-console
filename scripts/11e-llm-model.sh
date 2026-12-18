@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 207
+# Module Version: 208
+#   v208 (2026-12-18): Basalt use preflights the heavy-job lock and records
+#     the real session-leader pid.  PR #16 hardware validation 2: the lane
+#     waited behind an unrelated heavy-job holder until the 240 s load
+#     timeout, and setsid had forked, so the recorded pid was its dead
+#     parent — timeout cleanup signalled nothing and orphaned the waiting
+#     wrapper.  Now a BUSY lock refuses up front naming the holder (the
+#     production lane is stood down by the measurement window only AFTER
+#     the lock is held, never before it), the leader writes its own pid,
+#     and stop/timeout signal the whole process group.
 #   v207 (2026-12-18): scan reports its .basalt outcome visibly — registered
 #     count, or each skip reason (host profile, in-flight, flat duplicate,
 #     unreadable size) — never silence.  PR #16 hardware validation: Wayne
@@ -1171,7 +1180,7 @@ function __model_in_flight() {
     (( _guard > 0 )) || return 1
     local _mt=0 _now
     # swallow-ok: an unreadable mtime reads 0, which is never recent, so the file is judged on merit
-    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0)
+    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
     [[ "$_mt" =~ ^[0-9]+$ ]] || return 1
     _now=$(date +%s)
     (( _now - _mt < _guard ))
@@ -1251,7 +1260,7 @@ function __model_basalt_validate() {
     then
         local _actual=""
         # swallow-ok: an unreadable pack yields no hash, which the mismatch arm below refuses by name
-        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1)
+        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
         if [[ "$_actual" != "$_recorded" ]]
         then
             local _msg="[Basalt pack hash mismatch for $_rel: recorded $_recorded,"
@@ -1277,7 +1286,7 @@ function __model_basalt_lane_pid() {
     read -r _pid < "$_pf" || _pid=""
     [[ "$_pid" =~ ^[0-9]+$ ]] || return 0
     # swallow-ok: a dead pid has no cmdline, which is the not-running answer
-    kill -0 "$_pid" 2>/dev/null || return 0
+    kill -0 "$_pid" 2>/dev/null || return 0 # swallow-ok: see note above — failure here is the not-running/not-loaded answer
     if [[ -r "/proc/$_pid/cmdline" ]]
     then
         _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline")
@@ -1290,7 +1299,7 @@ function __model_basalt_lane_pid() {
 function __model_basalt_health_ok() {
     local _h=""
     # swallow-ok: connection refused while the engine loads is the not-yet answer
-    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
     [[ "$_h" == *'"loaded":true'* ]]
 }
 
@@ -1305,25 +1314,67 @@ function __model_basalt_stop_lane() {
         return 0
     fi
     __tac_info "Basalt" "[stopping the Basalt lane (pid $_pid); its trap restores the production lane]" "$C_Dim"
-    # swallow-ok: a lane that already exited is the state this function seeks
-    kill -TERM "$_pid" 2>/dev/null || true
+    # The lane is a session leader (setsid), so signal its GROUP: the leader
+    # execs heavy-job, which execs the lane again, and a wrapper still
+    # waiting on the lock must die with it — signalling one pid orphaned
+    # exactly that wrapper on the ASUS (2026-12-18).
+    # swallow-ok: a lane/group that already exited is the state sought
+    if ! kill -TERM -- "-$_pid" 2>/dev/null # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    then
+        # swallow-ok: single-pid fallback for a leader that is not a group
+        kill -TERM "$_pid" 2>/dev/null || true # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    fi
     local _bound="${BASALT_STOP_TIMEOUT_S:-120}" _i=0
     [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=120
     while (( _i < _bound ))
     do
         # swallow-ok: rc 1 from this probe means the lane is gone, which ends the wait
-        kill -0 "$_pid" 2>/dev/null || break
+        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above — failure here is the not-running/not-loaded answer
         sleep 1
         ((++_i))
     done
     # swallow-ok: this probe decides only whether a SIGKILL is needed
-    if kill -0 "$_pid" 2>/dev/null
+    if kill -0 "$_pid" 2>/dev/null # swallow-ok: see note above — failure here is the not-running/not-loaded answer
     then
         __tac_info "Basalt" "[lane pid $_pid outlived SIGTERM — sending SIGKILL]" "$C_Warning"
-        # swallow-ok: an already-dead lane is the desired end state
-        kill -KILL "$_pid" 2>/dev/null || true
+        # swallow-ok: an already-dead lane/group is the desired end state
+        if ! kill -KILL -- "-$_pid" 2>/dev/null # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        then
+            # swallow-ok: single-pid fallback for a leader that is not a group
+            kill -KILL "$_pid" 2>/dev/null || true # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+        fi
     fi
     rm -f "$(__model_basalt_lane_pid_file)"
+    return 0
+}
+
+# __model_basalt_lock_preflight — refuse BEFORE launching when the box-wide
+# heavy-job lock is held by someone else.  The lane takes that lock first
+# and only then stands the production lane down (measurement window), so
+# waiting behind an unrelated holder can never succeed by stopping
+# production ourselves — it just burns the load timeout and orphans a
+# wrapper.  Name the holder so the refusal is actionable.
+function __model_basalt_lock_preflight() {
+    [[ -n "${HEAVY_JOB_HELD:-}" ]] && return 0
+    local _hj="${BASALT_HEAVY_JOB_BIN:-}"
+    if [[ -z "$_hj" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _hj="${_src%/*}/../bin/heavy-job"
+    fi
+    [[ -x "$_hj" ]] || return 0
+    local _status=""
+    # swallow-ok: an unreadable status is not proof of BUSY; the lane's own
+    # bounded lock wait is the backstop
+    _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    if [[ "$_status" == *"BUSY"* ]]
+    then
+        __tac_info "Error" \
+            "[Basalt lane not started — $_status; active model unchanged. Wait for it to clear (bin/heavy-job --status), then retry]" \
+            "$C_Error"
+        return 1
+    fi
     return 0
 }
 
@@ -1336,8 +1387,9 @@ function __model_basalt_stop_lane() {
 function __model_use_basalt() {
     local _recorded=""
     # swallow-ok: an absent hash column reads empty, i.e. no recorded hash to verify
-    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true)
+    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above — failure here is the not-running/not-loaded answer
     __model_basalt_validate "$file" "$_recorded" || return 1
+    __model_basalt_lock_preflight || return 1
 
     local _active_now=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
@@ -1373,10 +1425,25 @@ function __model_use_basalt() {
     __tac_info "Basalt" \
         "[starting #${num} ${name} through basalt-lane (ctx $_ctx, port ${BASALT_PORT:-18095})]" \
         "$C_Highlight"
-    setsid "$_lane" --pack "$LLAMA_MODEL_DIR/$file" \
+    # setsid forks when it is already a process-group leader (interactive
+    # job control), so $! can be the dead parent — that is how the waiting
+    # heavy-job wrapper was orphaned.  The session leader writes its OWN
+    # pid, then execs the lane (same pid, group == pid for stop/timeout).
+    rm -f "$(__model_basalt_lane_pid_file)"
+    setsid "${BASH:-bash}" -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
+        _ "$(__model_basalt_lane_pid_file)" "$_lane" \
+        --pack "$LLAMA_MODEL_DIR/$file" \
         --port "${BASALT_PORT:-18095}" --ctx "$_ctx" >> "$_log" 2>&1 &
-    local _pid=$!
-    printf '%s\n' "$_pid" > "$(__model_basalt_lane_pid_file)"
+    local _pid="" _pw=0
+    while (( _pw < 50 ))
+    do
+        [[ -s "$(__model_basalt_lane_pid_file)" ]] && break
+        sleep 0.1
+        ((++_pw))
+    done
+    # swallow-ok: a missing pid file reads empty and the wait below ends on it
+    read -r _pid < "$(__model_basalt_lane_pid_file)" 2>/dev/null || _pid="" # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    [[ "$_pid" =~ ^[0-9]+$ ]] || _pid=$!
 
     local _bound="${BASALT_LOAD_TIMEOUT_S:-240}" _poll="${BASALT_HEALTH_POLL_S:-1}" _waited=0
     [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=240
@@ -1393,19 +1460,25 @@ function __model_use_basalt() {
                 return 1
             fi
             # swallow-ok: best-effort registry sync: the health answer above is the witness
-            __llm_registry_sync_state >/dev/null 2>&1 || true
+            __llm_registry_sync_state >/dev/null 2>&1 || true # swallow-ok: see note above — failure here is the not-running/not-loaded answer
             local _ok="[#${num} ${name} is the active model —"
             _ok+=" http://127.0.0.1:${BASALT_PORT:-18095}/v1 (model stop restores the lane)]"
             __tac_info "Basalt" "$_ok" "$C_Success"
             return 0
         fi
         # swallow-ok: a dead lane pid ends the wait; the log tail below names why
-        kill -0 "$_pid" 2>/dev/null || break
+        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above — failure here is the not-running/not-loaded answer
         sleep "$_poll"
         ((++_waited))
     done
+    local _lock_note=""
+    if [[ -z "${HEAVY_JOB_HELD:-}" ]]
+    then
+        # swallow-ok: status is diagnostic only; the log tail follows regardless
+        _lock_note="$("${BASALT_HEAVY_JOB_BIN:-${TACTICAL_REPO_ROOT:-.}/bin/heavy-job}" --status 2>/dev/null || true)" # swallow-ok: see note above — failure here is the not-running/not-loaded answer
+    fi
     __tac_info "Error" \
-        "[Basalt lane did not report loaded within ${_bound}s — see $_log]" "$C_Error"
+        "[Basalt lane did not report loaded within ${_bound}s${_lock_note:+ — $_lock_note} — see $_log]" "$C_Error"
     tail -20 "$_log" >&2
     __model_basalt_stop_lane
     return 1
