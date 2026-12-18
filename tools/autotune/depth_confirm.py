@@ -190,7 +190,10 @@ def confirm_finalists_at_depth(
         result = results[depth]
         winners[depth] = result.winner
         if result.winner is None:
-            reasons.append(f"no finalist measured at depth {depth}")
+            if result.margin_pct == 0.0:
+                reasons.append(f"exact tie at depth {depth}: no winner named")
+            else:
+                reasons.append(f"no finalist measured at depth {depth}")
         for cand in result.candidates:
             if cand.median_tps is None and cand.name not in errors:
                 reasons.append(f"finalist {cand.name!r} unmeasured at depth {depth}")

@@ -91,7 +91,7 @@ def confirm_top_k(
         raise ValueError("candidate names must be unique")
     if any(not name.strip() for name in names):
         raise ValueError("candidate names must be non-blank")
-    if isinstance(rounds, bool) or rounds < 1:
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
         raise ValueError("rounds must be a positive integer")
     depth = _validate_depth(depth)
 
@@ -106,7 +106,13 @@ def confirm_top_k(
                 value = probe(name)
             except Exception:
                 value = None
-            if value is None or isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
+            if (
+                value is None
+                or isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0.0
+            ):
                 failures[name] += 1
             else:
                 samples[name].append(float(value))
@@ -146,6 +152,17 @@ def confirm_top_k(
 
     winner = ranked[0]
     runner = ranked[1] if len(ranked) > 1 else None
+    if runner is not None and winner.median_tps == runner.median_tps:
+        return ConfirmationResult(
+            winner=None,
+            runner_up=runner.name,
+            margin_pct=0.0,
+            margin_exceeds_noise=False,
+            depth=depth,
+            rounds=rounds,
+            probe_order=probe_order,
+            candidates=results,
+        )
     margin_pct: float | None = None
     exceeds = False
     if runner is not None and winner.median_tps is not None and runner.median_tps:
