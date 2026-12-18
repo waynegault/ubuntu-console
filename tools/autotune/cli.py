@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import sys
@@ -25,6 +26,7 @@ from tools.autotune.clocks import (
     regime_change,
     sample_spread,
 )
+from tools.autotune.depth_probe import DepthProbeError, parse_depths, run_depth_probe
 from tools.autotune.estimate import (
     RowReading,
     calibrate_bandwidth,
@@ -323,6 +325,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tq.add_argument("--workload", required=True, choices=("legal", "agentic"))
     p_tq.add_argument("--prompt", required=True)
     p_tq.add_argument("--timeout", type=float, required=True)
+
+    p_dp = sub.add_parser("depth-probe", help="Probe a model at context depths via llama-bench -d; JSON lines out")
+    p_dp.add_argument("--model", required=True)
+    p_dp.add_argument("--depths", default="0,8192")
+    p_dp.add_argument("--reps", type=int, default=3)
+    p_dp.add_argument("--ngl", type=int, default=99)
+    p_dp.add_argument("--extra", default="")
+    p_dp.add_argument("--llama-bench", default="llama-bench")
 
     p_wr = sub.add_parser("write-result", help="Atomically write a validated per-row autotune result file")
     p_wr.add_argument("--out", required=True)
@@ -634,6 +644,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not transport_ok:
             return 3
         return 0 if contract_ok else 1
+
+    if cmd == "depth-probe":
+        try:
+            records = run_depth_probe(
+                args.model,
+                depths=parse_depths(args.depths),
+                reps=args.reps,
+                ngl=args.ngl,
+                extra=args.extra,
+                executable=args.llama_bench,
+            )
+        except (DepthProbeError, ValueError) as exc:
+            print(f"[autotune] depth-probe failed: {exc}", file=sys.stderr)
+            return 1
+        for record in records:
+            print(json.dumps(record.as_dict(), sort_keys=True))
+        return 0
 
     if cmd == "roofline":
         reading = RowReading(
