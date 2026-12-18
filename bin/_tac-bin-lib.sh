@@ -16,7 +16,10 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 58
+# Module Version: 60
+#   v59 (2026-12-18): suspend marker records pid, /proc start-time, purpose
+#     and cmd; pid-reuse and aged legacy bare-shell markers read stale, while
+#     purpose=serve/measure live owners remain protected.
 #   v58 (2026-12-10): split GPU VRAM/health helpers into bin/_tac-lib-gpu.sh,
 #     CI runner gate into bin/_tac-lib-ci.sh (with bounded TAC_CI_PROMPT_TIMEOUT),
 #     and clean-room/window lifecycle into bin/_tac-lib-cleanroom.sh behind this facade.
@@ -688,8 +691,23 @@ requested_stop_consume() {
 # _tac_suspend_pid <file> — the holder pid recorded in the suspend file, or empty.
 _tac_suspend_pid() {
     [[ -f "$1" ]] || return 0
-    # swallow-ok: an unreadable/empty file yields empty, which every caller reads as "no owner recorded"
-    tr -dc '0-9' < "$1" 2>/dev/null
+    # First field only: v59 markers carry start-time/purpose/cmd after the pid,
+    # and digit-stripping the whole file would concatenate them into a false pid.
+    # swallow-ok: unreadable/empty yields empty = "no owner recorded"
+    awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' "$1" 2>/dev/null
+}
+
+# _tac_suspend_field <file> <n> — nth field of the marker's first line.
+_tac_suspend_field() {
+    [[ -f "$1" ]] || return 0
+    awk -v n="$2" 'NR==1 {print $n}' "$1" 2>/dev/null   # swallow-ok: absent field reads empty
+}
+
+# _tac_proc_start <pid> — /proc start-time (field 22), the pid-reuse witness.
+_tac_proc_start() {
+    # comm may contain spaces/parens: strip through the last ") " first.
+    # swallow-ok: unreadable stat yields empty, treated as unknown, never stale
+    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
 }
 
 # _tac_suspend_owner_is_ancestor <file> — 0 = the recorded holder is an ANCESTOR of this
@@ -758,6 +776,53 @@ _tac_suspend_journal() {
     return 0
 }
 
+# _tac_suspend_stale_owner <file> <pid> — 0 = stale (cleared), 1 = live owner.
+_tac_suspend_stale_owner() {
+    local _f="$1" _pid="$2"
+    # PID REUSE: recorded start-time must match the live process, else the
+    # owner died and an unrelated process inherited the pid (2026-12-18).
+    local _rec_start _live_start
+    _rec_start="$(_tac_suspend_field "$_f" 2)"
+    if [[ "$_rec_start" =~ ^[0-9]+$ ]]; then
+        _live_start="$(_tac_proc_start "$_pid")"
+        if [[ -n "$_live_start" && "$_live_start" != "$_rec_start" ]]; then
+            rm -f "$_f" 2>/dev/null   # swallow-ok: stale clear, answer is the result
+            log "suspend: NOT HELD — owner pid $_pid was recycled" \
+                "(start-time mismatch) ($_f); cleared the stale marker"
+            return 0
+        fi
+    fi
+    # AGED LEGACY BARE-SHELL MARKER: pre-v59 markers carry only a pid, and
+    # model use stamped the interactive shell's, which lives for days — pid
+    # liveness alone wedged Basalt behind a shell that held nothing
+    # (2026-12-18, owner bash aged 1h01m). A legacy marker whose owner is a
+    # bare shell and older than TAC_SUSPEND_SHELL_STALE_S (default 3600) is
+    # stale. v59 purpose=serve/measure markers are exempt: their owner is
+    # deliberately holding, however long it lives.
+    local _purpose _comm _age _stale_s
+    _purpose="$(_tac_suspend_field "$_f" 3)"
+    if [[ -z "$_purpose" ]]; then
+        # swallow-ok: unreadable comm reads empty and the marker stays HELD
+        _comm="$(cat "/proc/$_pid/comm" 2>/dev/null)"   # swallow-ok: conservative
+        _stale_s="${TAC_SUSPEND_SHELL_STALE_S:-3600}"
+        [[ "$_stale_s" =~ ^[0-9]+$ ]] || _stale_s=3600
+        # swallow-ok: unstat-able marker ages 0 and stays HELD (conservative)
+        _age=$(( $(date +%s) - $(stat -c %Y "$_f" 2>/dev/null || date +%s) ))   # swallow-ok: conservative
+        case "$_comm" in
+            # no *) arm: any other comm is a live owner, held by default
+            bash|sh|zsh|fish|-bash|-zsh)
+                if (( _age > _stale_s )); then
+                    rm -f "$_f" 2>/dev/null   # swallow-ok: stale clear, answer is the result
+                    log "suspend: NOT HELD — legacy marker owned by bare shell" \
+                        "pid $_pid, aged ${_age}s > ${_stale_s}s ($_f); cleared it"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    return 1
+}
+
 # _tac_suspend_held <file> — 0 = HELD, 1 = not held.  THE rule, for readers too.
 _tac_suspend_held() {
     local _f="$1" _pid
@@ -814,6 +879,7 @@ _tac_suspend_held() {
             "cleared the stale marker"
         return 1
     fi
+    if _tac_suspend_stale_owner "$_f" "$_pid"; then return 1; fi
     # ONE LINE PER HOLDER, not one per poll: the quiet gate, the wrapper's pre-flight and
     # the acquire all ask this same question in the same process, so a 1-row run printed the
     # same pid three times before its first launch (measured 2026-12-03).
@@ -839,7 +905,11 @@ _tac_suspend_acquire() {
     # "empty" is NOT HELD — a torn write would let the watchdog restart the lane in
     # the microseconds an acquirer spends stamping it.
     _tmp="${_f}.tmp.$$"
-    if ! printf '%s\n' "$$" > "$_tmp" 2>/dev/null   # swallow-ok: the `if !` tests the failure and reports rc 2
+    local _purpose="${TAC_SUSPEND_PURPOSE:-measure}" _cmd
+    # swallow-ok: unreadable cmdline records unknown; the hold is the result
+    _cmd=$(tr '\0\n' '  ' < "/proc/$$/cmdline" 2>/dev/null)
+    if ! printf '%s %s %s %s\n' "$$" "$(_tac_proc_start "$$")" \
+        "$_purpose" "${_cmd:0:160}" > "$_tmp" 2>/dev/null # swallow-ok: if ! tests it, rc 2
     then
         rm -f "$_tmp" 2>/dev/null   # swallow-ok: best-effort drop of the temp; rc 2 reports the outcome
         return 2   # 2 = the marker could not be written; the caller refuses to start

@@ -2,7 +2,14 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 74
+# Module Version: 75
+#   v75 (2026-12-18): the registry header gains pack_sha256 (52) — the recorded
+#     SHA-256 of a non-GGUF pack (today a .basalt container, backend=basalt in
+#     col 15), empty for GGUF rows and for a pack whose hash was never taken.
+#     Appended at the end so every existing column keeps its index; a 51-field
+#     row pads at the end in every writer.  The hash is NOT taken on every scan
+#     (33 GiB of I/O): scan records the known pack's known hash, carries a
+#     previous row's hash, or computes one only under `model scan --hash-basalt`.
 #   v74 (2026-12-16): LLM_SERVICE_PORT has NO literal default, because the production lane is a
 #     fact of the BOX (asus 18091, dell 18081) and this line carried the Dell's.  Measured: with
 #     the profile unmatched, `so` reported "Local LLM offline" against 18081 on this box, and that
@@ -568,11 +575,14 @@ unset _llama_src_eff
 # A value outside those forms is REJECTED by the writer rather than stored as a label, so a
 # consumer can trust any non-empty value it reads.
 #
+# pack_sha256 (52) is the recorded SHA-256 of a non-GGUF pack file (backend=basalt);
+# empty means never taken, not verified.  See v75 above for when it is computed.
+#
 # engram (51) is the autotune's certified verdict on per-layer token-embedding offload
 # (-ot per_layer_token_embd=CPU + --lazy-mode): "" = the sweep never ran and launch
 # auto-detects (11d __llm_engram_detect); "on"/"off" = measured.  "off" suppresses the
 # flags AND the mmap exemption, reproducing the pre-offload argv exactly.
-export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram'
+export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram|pack_sha256'
 # A DRAFT HEAD is a GGUF architecture in its own right, passed beside its target as
 # --spec-draft-model (docs/speculative.md: `--spec-type draft-dflash` / `draft-eagle3`).
 # It is not a standalone chat model, so a registry row or an autotune sweep for one can

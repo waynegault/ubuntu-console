@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 2
+# Module Version: 7
+#   v4 (2026-12-18): --serve is not a measurement: model use passes it, the
+#     window skips the CI contention gate/runner hold (still suspend, lane
+#     stand-down, drain), and stdin is /dev/null so no /dev/tty prompt can
+#     wedge a background lane. --smoke remains a measurement and keeps the gate.
+#   v3 (2026-12-18): bounded heavy-job wait (BASALT_LOCK_WAIT_S, default
+#     120 s, exit 3 naming the holder) instead of queueing forever behind
+#     an unrelated holder while model use burns its load timeout.
 #   v2 (2026-12-18): every literal exit code is classified in place (2 usage, 5 another tenant's
 #     card, 130/143 signal) so the §18.3 code-count ratchet reads them rather than re-baselining
 #     them; no behaviour change.
@@ -26,7 +33,8 @@
 # the returning lane sit at 503 "Loading model" for five minutes.  This script starts the pair in
 # its own session and signals the GROUP.
 #
-# usage: basalt-lane.sh [--smoke] [--hold SECONDS] [--pack PATH] [--port N] [--ctx N]
+# usage: basalt-lane.sh [--smoke] [--serve] [--hold SECONDS] [--pack PATH] [--port N] [--ctx N]
+#   --serve          serving, not measuring: no CI contention gate/prompt
 #   --smoke          load, run ONE generation, print its timings, and restore
 #   --hold SECONDS   serve for SECONDS (default 0 = until interrupted), then restore
 #   Any failure still runs the restore trap: the lane is put back before this script exits.
@@ -54,7 +62,8 @@ _SCRIPT_REPO="$(cd "$_SCRIPT_DIR/.." && pwd)"
 # One heavy job at a time on this box; re-entrant through HEAVY_JOB_HELD.
 if [[ -z "${HEAVY_JOB_HELD:-}" ]]
 then
-    exec "$_SCRIPT_REPO/bin/heavy-job" "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
+    exec "$_SCRIPT_REPO/bin/heavy-job" --timeout "${BASALT_LOCK_WAIT_S:-120}" \
+        "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"   # exit 3 = lock still busy, holder named
 fi
 
 REPO="${REPO:-$_SCRIPT_REPO}"
@@ -73,6 +82,7 @@ fi
 
 # ---- arguments ------------------------------------------------------------
 SMOKE=0
+SERVE=0
 HOLD_S=0
 PACK="${BASALT_PACK:-${LLAMA_MODEL_DIR:-}/qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt}"
 PORT="${BASALT_PORT:-18095}"
@@ -83,6 +93,7 @@ while (( $# ))
 do
     case "$1" in
         --smoke) SMOKE=1; shift ;;
+        --serve) SERVE=1; shift ;;
         --hold) HOLD_S="${2:?--hold needs seconds}"; shift 2 ;;
         --pack) PACK="${2:?--pack needs a path}"; shift 2 ;;
         --port) PORT="${2:?--port needs a number}"; shift 2 ;;
@@ -169,7 +180,11 @@ __basalt_health() {
     # swallow-ok: "connection refused" while the engine boots is the not-yet-loaded answer
     _h="$(curl -s --max-time 4 "http://127.0.0.1:$PORT/health" 2>/dev/null)"
     printf '%s' "$_h"
-    [[ "$_h" == *'"loaded":true'* ]]
+    # Basalt serialises /health with json.dumps defaults: '"loaded": true'
+    # (space after the colon).  The compact form never occurs; match either,
+    # and never while it still reports loading.
+    [[ "$_h" =~ \"loaded\"[[:space:]]*:[[:space:]]*true ]] \
+        && ! [[ "$_h" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
 }
 
 # __basalt_wait_loaded <seconds> — poll until the engine reports loaded.
@@ -235,7 +250,15 @@ then
     exit 5   # 5 = another tenant owns the card: not ours to take, and not a restart's to fix
 fi
 
-# The hardened window: suspend hold, CI gate (rc 7), clean-room stand-down, clear-VRAM baseline.
+# Serving is not a measurement row: CI contention cannot contaminate a
+# number that is never taken, so --serve (and plain hold) skips the CI gate
+# and runner hold; --smoke quotes timings, so it keeps them. Either way the
+# lane never prompts: stdin is detached before the window opens.
+if (( SMOKE == 0 )); then SERVE=1; fi
+if (( SERVE == 1 && SMOKE == 0 )); then export TAC_WINDOW_PURPOSE=serve; fi
+exec </dev/null
+# The hardened window: suspend hold, CI gate (rc 7, measurement only),
+# clean-room stand-down, clear-VRAM baseline.
 _win_rc=0
 _tac_measurement_window_enter "basalt-lane" "$SUSPEND" "$REPO" "$LANE" "$LOG" 90 2 || _win_rc=$?
 if (( _win_rc != 0 ))

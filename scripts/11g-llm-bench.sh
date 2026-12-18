@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 9
+#   v8 (2026-12-18): a .basalt row (backend=basalt) is never selected for
+#     bench/eval — the harness launches llama.cpp, which cannot read the
+#     container.  Naming one explicitly gets a named refusal, not a burn.
 #   v7 (2026-12-12): the CI-gate skip honours the hermetic UMBRELLA (TAC_TEST_HERMETIC) beside
 #     TAC_BENCH_HERMETIC.
 #   v6 (2026-12-11): the watchdog hold is a FUNCTION, `__bench_watchdog_hold`.  The 2026-12-11
@@ -668,6 +671,16 @@ function __model_bench() {
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         [[ ! -f "$LLAMA_MODEL_DIR/$file" ]] && continue
+        if [[ "${_backend:-}" == "basalt" || "${file,,}" == *.basalt ]]
+        then
+            if (( ${#bench_selectors[@]} > 0 ))
+            then
+                local _bench_basalt_msg="[#${num} ${name} is a .basalt pack — bench/eval launch"
+                _bench_basalt_msg+=" llama.cpp and cannot read it; use 'model use ${num}' instead]"
+                __tac_info "Bench" "$_bench_basalt_msg" "$C_Warning"
+            fi
+            continue
+        fi
         if (( ${#bench_selectors[@]} > 0 ))
         then
             local _bench_match=0

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 46
+# Module Version: 48
+#   v47 (2026-12-18): .basalt rows (backend=basalt, col 15) are excluded
+#     from the derived scopes and refused when named explicitly — the sweep
+#     drives llama-bench/llama.cpp, which cannot read a Basalt container.
 #   v46 (2026-12-12): a spent ledger ALWAYS arms the restart, interactive TTY or not (Wayne's
 #     option 2). v32's "default AUTOTUNE_AUTO_RESTART=0 on interactive TTYs" cost a whole night of
 #     measurement: a hand-run `model autotune 3 … 18` halted at 60/60 on row 6 at 05:23, printed
@@ -281,6 +284,26 @@ RESTART_TOOL="${TAC_RESUME_RESTART_TOOL:-$REPO/bin/wsl-restart.sh}"
 source "$REPO/scripts/01-constants.sh"
 REGISTRY="${LLM_REGISTRY:-$HOME/.llm/models.conf}"
 SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
+# A .basalt pack named explicitly is refused, not honoured: unlike a retired
+# GGUF (a judgement the operator may override), the sweep's llama-bench simply
+# cannot open the container, so honouring it would burn the card on a load
+# that can only fail.  Checked before the lane resolution below, because the
+# refusal is about the pack, not about which lane would be held down.
+for _r in "$@"
+do
+    case "$_r" in --all|--all-but-done|--force-live-fleet) continue ;; esac
+    _rfile="$_r"
+    if [[ "$_r" =~ ^[0-9]+$ && -f "$REGISTRY" ]]
+    then
+        _rfile="$(awk -F'|' -v n="$_r" '$1 == n {print $3; exit}' "$REGISTRY")"
+    fi
+    if [[ "${_rfile,,}" == *.basalt ]]
+    then
+        warn "autotune-rows: REFUSING — '$_rfile' is a .basalt pack; autotune drives"
+        warn "  llama.cpp/llama-bench, which cannot read it (serve it with: model use $_r)"
+        exit 1
+    fi
+done
 # THE LANE IS THE PROFILE'S, never a hardcoded unit name (v28).  This read
 # `${LLAMA_CUDA_LANE_UNIT:-llama-cuda-llama32-3b-chat.service}`, and that fallback is the
 # DELL XPS's lane (intel-xe-cuda.conf:80) sitting in code shared with the ASUS box.  It
@@ -338,6 +361,7 @@ case "${1:-}" in
         shift
         mapfile -t ROWS < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
             $1 ~ /^[0-9]+$/ && $19 != "yes" && !($19 == "slow" && $45 != "indicative") \
+                && $15 != "basalt" && tolower($3) !~ /\.basalt$/ \
                 && tolower($6) !~ /embedding/ \
                 && index(" " draft_archs " ", " " tolower($6) " ") == 0 {print $3}
         ' "$REGISTRY" | sort)
@@ -346,7 +370,8 @@ case "${1:-}" in
     --all)
         shift
         mapfile -t ROWS < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
-            $1 ~ /^[0-9]+$/ && tolower($6) !~ /embedding/ \
+            $1 ~ /^[0-9]+$/ && $15 != "basalt" && tolower($3) !~ /\.basalt$/ \
+                && tolower($6) !~ /embedding/ \
                 && index(" " draft_archs " ", " " tolower($6) " ") == 0 {print $3}
         ' "$REGISTRY" | sort)
         DERIVED=1

@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 68
+# Module Version: 69
+#   v69 (2026-12-18): __gguf_metadata drops NUL/control bytes when building
+#     key/value strings in awk.  sprintf("%c", 0) emitted a literal NUL into
+#     command substitution, so every scan of Wayne's store printed repeated
+#     "bash: warning: command substitution: ignored null byte in input"
+#     (measured 2026-12-18, PR #16 hardware validation).  A name/key byte
+#     below 32 is never meaningful metadata text.
 #   v68 (2026-12-13): classify all 85 remaining swallow sites in scripts/11d-llm-gpu.sh
 #     and unwrap multiline pipeline continuations so continuation comments stay absent.
 #   v67 (2026-12-12): __llm_restore_stopped_lanes reads its record through a guarded local
@@ -1569,7 +1575,7 @@ function __gguf_metadata() {
             if (klen < 0 || klen > 1000 || off + klen > n) break
             key = ""
             for (i = 0; i < klen; i++)
-                key = key sprintf("%c", b[off + i])
+                if (b[off + i] >= 32) key = key sprintf("%c", b[off + i])
             off += klen
             # -- Read value type (u32) --
             if (off + 4 > n) break
@@ -1582,7 +1588,7 @@ function __gguf_metadata() {
                 if (off + vlen > n) break
                 val = ""
                 for (i = 0; i < vlen; i++)
-                    val = val sprintf("%c", b[off + i])
+                    if (b[off + i] >= 32) val = val sprintf("%c", b[off + i])
                 off += vlen
                 if (key == "general.architecture") { arch = val; found++ }
                 if (key == "general.name")         { name = val; found++ }
