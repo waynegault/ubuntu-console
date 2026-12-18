@@ -56,13 +56,16 @@ setup() {
     export BASALT_LANE_BIN="$TMP/basalt-lane-stub.sh"
     cat > "$BASALT_LANE_BIN" <<'STUB'
 #!/usr/bin/env bash
-# Stub basalt-lane: record argv, serve /health loaded:true, die on SIGTERM.
+# Stub basalt-lane: record argv, serve /health like Basalt (json.dumps
+# spacing, '"loaded": true'), die on SIGTERM.
 printf '%s\n' "$@" > "$BASALT_STUB_ARGV"
 python3 - "$BASALT_PORT" <<'PY' &
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b'{"loaded":true}'
+        import json
+        body = json.dumps({"status": "ok", "loaded": True,
+                           "loading": False, "service": "basalt"}).encode()
         self.send_response(200); self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
@@ -337,4 +340,22 @@ STUB
     [ "$status" -eq 7 ] || { echo "gate status $status: $output"; return 1; }
     [[ "$output" == *"REFUSING"* && "$output" != *"choice:"* && "$output" != *"defaulting to WAIT"* ]] \
         || { echo "gate prompted or waited: $output"; return 1; }
+}
+
+@test "basalt: health probe matches json.dumps spacing, rejects loading" {
+    # PR #16 validation 4: the real server loaded in 11.7 s but the probe
+    # waited 240 s for the compact '"loaded":true', which Basalt's
+    # json.dumps serialisation never emits.
+    curl() { printf '%s' '{"status": "ok", "loaded": true, "loading": false}'; }
+    run __model_basalt_health_ok
+    [ "$status" -eq 0 ]
+    curl() { printf '%s' '{"loaded":true}'; }
+    run __model_basalt_health_ok
+    [ "$status" -eq 0 ]
+    curl() { printf '%s' '{"loaded": true, "loading": true}'; }
+    run __model_basalt_health_ok
+    [ "$status" -ne 0 ]
+    curl() { printf '%s' '{"loaded": false, "loading": true}'; }
+    run __model_basalt_health_ok
+    [ "$status" -ne 0 ]
 }

@@ -89,7 +89,8 @@ model use M           # a GGUF row: stops the Basalt lane first, then loads
 recorded hash, when verification is asked for) **before** anything is stood
 down or the active pointer moves, so a refusal leaves the previously active
 model exactly as it was. The lane then runs in the background and the row is
-flagged active only once `/health` reports `loaded:true`, on
+flagged active only once `/health` reports `"loaded": true` (Basalt's
+json.dumps spacing; not still `loading`), on
 `BASALT_PORT` (default 18095). Bench, eval, autotune and recommend never
 select a Basalt row: they drive llama.cpp/llama-bench, which cannot read
 the container.

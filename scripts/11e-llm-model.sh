@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 213
+# Module Version: 214
+#   v214 (2026-12-18): Basalt /health probe matches the real json.dumps
+#     shape ('"loaded": true', space after colon) and rejects loading.
+#     PR #16 validation 4: server loaded in 11.7 s, probe waited 240 s.
 #   v209 (2026-12-18): model use on a Basalt row passes --serve and stdin
 #     /dev/null; GGUF card claim stamps purpose=serve in the suspend marker.
 #   v208 (2026-12-18): Basalt use preflights the heavy-job lock and records
@@ -1302,7 +1305,11 @@ function __model_basalt_health_ok() {
     local _h=""
     # swallow-ok: connection refused while the engine loads is the not-yet answer
     _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above
-    [[ "$_h" == *'"loaded":true'* ]]
+    # Basalt serialises /health with json.dumps defaults: '"loaded": true'
+    # (space after the colon).  The compact form never occurs; match either,
+    # and never while it still reports loading.
+    [[ "$_h" =~ \"loaded\"[[:space:]]*:[[:space:]]*true ]] \
+        && ! [[ "$_h" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
 }
 
 # __model_basalt_stop_lane — stop the lane `model use` started and wait for

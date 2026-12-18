@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 26
+# Module Version: 27
 #   v26 (2026-12-18): sync_state flags a .basalt active row in_vram=yes from the
 #     Basalt lane's own /health (BASALT_PORT, loaded:true), not from the llama
 #     server probe — a Basalt pack serves through bin/basalt-lane.sh and never
@@ -368,7 +368,9 @@ function __llm_basalt_lane_loaded() {
     local _health=""
     # swallow-ok: no answer within a second is the not-serving answer
     _health=$(curl -s --max-time 1 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
-    [[ "$_health" == *'"loaded":true'* ]]
+    # json.dumps shape: '"loaded": true' (space after colon), not compact.
+    [[ "$_health" =~ \"loaded\"[[:space:]]*:[[:space:]]*true ]] \
+        && ! [[ "$_health" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
 }
 
 # ---------------------------------------------------------------------------
