@@ -200,3 +200,44 @@ def test_depth_validation() -> None:
         confirm_top_k_at_depths(["a"], lambda name, depth: 1.0, depths=[])
     with pytest.raises(ValueError, match="unique"):
         confirm_top_k_at_depths(["a"], lambda name, depth: 1.0, depths=[0, 0])
+
+
+def test_exact_tie_names_no_winner() -> None:
+    result = confirm_top_k(["a", "b"], lambda name: 100.0, rounds=3)
+    assert result.winner is None
+    assert result.margin_pct == 0.0
+    assert result.margin_exceeds_noise is False
+
+
+def test_non_numeric_probe_values_are_failures_not_crashes() -> None:
+    values = {"a": "fast", "b": 100.0}
+    result = confirm_top_k(["a", "b"], lambda name: values[name], rounds=2)  # type: ignore[return-value]
+    assert result.winner == "b"
+    assert {c.name: c.failures for c in result.candidates} == {"a": 2, "b": 0}
+
+
+def test_rounds_must_be_real_int() -> None:
+    import pytest
+    with pytest.raises(ValueError):
+        confirm_top_k(["a"], lambda name: 1.0, rounds=2.5)  # type: ignore[arg-type]
+
+
+def test_confirmation_invariants_seeded_sweep() -> None:
+    """Property sweep: winner median is max, margin/noise coherent."""
+    import random
+    rng = random.Random(20261218)
+    for _ in range(200):
+        names = [f"c{i}" for i in range(rng.randint(1, 5))]
+        truth = {n: rng.uniform(50, 300) for n in names}
+        result = confirm_top_k(
+            names,
+            lambda name, t=truth: t[name] * rng.uniform(0.9, 1.1),
+            rounds=rng.randint(1, 7),
+        )
+        medians = {c.name: c.median_tps for c in result.candidates if c.median_tps is not None}
+        if result.winner is not None:
+            assert medians[result.winner] == max(medians.values())
+            if result.runner_up is not None:
+                assert result.margin_pct is not None and result.margin_pct > 0
+        if result.margin_exceeds_noise:
+            assert result.winner is not None and result.margin_pct is not None and result.margin_pct > 0
