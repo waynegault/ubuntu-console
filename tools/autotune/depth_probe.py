@@ -41,6 +41,9 @@ from tools.autotune.confirmation import DEFAULT_PROBE_DEPTHS, DepthProbe
 PROBE_PROMPT_TOKENS = 512
 PROBE_GEN_TOKENS = 128
 DEFAULT_REPS = 3
+#: Hard ceiling for one llama-bench invocation; a hung probe must
+#: fail as unmeasured/provisional, never stall the sweep forever.
+DEFAULT_TIMEOUT_S = 1800
 
 
 class DepthProbeError(RuntimeError):
@@ -109,8 +112,12 @@ def build_llama_bench_args(
 ) -> list[str]:
     """Argv after the ``llama-bench`` executable for a depth probe."""
     checked = _validate_depths(depths)
-    if isinstance(reps, bool) or reps < 1:
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty path")
+    if isinstance(reps, bool) or not isinstance(reps, int) or reps < 1:
         raise ValueError("reps must be a positive integer")
+    if isinstance(ngl, bool) or not isinstance(ngl, int) or ngl < 0:
+        raise ValueError("ngl must be a non-negative integer")
     args = [
         "-m", model,
         "-o", "json",
@@ -121,7 +128,10 @@ def build_llama_bench_args(
         "-ngl", str(ngl),
     ]
     if extra:
-        args += shlex.split(extra)
+        try:
+            args += shlex.split(extra)
+        except ValueError as exc:
+            raise ValueError(f"extra args are not shell-parseable: {exc}") from None
     return args
 
 
@@ -130,6 +140,16 @@ def _finite_nonneg(value: Any) -> float | None:
         return None
     out = float(value)
     return out if math.isfinite(out) and out >= 0.0 else None
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value >= 0 and value.is_integer():
+        return int(value)
+    return None
 
 
 def parse_llama_bench_rows(rows: Any, *, reps: int = DEFAULT_REPS) -> list[DepthProbeRecord]:
@@ -142,26 +162,33 @@ def parse_llama_bench_rows(rows: Any, *, reps: int = DEFAULT_REPS) -> list[Depth
     if not isinstance(rows, list) or not rows:
         raise DepthProbeError("llama-bench returned no result rows")
     records: list[DepthProbeRecord] = []
+    seen: set[tuple[str, int]] = set()
     for row in rows:
         if not isinstance(row, Mapping):
             continue
-        n_prompt = int(row.get("n_prompt") or 0)
-        n_gen = int(row.get("n_gen") or 0)
+        n_prompt = _safe_nonneg_int(row.get("n_prompt")) or 0
+        n_gen = _safe_nonneg_int(row.get("n_gen")) or 0
+        depth = _safe_nonneg_int(row.get("n_depth"))
+        if depth is None:
+            continue  # malformed/negative depth: unmeasured, never depth 0
         if n_prompt > 0 and n_gen == 0:
             test = "pp"
         elif n_gen > 0 and n_prompt == 0:
             test = "tg"
         else:
             continue
+        if (test, depth) in seen:
+            continue  # duplicate row for same population; first wins
         mean = _finite_nonneg(row.get("avg_ts"))
         if mean is None or mean == 0.0:
             continue
+        seen.add((test, depth))
         stddev = _finite_nonneg(row.get("stddev_ts")) or 0.0
         build = row.get("build_number")
         records.append(
             DepthProbeRecord(
                 test=test,
-                depth=int(row.get("n_depth") or 0),
+                depth=depth,
                 n_prompt=n_prompt,
                 n_gen=n_gen,
                 mean_tps=round(mean, 2),
@@ -196,9 +223,11 @@ def parse_llama_bench_stdout(text: str, *, reps: int = DEFAULT_REPS) -> list[Dep
 Runner = Callable[[list[str]], str]
 
 
-def _subprocess_runner(argv: list[str]) -> str:
+def _subprocess_runner(argv: list[str], timeout_s: float = DEFAULT_TIMEOUT_S) -> str:
     try:
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        raise DepthProbeError(f"llama-bench timed out after {timeout_s:g}s (probe unmeasured)") from None
     except OSError as exc:
         raise DepthProbeError(f"could not start llama-bench: {exc}") from exc
     if proc.returncode != 0:
@@ -216,10 +245,13 @@ def run_depth_probe(
     extra: str = "",
     executable: str = "llama-bench",
     runner: Runner | None = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> list[DepthProbeRecord]:
     """Probe *model* at each depth; returns per-depth pp/tg records."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("timeout_s must be a positive finite number")
     args = build_llama_bench_args(model, depths=depths, reps=reps, ngl=ngl, extra=extra)
-    stdout = (runner or _subprocess_runner)([executable, *args])
+    stdout = runner([executable, *args]) if runner is not None else _subprocess_runner([executable, *args], timeout_s)
     return parse_llama_bench_stdout(stdout, reps=reps)
 
 
