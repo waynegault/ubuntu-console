@@ -121,8 +121,8 @@ save_with_engram() {
     # set_field normalises then writes — field 8 must survive both.
     __llm_registry_set_field "1" "9" "12345"
     row=$(grep "^1|" "$LLM_REGISTRY")
-    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "51" ] \
-        || { echo "row did not converge to the 51-field header (got $(echo "$row" | awk -F'|' '{print NF}'))"; return 1; }
+    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "52" ] \
+        || { echo "row did not converge to the 52-field header (got $(echo "$row" | awk -F'|' '{print NF}'))"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f8)" = "777777" ] \
         || { echo "gguf_ctx was shifted/blanked: field 8 is '$(echo "$row" | cut -d'|' -f8)'"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f9)" = "12345" ] \
@@ -131,8 +131,8 @@ save_with_engram() {
     # profile_save is the second writer that carried the same gate.
     save_with_engram "on"
     row=$(grep "^1|" "$LLM_REGISTRY")
-    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "51" ] \
-        || { echo "profile_save did not converge the row to 51 fields"; return 1; }
+    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "52" ] \
+        || { echo "profile_save did not converge the row to 52 fields"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f8)" = "777777" ] \
         || { echo "profile_save shifted gguf_ctx: field 8 is '$(echo "$row" | cut -d'|' -f8)'"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f51)" = "on" ] \

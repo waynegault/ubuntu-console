@@ -18,8 +18,7 @@ Measured **2026-12-18** on `asus-n1n-rtx-spark`:
 
 `nvidia/Qwen4-35B-A3B-NVFP4` (the 46.9 GB NVFP4 safetensors bundle also in the store) **cannot** be
 fed to Basalt: the only documented converter is GGUF → `.basalt`
-(`tools/convert/convert.py`), and there is no safetensors → `.basalt` path. `model scan` does not see
-either pack, because it discovers GGUF only.
+(`tools/convert/convert.py`), and there is no safetensors → `.basalt` path.
 
 ## The card has to be Basalt's alone
 
@@ -54,3 +53,35 @@ engine binary (`BASALT_BIN`), no resolved lane / unmatched host profile, another
 `bin/basalt serve` spawns a python `serve.server` plus a child `bin/basalt --serve`. Killing the
 launcher alone left the engine holding 19 GiB and stranded the returning lane at `503 Loading model`
 for five minutes. The switch starts the pair in its own session and signals the **group**.
+
+## The pack is a registry row
+
+`model scan` discovers `*.basalt` packs under the store — on the
+Spark/aarch64 profile only; on the Dell (`intel-xe-cuda`) a pack is counted
+as skipped and no row is written, because that box cannot load it. The row
+is tagged `backend=basalt` (the registry's engine column), `model list`
+shows it under `ENGINE=basalt` beside the GGUF rows' `llama`, and
+`pack_sha256` (column 52) records its hash. A plain scan never hashes
+33 GiB: it records the known pack's known hash
+(`09bc931b…07c0` for `Qwen4-35B-A3B-NVFP4.basalt` at 32.0 GiB), carries a
+previous row's hash, or leaves the column empty. `model scan --hash-basalt`
+computes it; `BASALT_VERIFY_SHA256=1 model use N` re-reads the pack and
+refuses on a mismatch.
+
+```bash
+model scan            # registers the pack
+model list            # ENGINE column: basalt vs llama
+model use N           # validate, then serve through bin/basalt-lane.sh
+model status          # engine=basalt, port 18095
+model stop            # stop the lane; its trap restores the production lane
+model use M           # a GGUF row: stops the Basalt lane first, then loads
+```
+
+`model use N` validates host profile, pack and engine binary (and the
+recorded hash, when verification is asked for) **before** anything is stood
+down or the active pointer moves, so a refusal leaves the previously active
+model exactly as it was. The lane then runs in the background and the row is
+flagged active only once `/health` reports `loaded:true`, on
+`BASALT_PORT` (default 18095). Bench, eval, autotune and recommend never
+select a Basalt row: they drive llama.cpp/llama-bench, which cannot read
+the container.

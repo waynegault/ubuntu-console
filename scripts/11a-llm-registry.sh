@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-18): sync_state flags a .basalt active row in_vram=yes from the
+#     Basalt lane's own /health (BASALT_PORT, loaded:true), not from the llama
+#     server probe — a Basalt pack serves through bin/basalt-lane.sh and never
+#     binds LLM_PORT, so the old probe read a serving pack as idle in `model list`.
 #   v25 (2026-12-08): the gguf_ctx insert-at-8 now fires only on PRE-gguf_ctx rows
 #     (NF <= 49 — the schema was 49 fields wide before the column).  Every writer
 #     keyed it on NF < ncols, so the day the engram column made the header 51 wide,
@@ -354,6 +358,19 @@ function __llm_default_number() {
     printf '%s\n' "${entry%%|*}"
 }
 
+# __llm_basalt_lane_loaded — true when the active row is a .basalt pack and
+# its lane reports loaded on BASALT_PORT (it never binds LLM_PORT).
+function __llm_basalt_lane_loaded() {
+    [[ -f "$ACTIVE_LLM_FILE" ]] || return 1
+    local _active=""
+    _active=$(< "$ACTIVE_LLM_FILE")
+    [[ "${_active,,}" == *.basalt ]] || return 1
+    local _health=""
+    # swallow-ok: no answer within a second is the not-serving answer
+    _health=$(curl -s --max-time 1 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
+    [[ "$_health" == *'"loaded":true'* ]]
+}
+
 # ---------------------------------------------------------------------------
 # __llm_registry_sync_state — Persist default and active flags into registry.
 # Keeps models.conf as canonical state for default selection and in-VRAM model.
@@ -374,6 +391,7 @@ function __llm_registry_sync_state() {
     then
         running=1
     fi
+    __llm_basalt_lane_loaded && running=1
 
     # The pointer holds the model FILE name — the row's identity — so the default/in-VRAM
     # flags below land on the right row whatever the numbering does.  It used to hold a row

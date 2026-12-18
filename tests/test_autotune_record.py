@@ -19,8 +19,8 @@ from tools.autotune_record import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Match 51-column LLM_REGISTRY_HEADER field layout cleanly.
-HEADER_51 = "|".join(
+# Match 52-column LLM_REGISTRY_HEADER field layout cleanly.
+HEADER_52 = "|".join(
     [
         "#",
         "name",
@@ -73,12 +73,13 @@ HEADER_51 = "|".join(
         "gpu_carve",
         "moe_placement",
         "engram",
+        "pack_sha256",
     ]
 )
 
 
-def _blank_row_51(num: int, name: str, file_name: str, *, spec: bool = False) -> str:
-    cols = [""] * 51
+def _blank_row_52(num: int, name: str, file_name: str, *, spec: bool = False) -> str:
+    cols = [""] * 52
     cols[0] = str(num)
     cols[1] = name
     cols[2] = file_name
@@ -188,11 +189,11 @@ def test_cli_help_and_probe_roundtrip(tmp_path: Path) -> None:
 
 
 def test_update_and_verify_registry_including_spec_clear_and_tamper_detection(tmp_path: Path) -> None:
-    """update-registry writes 51 columns, honors spec_type=__CLEAR__, thread_cap, and verify-registry catches tampering."""
+    """update-registry writes 52 columns, honors spec_type=__CLEAR__, thread_cap, and verify-registry catches tampering."""
     reg = tmp_path / "models.conf"
     tmp_out = tmp_path / "models.conf.tmp"
     reg.write_text(
-        HEADER_51 + "\n" + _blank_row_51(1, "Model One", "dir/m1.gguf", spec=True) + "\n",
+        HEADER_52 + "\n" + _blank_row_52(1, "Model One", "dir/m1.gguf", spec=True) + "\n",
         encoding="utf-8",
     )
 
@@ -219,13 +220,13 @@ def test_update_and_verify_registry_including_spec_clear_and_tamper_detection(tm
         thread_cap=6,
         engram="off",
     )
-    model_file, norm_tps = update_registry_file(reg, tmp_out, update, HEADER_51)
+    model_file, norm_tps = update_registry_file(reg, tmp_out, update, HEADER_52)
     assert model_file == "dir/m1.gguf"
     assert norm_tps == "48.5"
     tmp_out.replace(reg)
 
     cols = reg.read_text(encoding="utf-8").splitlines()[1].split("|")
-    assert len(cols) == 51
+    assert len(cols) == 52
     assert cols[8] == "32768"
     assert cols[9] == "6"  # clamped by thread_cap=6
     assert cols[17] == "48.5"
@@ -250,7 +251,7 @@ def test_update_and_verify_registry_including_spec_clear_and_tamper_detection(tm
 
     # Tampering meas_state from certified -> indicative must fail read-back verification.
     cols[44] = "indicative"
-    reg.write_text(HEADER_51 + "\n" + "|".join(cols) + "\n", encoding="utf-8")
+    reg.write_text(HEADER_52 + "\n" + "|".join(cols) + "\n", encoding="utf-8")
     assert not verify_registry_file(
         reg,
         model_file,

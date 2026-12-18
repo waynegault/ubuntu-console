@@ -1,0 +1,221 @@
+#!/usr/bin/env bats
+# ==============================================================================
+# Unit Tests — .basalt packs in model scan/list/use (BASALT-MODEL-001)
+# ==============================================================================
+# Wayne, 2026-12-18: "model scan should see .basalt packs and be able to set
+# it as an active model."  A pack is a registry row tagged backend=basalt,
+# discovered only on the Spark/aarch64 profile, listed distinctly from GGUF
+# rows, and served only through bin/basalt-lane.sh — never llama.cpp,
+# llama-bench or the depth probe.  Every case here is hermetic: temp store,
+# fake pack, stub lane script, stub health endpoint (a python http server on
+# an ephemeral port would still be a socket; the lane stub instead writes the
+# health body the curl stub serves — no, simpler: BASALT_PORT points at a
+# one-shot python server the stub lane starts, exactly like the real lane).
+# ==============================================================================
+
+REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
+
+setup() {
+    TMP="$(mktemp -d)"
+    export HOME="$TMP/home"
+    mkdir -p "$HOME"
+    source "$REPO_ROOT/scripts/01-constants.sh"
+    source "$REPO_ROOT/scripts/11a-llm-registry.sh"
+    source "$REPO_ROOT/scripts/03-design-tokens.sh"
+    source "$REPO_ROOT/scripts/05-ui-engine.sh"
+    source "$REPO_ROOT/scripts/_startup-env.sh"
+    source "$REPO_ROOT/scripts/prompt-sets.sh"
+    source "$REPO_ROOT/scripts/11d-llm-gpu.sh"
+    source "$REPO_ROOT/scripts/11e-llm-model.sh"
+    export LLM_REGISTRY="$TMP/models.conf"
+    export LLAMA_MODEL_DIR="$TMP/active"
+    export LLAMA_DRIVE_ROOT="$TMP"
+    export LLM_STATE_DIR="$TMP/state"
+    export TAC_STATE_DIR="$TMP/tac-state"
+    export ACTIVE_LLM_FILE="$TMP/active_llm"
+    export LLM_DEFAULT_FILE="$TMP/default_model.conf"
+    export QUANT_GUIDE="$TMP/no-quant-guide.conf"
+    export __LLAMA_DRIVE_MOUNTED=1
+    mkdir -p "$LLAMA_MODEL_DIR/qwen4-35b-a3b/basalt-NVFP4" "$LLM_STATE_DIR" "$TAC_STATE_DIR"
+    printf 'fake-pack-bytes' > "$LLAMA_MODEL_DIR/qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt"
+    truncate -s 400M "$LLAMA_MODEL_DIR/alpha.gguf"
+    __gguf_metadata() { printf 'Alpha|qwen2|40|8192|8\n'; }
+    # Stubs for the llama-server probes sync_state/list would otherwise run.
+    __llm_server_running() { return 1; }
+    __test_port() { return 1; }
+    __llm_quant_rating() { printf 'unknown\n'; }
+    # Spark profile by declaration, as on the ASUS.
+    export TAC_HOST_PROFILE_ID="asus-n1n-rtx-spark"
+    export TAC_HOST_PROFILE_ARCH="aarch64"
+    export TAC_HOST_PROFILE_SHARED_MEMORY=1
+    export TAC_HOST_PROFILE_CUDA=1
+    # Fake engine binary + stub lane that serves /health like the real one.
+    export BASALT_BIN="$TMP/basalt-bin"
+    printf '#!/bin/sh\nexit 0\n' > "$BASALT_BIN"; chmod +x "$BASALT_BIN"
+    export BASALT_PORT=18099
+    export BASALT_LANE_BIN="$TMP/basalt-lane-stub.sh"
+    cat > "$BASALT_LANE_BIN" <<'STUB'
+#!/usr/bin/env bash
+# Stub basalt-lane: record argv, serve /health loaded:true, die on SIGTERM.
+printf '%s\n' "$@" > "$BASALT_STUB_ARGV"
+python3 - "$BASALT_PORT" <<'PY' &
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"loaded":true}'
+        self.send_response(200); self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+child=$!
+trap 'kill $child 2>/dev/null; exit 0' TERM INT
+while :; do sleep 1; done
+STUB
+    chmod +x "$BASALT_LANE_BIN"
+    export BASALT_STUB_ARGV="$TMP/lane-argv.txt"
+    export BASALT_LOAD_TIMEOUT_S=30
+    export BASALT_HEALTH_POLL_S=1
+    export BASALT_STOP_TIMEOUT_S=10
+    printf '%s\n' "$LLM_REGISTRY_HEADER" > "$LLM_REGISTRY"
+}
+
+teardown() {
+    # Never leave a stub lane (or its health server) behind.
+    if [[ -f "$LLM_STATE_DIR/basalt-lane.pid" ]]; then
+        kill -TERM "$(cat "$LLM_STATE_DIR/basalt-lane.pid")" 2>/dev/null || true
+        sleep 1
+    fi
+    rm -rf "$TMP"
+}
+
+basalt_row() { awk -F'|' '$15 == "basalt" {print; exit}' "$LLM_REGISTRY"; }
+basalt_num() { awk -F'|' '$15 == "basalt" {print $1; exit}' "$LLM_REGISTRY"; }
+
+@test "basalt: scan registers the pack as backend=basalt at full schema width" {
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    local row; row="$(basalt_row)"
+    [ -n "$row" ] || { echo "no basalt row: $(cat "$LLM_REGISTRY")"; return 1; }
+    [ "$(awk -F'|' '{print NF}' <<< "$row")" -eq 52 ] \
+        || { echo "row is not 52 fields: $row"; return 1; }
+    [ "$(awk -F'|' '{print $3}' <<< "$row")" = "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt" ]
+    [ "$(awk -F'|' '{print $6}' <<< "$row")" = "basalt" ]
+    # The GGUF row is untouched and still llama.
+    [ "$(awk -F'|' '$3 == "alpha.gguf" {print $15}' "$LLM_REGISTRY")" = "llama_server" ]
+}
+
+@test "basalt: scan on the Dell profile registers no pack and says why" {
+    export TAC_HOST_PROFILE_ID="intel-xe-cuda"
+    export TAC_HOST_PROFILE_ARCH="x86_64"
+    export TAC_HOST_PROFILE_SHARED_MEMORY=0
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [ -z "$(basalt_row)" ] || { echo "Dell profile registered a pack"; return 1; }
+    [[ "$output" == *".basalt pack(s)"* && "$output" == *"Spark/aarch64"* ]] \
+        || { echo "the skip was not named: $output"; return 1; }
+}
+
+@test "basalt: plain scan does not hash; --hash-basalt records the pack hash" {
+    run __model_scan
+    [ "$status" -eq 0 ]
+    # Fake pack is not the known 32.0 GiB pack, so no hash is invented.
+    [ -z "$(awk -F'|' '$15 == "basalt" {print $52}' "$LLM_REGISTRY")" ] \
+        || { echo "plain scan recorded a hash it never took"; return 1; }
+    run __model_scan --hash-basalt
+    [ "$status" -eq 0 ] || { echo "hash scan failed: $output"; return 1; }
+    local want; want=$(sha256sum "$LLAMA_MODEL_DIR/qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt" | cut -d' ' -f1)
+    [ "$(awk -F'|' '$15 == "basalt" {print $52}' "$LLM_REGISTRY")" = "$want" ] \
+        || { echo "recorded hash is not the pack hash"; return 1; }
+    # And a later plain scan carries it instead of dropping it.
+    run __model_scan
+    [ "$(awk -F'|' '$15 == "basalt" {print $52}' "$LLM_REGISTRY")" = "$want" ] \
+        || { echo "plain rescan dropped the recorded hash"; return 1; }
+}
+
+@test "basalt: list shows the pack distinctly (human ENGINE, json engine)" {
+    __model_scan >/dev/null
+    run __model_list
+    [ "$status" -eq 0 ] || { echo "list failed: $output"; return 1; }
+    [[ "$output" == *"ENGINE"* && "$output" == *"basalt"* && "$output" == *"llama"* ]] \
+        || { echo "ENGINE column missing/distinctness lost: $output"; return 1; }
+    run __model_list --json
+    [[ "$output" == *'"engine":"basalt"'* && "$output" == *'"engine":"llama"'* ]] \
+        || { echo "json engine tags missing: $output"; return 1; }
+    run __model_list --plain
+    [[ "$output" == *"|basalt"* ]] || { echo "plain engine tag missing: $output"; return 1; }
+}
+
+@test "basalt: model use serves through the lane and flags the row active" {
+    __model_scan >/dev/null
+    local n; n="$(basalt_num)"
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "use failed: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt" ]
+    grep -q -- "--pack" "$BASALT_STUB_ARGV" \
+        || { echo "lane was not given --pack: $(cat "$BASALT_STUB_ARGV")"; return 1; }
+    [ "$(awk -F'|' '$15 == "basalt" {print $21}' "$LLM_REGISTRY")" = "yes" ] \
+        || { echo "row not flagged in_vram/active"; cat "$LLM_REGISTRY"; return 1; }
+    run __model_status --plain
+    [[ "$output" == *"engine=basalt"* && "$output" == *"online=1"* ]] \
+        || { echo "status does not report the basalt lane: $output"; return 1; }
+    run __model_stop
+    [ "$status" -eq 0 ] || { echo "stop failed: $output"; return 1; }
+    [ ! -f "$ACTIVE_LLM_FILE" ] || { echo "active pointer survived stop"; return 1; }
+}
+
+@test "basalt: missing binary refuses and leaves the active model unchanged" {
+    __model_scan >/dev/null
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    export BASALT_BIN="$TMP/no-such-binary"
+    run __model_use "$(basalt_num)"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"BASALT_BIN"* && "$output" == *"active model unchanged"* ]] \
+        || { echo "refusal not named: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+}
+
+@test "basalt: wrong host refuses and leaves the active model unchanged" {
+    __model_scan >/dev/null
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    export TAC_HOST_PROFILE_ID="intel-xe-cuda"
+    export TAC_HOST_PROFILE_ARCH="x86_64"
+    export TAC_HOST_PROFILE_SHARED_MEMORY=0
+    run __model_use "$(basalt_num)"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Spark/aarch64"* ]] || { echo "refusal not named: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+}
+
+@test "basalt: recorded-hash mismatch refuses under BASALT_VERIFY_SHA256=1" {
+    __model_scan --hash-basalt >/dev/null
+    printf 'tampered' >> "$LLAMA_MODEL_DIR/qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt"
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    export BASALT_VERIFY_SHA256=1
+    run __model_use "$(basalt_num)"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"hash mismatch"* ]] || { echo "mismatch not named: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+}
+
+@test "basalt: missing pack refuses and leaves the active model unchanged" {
+    __model_scan >/dev/null
+    rm "$LLAMA_MODEL_DIR/qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt"
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    run __model_use "$(basalt_num)"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"pack not found"* ]] || { echo "refusal not named: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+}
+
+@test "basalt: autotune-rows refuses a pack explicitly and skips it in derived scopes" {
+    __model_scan >/dev/null
+    run env LLM_REGISTRY="$LLM_REGISTRY" HEAVY_JOB_HELD=1 LLAMA_CUDA_LANE_UNIT="llama-cuda-test.service" TAC_HOST_PRIMARY_LANE="llama-cuda-test.service" \
+        "$REPO_ROOT/bin/autotune-rows.sh" "$(basalt_num)"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *".basalt pack"* ]] || { echo "explicit refusal missing: $output"; return 1; }
+    # Derived scope selection is an awk over the registry; pin its predicate
+    # against the real file so a scope edit cannot re-add the pack silently.
+    grep -q '\$15 != "basalt"' "$REPO_ROOT/bin/autotune-rows.sh" \
+        || { echo "derived scopes no longer exclude backend=basalt"; return 1; }
+}

@@ -1,7 +1,20 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 205
+# Module Version: 206
+#   v206 (2026-12-18): .basalt packs are first-class registry rows (Wayne:
+#     "model scan should see .basalt packs and be able to set it as an active
+#     model").  Scan discovers *.basalt under the store on the Spark/aarch64
+#     host profile only, tagged backend=basalt (col 15, the engine column)
+#     with pack_sha256 (52) recorded without hashing 33 GiB per scan;
+#     `model list` shows an ENGINE column; `model use N` on a Basalt row
+#     validates host/pack/binary (and the recorded hash only under
+#     BASALT_VERIFY_SHA256=1) BEFORE touching the active pointer, then serves
+#     through bin/basalt-lane.sh in the background and flags the row active
+#     only once /health reports loaded.  `model stop`, and `model use` on a
+#     GGUF row, stop the lane first (its trap restores the production lane).
+#     Bench/autotune/recommend never select a Basalt row: llama.cpp,
+#     llama-bench and the depth probe cannot read the container.
 #   v205 (2026-12-13): delegate __model_mmproj_compatible GGUF header metadata validation to
 #     typed Pydantic helper tools/gguf_projector.py cleanly instead of inline heredoc Python.
 #   v204 (2026-12-13): classify all 44 remaining swallow sites and flatten multiline
@@ -1150,13 +1163,250 @@ function __model_in_flight() {
     (( _now - _mt < _guard ))
 }
 
+
+# ---------------------------------------------------------------------------
+# Basalt packs (.basalt) — a second engine in the same registry.
+# The row's ENGINE is the existing backend column (15): llama_server/python
+# for GGUF rows, `basalt` for a pack.  No parallel engine column to drift.
+# A pack is served ONLY by bin/basalt-lane.sh (measurement window, process-
+# group stop, --ple-io ram); nothing here builds a llama.cpp argv for it.
+# ---------------------------------------------------------------------------
+
+# __model_is_basalt_row <backend> <file> — true when a registry row is a pack.
+function __model_is_basalt_row() {
+    [[ "${1:-}" == "basalt" || "${2,,}" == *.basalt ]]
+}
+
+# __model_basalt_host_supported — true only on the Spark/aarch64 profile.
+# Basalt v0.8.0 is a linux-arm64 Blackwell (sm_121) build; the Dell
+# (intel-xe-cuda, x86_64, sm_86) must never be offered a pack it cannot load.
+# Keyed on the declared profile, never on a hostname: the named Spark profile,
+# or any aarch64 shared-memory CUDA profile (the shape a successor Spark
+# profile would declare).  An unmatched/absent profile is unsupported.
+function __model_basalt_host_supported() {
+    [[ "${TAC_HOST_PROFILE_ID:-}" == "asus-n1n-rtx-spark" ]] && return 0
+    [[ "${TAC_HOST_PROFILE_ARCH:-}" == "aarch64" \
+        && "${TAC_HOST_PROFILE_SHARED_MEMORY:-}" == "1" \
+        && "${TAC_HOST_PROFILE_CUDA:-}" == "1" ]]
+}
+
+# __model_basalt_known_sha256 <basename> <size_gb> — the recorded hash of the
+# one pack measured on this box (2026-12-18), or empty.  Scan must not hash
+# 33 GiB on every run, so the known pack (name AND scanned size) records its
+# known hash; any other pack records empty until `model scan --hash-basalt`
+# or a previous row's carried hash supplies one.  Empty means "not taken",
+# never "verified".
+function __model_basalt_known_sha256() {
+    if [[ "$1" == "Qwen4-35B-A3B-NVFP4.basalt" && "$2" == "32.0" ]]
+    then
+        printf '%s\n' "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"
+    fi
+}
+
+# __model_basalt_validate <relative-file> <recorded-sha256> — every refusal
+# that can be known before anything is stood down or any pointer moves:
+# wrong host, missing pack, missing engine binary, and (only when
+# BASALT_VERIFY_SHA256=1, because it reads the whole pack) a recorded-hash
+# mismatch.  Prints the refusal; returns 1.  Callers leave the active/default
+# pointer exactly as it was on a non-zero return.
+function __model_basalt_validate() {
+    local _rel="$1" _recorded="${2:-}"
+    if ! __model_basalt_host_supported
+    then
+        local _msg="[Basalt packs need the Spark/aarch64 host (asus-n1n-rtx-spark);"
+        _msg+=" this profile is ${TAC_HOST_PROFILE_ID:-unmatched} — active model unchanged]"
+        __tac_info "Error" "$_msg" "$C_Error"
+        return 1
+    fi
+    if [[ ! -f "$LLAMA_MODEL_DIR/$_rel" ]]
+    then
+        __tac_info "Error" \
+            "[Basalt pack not found: $LLAMA_MODEL_DIR/$_rel — run 'model scan'; active model unchanged]" \
+            "$C_Error"
+        return 1
+    fi
+    local _bin="${BASALT_BIN:-$HOME/basalt/current/bin/basalt}"
+    if [[ ! -x "$_bin" ]]
+    then
+        __tac_info "Error" \
+            "[No Basalt binary at $_bin (set BASALT_BIN) — active model unchanged]" \
+            "$C_Error"
+        return 1
+    fi
+    if [[ "${BASALT_VERIFY_SHA256:-0}" == "1" && -n "$_recorded" ]]
+    then
+        local _actual=""
+        # swallow-ok: an unreadable pack yields no hash, which the mismatch arm below refuses by name
+        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1)
+        if [[ "$_actual" != "$_recorded" ]]
+        then
+            local _msg="[Basalt pack hash mismatch for $_rel: recorded $_recorded,"
+            _msg+=" on disk ${_actual:-unreadable} — active model unchanged]"
+            __tac_info "Error" "$_msg" "$C_Error"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# __model_basalt_lane_pid_file — where `model use` records the lane it started.
+function __model_basalt_lane_pid_file() {
+    printf '%s\n' "${BASALT_LANE_PID_FILE:-${LLM_STATE_DIR:-$HOME/.llm}/basalt-lane.pid}"
+}
+
+# __model_basalt_lane_pid — the recorded lane pid when it is alive AND its
+# cmdline still names the lane script (a recycled pid must not be signalled).
+function __model_basalt_lane_pid() {
+    local _pf _pid="" _cmd=""
+    _pf=$(__model_basalt_lane_pid_file)
+    [[ -r "$_pf" ]] || return 0
+    read -r _pid < "$_pf" || _pid=""
+    [[ "$_pid" =~ ^[0-9]+$ ]] || return 0
+    # swallow-ok: a dead pid has no cmdline, which is the not-running answer
+    kill -0 "$_pid" 2>/dev/null || return 0
+    if [[ -r "/proc/$_pid/cmdline" ]]
+    then
+        _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline")
+        [[ "$_cmd" == *basalt-lane* ]] || return 0
+    fi
+    printf '%s\n' "$_pid"
+}
+
+# __model_basalt_health_ok — true when the lane's engine reports loaded.
+function __model_basalt_health_ok() {
+    local _h=""
+    # swallow-ok: connection refused while the engine loads is the not-yet answer
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
+    [[ "$_h" == *'"loaded":true'* ]]
+}
+
+# __model_basalt_stop_lane — stop the lane `model use` started and wait for
+# its restore trap to put the production lane back.  No lane is success.
+function __model_basalt_stop_lane() {
+    local _pid
+    _pid=$(__model_basalt_lane_pid)
+    if [[ -z "$_pid" ]]
+    then
+        rm -f "$(__model_basalt_lane_pid_file)"
+        return 0
+    fi
+    __tac_info "Basalt" "[stopping the Basalt lane (pid $_pid); its trap restores the production lane]" "$C_Dim"
+    # swallow-ok: a lane that already exited is the state this function seeks
+    kill -TERM "$_pid" 2>/dev/null || true
+    local _bound="${BASALT_STOP_TIMEOUT_S:-120}" _i=0
+    [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=120
+    while (( _i < _bound ))
+    do
+        # swallow-ok: rc 1 from this probe means the lane is gone, which ends the wait
+        kill -0 "$_pid" 2>/dev/null || break
+        sleep 1
+        ((++_i))
+    done
+    # swallow-ok: this probe decides only whether a SIGKILL is needed
+    if kill -0 "$_pid" 2>/dev/null
+    then
+        __tac_info "Basalt" "[lane pid $_pid outlived SIGTERM — sending SIGKILL]" "$C_Warning"
+        # swallow-ok: an already-dead lane is the desired end state
+        kill -KILL "$_pid" 2>/dev/null || true
+    fi
+    rm -f "$(__model_basalt_lane_pid_file)"
+    return 0
+}
+
+# __model_use_basalt — serve the resolved Basalt row through bin/basalt-lane.sh.
+# Uses dynamic scope from __model_use: num, name, file, ctx.  Validation runs
+# before the active pointer or any lane is touched, so a refusal leaves the
+# previously active model exactly as it was.  The lane runs in the background
+# (its own session, so the shell exiting does not strand it); the row is
+# flagged active only after /health reports loaded.
+function __model_use_basalt() {
+    local _recorded=""
+    # swallow-ok: an absent hash column reads empty, i.e. no recorded hash to verify
+    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true)
+    __model_basalt_validate "$file" "$_recorded" || return 1
+
+    local _active_now=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
+    if [[ "$_active_now" == "$file" && -n "$(__model_basalt_lane_pid)" ]] \
+        && __model_basalt_health_ok
+    then
+        __tac_info "Basalt" \
+            "[#${num} ${name} is already active on http://127.0.0.1:${BASALT_PORT:-18095}/v1]" \
+            "$C_Success"
+        return 0
+    fi
+    # A different lane (or a stale one) goes down first; its trap restores the
+    # production lane before the new pack takes the card.
+    __model_basalt_stop_lane || return 1
+
+    local _lane="${BASALT_LANE_BIN:-}"
+    if [[ -z "$_lane" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _lane="${_src%/*}/../bin/basalt-lane.sh"
+    fi
+    if [[ ! -x "$_lane" ]]
+    then
+        __tac_info "Error" "[Basalt lane script is not executable: $_lane — active model unchanged]" "$C_Error"
+        return 1
+    fi
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    mkdir -p "$_state"
+    local _log="$_state/basalt-lane-model-use.log"
+    local _ctx="${ctx:-32768}"
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    __tac_info "Basalt" \
+        "[starting #${num} ${name} through basalt-lane (ctx $_ctx, port ${BASALT_PORT:-18095})]" \
+        "$C_Highlight"
+    setsid "$_lane" --pack "$LLAMA_MODEL_DIR/$file" \
+        --port "${BASALT_PORT:-18095}" --ctx "$_ctx" >> "$_log" 2>&1 &
+    local _pid=$!
+    printf '%s\n' "$_pid" > "$(__model_basalt_lane_pid_file)"
+
+    local _bound="${BASALT_LOAD_TIMEOUT_S:-240}" _poll="${BASALT_HEALTH_POLL_S:-1}" _waited=0
+    [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=240
+    [[ "$_poll" =~ ^[0-9]+([.][0-9]+)?$ ]] || _poll=1
+    while (( _waited <= _bound ))
+    do
+        if __model_basalt_health_ok
+        then
+            if ! { printf '%s\n' "$file" > "${ACTIVE_LLM_FILE}.tmp" \
+                && mv "${ACTIVE_LLM_FILE}.tmp" "$ACTIVE_LLM_FILE"; }
+            then
+                __tac_info "Error" \
+                    "[Basalt is serving but $ACTIVE_LLM_FILE could not be written]" "$C_Error"
+                return 1
+            fi
+            # swallow-ok: best-effort registry sync: the health answer above is the witness
+            __llm_registry_sync_state >/dev/null 2>&1 || true
+            local _ok="[#${num} ${name} is the active model —"
+            _ok+=" http://127.0.0.1:${BASALT_PORT:-18095}/v1 (model stop restores the lane)]"
+            __tac_info "Basalt" "$_ok" "$C_Success"
+            return 0
+        fi
+        # swallow-ok: a dead lane pid ends the wait; the log tail below names why
+        kill -0 "$_pid" 2>/dev/null || break
+        sleep "$_poll"
+        ((++_waited))
+    done
+    __tac_info "Error" \
+        "[Basalt lane did not report loaded within ${_bound}s — see $_log]" "$C_Error"
+    tail -20 "$_log" >&2
+    __model_basalt_stop_lane
+    return 1
+}
+
 function __model_scan() {
-    local _scan_dry_run=0
+    local _scan_dry_run=0 _scan_hash_basalt=0
     while (( $# > 0 ))
     do
         case "$1" in
             --dry-run|-n) _scan_dry_run=1; shift ;;
-            *) __tac_info "Usage" "[model scan [--dry-run]]" "$C_Error"; return 2 ;;
+            # Hashing a pack reads all of it (33 GiB for the known one), so it
+            # is opt-in; a plain scan records the known/carried hash instead.
+            --hash-basalt) _scan_hash_basalt=1; shift ;;
+            *) __tac_info "Usage" "[model scan [--dry-run] [--hash-basalt]]" "$C_Error"; return 2 ;;
         esac
     done
     if (( ! __LLAMA_DRIVE_MOUNTED ))
@@ -1361,7 +1611,7 @@ function __model_scan() {
         # verdict (the "Embeddinggemma 300m" leak this block exists to prevent).
         local prev_meas_load="" prev_meas_n="" prev_meas_spread="" prev_meas_drift=""
         local prev_meas_state="" prev_ctx_policy="" prev_llama_build="" prev_llama_build_prev=""
-        local prev_gpu_carve="" prev_moe_placement="" prev_engram=""
+        local prev_gpu_carve="" prev_moe_placement="" prev_engram="" prev_pack_sha256=""
         # prefill/p2_* are ALSO read from the previous row — they must be declared and
         # initialised here like the rest.  They used to be assigned only by the `read`
         # below, which is skipped when the model has no previous row, so a newly added
@@ -1396,7 +1646,7 @@ function __model_scan() {
                 then
                     prev_row=$(awk -F'|' 'BEGIN{OFS="|"} {$0=$0; for(i=NF+1;i>=9;i--)$i=$(i-1); $8=""; print}' <<< "$prev_row")
                 fi
-                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n prev_meas_load prev_meas_n prev_meas_spread prev_meas_drift prev_meas_state prev_ctx_policy prev_llama_build prev_llama_build_prev prev_gpu_carve prev_moe_placement prev_engram <<< "$prev_row"
+                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n prev_meas_load prev_meas_n prev_meas_spread prev_meas_drift prev_meas_state prev_ctx_policy prev_llama_build prev_llama_build_prev prev_gpu_carve prev_moe_placement prev_engram prev_pack_sha256 <<< "$prev_row"
                 [[ -z "${prev_flash_attn:-}" ]] && prev_flash_attn="on"
             fi
         fi
@@ -1452,12 +1702,99 @@ function __model_scan() {
         # engram) are carried EXPLICITLY now: the row is emitted at full schema width, so a
         # failed remap no longer silently drops the verdict and engram columns.  The remap
         # still runs afterwards as the normaliser for pre-gguf_ctx snapshots.
-        _reg_line+="|${prev_meas_load:-}|${prev_meas_n:-}|${prev_meas_spread:-}|${prev_meas_drift:-}|${prev_meas_state:-}|${prev_ctx_policy:-}|${prev_llama_build:-}|${prev_llama_build_prev:-}|${prev_gpu_carve:-}|${prev_moe_placement:-}|${prev_engram:-}"
+        _reg_line+="|${prev_meas_load:-}|${prev_meas_n:-}|${prev_meas_spread:-}|${prev_meas_drift:-}|${prev_meas_state:-}|${prev_ctx_policy:-}|${prev_llama_build:-}|${prev_llama_build_prev:-}|${prev_gpu_carve:-}|${prev_moe_placement:-}|${prev_engram:-}|${prev_pack_sha256:-}"
         echo "$_reg_line" >> "$tmpconf"
 
         # Progress: not printing each model individually
     # swallow-ok: an unreadable store is reported by the caller's own mount/store check
     done < <(find -L "$LLAMA_MODEL_DIR" -name '*.gguf' 2>/dev/null | sort)
+
+
+    # .basalt packs: the same walk, a different engine.  Only on the
+    # Spark/aarch64 profile — registering a pack on the Dell would offer a
+    # model that box can never load, so there it is counted as skipped, by
+    # name, and no row is written.  No 300 MB floor and no GGUF metadata
+    # read: a .basalt file IS the pack, and its header is Basalt's own.
+    local _skip_basalt_host=0
+    local _pack _prel _pfname
+    while IFS= read -r _pack
+    do
+        [[ -f "$_pack" ]] || continue
+        _prel="${_pack#"$LLAMA_MODEL_DIR"/}"
+        _pfname="${_prel##*/}"
+        if ! __model_basalt_host_supported
+        then
+            ((++_skip_basalt_host))
+            continue
+        fi
+        if __model_in_flight "$_pack"
+        then
+            __tac_info "Skipping" "possibly in-flight $_prel (mtime inside LLM_SCAN_WRITE_GUARD_SEC)" "$C_Warning"
+            continue
+        fi
+        [[ "$_prel" == */* && -e "$LLAMA_MODEL_DIR/$_pfname" ]] && continue
+        local _pbytes
+        _pbytes=$(__model_scan_row_bytes "$LLAMA_MODEL_DIR" "$_prel")
+        [[ -n "$_pbytes" ]] && (( _pbytes > 0 )) || continue
+        local _psize_gb
+        _psize_gb=$(awk "BEGIN{printf \"%.1f\", $_pbytes/1024/1024/1024}")
+        # Previous row, by file identity: name/default/active/ctx/hash carry.
+        local _pprev="" _pp_name="" _pp_ctx="" _pp_default="no" _pp_active="no" _pp_sha=""
+        if [[ -f "$LLM_REGISTRY" ]]
+        then
+            # swallow-ok: no previous row leaves the defaults above, i.e. a new pack
+            _pprev=$(awk -F'|' -v f="$_prel" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null || true)
+        fi
+        if [[ -n "$_pprev" ]]
+        then
+            local _pp_rest=""
+            IFS='|' read -r _pp_num _pp_name _pp_file _pp_size _pp_qc _pp_arch _pp_gpu \
+                _pp_gguf _pp_ctx _pp_thr _pp_b _pp_ub _pp_par _pp_fit _pp_be _pp_mm _pp_fa \
+                _pp_tps _pp_auto _pp_default _pp_active _pp_rest <<< "$_pprev"
+            # pack_sha256 is col 52; a pre-v206 row simply has no field there.
+            _pp_sha=$(awk -F'|' '{print $52}' <<< "$_pprev")
+        fi
+        local _psha="$_pp_sha"
+        if (( _scan_hash_basalt == 1 ))
+        then
+            # swallow-ok: an unreadable pack records no hash rather than a wrong one
+            _psha=$(sha256sum -- "$_pack" 2>/dev/null | cut -d' ' -f1)
+        elif [[ -z "$_psha" ]]
+        then
+            _psha=$(__model_basalt_known_sha256 "$_pfname" "$_psize_gb")
+        fi
+        local _pquant="basalt"
+        [[ "${_pfname^^}" == *NVFP4* ]] && _pquant="NVFP4"
+        local _pctx="${_pp_ctx:-32768}"
+        [[ "$_pctx" =~ ^[0-9]+$ ]] && (( _pctx > 0 )) || _pctx=32768
+        ((++num))
+        # Columns llama.cpp owns (threads/batch/spec/meas/engram...) stay
+        # empty or zero: a Basalt row must never read as a tuned GGUF row.
+        # backend=basalt is the engine tag every consumer keys on.
+        # Built as an array so the column count is countable: 1-10 identity,
+        # 11-21 launch, 22-38 prefill/spec/workload (empty), 39-40 sampler,
+        # 41-51 measurement/engram (empty), 52 pack_sha256.
+        local -a _pf=(
+            "$num" "${_pp_name:-${_pfname%.basalt}}" "$_prel" "${_psize_gb}G"
+            "${_pquant}/int8/int8" "basalt" "999" "" "$_pctx" "0"
+            "0" "0" "1" "0" "basalt" "auto" "on" "0" "no"
+            "${_pp_default:-no}" "${_pp_active:-no}"
+            "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" ""
+            "1.1" "256"
+            "" "" "" "" "" "" "" "" "" "" ""
+            "$_psha"
+        )
+        local _pline
+        _pline=$(IFS='|'; printf '%s' "${_pf[*]}")
+        echo "$_pline" >> "$tmpconf"
+    # swallow-ok: an unreadable store is reported by the caller's own mount/store check
+    done < <(find -L "$LLAMA_MODEL_DIR" -name '*.basalt' 2>/dev/null | sort)
+    if (( _skip_basalt_host > 0 ))
+    then
+        __tac_info "Skipped" \
+            "${_skip_basalt_host} .basalt pack(s) — needs Spark/aarch64, not ${TAC_HOST_PROFILE_ID:-unmatched}" \
+            "$C_Dim"
+    fi
 
     local _skip_total=$(( _skip_floor + _skip_projector + _skip_draft + _skip_embedding ))
     if (( _skip_total > 0 ))
@@ -1571,6 +1908,8 @@ function __model_scan() {
         do
             [[ "$_qnum" == "#"* || -z "$_qname" ]] && continue
             [[ "$_qfile" == "$active_file" ]] && continue
+            # A .basalt pack is not a GGUF quant: the guide rates GGUF filenames.
+            [[ "$_qbe" == "basalt" || "${_qfile,,}" == *.basalt ]] && continue
             local _qrating=""
             local _r _pat _d
             while IFS='|' read -r _r _pat _d
@@ -1790,7 +2129,7 @@ function __model_scan_duplicates() {
     # look alike, and a renamed row would otherwise escape the check.
     local _cands
     _cands=$(awk -F'|' '
-        $1 ~ /^[0-9]+$/ && $4 != "" { count[$4]++; rows[$4] = rows[$4] $1 "|" $3 "\n" }
+        $1 ~ /^[0-9]+$/ && $4 != "" && $15 != "basalt" { count[$4]++; rows[$4] = rows[$4] $1 "|" $3 "\n" }
         END { for (s in count) if (count[s] > 1) printf "%s", rows[s] }
     ' "$LLM_REGISTRY")
     [[ -n "$_cands" ]] || return 0
@@ -2111,7 +2450,7 @@ function __model_list() {
     then
         printf '{\n  "models": [\n'
         local first=1
-        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy _lb _lbp _gc _moe _eng pack_sha256
         do
             [[ "$num" == "#" || -z "$num" ]] && continue
             local quant_rating="unknown"
@@ -2125,10 +2464,10 @@ function __model_list() {
             [[ "${is_default:-no}" == "yes" ]] && is_default_json="true"
             (( first )) || printf ',\n'
             printf '    {"num":%s,"name":"%s","file":"%s","size":"%s","quant_cache":"%s","arch":"%s",\
-"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s}' \
+"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","engine":"%s","pack_sha256":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s}' \
                 "$num" "$(__llm_json_escape "$name")" "$(__llm_json_escape "$file")" "$size" "$(__llm_json_escape "$quant_cache")" \
                 "$(__llm_json_escape "$arch")" "$gpu_layers" "$(__llm_json_escape "${gguf_ctx:--}")" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
-                "$(__llm_json_escape "$backend")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")" "$_eval_acc"
+                "$(__llm_json_escape "$backend")" "$(__model_is_basalt_row "$backend" "$file" && printf basalt || printf llama)" "$(__llm_json_escape "${pack_sha256:-}")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")" "$_eval_acc"
             first=0
         done < "$LLM_REGISTRY"
         printf '\n  ],\n'
@@ -2148,14 +2487,14 @@ function __model_list() {
 
     if [[ "$output_mode" == "plain" ]]
     then
-        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy _lb _lbp _gc _moe _eng _psha
         do
             [[ "$num" == "#" || -z "$num" ]] && continue
             local status="idle"
             [[ "${in_vram:-no}" == "yes" ]] && status="active"
             [[ "${is_default:-no}" == "yes" ]] && status="default"
-            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}"
+            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}" "$(__model_is_basalt_row "$backend" "$file" && printf basalt || printf llama)"
         done < "$LLM_REGISTRY"
         return 0
     fi
@@ -2167,8 +2506,8 @@ function __model_list() {
     # drops (arch, backend, flash-attn, sampler, sample count/spread, the P2 profile)
     # stays in --json, --plain and `model info N`.
     local -a _r_mark=() _r_num=() _r_name=() _r_size=() _r_tps=() _r_verd=()
-    local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_eval=() _r_color=()
-    local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5 _w_eval=4
+    local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_eval=() _r_color=() _r_engine=()
+    local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5 _w_eval=4 _w_engine=6
 
     # Fields this view reads, then the ones it binds for position only (underscored, so
     # SC2034 stays quiet and a reader can see which columns this table does not show).
@@ -2241,12 +2580,15 @@ function __model_list() {
         # + inv/abs flags, and contract pass ratio), '-' when never evaluated —
         # a missing rating must not read as a zero.
         local _eval_disp
-        _eval_disp=$(__model_list_eval_cell "$_file")
+        _eval_disp=$(__model_list_eval_cell "$file")
         [[ -n "$_eval_disp" ]] || _eval_disp="-"
         _r_mark+=("$marker"); _r_num+=("$num"); _r_name+=("$name")
         _r_size+=("$size"); _r_tps+=("$_tps_disp"); _r_verd+=("$_verdict_disp")
         _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
         _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp"); _r_eval+=("$_eval_disp")
+        local _engine_disp="llama"
+        __model_is_basalt_row "$_backend" "$file" && _engine_disp="basalt"
+        _r_engine+=("$_engine_disp")
         _r_color+=("$color")
         (( ${#name} > _w_name )) && _w_name=${#name}
         (( ${#size} > _w_size )) && _w_size=${#size}
@@ -2258,11 +2600,12 @@ function __model_list() {
         (( ${#_offload_disp} > _w_off )) && _w_off=${#_offload_disp}
         (( ${#_quant_disp} > _w_quant )) && _w_quant=${#_quant_disp}
         (( ${#_eval_disp} > _w_eval )) && _w_eval=${#_eval_disp}
+        (( ${#_engine_disp} > _w_engine )) && _w_engine=${#_engine_disp}
     done < "$LLM_REGISTRY"
 
     local _col_spec _list_rule _rule_w _line
-    _col_spec="%s%2s  %-${_w_name}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
-    _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
+    _col_spec="%s%2s  %-${_w_name}s  %-${_w_engine}s  %${_w_size}s  %${_w_tps}s  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
+    _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_engine + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
         + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
     printf -v _list_rule '%*s' "$_rule_w" ''
     _list_rule="${_list_rule// /${BOX_SL}}"
@@ -2273,13 +2616,14 @@ function __model_list() {
     # be the one case this header cannot show.
     printf '\n%s  %s%s\n' "$C_Dim" "$LLAMA_MODEL_DIR" "$C_Reset"
     printf '%s' "$C_Dim"
-    printf -v _line "$_col_spec" "  " "#" "MODEL" "SIZE" "TOK/S" "VERDICT" "EVAL" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
+    printf -v _line "$_col_spec" "  " "#" "MODEL" "ENGINE" "SIZE" "TOK/S" \
+        "VERDICT" "EVAL" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
     printf '%s%s\n' "${_line%"${_line##*[! ]}"}" "$C_Reset"
     printf '%s%s%s\n' "$C_Dim" "$_list_rule" "$C_Reset"
     local _i _line
     for _i in "${!_r_num[@]}"
     do
-        printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" \
+        printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" "${_r_engine[$_i]}" \
             "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_eval[$_i]}" "${_r_ctx[$_i]}" \
             "${_r_gguf[$_i]}" "${_r_tuned[$_i]}" "${_r_off[$_i]}" "${_r_quant[$_i]}"
         printf '%s%s%s\n' "${_r_color[$_i]}" "${_line%"${_line##*[! ]}"}" "$C_Reset"
@@ -2299,6 +2643,8 @@ function __model_list() {
         "TUNED    yes = autotune has run for this row; no = never autotuned."
         "GPU      \"all\" = every layer runs on the card; a number = the rest runs on the CPU."
         "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
+        "ENGINE   llama = a GGUF served by llama.cpp; basalt = a .basalt pack served"
+        "         through bin/basalt-lane.sh (Spark/aarch64 only, never autotuned)."
         ""
         "> loaded now"
         "*  default"
@@ -2408,6 +2754,14 @@ function __model_default() {
 
     local _n name file _rest
     IFS='|' read -r _n name file _rest <<< "$entry"
+    local _def_backend=""
+    _def_backend=$(awk -F'|' '{print $15}' <<< "$entry")
+    if __model_is_basalt_row "$_def_backend" "$file"
+    then
+        local _def_sha=""
+        _def_sha=$(awk -F'|' '{print $52}' <<< "$entry")
+        __model_basalt_validate "$file" "$_def_sha" || return 1
+    fi
     # swallow-ok: a best-effort mkdir: the write below is checked and reports its own failure
     mkdir -p "$(dirname "$LLM_DEFAULT_FILE")" 2>/dev/null
     if ! printf '%s\n' "$file" > "$LLM_DEFAULT_FILE"
@@ -4257,6 +4611,18 @@ function __model_use() {
     __model_idle_release_stop
 
     __model_use_resolve_model "$@" || return 1
+    if __model_is_basalt_row "${row_backend:-}" "${file:-}"
+    then
+        __model_use_basalt
+        return $?
+    fi
+    # Switching back to a GGUF: the Basalt lane holds the card, so it goes
+    # down first and its trap restores the production lane before the GGUF
+    # launch claims the card through the ordinary path.
+    if [[ -n "$(__model_basalt_lane_pid)" ]]
+    then
+        __model_basalt_stop_lane || return 1
+    fi
     __model_use_ensure_downloaded || return 1
     __model_use_select_backend || return 1
     # BEFORE the card is taken: an impossible placement must not stop a serving lane.
@@ -4397,12 +4763,29 @@ function __model_use_start_idle_release() {
         "[${_timeout}s with no requests stops this lane (monitor pid ${_mon_pid})]" "$C_Dim"
 }
 
+# __model_stop_basalt_if_active — stop a serving Basalt lane and clear the
+# active pointer.  Returns 0 when a Basalt lane was the active model (the
+# caller must not fall through to the llama-server stop, which would kill
+# the production lane the lane trap just restored), 1 when it was not.
+function __model_stop_basalt_if_active() {
+    local _active=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _active=$(< "$ACTIVE_LLM_FILE")
+    [[ -n "$(__model_basalt_lane_pid)" || "${_active,,}" == *.basalt ]] || return 1
+    __model_basalt_stop_lane
+    rm -f "$ACTIVE_LLM_FILE"
+    # swallow-ok: best-effort registry sync: the lane stop above is the witness
+    __llm_registry_sync_state >/dev/null 2>&1 || true
+    __tac_info "Basalt" "[STOPPED — production lane restored by the lane trap]" "$C_Success"
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # __model_stop
 # @description Stop the running llama-server process and clear active model state.
 # @returns 0 always.
 # ---------------------------------------------------------------------------
 function __model_stop() {
+    __model_stop_basalt_if_active && return 0
     __model_idle_release_stop
     __llm_server_stop
     # Release the CUDA card mark this lane took (__model_use_claim_cuda_card) so
@@ -4550,6 +4933,56 @@ function __model_stop() {
     return 0
 }
 
+# __model_status_basalt <output-mode> <active-file> — status for a .basalt
+# active row, from the lane's own /health on BASALT_PORT.
+function __model_status_basalt() {
+    local output_mode="$1" _status_active=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _status_active=$(< "$ACTIVE_LLM_FILE")
+    [[ "${_status_active,,}" == *.basalt ]] || return 1
+    local _b_entry="" _b_num="" _b_name="" _b_file="" _b_size="" _b_rest=""
+    # swallow-ok: an unregistered pack still reports its file and health below
+    _b_entry=$(__llm_registry_entry_by_file "$_status_active" 2>/dev/null || true)
+    if [[ -n "$_b_entry" ]]
+    then
+        IFS='|' read -r _b_num _b_name _b_file _b_size _b_rest <<< "$_b_entry"
+    fi
+    local _b_online=0
+    __model_basalt_health_ok && _b_online=1
+    if [[ "$output_mode" == "json" ]]
+    then
+        local _online_json=false _health_json=UNHEALTHY
+        if (( _b_online == 1 )); then _online_json=true; _health_json=OK; fi
+        printf '{"online":%s,"port":%s,"engine":"basalt","active_num":"%s",' \
+            "$_online_json" "${BASALT_PORT:-18095}" "$(__llm_json_escape "$_b_num")"
+        printf '"active_name":"%s","active_file":"%s","size":"%s","health":"%s"}\n' \
+            "$(__llm_json_escape "$_b_name")" "$(__llm_json_escape "$_status_active")" \
+            "$(__llm_json_escape "$_b_size")" "$_health_json"
+        return 0
+    fi
+    if [[ "$output_mode" == "plain" ]]
+    then
+        printf '%s\n' "online=$_b_online"
+        printf '%s\n' "port=${BASALT_PORT:-18095}"
+        printf '%s\n' "engine=basalt"
+        printf '%s\n' "active_num=$_b_num"
+        printf '%s\n' "active_name=$_b_name"
+        printf '%s\n' "active_file=$_status_active"
+        printf '%s\n' "size=$_b_size"
+        return 0
+    fi
+    if (( _b_online == 1 ))
+    then
+        __tac_info "Active" \
+            "#${_b_num} ${_b_name} (${_b_size}) — basalt :${BASALT_PORT:-18095}/v1" \
+            "$C_Success"
+    else
+        __tac_info "Status" \
+            "[Basalt pack recorded active but not answering on :${BASALT_PORT:-18095}]" \
+            "$C_Warning"
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # __model_status
 # @description Show the currently running model, health, TPS, and build information.
@@ -4565,6 +4998,8 @@ function __model_status() {
 
     # swallow-ok: best-effort registry sync: the status report carries its own result
     __llm_registry_sync_state >/dev/null 2>&1 || true
+
+    __model_status_basalt "$output_mode" && return 0
 
     if __llm_server_running && __test_port "$LLM_PORT"
     then
@@ -4686,7 +5121,7 @@ function __model_info() {
         _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx \
         _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n \
         meas_load meas_n meas_spread meas_drift meas_state _ctx_policy \
-        _llama_build _llama_build_prev _gpu_carve _moe_placement _engram
+        _llama_build _llama_build_prev _gpu_carve _moe_placement _engram pack_sha256
     # The trailing fields are bound for position only, and marked unread (SC2034)
     # so the positional binding needs no suppression.  The list runs to column 50
     # because meas_state (45) is the registry's own not-certified flag and DEF-024
@@ -4700,7 +5135,7 @@ function __model_info() {
         _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms \
         _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty \
         _repeat_last_n meas_load meas_n meas_spread meas_drift meas_state \
-        _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement _engram <<< "$entry"
+        _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement _engram pack_sha256 <<< "$entry"
     local quant_rating="unknown"
     quant_rating=$(__llm_quant_rating "$file")
 
@@ -4721,6 +5156,11 @@ function __model_info() {
     __tac_info "parallel" "$parallel" "$C_Text"
     __tac_info "fit_target_mb" "$fit_target_mb" "$C_Text"
     __tac_info "backend" "$backend" "$C_Text"
+    if __model_is_basalt_row "$backend" "$file"
+    then
+        __tac_info "engine" "basalt (bin/basalt-lane.sh, port ${BASALT_PORT:-18095})" "$C_Text"
+        __tac_info "pack_sha256" "${pack_sha256:-not recorded — model scan --hash-basalt records it}" "$C_Text"
+    fi
     __tac_info "mmap_mode" "${mmap_mode:-auto}" "$C_Text"
     __tac_info "flash_attn" "${flash_attn:-on}" "$C_Text"
     __tac_info "tps" "${tps:--}" "$C_Text"
@@ -5147,6 +5587,8 @@ function __model_recommend() {
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         [[ -f "$LLAMA_MODEL_DIR/$file" ]] || continue
+        # A .basalt pack has no llama.cpp tps to rank; `model list` shows it.
+        __model_is_basalt_row "$backend" "$file" && continue
 
         local score=0
         local rating tps_num size_tenths=0
