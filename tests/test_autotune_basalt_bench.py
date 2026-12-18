@@ -51,11 +51,12 @@ def test_captured_health_and_kv_candidates():
 def _transport(tg_by_depth):
     def send(path, payload):
         assert path == "/v1/chat/completions"
-        words = payload["messages"][0]["content"].count("alpha")
+        words = len(payload["messages"][0]["content"].split())
         depth = 8192 if words > 4096 else 0
         return {
             "timings": {
                 "prompt_n": words + 8,
+                "cache_n": 0,
                 "prompt_per_second": 900.0,
                 "predicted_n": 128,
                 "predicted_ms": 1300.0,
@@ -118,3 +119,44 @@ def test_clamped_candidate_is_indicative_never_certified():
     r = confirm_basalt_candidates(_candidates(), ctx=32768, telemetry=tele)
     assert r["status"] == "provisional" and r["meas_state"] == "indicative"
     assert r["serving_kv"] == "int8"  # best measured still serves, labelled
+
+
+def test_filler_unique_per_rep_and_cache_hit_unmeasured():
+    prompts = []
+
+    def send(path, payload):
+        content = payload["messages"][0]["content"]
+        prompts.append(content)
+        words = len(content.split())
+        return {
+            "timings": {
+                "cache_n": 0,
+                "prompt_n": words + 8,
+                "prompt_per_second": 900.0,
+                "predicted_n": 128,
+                "predicted_ms": 1300.0,
+                "predicted_per_second": 80.0,
+            }
+        }
+
+    probe_endpoint(reps=3, transport=send)
+    assert len(prompts) == 6 and len(set(prompts)) == 6
+    # No repeated 16-word block inside the depth prompt: repeated blocks
+    # are what the engine cache served on hardware (prompt_n 4, 2026-12-18).
+    deep = max(prompts, key=len).split()
+    blocks = [tuple(deep[i : i + 16]) for i in range(0, len(deep) - 16, 16)]
+    assert len(set(blocks)) == len(blocks)
+    # Captured-shape cache hit: unmeasured, never a pp record.
+    with pytest.raises(BasaltBenchError, match="cache_n"):
+        parse_timings(
+            {
+                "timings": {
+                    "cache_n": 8700,
+                    "prompt_n": 4,
+                    "prompt_per_second": 7741.3,
+                    "predicted_n": 128,
+                    "predicted_per_second": 118.0,
+                }
+            },
+            depth=8192,
+        )

@@ -18,7 +18,12 @@ exposes, using response shapes captured on the ASUS that day:
 Depth: the prompt is padded with filler words toward ``depth + 512``
 tokens and the ACTUAL ``prompt_n`` the engine reports is recorded; a
 probe whose prompt_n falls far short of the depth is unmeasured, never
-relabeled depth 0.  Records are DepthProbeRecord, so confirmation,
+relabeled depth 0.  Filler is a seeded random sequence of common words,
+unique per rep: on the ASUS 2026-12-18 a repeated-word filler reported
+``prompt_n`` 4 at depth 8192 for every KV candidate -- the engine's
+block cache served every repeated block from one cached copy, so pp
+measured cache lookup, not prefill.  A large ``cache_n`` likewise makes
+the probe unmeasured.  Records are DepthProbeRecord, so confirmation,
 noise screening and the thermal clamp gate are the same code the
 llama.cpp finalists go through.
 """
@@ -27,6 +32,8 @@ from __future__ import annotations
 
 import json
 import math
+import random
+import secrets
 import statistics
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -74,11 +81,21 @@ def kv_candidates_from_models(body: Mapping[str, Any]) -> tuple[str, ...]:
     return BASALT_KV_CANDIDATES
 
 
-def _filler_prompt(depth: int) -> str:
-    # One repeated common word per intended token; prompt_n in the
-    # response is the truth and is checked against the depth below.
+# Common words, ~one token each with a leading space.  A seeded random
+# sequence makes every cache block unique; a repeated word does not
+# (prompt_n 4 at depth 8192 on hardware, 2026-12-18).
+_FILLER_WORDS = (
+    "time year people way day man thing woman life child world school state family student group country "
+    "problem hand part place case week company system program question work government number night point "
+    "home water room mother area money story fact month lot right study book eye job word business issue "
+    "side kind head house service friend father power hour game line end member law car city community name"
+).split()
+
+
+def _filler_prompt(depth: int, seed: str) -> str:
     words = depth + PROBE_PROMPT_TOKENS
-    return ("alpha " * words) + "\nReply with one short sentence."
+    rng = random.Random(seed)
+    return " ".join(rng.choices(_FILLER_WORDS, k=words)) + "\nReply with one short sentence."
 
 
 def parse_timings(body: Mapping[str, Any], *, depth: int) -> tuple[float, float, int, int]:
@@ -98,6 +115,12 @@ def parse_timings(body: Mapping[str, Any], *, depth: int) -> tuple[float, float,
 
     prompt_n = int(_pos("prompt_n"))
     predicted_n = int(_pos("predicted_n"))
+    cache_raw = timings.get("cache_n", 0)
+    cache_n = int(cache_raw) if isinstance(cache_raw, (int, float)) and not isinstance(cache_raw, bool) else 0
+    if cache_n > 0.2 * (prompt_n + cache_n):
+        raise BasaltBenchError(
+            f"cache_n {cache_n} of {prompt_n + cache_n} prompt tokens; pp would measure cache, probe unmeasured"
+        )
     if depth > 0 and prompt_n < int(depth * 0.8):
         raise BasaltBenchError(f"prompt_n {prompt_n} far short of depth {depth}; probe unmeasured")
     return _pos("prompt_per_second"), _pos("predicted_per_second"), prompt_n, predicted_n
@@ -135,6 +158,9 @@ def probe_endpoint(
     if reps < 1:
         raise ValueError("reps must be positive")
     send = transport or _http_transport(base_url, timeout_s)
+    # Fresh seed per probe run: filler must not hit a previous
+    # candidate's or rep's cached blocks on the same engine.
+    seed_base = secrets.token_hex(8)
     records: list[DepthProbeRecord] = []
     for depth in depths:
         pp: list[float] = []
@@ -144,7 +170,7 @@ def probe_endpoint(
             body = send(
                 "/v1/chat/completions",
                 {
-                    "messages": [{"role": "user", "content": _filler_prompt(depth)}],
+                    "messages": [{"role": "user", "content": _filler_prompt(depth, f"{seed_base}-{depth}-{rep}")}],
                     "max_tokens": PROBE_GEN_TOKENS,
                     "temperature": 0.0,
                     "stream": False,
