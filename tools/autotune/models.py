@@ -151,14 +151,17 @@ class ConfirmationCandidateResult(BaseModel):
     samples: list[float]
     failures: int = Field(ge=0)
     median_tps: float | None = Field(default=None, gt=0.0)
+    mean_tps: float | None = Field(default=None, gt=0.0)
+    stddev_tps: float | None = Field(default=None, ge=0.0)
     trimmed_spread_pct: float | None = Field(default=None, ge=0.0)
+    depth: int = Field(default=0, ge=0)
 
-    @field_validator("failures", mode="before")
+    @field_validator("failures", "depth", mode="before")
     @classmethod
     def _no_bool_int(cls, value: Any) -> Any:
         return _reject_bool_int(value)
 
-    @field_validator("median_tps", "trimmed_spread_pct", mode="before")
+    @field_validator("median_tps", "mean_tps", "stddev_tps", "trimmed_spread_pct", mode="before")
     @classmethod
     def _no_bool_float(cls, value: Any) -> Any:
         if value is None:
@@ -181,11 +184,12 @@ class ConfirmationResult(BaseModel):
     runner_up: str | None = None
     margin_pct: float | None = Field(default=None, ge=0.0)
     margin_exceeds_noise: bool
+    depth: int = Field(default=0, ge=0)
     rounds: int = Field(ge=1)
     probe_order: list[str]
     candidates: list[ConfirmationCandidateResult]
 
-    @field_validator("rounds", mode="before")
+    @field_validator("rounds", "depth", mode="before")
     @classmethod
     def _no_bool_int(cls, value: Any) -> Any:
         return _reject_bool_int(value)

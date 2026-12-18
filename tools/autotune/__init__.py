@@ -14,7 +14,7 @@ from tools.autotune.clocks import (
     regime_change,
     sample_spread,
 )
-from tools.autotune.confirmation import confirm_top_k
+from tools.autotune.confirmation import DEFAULT_PROBE_DEPTHS, confirm_top_k, confirm_top_k_at_depths
 from tools.autotune.estimate import (
     ReadingClass,
     RooflineCeiling,
@@ -90,6 +90,7 @@ from tools.autotune.verdicts import (
 )
 
 __all__ = [
+    "DEFAULT_PROBE_DEPTHS",
     "AutotuneResult",
     "ClampEvidenceResult",
     "ClockSampleStats",
@@ -136,6 +137,7 @@ __all__ = [
     "collapse_verdict",
     "combos",
     "confirm_top_k",
+    "confirm_top_k_at_depths",
     "decode_ceiling",
     "engram_off_fits",
     "ctx_that_kv_affords",

@@ -35,6 +35,12 @@ from tools.autotune.clocks import sample_spread
 from tools.autotune.models import ConfirmationCandidateResult, ConfirmationResult
 
 Probe = Callable[[str], float | None]
+DepthProbe = Callable[[str, int], float | None]
+
+#: Default context depths (tokens already in KV) for confirmation probes.
+#: Depth 0 is the empty-context figure; 8192 is a realistic working depth.
+#: Rows at different depths are different populations and are never mixed.
+DEFAULT_PROBE_DEPTHS: tuple[int, ...] = (0, 8192)
 
 
 def _round_order(candidates: Sequence[str], round_index: int) -> list[str]:
@@ -49,11 +55,18 @@ def _round_order(candidates: Sequence[str], round_index: int) -> list[str]:
     return [candidates[(start + step * offset) % n] for offset in range(n)]
 
 
+def _validate_depth(depth: int) -> int:
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        raise ValueError("depth must be a non-negative integer")
+    return depth
+
+
 def confirm_top_k(
     candidates: Sequence[str],
     probe: Probe,
     *,
     rounds: int = 5,
+    depth: int = 0,
 ) -> ConfirmationResult:
     """Re-measure *candidates* interleaved and select on median performance.
 
@@ -80,6 +93,7 @@ def confirm_top_k(
         raise ValueError("candidate names must be non-blank")
     if isinstance(rounds, bool) or rounds < 1:
         raise ValueError("rounds must be a positive integer")
+    depth = _validate_depth(depth)
 
     samples: dict[str, list[float]] = {name: [] for name in names}
     failures: dict[str, int] = {name: 0 for name in names}
@@ -106,7 +120,10 @@ def confirm_top_k(
                 samples=measured,
                 failures=failures[name],
                 median_tps=statistics.median(measured) if measured else None,
+                mean_tps=statistics.fmean(measured) if measured else None,
+                stddev_tps=statistics.pstdev(measured) if measured else None,
                 trimmed_spread_pct=sample_spread(measured).trimmed_pct if measured else None,
+                depth=depth,
             )
         )
 
@@ -121,6 +138,7 @@ def confirm_top_k(
             runner_up=None,
             margin_pct=None,
             margin_exceeds_noise=False,
+            depth=depth,
             rounds=rounds,
             probe_order=probe_order,
             candidates=results,
@@ -132,15 +150,49 @@ def confirm_top_k(
     exceeds = False
     if runner is not None and winner.median_tps is not None and runner.median_tps:
         margin_pct = (winner.median_tps - runner.median_tps) * 100.0 / runner.median_tps
-        noise_pct = ((winner.trimmed_spread_pct or 0.0) + (runner.trimmed_spread_pct or 0.0)) / 4.0
-        exceeds = margin_pct > noise_pct
+        spread_noise = ((winner.trimmed_spread_pct or 0.0) + (runner.trimmed_spread_pct or 0.0)) / 4.0
+        cv_noise = 0.0
+        for cand in (winner, runner):
+            if cand.stddev_tps is not None and cand.median_tps:
+                cv_noise = max(cv_noise, cand.stddev_tps * 100.0 / cand.median_tps)
+        exceeds = margin_pct > max(spread_noise, cv_noise)
 
     return ConfirmationResult(
         winner=winner.name,
         runner_up=runner.name if runner is not None else None,
         margin_pct=margin_pct,
         margin_exceeds_noise=exceeds,
+        depth=depth,
         rounds=rounds,
         probe_order=probe_order,
         candidates=results,
     )
+
+
+def confirm_top_k_at_depths(
+    candidates: Sequence[str],
+    probe: DepthProbe,
+    *,
+    rounds: int = 5,
+    depths: Sequence[int] = DEFAULT_PROBE_DEPTHS,
+) -> dict[int, ConfirmationResult]:
+    """Confirm finalists separately at each context depth.
+
+    ``probe(name, depth)`` measures decode tps with *depth* tokens already
+    in the KV cache. Each depth gets its own interleaved confirmation and
+    its own winner: a configuration fastest at empty context may collapse
+    at working depth (KV-cache type especially), so depth rows are scored
+    as distinct populations and never pooled into one median.
+    """
+    checked = [_validate_depth(d) for d in depths]
+    if not checked:
+        raise ValueError("depths must contain at least one depth")
+    if len(set(checked)) != len(checked):
+        raise ValueError("depths must be unique")
+    results: dict[int, ConfirmationResult] = {}
+    for d in checked:
+        def at_depth(name: str, d: int = d) -> float | None:
+            return probe(name, d)
+
+        results[d] = confirm_top_k(candidates, at_depth, rounds=rounds, depth=d)
+    return results
