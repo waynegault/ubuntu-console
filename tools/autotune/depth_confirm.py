@@ -48,6 +48,7 @@ from tools.autotune.depth_probe import (
     Runner,
     run_depth_probe,
 )
+from tools.autotune.telemetry import ProbeTelemetry
 
 #: Env vars naming the llama-bench binary, in priority order.
 LLAMA_BENCH_ENV_VARS: tuple[str, ...] = ("AUTOTUNE_LLAMA_BENCH", "LLAMA_BENCH")
@@ -131,6 +132,7 @@ def confirm_finalists_at_depth(
     executable: str = "llama-bench",
     runner: Runner | None = None,
     measure: Callable[[Finalist], Sequence[DepthProbeRecord]] | None = None,
+    telemetry: Mapping[str, ProbeTelemetry] | None = None,
 ) -> dict[str, Any]:
     """Probe finalists at each depth and confirm a winner per depth.
 
@@ -181,6 +183,11 @@ def confirm_finalists_at_depth(
     results = confirm_top_k_at_depths(names, probe, rounds=rounds, depths=checked_depths)
 
     reasons: list[str] = []
+    telemetry_map = dict(telemetry or {})
+    for name in names:
+        tele = telemetry_map.get(name)
+        if tele is not None and tele.status == "clamped":
+            reasons.append(f"finalist {name!r} {tele.reason or 'clock clamped'}; probe not certifiable")
     for name in names:
         if name in errors:
             reasons.append(f"finalist {name!r} probe failed: {errors[name]}")
@@ -258,4 +265,7 @@ def confirm_finalists_at_depth(
         "winner": next(iter(distinct_winners)) if certified else None,
         "per_depth": per_depth,
         "errors": errors,
+        "telemetry": {n: (telemetry_map[n].as_dict() if n in telemetry_map
+                          else ProbeTelemetry(status="unknown", reason="no telemetry supplied").as_dict())
+                      for n in names},
     }
