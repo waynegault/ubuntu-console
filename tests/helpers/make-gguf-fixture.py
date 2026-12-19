@@ -15,7 +15,8 @@ test time rather than committed.
 
 Usage: make-gguf-fixture.py <case> <out-path>
 Cases: both-keys | rope-only | general-ctx | plain-ctx | no-ctx | junk-name |
-       kv-geometry | kv-array | hybrid-kv | no-kv |
+       kv-geometry | kv-array | hybrid-kv | no-kv | kv-derived |
+       kv-derived-nondivisible | kv-derived-array | kv-explicit-wins |
        layout-complete | layout-short | layout-split
 
 A case may name a `tensors:` entry: block_count = the number of blk.<N>.attn_q.weight
@@ -91,6 +92,50 @@ CASES = {
         ("gpt-oss.context_length", TYPE_U32, 131072),
         ("gpt-oss.attention.head_count_kv", TYPE_ARRAY, [8, 8, 8, 8]),
         ("gpt-oss.attention.key_length", TYPE_U32, 128),
+    ],
+    # No key_length, but embedding_length/head_count present: llama.cpp
+    # defaults head size to their quotient, so the parser must derive it.
+    # Fixture values are explicit (1536/12=128, 28 layers, 2 KV heads — the
+    # Dell model-10 shape); they assert the derivation, not that file's header.
+    # The five counted fields and head_count_kv come FIRST, so an early break
+    # before the derivation keys would reproduce the Dell clamp.
+    "kv-derived": [
+        ("general.architecture", TYPE_STRING, "qwen2"),
+        ("general.name", TYPE_STRING, "Derived Fixture"),
+        ("general.file_type", TYPE_U32, 15),
+        ("qwen2.block_count", TYPE_U32, 28),
+        ("qwen2.context_length", TYPE_U32, 65536),
+        ("qwen2.attention.head_count_kv", TYPE_U32, 2),
+        ("qwen2.embedding_length", TYPE_U32, 1536),
+        ("qwen2.attention.head_count", TYPE_U32, 12),
+    ],
+    # Non-divisible embedding/head_count: no honest head_dim, fallback stands.
+    "kv-derived-nondivisible": [
+        ("general.architecture", TYPE_STRING, "qwen2"),
+        ("qwen2.block_count", TYPE_U32, 28),
+        ("qwen2.context_length", TYPE_U32, 65536),
+        ("qwen2.attention.head_count_kv", TYPE_U32, 2),
+        ("qwen2.embedding_length", TYPE_U32, 1530),
+        ("qwen2.attention.head_count", TYPE_U32, 12),
+    ],
+    # Array forms of the derivation keys (1024/8=128).
+    "kv-derived-array": [
+        ("general.architecture", TYPE_STRING, "qwen2"),
+        ("qwen2.block_count", TYPE_U32, 28),
+        ("qwen2.context_length", TYPE_U32, 65536),
+        ("qwen2.attention.head_count_kv", TYPE_U32, 2),
+        ("qwen2.embedding_length", TYPE_ARRAY, [1024]),
+        ("qwen2.attention.head_count", TYPE_ARRAY, [8]),
+    ],
+    # Explicit key_length after the derivation keys outranks the quotient.
+    "kv-explicit-wins": [
+        ("general.architecture", TYPE_STRING, "qwen2"),
+        ("qwen2.block_count", TYPE_U32, 28),
+        ("qwen2.context_length", TYPE_U32, 65536),
+        ("qwen2.attention.head_count_kv", TYPE_U32, 2),
+        ("qwen2.embedding_length", TYPE_U32, 1536),
+        ("qwen2.attention.head_count", TYPE_U32, 12),
+        ("qwen2.attention.key_length", TYPE_U32, 64),
     ],
     # A header with NO KV keys at all: the fallback direction.  The estimate must still
     # answer (the old constant) and the caller must be able to SAY it fell back.

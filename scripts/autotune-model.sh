@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 250
+# Module Version: 252
+#   v251 (2026-12-19): KV geometry line reports a derived head_dim as
+#     derived (field 8 of __gguf_metadata), and the fallback warning names
+#     only the geometry actually missing instead of always blaming both
+#     KV heads and head dim (Dell model 10: kv_heads=2 was known).
 #   v249 (2026-12-19): an INCOMPLETE split GGUF is refused before launch as
 #     incomplete_download (AUTOTUNE-SHARD-001; PR #3 updated onto current main, suite
 #     renumbered 91 -> 112).  A row names one file of a -NNNNN-of-NNNNN set and llama.cpp
@@ -2233,6 +2237,7 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
         # KV geometry (11d v35 fields 6 and 7) — see __kv_mb_per_1k.  Passing it means
         _kv_heads=$(cut -d'|' -f6 <<< "$_meta")
         _kv_dim=$(cut -d'|' -f7 <<< "$_meta")
+        _kv_dim_src=$(cut -d'|' -f8 <<< "$_meta")
         _kv_mb=$(__kv_mb_per_1k "${_n_layers:-0}" "${_kv_heads:-0}" "${_kv_dim:-0}")
         # Say whether the number IS geometry or the fallback constant.  The old line printed
         # "head_dim=0 -> 64.00 MiB/1k" as if derived, then warned it was not (v176).
@@ -2243,6 +2248,8 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
         fi
         _kv_dim_show="${_kv_dim:-0}"
         [[ "$_kv_dim_show" =~ ^[0-9]+$ ]] && (( _kv_dim_show > 0 )) || _kv_dim_show="unknown"
+        [[ "${_kv_dim_src:-}" == "derived" && "$_kv_dim_show" != "unknown" ]] \
+            && _kv_dim_show="${_kv_dim_show} (derived)"
         echo "  kv geometry: layers=${_n_layers:-0} kv_heads=${_kv_heads:-0}" \
              "head_dim=${_kv_dim_show} -> ${_kv_mb} MiB/1k${_kv_note}"
         # THE PAIR THE CEILING NEEDS, EXPORTED FROM WHERE IT IS DERIVED (v235).  v233 exported
@@ -2255,8 +2262,14 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
         __LLM_AUTOTUNE_KV_MB_PER_1K="${_kv_mb:-}"
         # BOTH DIRECTIONS OF THE FALLBACK, SAID.  A header without the two keys still gets the
         if [[ -n "$_kv_note" ]]; then
+            _kv_missing=""
+            [[ "${_kv_heads:-0}" =~ ^[0-9]+$ ]] && (( _kv_heads > 0 )) || _kv_missing="KV heads"
+            if ! [[ "${_kv_dim:-0}" =~ ^[0-9]+$ ]] || (( _kv_dim == 0 )); then
+                [[ -n "$_kv_missing" ]] && _kv_missing="${_kv_missing} and "
+                _kv_missing="${_kv_missing}head dim"
+            fi
             warn "  kv geometry: absent from the GGUF header — falling back to the shape-agnostic" \
-                 "${_kv_mb} MiB/1k constant (KV heads and head dim are unknown for this file)"
+                 "${_kv_mb} MiB/1k constant (${_kv_missing} unknown for this file)"
         fi
         # THE SECOND BUDGET (card bf92711c).  Everything above prices the probe against the GPU
         if declare -f __autotune_host_weight_bytes &>/dev/null \
