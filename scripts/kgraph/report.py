@@ -65,13 +65,12 @@ def generate_report(graph: Graph | dict, **kwargs) -> str:
     # own modules rank first by construction (measured 2026-12-11: ranks 1, 7 and 8 were
     # kgraph's `__init__`, `__main__` and `models`).  A ranking that names its instrument
     # as the most central production module answers a question nobody asked.
-    _god_pool = find_god_nodes(graph, top_n=40)
+    centralities = compute_centrality(graph, symbol_only=True)
+    _god_pool = find_god_nodes(graph, top_n=40, centralities=centralities)
     god_nodes = [gn for gn in _god_pool if not str(gn.get("label", "")).startswith("scripts/kgraph/")][:15]
     analyser_excluded = len(_god_pool) - len(
         [gn for gn in _god_pool if not str(gn.get("label", "")).startswith("scripts/kgraph/")]
     )
-    centralities = compute_centrality(graph, symbol_only=True)
-
     # ── Communities ──
     # Prefer the digest cached with the graph (written by `kgraph update`) and
     # only detect when there is none: the community report is meant to be a READ.

@@ -1044,10 +1044,22 @@ class CommunityDetectionTests(unittest.TestCase):
         result = kgraph.detect_communities(_SMALL_CONNECTED_GRAPH, method="louvain")
         self.assertGreater(len(result.meta.communities), 0)
 
-    def test_detect_communities_method_defaults_to_leiden_like(self):
-        """default method ('leiden_like') falls through to greedy modularity."""
+    def test_detect_communities_method_defaults_to_louvain(self):
+        """default ('leiden_like' alias) runs Louvain and records that name.
+
+        Greedy modularity was ~100x slower for worse modularity on the real
+        symbol projection (2026-12-19); the recorded method must be the
+        algorithm actually run, not the historic alias.
+        """
         result = kgraph.detect_communities(_SMALL_CONNECTED_GRAPH)
-        self.assertEqual(result.meta.community_method, "leiden_like")
+        self.assertEqual(result.meta.community_method, "louvain")
+        result = kgraph.detect_communities(_SMALL_CONNECTED_GRAPH, method="leiden_like")
+        self.assertEqual(result.meta.community_method, "louvain")
+
+    def test_detect_communities_unknown_method_raises(self):
+        """an unknown method is an error, not a silent greedy fallback."""
+        with self.assertRaises(ValueError):
+            kgraph.detect_communities(_SMALL_CONNECTED_GRAPH, method="leiden")
 
     def test_detect_communities_label_truncation(self):
         """community labels are truncated to 80 chars."""
@@ -1247,6 +1259,33 @@ class CommunityDetectionTests(unittest.TestCase):
         # Singleton component has no adjacency → eigenvector and degree are 0.
         self.assertEqual(result["solo"]["eigenvector"], 0.0)
         self.assertEqual(result["solo"]["degree"], 0)
+        # Each two-node component scores on its own scale: 1/sqrt(2).
+        self.assertAlmostEqual(result["a"]["eigenvector"], 0.7071, places=3)
+        self.assertAlmostEqual(result["x"]["eigenvector"], 0.7071, places=3)
+
+    def test_compute_centrality_disconnected_graph_does_not_warn(self):
+        """disconnected is expected structure, not a failure: no WARNING.
+
+        Regression: the whole-graph numpy call was guaranteed to raise
+        AmbiguousSolution on the (by-construction disconnected) file
+        projection, warning on every kgraph update.
+        """
+        graph = {
+            "nodes": [
+                {"id": "a", "label": "A"},
+                {"id": "b", "label": "B"},
+                {"id": "x", "label": "X"},
+                {"id": "y", "label": "Y"},
+                {"id": "solo", "label": "Solo"},
+            ],
+            "edges": [
+                {"from": "a", "to": "b", "semantic_score": 1.0},
+                {"from": "x", "to": "y", "semantic_score": 1.0},
+            ],
+        }
+        with self.assertNoLogs("kgraph.community", level="WARNING"):
+            result = kgraph.compute_centrality(graph)
+        self.assertEqual(set(result), {"a", "b", "x", "y", "solo"})
 
     def test_find_god_nodes_disconnected_graph(self):
         """god nodes on a disconnected graph do not raise."""
@@ -2275,7 +2314,7 @@ class CommunityDigestPersistenceTests(unittest.TestCase):
             result = kgraph.community_view(loaded.to_dict())
             self.assertEqual(result["source"], "digest")
             # The cache carries the method it was built with, not a default.
-            self.assertEqual(loaded.meta.community_method, "leiden_like")
+            self.assertEqual(loaded.meta.community_method, "louvain")
 
     @staticmethod
     def _cached():
