@@ -25,6 +25,7 @@ setup() {
     source "$REPO_ROOT/scripts/05-ui-engine.sh"
     source "$REPO_ROOT/scripts/_startup-env.sh"
     source "$REPO_ROOT/scripts/prompt-sets.sh"
+    source "$REPO_ROOT/scripts/11c-llm-server.sh"
     source "$REPO_ROOT/scripts/11d-llm-gpu.sh"
     source "$REPO_ROOT/scripts/11e-llm-model.sh"
     export LLM_REGISTRY="$TMP/models.conf"
@@ -468,4 +469,35 @@ STUB
     run __model_use_record_active "alpha.gguf"
     [ "$status" -eq 0 ]
     [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+}
+
+@test "basalt: own-shell serve marker handed to lane, not refused" {
+    # 2026-12-19: model use 4 stamped Wayne's shell purpose=serve; model
+    # use 5 launched basalt-lane setsid-detached, so the lane could not
+    # see the marker owner as an ancestor and refused its own console.
+    __model_scan >/dev/null
+    export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$TMP/cuda.suspend"
+    TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
+    run __model_use "$(basalt_num)"
+    [ "$status" -eq 0 ] || { echo "own-shell marker refused basalt use: $output"; return 1; }
+    [ ! -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ] \
+        || { echo "own-shell marker not handed over: $(cat "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")"; return 1; }
+    run __model_stop
+    [ "$status" -eq 0 ]
+}
+
+@test "suspend: serve child takes over ancestor serve marker; measure does not" {
+    export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$TMP/cuda.suspend"
+    TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    run env TAC_SUSPEND_PURPOSE=measure bash -c \
+        'source "$1"; _tac_suspend_acquire "$2"' _ \
+        "$REPO_ROOT/bin/_tac-bin-lib.sh" "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    [ "$status" -ne 0 ] || { echo "measure child took ancestor serve marker"; return 1; }
+    [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
+    run env TAC_SUSPEND_PURPOSE=serve bash -c \
+        'source "$1"; _tac_suspend_acquire "$2" && _tac_suspend_pid "$2"' _ \
+        "$REPO_ROOT/bin/_tac-bin-lib.sh" "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    [ "$status" -eq 0 ] || { echo "serve child refused ancestor marker: $output"; return 1; }
+    [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" != "$$" ]
 }

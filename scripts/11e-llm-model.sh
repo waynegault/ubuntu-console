@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 220
+# Module Version: 221
 #   v220 (2026-12-19): own-shell serve marker no longer wedges the next
 #     model use/stop from that shell (GGUF claim stamps the interactive
 #     shell pid; claim refused its own hold, stop would not release it —
@@ -1446,6 +1446,19 @@ function __model_basalt_lock_preflight() {
     return 0
 }
 
+# __model_basalt_release_own_suspend — hand this shell's serve marker to
+# the lane. The GGUF claim stamps $$ purpose=serve; the lane is launched
+# setsid-detached, so it cannot see this shell as an ancestor and would
+# refuse the marker as a foreign hold (2026-12-19). Only our own marker
+# is cleared; a foreign hold is the lane window's to refuse.
+function __model_basalt_release_own_suspend() {
+    local _suspend="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    if [[ "$(_tac_suspend_pid "$_suspend" 2>/dev/null)" == "$$" ]]; then
+        rm -f "$_suspend"
+    fi
+}
+
 # __model_use_basalt — serve the resolved Basalt row through bin/basalt-lane.sh.
 # Uses dynamic scope from __model_use: num, name, file, ctx.  Validation runs
 # before the active pointer or any lane is touched, so a refusal leaves the
@@ -1472,6 +1485,7 @@ function __model_use_basalt() {
     # A different lane (or a stale one) goes down first; its trap restores the
     # production lane before the new pack takes the card.
     __model_basalt_stop_lane || return 1
+    __model_basalt_release_own_suspend
 
     local _lane="${BASALT_LANE_BIN:-}"
     if [[ -z "$_lane" ]]
@@ -1595,6 +1609,7 @@ function __model_basalt_autotune() {
     __model_basalt_validate "$_file" "$_recorded" || return 1
     __model_basalt_lock_preflight || return 1
     __model_basalt_stop_lane || return 1
+    __model_basalt_release_own_suspend
     local _lane="${BASALT_LANE_BIN:-}"
     if [[ -z "$_lane" ]]
     then
