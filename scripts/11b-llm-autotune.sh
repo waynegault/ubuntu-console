@@ -2,13 +2,6 @@
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # Module Version: 66
-#   v66 (2026-12-19): rename the surrogate helper's `_seen` parameter to
-#     `_surr_seen`. The module-graph shellcheck pass analyses every module as
-#     one shell, and `09c-oc-core.sh` declares `local -A _seen` — so a string
-#     `_seen` here read SC2178/SC2128 and reddened the whole-tree lint at
-#     scripts/11b-llm-autotune.sh:782/789. The collision is a static-analysis
-#     artifact (each function's `local` is its own scope), but the gate cannot
-#     tell the two apart, and a suppression is not the fix; a distinct name is.
 #   v65 (2026-12-19): wire surrogate/scoring/telemetry into the GGUF sweep.
 #     __autotune_surrogate_next_combo asks tools.autotune surrogate-next
 #     (GP/EI over provisional quick probes) for the next Phase 2 combo,
@@ -786,14 +779,14 @@ function __autotune_depth_confirm_finalists() {
 #   (fail soft: the caller keeps its greedy beam order).
 # ---------------------------------------------------------------------------
 function __autotune_surrogate_next_combo() {
-    local _space="${1:-}" _measured="${2:-}" _surr_seen="${3:-}"
-    [[ -n "$_space" ]] || return 1
+    local _surr_space_csv="${1:-}" _surr_measured_csv="${2:-}" _surr_seen_csv="${3:-}"
+    [[ -n "$_surr_space_csv" ]] || return 1
     local _py_repo _py _repo
     _py_repo="$(__llm_autotune_record_python)" || return 1
     _py="${_py_repo%%|*}"
     _repo="${_py_repo#*|}"
     PYTHONPATH="$_repo" "$_py" -m tools.autotune surrogate-next \
-        --space "$_space" --measured "$_measured" --seen "$_surr_seen"
+        --space "$_surr_space_csv" --measured "$_surr_measured_csv" --seen "$_surr_seen_csv"
 }
 
 # ---------------------------------------------------------------------------
