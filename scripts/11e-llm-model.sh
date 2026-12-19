@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 218
+# Module Version: 219
+#   v219 (2026-12-19): Basalt preflight recognises a class-less legacy
+#     pytest holder as batch — a queued CI run from a pre-class commit
+#     writes no class= field, and reading that as measure starved
+#     `model use 5` behind CI again (Wayne, main 385a77d5).
 #   v218 (2026-12-19): OpenCL library resolved via ldconfig, arch-neutral,
 #     refusing by name if absent (was an x86_64 literal in shared code);
 #     renumbered over the lock-class v216/v217 on merge with main.
@@ -1395,9 +1399,20 @@ function __model_basalt_lock_preflight() {
     _serve_status="$("$_hj" --class serve --status 2>/dev/null || true)" # swallow-ok: see note above
     # Serving is not measurement: a batch holder (CI pytest, test suite)
     # saturates CPU but takes no measurement, so it must not starve
-    # model use.  Refuse only a measure holder (class=measure, or a
-    # legacy record with no class, which predates classes and reads as
-    # measure) or another serve already holding the serve lock.
+    # model use.  Refuse only a measure holder or another serve already
+    # holding the serve lock.  A legacy record with no class= field
+    # predates classes: it reads as measure UNLESS its cmd is pytest,
+    # which is batch in substance — a queued CI run from a pre-class
+    # commit writes exactly that record (conftest owner "pytest ..."),
+    # and reading it as measure re-starved model use behind CI.
+    local _batch_holder=0
+    [[ "$_status" == *"class=batch"* ]] && _batch_holder=1
+    if [[ "$_status" != *"class="* ]] && \
+        { [[ "$_status" =~ cmd=pytest([[:space:]]|$) ]] || \
+          [[ "$_status" =~ cmd=[^[:space:]]*python[0-9.]*[[:space:]]+-m[[:space:]]+pytest([[:space:]]|$) ]]; }
+    then
+        _batch_holder=1
+    fi
     if [[ "$_serve_status" == *"BUSY"* ]]
     then
         local _msg="[Basalt lane not started — $_serve_status; active model unchanged."
@@ -1405,7 +1420,7 @@ function __model_basalt_lock_preflight() {
         __tac_info "Error" "$_msg" "$C_Error"
         return 1
     fi
-    if [[ "$_status" == *"BUSY"* && "$_status" != *"class=batch"* ]]
+    if [[ "$_status" == *"BUSY"* ]] && (( ! _batch_holder ))
     then
         local _msg="[Basalt lane not started — $_status; active model unchanged."
         _msg+=" Wait for it to clear (bin/heavy-job --status), then retry]"

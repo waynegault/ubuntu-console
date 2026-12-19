@@ -259,7 +259,7 @@ PY
     __model_scan >/dev/null
     printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
     export BASALT_HEAVY_JOB_BIN="$TMP/heavy-job-stub"
-    printf '#!/bin/sh\necho "heavy-job: BUSY — pid=4242 cmd=pytest tests/gpu"\n' > "$BASALT_HEAVY_JOB_BIN"
+    printf '#!/bin/sh\necho "heavy-job: BUSY — class=measure pid=4242 cmd=model bench 4"\n' > "$BASALT_HEAVY_JOB_BIN"
     chmod +x "$BASALT_HEAVY_JOB_BIN"
     run __model_use "$(basalt_num)"
     [ "$status" -ne 0 ]
@@ -283,6 +283,24 @@ STUB
     chmod +x "$BASALT_HEAVY_JOB_BIN"
     run __model_use "$(basalt_num)"
     [ "$status" -eq 0 ] || { echo "batch holder refused model use: $output"; return 1; }
+    [[ "$output" == *"is the active model"* ]] \
+        || { echo "lane did not become active: $output"; return 1; }
+}
+
+@test "basalt: a class-less legacy pytest holder is batch, not measure" {
+    __model_scan >/dev/null
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    export BASALT_HEAVY_JOB_BIN="$TMP/heavy-job-stub"
+    cat > "$BASALT_HEAVY_JOB_BIN" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *"--class serve"*) echo "heavy-job: free" ;;
+    *) echo "heavy-job: BUSY — pid=4242 started=2026-12-19T13:03:54+00:00 cmd=pytest tests/ --timeout=120 -q" ;;
+esac
+STUB
+    chmod +x "$BASALT_HEAVY_JOB_BIN"
+    run __model_use "$(basalt_num)"
+    [ "$status" -eq 0 ] || { echo "legacy pytest holder refused model use: $output"; return 1; }
     [[ "$output" == *"is the active model"* ]] \
         || { echo "lane did not become active: $output"; return 1; }
 }
