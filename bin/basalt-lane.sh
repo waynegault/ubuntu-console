@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 9
+# Module Version: 10
 #   v9 (2026-12-18): sampler subshell redirected >/dev/null 2>&1 — under
 #     command substitution it inherited the pipe and $(...) never returned,
 #     hanging autotune 40+ min with the engine loaded. Probe/confirm output
