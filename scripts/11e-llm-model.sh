@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 221
+# Module Version: 222
+#   v222 (2026-12-19): Basalt already-active early return compares the
+#     serving ctx (health max_context) with the requested ctx — a
+#     --ctx-size change restarts the lane instead of being silently
+#     ignored (Wayne, larger-ctx experiment); unknown serving ctx warns.
 #   v220 (2026-12-19): own-shell serve marker no longer wedges the next
 #     model use/stop from that shell (GGUF claim stamps the interactive
 #     shell pid; claim refused its own hold, stop would not release it —
@@ -1343,6 +1347,18 @@ function __model_basalt_health_ok() {
         && ! [[ "$_h" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
 }
 
+# __model_basalt_health_ctx — print the serving ctx (health max_context),
+# empty when health is unreachable or does not report it.
+function __model_basalt_health_ctx() {
+    local _h=""
+    # swallow-ok: unreachable health reads empty, i.e. serving ctx unknown
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above
+    if [[ "$_h" =~ \"max_context\"[[:space:]]*:[[:space:]]*([0-9]+) ]]
+    then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+}
+
 # __model_basalt_stop_lane — stop the lane `model use` started and wait for
 # its restore trap to put the production lane back.  No lane is success.
 function __model_basalt_stop_lane() {
@@ -1459,6 +1475,39 @@ function __model_basalt_release_own_suspend() {
     fi
 }
 
+# __model_basalt_already_active — 0 when the active lane already serves
+# this row at the requested ctx (or its ctx is unreported, warned by
+# name); 1 when the caller should (re)launch, including a ctx mismatch.
+# Uses dynamic scope from __model_use_basalt: num, name, file, _ctx.
+function __model_basalt_already_active() {
+    local _active_now=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
+    [[ "$_active_now" == "$file" && -n "$(__model_basalt_lane_pid)" ]] || return 1
+    __model_basalt_health_ok || return 1
+    local _serving_ctx=""
+    _serving_ctx="$(__model_basalt_health_ctx)"
+    if [[ -z "$_serving_ctx" ]]
+    then
+        local _msg="[#${num} ${name} is already active on"
+        _msg+=" http://127.0.0.1:${BASALT_PORT:-18095}/v1 — health does not"
+        _msg+=" report its ctx, so requested ctx $_ctx was NOT applied;"
+        _msg+=" model stop, then model use ${num} --ctx-size $_ctx to force it]"
+        __tac_info "Basalt" "$_msg" "$C_Warning"
+        return 0
+    fi
+    if [[ "$_serving_ctx" == "$_ctx" ]]
+    then
+        __tac_info "Basalt" \
+            "[#${num} ${name} is already active on http://127.0.0.1:${BASALT_PORT:-18095}/v1 (ctx $_ctx)]" \
+            "$C_Success"
+        return 0
+    fi
+    __tac_info "Basalt" \
+        "[#${num} ${name} is serving ctx $_serving_ctx, requested ctx $_ctx — restarting the lane at the new ctx]" \
+        "$C_Highlight"
+    return 1
+}
+
 # __model_use_basalt — serve the resolved Basalt row through bin/basalt-lane.sh.
 # Uses dynamic scope from __model_use: num, name, file, ctx.  Validation runs
 # before the active pointer or any lane is touched, so a refusal leaves the
@@ -1472,16 +1521,9 @@ function __model_use_basalt() {
     __model_basalt_validate "$file" "$_recorded" || return 1
     __model_basalt_lock_preflight || return 1
 
-    local _active_now=""
-    [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
-    if [[ "$_active_now" == "$file" && -n "$(__model_basalt_lane_pid)" ]] \
-        && __model_basalt_health_ok
-    then
-        __tac_info "Basalt" \
-            "[#${num} ${name} is already active on http://127.0.0.1:${BASALT_PORT:-18095}/v1]" \
-            "$C_Success"
-        return 0
-    fi
+    local _ctx="${ctx:-32768}"
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    __model_basalt_already_active && return 0
     # A different lane (or a stale one) goes down first; its trap restores the
     # production lane before the new pack takes the card.
     __model_basalt_stop_lane || return 1
@@ -1506,8 +1548,6 @@ function __model_use_basalt() {
     local _state="${LLM_STATE_DIR:-$HOME/.llm}"
     mkdir -p "$_state"
     local _log="$_state/basalt-lane-model-use.log"
-    local _ctx="${ctx:-32768}"
-    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
     __tac_info "Basalt" \
         "[starting #${num} ${name} through basalt-lane (ctx $_ctx, port ${BASALT_PORT:-18095})]" \
         "$C_Highlight"

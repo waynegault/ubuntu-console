@@ -60,13 +60,16 @@ setup() {
 # Stub basalt-lane: record argv, serve /health like Basalt (json.dumps
 # spacing, '"loaded": true'), die on SIGTERM.
 printf '%s\n' "$@" > "$BASALT_STUB_ARGV"
-python3 - "$BASALT_PORT" <<'PY' &
+_ctx=32768; _prev=""
+for _a in "$@"; do [ "$_prev" = "--ctx" ] && _ctx="$_a"; _prev="$_a"; done
+python3 - "$BASALT_PORT" "$_ctx" <<'PY' &
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         import json
         body = json.dumps({"status": "ok", "loaded": True,
-                           "loading": False, "service": "basalt"}).encode()
+                           "loading": False, "service": "basalt",
+                           "max_context": int(sys.argv[2])}).encode()
         self.send_response(200); self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
@@ -500,4 +503,28 @@ STUB
         "$REPO_ROOT/bin/_tac-bin-lib.sh" "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
     [ "$status" -eq 0 ] || { echo "serve child refused ancestor marker: $output"; return 1; }
     [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" != "$$" ]
+}
+
+@test "basalt: already active with a new --ctx-size restarts at that ctx" {
+    __model_scan >/dev/null
+    local n; n="$(basalt_num)"
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "first use failed: $output"; return 1; }
+    # Same ctx: early return, no restart.
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "second use failed: $output"; return 1; }
+    [[ "$output" == *"already active"* && "$output" == *"ctx 32768"* ]] \
+        || { echo "same-ctx reuse not named: $output"; return 1; }
+    # New ctx: must restart, never silently ignore the request.
+    export TAC_CTX_SIZE=65536
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "ctx-change use failed: $output"; return 1; }
+    [[ "$output" == *"serving ctx 32768, requested ctx 65536"* \
+        && "$output" == *"restarting"* ]] \
+        || { echo "ctx mismatch not named: $output"; return 1; }
+    grep -A1 -x -- "--ctx" "$BASALT_STUB_ARGV" | grep -qx "65536" \
+        || { echo "lane not relaunched at 65536: $(cat "$BASALT_STUB_ARGV")"; return 1; }
+    run curl -s "http://127.0.0.1:$BASALT_PORT/health"
+    [[ "$output" == *'"max_context": 65536'* ]] \
+        || { echo "health does not report 65536: $output"; return 1; }
 }
