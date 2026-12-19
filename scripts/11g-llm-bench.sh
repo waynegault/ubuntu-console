@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 12
+# Module Version: 13
 #   v12 (2026-12-19): bench heavy lock is class-aware measure — serve lock
 #     first, then main (bin/heavy-job's order), class=measure holder
 #     records, HEAVY_JOB_HELD=measure; inside batch it takes only serve,
@@ -388,7 +388,8 @@ function __bench_heavy_lock_acquire() {
         else
             _bench_heavy_fd_ref="$_fd"
         fi
-        local _note="class=measure pid=$$ started=$(date -Is) cmd=model bench $*"
+        local _note
+        _note="class=measure pid=$$ started=$(date -Is) cmd=model bench $*"
         # swallow-ok: advisory holder record; flock owns the lock even if the write fails
         printf '%s\n' "$_note" >"$_one" 2>/dev/null || true
     done
