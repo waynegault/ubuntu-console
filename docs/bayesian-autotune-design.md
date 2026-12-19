@@ -1,16 +1,21 @@
 # Bayesian autotune — design note
 
 Status: proposal, 2026-12-13; status refreshed 2026-12-19 against
-current `main`. Companion to `docs/autotune-explained.md` and
-`docs/box-sensitive-code.md`. The original claim that nothing here is
-implemented is no longer true: several pieces now exist as tested seams
-(see "Status at refresh" below), but the modelled search is not yet
-wired into the GGUF sweep, and the sequencing at the end is still the
-point.
+`main` at `fbcbafe2` (PR #24 merged). Companion to
+`docs/autotune-explained.md` and `docs/box-sensitive-code.md`. The
+original claim that nothing here is implemented is no longer true:
+several pieces exist as tested seams in `tools/autotune/`, and PR #24
+wired the surrogate, multi-objective scoring and clock telemetry into
+the GGUF sweep — bounded, fail-soft and advisory where it touches
+certification (see "Status at refresh" below). The modelled search
+does not yet decide certification, and the sequencing at the end is
+still the point.
 
-## Status at refresh (2026-12-19)
+## Status at refresh (2026-12-19, `main` `fbcbafe2`)
 
-Implemented as seams, with tests, in `tools/autotune/`:
+Implemented as seams, with tests, in `tools/autotune/`, plus the
+sweep wiring in `tools/autotune/sweep_wire.py`,
+`scripts/11b-llm-autotune.sh` and `scripts/autotune-model.sh`:
 
 - **Selection honesty / depth confirmation.**
   `confirmation.py` re-measures top-k finalists interleaved, takes the
@@ -24,17 +29,36 @@ Implemented as seams, with tests, in `tools/autotune/`:
   measured clock-clamp evidence. This is reachable as
   `tools.autotune depth-confirm`, has a shell wrapper
   (`__autotune_depth_confirm_finalists` in
-  `scripts/11b-llm-autotune.sh`, no sweep caller yet), and the Basalt
-  lane's probe/confirm path uses the same depth-confirmation logic.
-  Wiring it into the GGUF sweep's certification is still open.
+  `scripts/11b-llm-autotune.sh`), and the Basalt lane's
+  probe/confirm path uses the same depth-confirmation logic. Since
+  PR #24 the GGUF sweep calls it after the save: the top measured
+  combos are depth-confirmed at 0/8192 with clock telemetry sampled
+  during each finalist's probe (`--sample-telemetry`, `ClockSampler`
+  in `sweep_wire.py`) and multi-objective scoring (`--score`), and
+  the record lands in `autotune-depth-confirm.json` as advisory
+  evidence. A provisional, clamped or depth-disagreeing record is
+  printed, never averaged, and neither upgrades nor demotes the
+  saved row's `meas_state`. Letting depth confirmation decide
+  certification is still open, as is hardware validation of the
+  advisory record on a real GGUF sweep.
 - **Surrogate.** `surrogate.py` is a pure-logic Gaussian-process seam:
   numeric flag features, expected improvement (or UCB) per second of
   probe cost, noise from each probe's own stddev, certified rows at
   full weight and provisional rows discounted (default weight 0.25).
-  It is exported and unit-tested but has no caller in the sweep yet,
-  and its prior mean is a baseline pulled toward an external claim —
-  not yet the mechanistic roofline mean, feasibility mask, or
-  residual-from-physics target proposed below.
+  Since PR #24 it has a bounded sweep caller: Phase 2 probes up to
+  `LLM_AUTOTUNE_SURROGATE_PROBES` (default 2, 0 disables) GP/EI
+  suggestions over the batch/ubatch space after the anchors
+  (`suggest_next_combo` in `sweep_wire.py`, CLI
+  `tools.autotune surrogate-next`), fail-soft to the greedy beam.
+  The observations are provisional empty-cache quick probes, never
+  certified rows, probe cost is assumed equal per combo because the
+  sweep does not time quick probes, and a combo already seen is
+  never re-suggested. Its prior mean is still a baseline pulled
+  toward an external claim — not yet the mechanistic roofline mean,
+  feasibility mask, or residual-from-physics target proposed below,
+  and the search space is batch/ubatch only, not the full flag
+  space. Hardware validation of the Phase 2 suggestions on a real
+  sweep is still outstanding.
 - **Collective prior.** `recipe_prior.py` judges external recipe
   records identity-first (a model mismatch zeroes the similarity
   weight) and discounts by hardware/backend/OS/precision/variant
@@ -45,8 +69,12 @@ Implemented as seams, with tests, in `tools/autotune/`:
   decode, memory headroom and load time per depth (never pooled),
   with explicit weights, a Pareto frontier alongside the weighted
   ranking, and hard-constraint exclusions named rather than scored
-  around. Pure logic, exported and tested, not yet wired into
-  certification.
+  around. Since PR #24 it scores the depth-confirm record per depth
+  (`score_depth_record` in `sweep_wire.py`, `--score` on
+  `depth-confirm`): headroom and load time are scored only when the
+  caller measured them — absent, they are flagged missing and no
+  certified scoring winner is named — and scoring never upgrades a
+  provisional record. It still does not decide certification.
 - **Noise-floor analysis.** `retro.py` (CLI: `tools.autotune retro`)
   reports within-row spread, signed second-position drift and a
   gate replay from rows already paid for, withholding conclusions
@@ -148,15 +176,18 @@ such prior so it can be audited and retired.
   ASUS serving configuration (4 slots). Minimum viable fix: record a
   Pareto note (decode, prefill, TTFT) in the row; better: a small
   multi-objective score at the workload's actual prompt-length mix.
-  `multi_objective.py` now provides that scoring seam (per depth,
-  Pareto frontier included); wiring it into the row/certification is
-  the remaining step.
+  `multi_objective.py` provides that scoring seam (per depth, Pareto
+  frontier included) and PR #24 wired it into the advisory
+  depth-confirm record; wiring it into the row, and letting it
+  decide certification, are the remaining steps.
 
 ## Selection honesty (prerequisite, not optional)
 
 Bayesian machinery fed biased selection is confidently wrong. The
-surrogate seam now exists; before it is allowed to drive the sweep,
-selection honesty has to be wired in, not just available:
+surrogate now suggests a bounded number of Phase 2 probes and depth
+confirmation runs as an advisory record after the save; before
+either is allowed to decide certification, selection honesty has to
+be in the decision, not just on the record:
 
 1. **Top-k interleaved re-measurement.** Re-measure the top 3-5 candidates
    interleaved, median-of-5 each, select on that, and record the margin
@@ -190,7 +221,9 @@ weekly — without paying full re-certification each time, and it turns
 
 1. Top-k interleaved re-measurement + margin recording. (Selection
    honesty.) Seam implemented (`confirmation.py`, `depth_probe.py`,
-   `depth_confirm.py`, `telemetry.py`); GGUF-sweep wiring outstanding.
+   `depth_confirm.py`, `telemetry.py`) and wired into the GGUF sweep
+   as an advisory depth-confirm record after the save (PR #24);
+   letting it decide certification is outstanding.
 2. Noise floor per box from `autotune-history.jsonl`; derived
    thresholds. Analysis seam implemented (`retro.py`); derived
    thresholds outstanding.
@@ -202,16 +235,22 @@ weekly — without paying full re-certification each time, and it turns
    feeding it to the surrogate as mean/mask is outstanding.
 5. GP surrogate + cost-aware acquisition, residual-from-physics
    target. GP seam implemented (`surrogate.py`, EI/UCB per probe
-   cost); residual-from-physics target and sweep wiring outstanding.
+   cost) with bounded, fail-soft Phase 2 wiring over batch/ubatch
+   (PR #24); residual-from-physics target, real launch-minute
+   pricing (probe cost is currently assumed equal), the full flag
+   space and hardware validation are outstanding.
 6. Build-effect estimation wired into the rebuild path. Not
    implemented.
 
 Each step pays for itself in launches saved before the next is built.
 Steps 1-3 need no new dependencies; step 5 should be judged against the
 launch budget it actually saves on both boxes, not on elegance. The
-seams landing ahead of their wiring does not change that order: a
-surrogate that drives probes before selection honesty and the noise
-floor are in the loop would optimise the winner's curse faster.
+bounded wiring that has landed does not change that order: the
+surrogate's Phase 2 suggestions are capped, fail-soft and fed only
+provisional probes, and depth confirmation is advisory, precisely
+because a surrogate that decided certification before selection
+honesty and the noise floor are in the loop would optimise the
+winner's curse faster.
 
 ## Risks and open questions
 
