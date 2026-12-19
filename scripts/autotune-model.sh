@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 253
+# Module Version: 254
 #   v253 (2026-12-19): depth-confirm advisory also runs after the
 #     full-path save, not only on early-keep. Extracted to
 #     _autotune_depth_confirm_advisory; model 1/2 hardware runs
