@@ -16,7 +16,9 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 60
+# Module Version: 64
+#   v61 (2026-12-19): suspend acquire is re-entrant for its own pid —
+#     refreshing an own-shell serve marker instead of refusing it.
 #   v59 (2026-12-18): suspend marker records pid, /proc start-time, purpose
 #     and cmd; pid-reuse and aged legacy bare-shell markers read stale, while
 #     purpose=serve/measure live owners remain protected.
@@ -896,8 +898,20 @@ _tac_suspend_held() {
 # the lane down.
 _tac_suspend_acquire() {
     local _f="$1" _tmp
-    if _tac_suspend_held "$_f"; then
-        return 1
+    # Own hold: refresh it (purpose/timestamp) rather than refuse. The
+    # GGUF claim stamps the interactive shell, which outlives the server;
+    # refusing its own marker wedged the next model use from that shell.
+    if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]] && _tac_suspend_held "$_f"; then
+        # Serve-to-serve handover: a lane launched by the shell that took
+        # the GGUF serve claim inherits the card, not a foreign hold
+        # (2026-12-19 basalt-lane refused Wayne's own shell). Measure
+        # never takes an ancestor marker: the parent sweep owns it for
+        # the whole run and a child release would drop it early.
+        if [[ "${TAC_SUSPEND_PURPOSE:-measure}" != "serve" ]] \
+           || [[ "$(_tac_suspend_field "$_f" 3)" != "serve" ]] \
+           || ! _tac_suspend_owner_is_ancestor "$_f"; then
+            return 1
+        fi
     fi
     # Written to a temp file in the SAME directory (/dev/shm — one filesystem, so the
     # rename is atomic) and moved into place: a reader sees the old marker or the new
