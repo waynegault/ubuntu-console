@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 12
+# Module Version: 13
 #   v12 (2026-12-04): the row read binds gguf_ctx (8) so ctx and the spec columns it
 #     reads shift one place right.
 #   v11 (2026-11-18): respect the host profile's thread ceiling via __llm_thread_cap
@@ -112,6 +112,12 @@ echo "  ctx=${CTX} batch=${BATCH}/${U_BATCH} threads=${TUNE_THREADS} block=${BLO
 echo "  parallel list: ${PARALLEL_LIST}  requests/level: ${REQUESTS}  max_tokens: ${MAX_TOKENS}"
 
 LLAMA_BIN="${LLAMA_SERVER_BIN:-$HOME/llama.cpp/build-cuda/bin/llama-server}"
+# Dell tree is build/, ASUS build-cuda/: a fallback naming only one box's tree
+# points at nothing on the other.  Prefer whichever actually exists.
+if [[ ! -x "$LLAMA_BIN" && -x "$HOME/llama.cpp/build/bin/llama-server" ]]
+then
+    LLAMA_BIN="$HOME/llama.cpp/build/bin/llama-server"
+fi
 WORKDIR="/tmp/spec-crossover-$$"
 mkdir -p "$WORKDIR"
 

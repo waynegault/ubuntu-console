@@ -31,6 +31,13 @@ setup() {
     # would move the LIVE build-opencl aside for a case that is testing the rebuild order.
     export LLAMA_OPENCL_ENABLE=0
     export LLAMA_OPENCL_DIR="$BATS_TEST_TMPDIR/opencl-tree-not-real"
+    # The serving tree is derived from LLAMA_BUILD_DIR (host profile, exported by
+    # an interactive shell on the ASUS as ~/llama.cpp/build-cuda).  Inherited, it
+    # points every sandbox run at the REAL tree while LLAMA_ROOT points at the
+    # fixture — measured 2026-12-19 on the ASUS: 4 cases failed (move never
+    # observed, latched/kept/profile runs nonzero) and the fixture tree was
+    # never the one moved.  Clear both seams; the BUILD_DIR case sets its own.
+    unset BUILD_DIR LLAMA_BUILD_DIR
     # NOT a skip: a missing subject in CI would mean the vendored copy is gone, which is a defect
     # in this repo, not an environment fact to wave through.
     [[ -r "$SUBJECT" ]] || { echo "the monthly rebuild subject is missing: $SUBJECT" >&2; return 1; }
@@ -400,4 +407,15 @@ SP
     # It refused BEFORE touching anything: no systemctl call and no log line written.
     [[ ! -s "$ORDER" ]]
     [[ ! -f "$SANDBOX/state/rebuild.log" ]]
+}
+
+@test "rebuild: the serving tree comes from BUILD_DIR, not a build-cuda literal" {
+    # Catches: a Dell run (tree build/) moving/checking build-cuda, which that
+    # box does not serve from.  Dry-run proves the binary check reads BUILD_DIR.
+    mkdir -p "$SANDBOX/llama/build/bin"
+    cp "$SANDBOX/llama/build-cuda/bin/llama-server" "$SANDBOX/llama/build/bin/llama-server"
+    rm -rf "$SANDBOX/llama/build-cuda"
+    BUILD_DIR="$SANDBOX/llama/build" _run --dry-run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PLAN:"* ]]
 }

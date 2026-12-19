@@ -18,7 +18,7 @@ Ubuntu Console operates across two distinct hardware targets. Code, configuratio
 - **Memory Model**: 128 GB unified LPDDR5X (`TAC_HOST_PROFILE_SHARED_MEMORY=1`). Sized with a 12,288 MiB host reserve (`LLAMA_FIT_KEEP_RESERVE_MB=12288`), active 32,768 MiB (32 GB) GPU carve.
 - **Offload Strategy**: Full offload (`LLAMA_GPU_LAYERS=999`, `ngl_strategy="full_only"`), `parallel_slots=4`, `threads_base=10`, `thread_cap=0`.
 - **Primary Serving Services**:
-  - Chat: `llama-cuda-qwen3coder-30b-chat.service` on port `18087`.
+  - Chat: `llama-cuda-qwen4-35b-a3b-chat.service` on port `18091`.
   - Embeddings: `llama-cuda-qwen3embedding-embed.service` on port `18080`.
 - **WSL2 Discovery Quirk**: `nvidia-smi --query-compute-apps=pid` returns empty on unified memory under WSL2. Process discovery must inspect `/proc/[0-9]*/cmdline` for `llama-server` (excluding `build-opencl` and `build-cpu`), and recognize `/proc/1/comm` values `("systemd", "exe", "init")` as valid PID 1 supervisors.
 
@@ -31,14 +31,15 @@ Ubuntu Console operates across two distinct hardware targets. Code, configuratio
 
 ## Querying Box Identity & Headroom
 
-Always query profiles dynamically using `.venv/bin/python3 -m tools.box.cli`:
+Always query profiles dynamically using `.venv/bin/python3 -m tools.box`:
 
 ```bash
-# Query active box profile and hardware metrics as JSON
-.venv/bin/python3 -m tools.box.cli --json
+# Active box profile and hardware metrics as JSON
+.venv/bin/python3 -m tools.box detect --json
 
-# Human-readable summary
-.venv/bin/python3 -m tools.box.cli
+# Human-readable summary, and one attribute by dotted path or env key
+.venv/bin/python3 -m tools.box detect
+.venv/bin/python3 -m tools.box query serving.primary_port
 
 # In shell scripts:
 source tools/host-profile.sh

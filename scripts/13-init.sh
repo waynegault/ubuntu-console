@@ -2,7 +2,7 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 27
+# Module Version: 28
 #   v27 (2026-12-07): the 127.0.0.2 check accepts the 127.0.0.0/8 supernet.  `lo`
 #   carries 127.0.0.1/8 by DEFAULT, and a /8 makes every address in the block local,
 #   so 127.0.0.2 is reachable at ECONNREFUSED (not EADDRNOTAVAIL) while the literal
@@ -154,14 +154,19 @@ then
     [[ ":$LD_LIBRARY_PATH:" == *":$CUDA_HOME/lib64:"* ]] \
         || export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$LD_LIBRARY_PATH"
 fi
-if [[ -x "$HOME/llama.cpp/build-cuda/bin/llama-cli" ]]
+# Tree name is a host fact (ASUS build-cuda/, Dell build/): alias whichever
+# tree this box actually has, preferring the profile's LLAMA_BUILD_DIR.
+_llama_alias_tree="${LLAMA_BUILD_DIR:-}"
+[[ -x "$_llama_alias_tree/bin/llama-cli" ]] || _llama_alias_tree="$HOME/llama.cpp/build-cuda"
+[[ -x "$_llama_alias_tree/bin/llama-cli" ]] || _llama_alias_tree="$HOME/llama.cpp/build"
+if [[ -x "$_llama_alias_tree/bin/llama-cli" ]]
 then
-    # Single-quoted on purpose: the alias body must expand when the alias is USED,
-    # not once at definition time (SC2139) -- otherwise a later reassignment of
-    # HOME leaves the alias pointing at the old tree.
-    alias llama-cli='$HOME/llama.cpp/build-cuda/bin/llama-cli'
-    alias llama-server='$HOME/llama.cpp/build-cuda/bin/llama-server'
+    # shellcheck disable=SC2139 # expand at definition: the tree was just resolved
+    alias llama-cli="$_llama_alias_tree/bin/llama-cli"
+    # shellcheck disable=SC2139 # expand at definition: the tree was just resolved
+    alias llama-server="$_llama_alias_tree/bin/llama-server"
 fi
+unset _llama_alias_tree
 
 # Homebrew Node@24 — specific Node version (before general Homebrew PATH)
 if [[ -d "/home/linuxbrew/.linuxbrew/opt/node@24/bin" ]] \

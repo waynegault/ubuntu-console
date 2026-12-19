@@ -357,8 +357,7 @@ def cmd_install_hook(args: argparse.Namespace) -> None:
             if _KGRAPH_HOOK_MARKER not in current:
                 print(f"Skipped {name}: existing hook was not installed by kgraph (left untouched)", file=sys.stderr)
                 continue
-        with open(path, "w") as f:
-            f.write(_KGRAPH_HOOK_BODY)
+        atomic_write_text(path, _KGRAPH_HOOK_BODY)
         os.chmod(path, 0o755)
         print(f"Installed {name} hook in {hook_dir}")
 
