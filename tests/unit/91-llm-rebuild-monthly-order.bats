@@ -31,6 +31,13 @@ setup() {
     # would move the LIVE build-opencl aside for a case that is testing the rebuild order.
     export LLAMA_OPENCL_ENABLE=0
     export LLAMA_OPENCL_DIR="$BATS_TEST_TMPDIR/opencl-tree-not-real"
+    # The serving tree is derived from LLAMA_BUILD_DIR (host profile, exported by
+    # an interactive shell on the ASUS as ~/llama.cpp/build-cuda).  Inherited, it
+    # points every sandbox run at the REAL tree while LLAMA_ROOT points at the
+    # fixture — measured 2026-12-19 on the ASUS: 4 cases failed (move never
+    # observed, latched/kept/profile runs nonzero) and the fixture tree was
+    # never the one moved.  Clear both seams; the BUILD_DIR case sets its own.
+    unset BUILD_DIR LLAMA_BUILD_DIR
     # NOT a skip: a missing subject in CI would mean the vendored copy is gone, which is a defect
     # in this repo, not an environment fact to wave through.
     [[ -r "$SUBJECT" ]] || { echo "the monthly rebuild subject is missing: $SUBJECT" >&2; return 1; }
