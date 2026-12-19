@@ -269,6 +269,24 @@ PY
     [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
 }
 
+@test "basalt: a batch (CI pytest) holder does not refuse model use" {
+    __model_scan >/dev/null
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    export BASALT_HEAVY_JOB_BIN="$TMP/heavy-job-stub"
+    cat > "$BASALT_HEAVY_JOB_BIN" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *"--class serve"*) echo "heavy-job: free" ;;
+    *) echo "heavy-job: BUSY — class=batch pid=4242 cmd=pytest tests/ --timeout=120 -q" ;;
+esac
+STUB
+    chmod +x "$BASALT_HEAVY_JOB_BIN"
+    run __model_use "$(basalt_num)"
+    [ "$status" -eq 0 ] || { echo "batch holder refused model use: $output"; return 1; }
+    [[ "$output" == *"is the active model"* ]] \
+        || { echo "lane did not become active: $output"; return 1; }
+}
+
 @test "basalt: load timeout kills the whole lane group, no orphan wrapper" {
     __model_scan >/dev/null
     printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"

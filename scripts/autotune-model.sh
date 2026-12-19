@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 243
+# Module Version: 245
+#   v244 (2026-12-19): heavy-job entry is class-aware — pass through only
+#     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
+#     inside batch/serve it re-execs through `heavy-job --class measure`,
+#     which takes the missing lock or refuses measure-inside-serve (exit 4).
 #   v243 (2026-12-16): v242's entry, recorded.  The header went to 242 by sed without its
 #     changelog text, and the version gate refuses a modified file whose version does not move —
 #     correctly, because 242 shipped with no account of why.  This entry is that account: the
@@ -1098,8 +1102,8 @@ then
 fi
 
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$(cd "$_SELF_DIR/.." && pwd)/bin/heavy-job" \
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; then
+    exec "$(cd "$_SELF_DIR/.." && pwd)/bin/heavy-job" --class measure \
         "${BASH:-bash}" "$_SELF_DIR/$(basename "${BASH_SOURCE[0]}")" \
         "${_AUTOTUNE_ORIG_ARGS[@]}"
 fi

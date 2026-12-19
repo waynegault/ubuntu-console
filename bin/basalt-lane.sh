@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 10
+# Module Version: 13
+#   v12 (2026-12-19): heavy-job exit codes split — 3 lock busy (retryable),
+#     4 measure-inside-serve policy refusal; comment only, guard unchanged.
+#   v11 (2026-12-19): lock classes — --serve/plain hold takes heavy-job
+#     --class serve (never blocked by CI batch, never blocks it), while
+#     --smoke/--autotune take --class measure (excludes batch and serve).
 #   v9 (2026-12-18): sampler subshell redirected >/dev/null 2>&1 — under
 #     command substitution it inherited the pipe and $(...) never returned,
 #     hanging autotune 40+ min with the engine loaded. Probe/confirm output
@@ -66,11 +71,29 @@ __tac_freeze_reexec "$@"
 _SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 _SCRIPT_REPO="$(cd "$_SCRIPT_DIR/.." && pwd)"
 
-# One heavy job at a time on this box; re-entrant through HEAVY_JOB_HELD.
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]
+# Lock class by mode, scanned before the lock is taken: serving is not
+# measurement, so --serve (and a plain hold) takes the serve lock and runs
+# beside a CI batch holder; --smoke quotes timings and --autotune measures,
+# so both take the measure lock, which excludes batch and serve alike.
+# Re-entrant through HEAVY_JOB_HELD (heavy-job decides pass-through).
+_BASALT_CLASS=serve
+for _arg in "$@"; do
+    case "$_arg" in
+        --smoke|--autotune) _BASALT_CLASS=measure ;;
+        *) ;;  # every other flag leaves the serve class standing
+    esac
+done
+# Pass through only when the enclosing session already holds enough:
+# measure holds both locks, batch/serve hold their own class.  Anything
+# else re-execs through heavy-job, which takes the missing lock (or
+# refuses measure-inside-serve by name rather than deadlocking).
+_BASALT_HELD="${HEAVY_JOB_HELD:-}"
+[[ "$_BASALT_HELD" == "1" ]] && _BASALT_HELD=measure
+if [[ "$_BASALT_HELD" != "measure" && "$_BASALT_HELD" != "$_BASALT_CLASS" ]]
 then
-    exec "$_SCRIPT_REPO/bin/heavy-job" --timeout "${BASALT_LOCK_WAIT_S:-120}" \
-        "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"   # exit 3 = lock still busy, holder named
+    exec "$_SCRIPT_REPO/bin/heavy-job" --class "$_BASALT_CLASS" \
+        --timeout "${BASALT_LOCK_WAIT_S:-120}" \
+        "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"   # exit 3 = lock busy, 4 = measure-in-serve refusal
 fi
 
 REPO="${REPO:-$_SCRIPT_REPO}"

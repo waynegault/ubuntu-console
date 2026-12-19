@@ -304,13 +304,16 @@
 # tests/unit/49-error-handling-redaction.bats a 124-char `run bash -c "…` line; the counter rose
 # by exactly one across those two, and the gate refused every push stacked on top until this
 # row moved.  Hand-edited, not --update.
+# 2026-12-19: 9.5 119 -> 118 and 10.7 272 -> 268 TIGHTENED to the tree after the
+# heavy-job lock-classes merge (abc882b3) — both counters FELL in that merge, and a
+# baseline above the tree is a raised floor. Hand-edited rows, measured by the counter.
 4.2.4	25
 4.2.6	8
 4.3.6	31
 6.7	106
 8.1.8	281
-9.5	119
+9.5	118
 9.7	87
 10.4	43
-10.7	272
+10.7	268
 10.8	0

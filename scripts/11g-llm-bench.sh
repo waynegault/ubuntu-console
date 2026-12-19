@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 11
+# Module Version: 14
+#   v12 (2026-12-19): bench heavy lock is class-aware measure — serve lock
+#     first, then main (bin/heavy-job's order), class=measure holder
+#     records, HEAVY_JOB_HELD=measure; inside batch it takes only serve,
+#     inside serve it refuses (return 4), release restores the prior mark.
 #   v8 (2026-12-18): a .basalt row (backend=basalt) is never selected for
 #     bench/eval — the harness launches llama.cpp, which cannot read the
 #     container.  Naming one explicitly gets a named refusal, not a burn.
@@ -310,11 +314,22 @@ function __bench_autotune_failure_why() {
     return 0
 }
 
-# __bench_heavy_lock_acquire — acquire the global heavy-job lock when not already held.
-# Opens the lock into the caller's `_bench_heavy_fd` (name passed as $1, by reference, so
-# the caller can gate its own release on it — see v146), sets caller-scoped
-# _bench_acquired_heavy=1 and exports HEAVY_JOB_HELD=1.
-# Returns 0 on success (or re-entrant pass-through), 1 on open failure, 3 on lock timeout.
+# __bench_heavy_lock_acquire — acquire the measure locks when not already held.
+# Hand-rolled rather than exec'ing bin/heavy-job: this is a sourced module and
+# the bench runs in the caller's shell (traps, clean-room state), so there is
+# no command boundary to wrap.  It therefore mirrors heavy-job --class
+# measure exactly: SERVE lock first, then main (the one order, so no cycle
+# with batch=main-only / serve=serve-only), class=measure holder records on
+# both, HEAVY_JOB_HELD=measure exported.  Class-aware nesting: inside a
+# measure session (legacy 1 reads as measure) it passes through; inside
+# batch the ancestor holds main, so only serve is taken; inside serve a
+# measure would deadlock on the ancestor's serve lock, so it refuses.
+# Opens the locks into the caller's `_bench_heavy_fd` (name passed as $1, by
+# reference, so the caller can gate its own release on it — see v146); the
+# serve fd rides in the global _bench_heavy_serve_fd.  Sets caller-scoped
+# _bench_acquired_heavy=1.  Returns 0 on success (or pass-through), 1 on
+# open failure, 3 on lock timeout (busy, retryable — bin/heavy-job's code),
+# 4 on measure-inside-serve refusal (not retryable in-session).
 function __bench_heavy_lock_acquire() {
     # The nameref must NOT be called _bench_heavy_fd: bash warns "circular name
     # reference" when a nameref's own name matches its target, and the warning is
@@ -322,48 +337,90 @@ function __bench_heavy_lock_acquire() {
     local -n _bench_heavy_fd_ref="$1"
     shift
     local _lock="${HEAVY_JOB_LOCK:-/tmp/heavy-job.lock}"
+    local _serve_lock="${HEAVY_JOB_SERVE_LOCK:-$_lock.serve}"
     local _wait="${LLM_BENCH_HEAVY_LOCK_WAIT_SECONDS:-}"
-    if [[ -n "${HEAVY_JOB_HELD:-}" ]] || ! command -v flock >/dev/null 2>&1
+    local _held="${HEAVY_JOB_HELD:-}"
+    [[ "$_held" == "1" ]] && _held="measure"
+    if [[ "$_held" == "measure" ]] || ! command -v flock >/dev/null 2>&1
     then
         return 0
     fi
-    if ! exec {_bench_heavy_fd_ref}>"$_lock"
+    if [[ "$_held" == "serve" ]]
     then
-        __tac_info "Bench" "[Unable to open heavy-job lock: $_lock]" "$C_Error"
-        return 1
+        __tac_info "Bench" "[Refusing measure bench inside a serve session —" \
+            "it would deadlock on the serve lock its ancestor holds]" "$C_Error"
+        return 4  # 4 = policy refusal, as bin/heavy-job
     fi
-    if [[ -n "$_wait" ]]
-    then
-        if ! flock -x -w "$_wait" "$_bench_heavy_fd_ref"
+    _bench_heavy_prior_held="${HEAVY_JOB_HELD:-}"
+    _bench_heavy_serve_fd=""
+    local _deadline=""
+    [[ "$_wait" =~ ^[0-9]+$ ]] && _deadline=$(( SECONDS + _wait ))
+    # Serve first, then main — unless a batch ancestor already holds main.
+    local -a _locks=("$_serve_lock")
+    [[ "$_held" == "batch" ]] || _locks+=("$_lock")
+    local _one _fd _remaining
+    for _one in "${_locks[@]}"
+    do
+        if ! exec {_fd}>>"$_one"
         then
-            __tac_info "Bench" "[Heavy-job lock still busy after ${_wait}s]" "$C_Error"
-            exec {_bench_heavy_fd_ref}>&-
-            # Exit 3: matches bin/heavy-job lock-timeout status
-            return 3
+            __tac_info "Bench" "[Unable to open heavy-job lock: $_one]" "$C_Error"
+            __bench_heavy_lock_release
+            return 1
         fi
-    elif ! flock -x -n "$_bench_heavy_fd_ref"
-    then
-        __tac_info "Bench" "[Waiting for box-wide heavy-job lock ($_lock)...]" "$C_Warning"
-        flock -x "$_bench_heavy_fd_ref"
-    fi
-    local _note
-    _note="pid=$$ started=$(date -Is) cmd=model bench $*"
-    # swallow-ok: advisory last-holder record; flock owns the lock even if write fails
-    printf '%s\n' "$_note" > "$_lock" 2>/dev/null || true
-    export HEAVY_JOB_HELD=1
+        if [[ -n "$_deadline" ]]
+        then
+            _remaining=$(( _deadline - SECONDS ))
+            if (( _remaining <= 0 )) || ! flock -x -w "$_remaining" "$_fd"
+            then
+                __tac_info "Bench" "[Heavy-job lock still busy after ${_wait}s]" "$C_Error"
+                exec {_fd}>&-
+                __bench_heavy_lock_release
+                return 3  # 3 = lock busy within the wait, as bin/heavy-job
+            fi
+        elif ! flock -x -n "$_fd"
+        then
+            __tac_info "Bench" "[Waiting for box-wide heavy-job lock ($_one)...]" "$C_Warning"
+            flock -x "$_fd"
+        fi
+        if [[ "$_one" == "$_serve_lock" ]]
+        then
+            _bench_heavy_serve_fd="$_fd"
+        else
+            _bench_heavy_fd_ref="$_fd"
+        fi
+        local _note
+        _note="class=measure pid=$$ started=$(date -Is) cmd=model bench $*"
+        # swallow-ok: advisory holder record; flock owns the lock even if the write fails
+        printf '%s\n' "$_note" >"$_one" 2>/dev/null || true
+    done
+    export HEAVY_JOB_HELD=measure
     _bench_acquired_heavy=1
     return 0
 }
 
-# __bench_heavy_lock_release — release the global heavy-job lock if this bench acquired it.
+# __bench_heavy_lock_release — release the locks this bench acquired, and
+# restore the enclosing session's mark (a batch ancestor is still batch
+# after the bench gives serve back; unsetting would invite a descendant to
+# queue on the main lock that ancestor holds).
 function __bench_heavy_lock_release() {
-    if (( ${_bench_acquired_heavy:-0} == 1 ))
+    if (( ${_bench_acquired_heavy:-0} == 1 )) || [[ -n "${_bench_heavy_serve_fd:-}" ]]
     then
-        # swallow-ok: releasing the heavy-job lock; releasing twice is harmless
-        flock -u "$_bench_heavy_fd" 2>/dev/null || true
-        # swallow-ok: closing the heavy-job lock fd; closing twice is harmless
-        exec {_bench_heavy_fd}>&- 2>/dev/null || true
-        unset HEAVY_JOB_HELD
+        local _fd
+        for _fd in "${_bench_heavy_fd:-}" "${_bench_heavy_serve_fd:-}"
+        do
+            [[ -n "$_fd" ]] || continue
+            # swallow-ok: releasing the heavy-job lock; releasing twice is harmless
+            flock -u "$_fd" 2>/dev/null || true
+            # swallow-ok: closing the heavy-job lock fd; closing twice is harmless
+            exec {_fd}>&- 2>/dev/null || true
+        done
+        _bench_heavy_serve_fd=""
+        if [[ -n "${_bench_heavy_prior_held:-}" ]]
+        then
+            export HEAVY_JOB_HELD="$_bench_heavy_prior_held"
+        else
+            unset HEAVY_JOB_HELD
+        fi
         _bench_acquired_heavy=0
     fi
 }
@@ -486,7 +543,8 @@ function __model_bench() {
     # before attempting to acquire the bench lock.
     __tac_cleanup_stale_locks
 
-    # Box-wide heavy-job serialisation (same lock & order as bin/bench-rows.sh).
+    # Box-wide heavy-job serialisation: class measure, serve-then-main,
+    # the same locks and order as bin/heavy-job --class measure.
     local _bench_heavy_fd="" _bench_acquired_heavy=0 _bench_heavy_rc=0
     __bench_heavy_lock_acquire _bench_heavy_fd "${bench_selectors[@]}" || _bench_heavy_rc=$?
     if (( _bench_heavy_rc != 0 ))

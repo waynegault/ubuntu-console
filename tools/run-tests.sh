@@ -13,7 +13,12 @@
 #   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 12
+# Module Version: 15
+#   v14 (2026-12-19): class-aware re-entrancy — pass through only inside a
+#     measure/batch session; inside serve it re-execs through
+#     `heavy-job --class batch` and takes the main lock it does not hold.
+#   v13 (2026-12-19): heavy-job --class batch — a test suite saturates
+#     but measures nothing, so it must not starve serving (model use).
 #   v12 (2026-12-13): add --jobs/-j N (and BATS_JOBS) for parallel BATS execution
 #   inside _run_bats_file, and classify all remaining swallow sites explicitly.
 #   v11 (2026-11-19): the sandbox's failure line goes through test_line, the file's
@@ -67,13 +72,13 @@ set -uo pipefail
 # The full suite is a saturating job: it bridges every BATS case and runs the
 # Python tests, ~30 min of the box.  At most ONE heavy job runs at a time (two
 # oversubscribe all 16 cores and starve every interactive turn — bin/heavy-job
-# records the measurement).  Re-entrant: an enclosing heavy-job exports
-# HEAVY_JOB_HELD, so a suite nested inside another heavy flow passes through
-# instead of deadlocking on the lock its own parent holds.  Resolved from this
+# records the measurement).  Class-aware re-entrancy: a measure/batch
+# ancestor already holds main and passes through; a serve ancestor does
+# not, so the suite re-execs through heavy-job --class batch.  Resolved from this
 # script's own location, so the guard does not depend on ~/.local/bin being on
 # PATH (a CI runner's PATH is not the box's).
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$(cd "$(dirname "$0")/.." && pwd)/bin/heavy-job" \
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" && "${HEAVY_JOB_HELD:-}" != "batch" ]]; then
+    exec "$(cd "$(dirname "$0")/.." && pwd)/bin/heavy-job" --class batch \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
 
