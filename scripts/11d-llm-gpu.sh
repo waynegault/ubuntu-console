@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 70
+# Module Version: 71
+#   v71 (2026-12-19): __gguf_metadata derives head_dim as
+#     embedding_length / attention.head_count when attention.key_length is
+#     absent (llama.cpp default), reporting source in field 8.  Dell model 10
+#     fell back to 56.00 MiB/1k and clamped ctx 65,536 -> 47,104 although
+#     kv_heads=2 was known; exact division only, else fallback stands.
 #   v69 (2026-12-18): __gguf_metadata drops NUL/control bytes when building
 #     key/value strings in awk.  sprintf("%c", 0) emitted a literal NUL into
 #     command substitution, so every scan of Wayne's store printed repeated
@@ -1566,7 +1571,7 @@ function gpu-check() {
 
 # ---------------------------------------------------------------------------
 # __gguf_metadata — Extract key metadata from a GGUF file header.
-# Outputs: name|architecture|block_count|context_length|file_type
+# Outputs: name|architecture|block_count|context_length|file_type|kv_heads|head_dim|head_dim_source
 # Uses dd+awk to parse GGUF binary format (pure bash, no python dependency).
 # Reads first 256KB — sufficient for all KV metadata in any GGUF file.
 # ---------------------------------------------------------------------------
@@ -1593,30 +1598,18 @@ function __gguf_metadata() {
     { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
     END {
         # --- Validate GGUF magic bytes ---
-        if (n < 24 || b[0] != 71 || b[1] != 71 || b[2] != 85 || b[3] != 70) {
-            print fname "|unknown|0|4096|0"
-            exit
-        }
-        # --- Read metadata KV count (u64, but only lower 32 bits matter) ---
-        nkv = u32(16)
-        # Sanity check: no valid GGUF has more than 10000 metadata keys.
-        # Corrupted/truncated files could have garbage nkv causing out-of-bounds reads.
-        if (nkv > 10000 || nkv < 0) {
-            print fname "|unknown|0|4096|0"
-            exit
+        nkv = (n >= 24) ? u32(16) : 0
+        # Magic + sanity: no valid GGUF has more than 10000 metadata keys;
+        # corrupted/truncated files could have garbage nkv causing OOB reads.
+        if (n < 24 || b[0] != 71 || b[1] != 71 || b[2] != 85 || b[3] != 70 || nkv > 10000 || nkv < 0) {
+            print fname "|unknown|0|4096|0|0|0|unknown"; exit
         }
         # --- Defaults (overwritten if keys are found) ---
-        name   = fname
-        arch   = "unknown"
-        blocks = 0
-        ctx    = 4096
-        ftype  = 0
+        name = fname; arch = "unknown"; blocks = 0; ctx = 4096; ftype = 0
         # KV GEOMETRY (fields 6 and 7, added 2026-11-03).  0 = not present in the header,
         # which is the signal for __kv_mb_per_1k to fall back to its old shape-agnostic
         # constant rather than compute from a half-read geometry.
-        kvh    = 0
-        kdim   = 0
-        found  = 0
+        kvh = 0; kdim = 0; kdim_src = "unknown"; emb = 0; heads = 0; found = 0
         # --- Walk KV pairs ---
         # Offset starts after the 24-byte header (magic + version + counts).
         off = 24
@@ -1644,10 +1637,11 @@ function __gguf_metadata() {
                 if (key == "general.architecture") { arch = val; found++ }
                 if (key == "general.name")         { name = val; found++ }
             }
-            # -- Types 4,5: UINT32, INT32 (4 bytes) --
-            else if (vt == 4 || vt == 5) {
-                if (off + 4 > n) break
-                val = u32(off); off += 4
+            # -- Types 4,5,10,11,12: integer scalars (4 or 8 bytes) --
+            else if (vt == 4 || vt == 5 || vt == 10 || vt == 11 || vt == 12) {
+                ew = (vt >= 10) ? 8 : 4
+                if (off + ew > n) break
+                val = u32(off); off += ew
                 if (key == "general.file_type")  { ftype  = val; found++ }
                 if (key ~ /block_count/)         { blocks = val; found++ }
                 # Anchored, because unanchored this also matched
@@ -1659,16 +1653,13 @@ function __gguf_metadata() {
                 # estimates and KV-math ceilings were capped at 4096 too).
                 if (key ~ /^[A-Za-z0-9_-]+\.context_length$/ || key == "general.context_length") { ctx = val; found++ }
                 # KV GEOMETRY — scalar form (many archs write these as one u32).
-                if (key ~ /head_count_kv$/) kvh = val; if (key ~ /key_length$/) kdim = val
-            }
-            # -- Types 10,11,12: UINT64, INT64, FLOAT64 (8 bytes) --
-            else if (vt == 10 || vt == 11 || vt == 12) {
-                if (off + 8 > n) break
-                val = u32(off); off += 8
-                if (key == "general.file_type")  { ftype  = val; found++ }
-                if (key ~ /block_count/)         { blocks = val; found++ }
-                if (key ~ /^[A-Za-z0-9_-]+\.context_length$/ || key == "general.context_length") { ctx = val; found++ }
-                if (key ~ /head_count_kv$/) kvh = val; if (key ~ /key_length$/) kdim = val
+                # llama.cpp default head size when key_length is absent:
+                # embedding_length / attention.head_count.  Anchored so
+                # head_count_kv can never match head_count.
+                if (key ~ /head_count_kv$/) kvh = val
+                if (key ~ /key_length$/ && val > 0) { kdim = val; kdim_src = "explicit" }
+                if (key ~ /^[A-Za-z0-9_-]+\.embedding_length$/) emb = val
+                if (key ~ /^[A-Za-z0-9_-]+\.attention\.head_count$/) heads = val
             }
             # -- Type 6: FLOAT32 (4 bytes) --
             else if (vt == 6) { off += 4 }
@@ -1696,9 +1687,16 @@ function __gguf_metadata() {
                         }
                         if (sk > 0) { kvh = (nz == al) ? u32(off) : int((sk + al - 1) / al); if (kvh < 1) kvh = 1 }
                     }
-                    if (key ~ /\.attention\.key_length$/) {
-                        for (a = 0; a < al && (off + (a + 1) * ew) <= n; a++) {
-                            ev = u32(off + a * ew); if (ev > 0) { kdim = ev; break }
+                    # First positive element wins for the scalar geometry keys.
+                    tgt = (key ~ /\.attention\.key_length$/) ? "kdim" : \
+                          (key ~ /^[A-Za-z0-9_-]+\.embedding_length$/) ? "emb" : \
+                          (key ~ /^[A-Za-z0-9_-]+\.attention\.head_count$/) ? "heads" : ""
+                    if (tgt != "") for (a = 0; a < al && (off + (a + 1) * ew) <= n; a++) {
+                        ev = u32(off + a * ew)
+                        if (ev > 0) {
+                            if (tgt == "kdim") { kdim = ev; kdim_src = "explicit" }
+                            else if (tgt == "emb") emb = ev; else heads = ev
+                            break
                         }
                     }
                 }
@@ -1712,9 +1710,14 @@ function __gguf_metadata() {
                 else break  # unknown element type - bail
             }
             else break  # unknown value type - bail
-            if (found >= 5 && kvh > 0 && kdim > 0) break
+            # Only an EXPLICIT key_length may stop the walk early: with it
+            # absent, embedding_length/head_count may not have been read yet,
+            # and an explicit key later in the header must outrank a derived
+            # value, so the derived case walks the remaining pairs.
+            if (found >= 5 && kvh > 0 && kdim_src == "explicit") break
         }
-        print name "|" arch "|" blocks "|" ctx "|" ftype "|" kvh "|" kdim
+        if (kdim == 0 && emb > 0 && heads > 0 && emb % heads == 0) { kdim = emb / heads; kdim_src = "derived" }
+        print name "|" arch "|" blocks "|" ctx "|" ftype "|" kvh "|" kdim "|" kdim_src
     }'
 }
 

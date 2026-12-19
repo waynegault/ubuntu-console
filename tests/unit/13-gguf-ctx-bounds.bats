@@ -443,6 +443,44 @@ __bounds() { __autotune_ctx_bounds "$1" "$2" "$3" 4096; }
     __kv_geometry_known 1 128
 }
 
+@test "kv-geometry: head_dim derives from embedding_length/head_count without key_length" {
+    # Dell model 10 (2026-12-19): kv_heads=2 known, key_length absent, parser
+    # fell back to 56.00 MiB/1k and clamped ctx 65,536 -> 47,104.  Fixture
+    # values are explicit; 1536/12=128, and 28*2*2*128*1.06 per 1k = 14.84.
+    local f; f="$(__fixture kv-derived)"
+    [[ "$(__meta_field "$f" 6)" == "2" ]]
+    [[ "$(__meta_field "$f" 7)" == "128" ]]
+    [[ "$(__meta_field "$f" 8)" == "derived" ]]
+    [[ "$(__kv_mb_per_1k 28 2 128 1.06)" == "14.84" ]]
+    __kv_geometry_known 2 128
+}
+
+@test "kv-geometry: non-divisible embedding/head_count stays on the fallback" {
+    local f; f="$(__fixture kv-derived-nondivisible)"
+    [[ "$(__meta_field "$f" 6)" == "2" ]]
+    [[ "$(__meta_field "$f" 7)" == "0" ]]
+    [[ "$(__meta_field "$f" 8)" == "unknown" ]]
+    [[ "$(__kv_mb_per_1k 28 2 0 1.06)" == "56.00" ]]
+}
+
+@test "kv-geometry: array-form derivation keys are read" {
+    local f; f="$(__fixture kv-derived-array)"
+    [[ "$(__meta_field "$f" 7)" == "128" ]]
+    [[ "$(__meta_field "$f" 8)" == "derived" ]]
+}
+
+@test "kv-geometry: explicit key_length outranks the derived quotient" {
+    local f; f="$(__fixture kv-explicit-wins)"
+    [[ "$(__meta_field "$f" 7)" == "64" ]]
+    [[ "$(__meta_field "$f" 8)" == "explicit" ]]
+}
+
+@test "kv-geometry: autotune reports derived head_dim and names only missing geometry" {
+    grep -q 'head_dim=${_kv_dim_show}' "$REPO_ROOT/scripts/autotune-model.sh"
+    grep -q '(derived)' "$REPO_ROOT/scripts/autotune-model.sh"
+    ! grep -q 'KV heads and head dim are unknown' "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
 @test "kv-geometry: a header with NO KV keys still yields the old constant, and says so" {
     # Both directions of the same acceptance: absent geometry is a FALLBACK, not a zero.
     # The caller's warning is pinned by the predicate here; the number is the old constant.
@@ -655,12 +693,14 @@ __bounds() { __autotune_ctx_bounds "$1" "$2" "$3" 4096; }
     # Fails if: the census is bolted onto __gguf_metadata.  That function is every row's
     # hot path (256 KB, ~47 ms; a 128 MB window measured ~25 s), and its field 6/7 are
     # what the KV estimate reads — a census field shifting those columns would silently
-    # misprice every model on the box.
+    # misprice every model on the box.  Field 8 (head_dim source, 2026-12-19)
+    # appends after 6/7 without shifting them.
     local f; f="$(__fixture kv-geometry)"
     local row; row="$(__gguf_metadata "$f")"
-    [ "$(awk -F'|' '{print NF}' <<< "$row")" = "7" ]
+    [ "$(awk -F'|' '{print NF}' <<< "$row")" = "8" ]
     [ "$(cut -d'|' -f6 <<< "$row")" = "4" ]
     [ "$(cut -d'|' -f7 <<< "$row")" = "128" ]
+    [ "$(cut -d'|' -f8 <<< "$row")" = "explicit" ]
 }
 
 @test "layout-verdict: a file declaring 8 blocks but carrying 5 is SHORT" {
