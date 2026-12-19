@@ -359,3 +359,44 @@ STUB
     run __model_basalt_health_ok
     [ "$status" -ne 0 ]
 }
+
+@test "basalt: autotune saves measured tps/verdict and tuned kv to the row" {
+    source "$REPO_ROOT/scripts/11b-llm-autotune.sh"
+    __model_scan >/dev/null
+    cat > "$BASALT_LANE_BIN" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$BASALT_STUB_ARGV"
+out=""
+while (( $# )); do case "$1" in --out) out="$2"; shift 2 ;; *) shift ;; esac; done
+printf '%s\n' '{"serving_kv":"nvfp4","tps":101.5,"prefill_tps":900.0,"meas_spread_pct":1.2,"meas_drift_pct":17.5,"meas_state":"certified","status":"certified"}' > "$out"
+STUB
+    chmod +x "$BASALT_LANE_BIN"
+    run __model_basalt_autotune "$(basalt_num)"
+    [ "$status" -eq 0 ] || { echo "autotune failed: $output"; return 1; }
+    grep -qx -- "--autotune" "$BASALT_STUB_ARGV" \
+        || { echo "lane not given --autotune: $(cat "$BASALT_STUB_ARGV")"; return 1; }
+    [ "$(awk -F'|' '$15 == "basalt" {print $18}' "$LLM_REGISTRY")" = "101.5" ] \
+        || { echo "tps not saved: $(basalt_row)"; return 1; }
+    [ "$(awk -F'|' '$15 == "basalt" {print $19}' "$LLM_REGISTRY")" = "yes" ]
+    [ "$(awk -F'|' '$15 == "basalt" {print $45}' "$LLM_REGISTRY")" = "certified" ] \
+        || { echo "meas_state not saved: $(basalt_row)"; return 1; }
+    [ "$(__model_basalt_row_kv "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt")" = "nvfp4" ] \
+        || { echo "tuned kv not read back: $(basalt_row)"; return 1; }
+}
+
+@test "basalt: clock sampler start returns promptly under command substitution" {
+    # 2026-12-18 hang: sampler subshell inherited the $(...) pipe, so the
+    # substitution never returned and autotune sat 40+ min, engine loaded.
+    mkdir -p "$TMP/bin"
+    printf '#!/bin/sh\necho "1000,2000,50"\n' > "$TMP/bin/nvidia-smi"
+    chmod +x "$TMP/bin/nvidia-smi"
+    sed -n '/^__basalt_sample_clocks()/,/^}/p' "$REPO_ROOT/bin/basalt-lane.sh" > "$TMP/sampler.sh"
+    run timeout 5 env PATH="$TMP/bin:$PATH" bash -c '
+        source "$1"
+        pid="$(__basalt_sample_clocks "$2")"
+        kill "$pid" 2>/dev/null
+        printf "%s\n" "$pid"
+    ' _ "$TMP/sampler.sh" "$TMP/clocks.csv"
+    [ "$status" -eq 0 ] || { echo "sampler start hung/failed: $output"; return 1; }
+    [[ "$output" =~ ^[0-9]+$ ]] || { echo "no sampler pid: $output"; return 1; }
+}

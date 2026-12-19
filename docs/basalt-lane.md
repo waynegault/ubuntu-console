@@ -91,9 +91,27 @@ down or the active pointer moves, so a refusal leaves the previously active
 model exactly as it was. The lane then runs in the background and the row is
 flagged active only once `/health` reports `"loaded": true` (Basalt's
 json.dumps spacing; not still `loading`), on
-`BASALT_PORT` (default 18095). Bench, eval, autotune and recommend never
-select a Basalt row: they drive llama.cpp/llama-bench, which cannot read
-the container.
+`BASALT_PORT` (default 18095), with the row's tuned KV type
+(`quant_cache` = `basalt/<kv>/<kv>`, default int8; `BASALT_KV` overrides).
+
+## Autotune and bench
+
+`model autotune N` on a Basalt row sweeps the KV types the engine
+reports as supported and non-experimental in `/v1/models` (captured
+2026-12-18: fp16, int8, nvfp4, k8v4; k8v5 is experimental and never
+swept) at the row's ctx, inside ONE measurement window — restoring
+production between candidates would cost a multi-minute reload each.
+`basalt-bench` output format is undocumented, so each candidate is
+endpoint-probed (`tools/autotune/basalt_bench.py`): pp/tg timings from
+`/v1/chat/completions` at depth 0 and 8192, 3 reps, actual `prompt_n`
+recorded, SM clocks sampled for the thermal clamp gate. Confirmation
+is the same depth-confirm honesty as llama finalists: certified only
+when one KV wins at both depths with margin clearing noise and no
+clamped finalist; otherwise the best measured KV serves labelled
+indicative. The record lands in the registry row (tps, prefill,
+meas_state), so `model list` shows measured TOK/S and verdict, and
+`model use N` serves the tuned KV. `model bench N` alone re-measures
+the current KV only. Eval/recommend still never select a Basalt row.
 
 
 Serving vs measuring (2026-12-18): `model use` passes `--serve`; serving is

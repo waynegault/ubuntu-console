@@ -10,6 +10,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from tools.autotune.basalt_bench import (
+    BasaltBenchError,
+    confirm_basalt_candidates,
+    probe_endpoint,
+)
 from tools.autotune.clocks import (
     bus_trend,
     clamp_evidence,
@@ -31,7 +36,7 @@ from tools.autotune.depth_confirm import (
     find_llama_bench,
     parse_finalist,
 )
-from tools.autotune.depth_probe import DepthProbeError, parse_depths, run_depth_probe
+from tools.autotune.depth_probe import DepthProbeError, DepthProbeRecord, parse_depths, run_depth_probe
 from tools.autotune.estimate import (
     RowReading,
     calibrate_bandwidth,
@@ -71,6 +76,7 @@ from tools.autotune.retro import (
     report_json,
     scan_logs,
 )
+from tools.autotune.telemetry import telemetry_from_samples
 from tools.autotune.verdicts import (
     beam_anchors_flat,
     beam_round_improved,
@@ -354,6 +360,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--ngl", type=int, default=99)
     p_dc.add_argument("--llama-bench", default="", help="default: $AUTOTUNE_LLAMA_BENCH, PATH, ~/llama.cpp builds")
     p_dc.add_argument("--out", default="", help="also write the JSON record to this file")
+
+    p_bp2 = sub.add_parser(
+        "basalt-probe",
+        help="Probe a serving Basalt endpoint at depths; JSON records out",
+    )
+    p_bp2.add_argument("--port", type=int, default=18095)
+    p_bp2.add_argument("--depths", default="0,8192")
+    p_bp2.add_argument("--reps", type=int, default=3)
+    p_bp2.add_argument("--out", default="")
+
+    p_bc = sub.add_parser(
+        "basalt-confirm",
+        help="Depth-confirm Basalt KV candidates from probe JSON files",
+    )
+    p_bc.add_argument("--candidate", action="append", required=True,
+                      help="KV=probe.json[,samples.csv], repeatable")
+    p_bc.add_argument("--ctx", type=int, default=32768)
+    p_bc.add_argument("--out", default="")
 
     p_wr = sub.add_parser("write-result", help="Atomically write a validated per-row autotune result file")
     p_wr.add_argument("--out", required=True)
@@ -703,6 +727,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(args.out).write_text(text + "\n", encoding="utf-8")
         # 0 = certified at depth; 3 = provisional (see provisional_reasons).
         # The sweep must not treat 3 as certification.
+        return 0 if record["status"] == "certified" else 3
+
+    if cmd == "basalt-probe":
+        try:
+            records = probe_endpoint(
+                f"http://127.0.0.1:{args.port}",
+                depths=parse_depths(args.depths), reps=args.reps,
+            )
+        except (BasaltBenchError, ValueError) as exc:
+            print(f"[autotune] basalt-probe failed: {exc}", file=sys.stderr)
+            return 1
+        text = json.dumps([r.as_dict() for r in records], sort_keys=True)
+        print(text)
+        if args.out:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        return 0
+
+    if cmd == "basalt-confirm":
+        try:
+            candidates = {}
+            telemetry = {}
+            for spec in args.candidate:
+                kv, _, rest = spec.partition("=")
+                probe_path, _, samples = rest.partition(",")
+                rows = json.loads(Path(probe_path).read_text(encoding="utf-8"))
+                candidates[kv] = [DepthProbeRecord(**row) for row in rows]
+                telemetry[kv] = telemetry_from_samples(samples or None)
+            record = confirm_basalt_candidates(
+                candidates, ctx=args.ctx, telemetry=telemetry,
+            )
+        except Exception as exc:  # noqa: BLE001 - named refusal, never a record
+            print(f"[autotune] basalt-confirm failed: {exc}", file=sys.stderr)
+            return 1
+        text = json.dumps(record, sort_keys=True)
+        print(text)
+        if args.out:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
         return 0 if record["status"] == "certified" else 3
 
     if cmd == "roofline":

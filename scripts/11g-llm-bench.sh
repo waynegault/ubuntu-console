@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 9
+# Module Version: 10
 #   v8 (2026-12-18): a .basalt row (backend=basalt) is never selected for
 #     bench/eval — the harness launches llama.cpp, which cannot read the
 #     container.  Naming one explicitly gets a named refusal, not a burn.
@@ -676,7 +676,7 @@ function __model_bench() {
             if (( ${#bench_selectors[@]} > 0 ))
             then
                 local _bench_basalt_msg="[#${num} ${name} is a .basalt pack — bench/eval launch"
-                _bench_basalt_msg+=" llama.cpp and cannot read it; use 'model use ${num}' instead]"
+                _bench_basalt_msg+=" llama.cpp and cannot read it; use 'model bench ${num}' alone]"
                 __tac_info "Bench" "$_bench_basalt_msg" "$C_Warning"
             fi
             continue
