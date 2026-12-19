@@ -34,6 +34,7 @@ from tools.autotune.clocks import (
     sample_spread,
 )
 from tools.autotune.depth_confirm import (
+    Finalist,
     confirm_finalists_at_depth,
     find_llama_bench,
     parse_finalist,
@@ -78,7 +79,15 @@ from tools.autotune.retro import (
     report_json,
     scan_logs,
 )
-from tools.autotune.telemetry import telemetry_from_samples
+from tools.autotune.sweep_wire import (
+    ClockSampler,
+    parse_fits_spec,
+    parse_measured_spec,
+    parse_name_float_spec,
+    score_depth_record,
+    suggest_next_combo,
+)
+from tools.autotune.telemetry import ProbeTelemetry, telemetry_from_samples
 from tools.autotune.verdicts import (
     beam_anchors_flat,
     beam_round_improved,
@@ -362,6 +371,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--ngl", type=int, default=99)
     p_dc.add_argument("--llama-bench", default="", help="default: $AUTOTUNE_LLAMA_BENCH, PATH, ~/llama.cpp builds")
     p_dc.add_argument("--out", default="", help="also write the JSON record to this file")
+    p_dc.add_argument(
+        "--telemetry", action="append", default=[],
+        help="NAME=samples.csv clock samples for a finalist, repeatable; clamped forces provisional",
+    )
+    p_dc.add_argument(
+        "--sample-telemetry", action="store_true",
+        help="sample nvidia-smi clocks during each finalist probe (fail-soft unknown)",
+    )
+    p_dc.add_argument("--smi", default="nvidia-smi", help="nvidia-smi binary for --sample-telemetry")
+    p_dc.add_argument(
+        "--score", action="store_true",
+        help="embed multi-objective per-depth scoring (pp/tg/headroom/load) in the record",
+    )
+    p_dc.add_argument("--headroom", default="", help="NAME=bytes,... measured memory headroom")
+    p_dc.add_argument("--load-time", default="", help="NAME=seconds,... measured load time")
+    p_dc.add_argument("--fits", default="", help="NAME=yes|no,... measured memory fit")
+
+    p_sn = sub.add_parser(
+        "surrogate-next",
+        help="Suggest the next Phase 2 batch:ubatch combo by GP/EI over measured quick probes",
+    )
+    p_sn.add_argument("--space", required=True, help="comma list of batch:ubatch combos")
+    p_sn.add_argument("--measured", default="", help="combo=tps,... provisional quick probes")
+    p_sn.add_argument("--seen", default="", help="comma list of combos already attempted")
+    p_sn.add_argument("--json", action="store_true", help="full ranking JSON instead of the combo")
 
     p_bp2 = sub.add_parser(
         "basalt-probe",
@@ -705,31 +739,92 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (DepthProbeError, ValueError) as exc:
             print(f"[autotune] depth-probe failed: {exc}", file=sys.stderr)
             return 1
-        for record in records:
-            print(json.dumps(record.as_dict(), sort_keys=True))
+        for probe_record in records:
+            print(json.dumps(probe_record.as_dict(), sort_keys=True))
+        return 0
+
+    if cmd == "surrogate-next":
+        try:
+            suggestion = suggest_next_combo(
+                [c.strip() for c in args.space.split(",") if c.strip()],
+                parse_measured_spec(args.measured),
+                seen=[c.strip() for c in args.seen.split(",") if c.strip()],
+            )
+        except ValueError as exc:
+            print(f"[autotune] surrogate-next failed: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(suggestion, sort_keys=True))
+        elif suggestion["recommended"]:
+            print(suggestion["recommended"])
         return 0
 
     if cmd == "depth-confirm":
         try:
-            record = confirm_finalists_at_depth(
+            finalists = [parse_finalist(f) for f in args.finalist]
+            depths = parse_depths(args.depths)
+            executable = find_llama_bench(args.llama_bench)
+            supplied_telemetry = {}
+            for spec in args.telemetry:
+                name, sep, samples = spec.partition("=")
+                if not sep or not name.strip():
+                    raise ValueError("--telemetry must be NAME=samples.csv")
+                supplied_telemetry[name.strip()] = telemetry_from_samples(samples.strip() or None)
+            sampled: dict[str, ProbeTelemetry] = {}
+            measure = None
+            telemetry_for = None
+            if args.sample_telemetry:
+                def measure(finalist: Finalist) -> list[DepthProbeRecord]:
+                    sampler = ClockSampler(smi=args.smi)
+                    try:
+                        with sampler:
+                            return run_depth_probe(
+                                args.model, depths=depths, reps=args.reps,
+                                ngl=args.ngl, extra=finalist.extra,
+                                executable=executable,
+                            )
+                    finally:
+                        sampled[finalist.name] = sampler.telemetry
+
+                def telemetry_for(finalist: Finalist) -> ProbeTelemetry | None:
+                    return sampled.get(finalist.name)
+
+            depth_record = confirm_finalists_at_depth(
                 args.model,
-                [parse_finalist(f) for f in args.finalist],
-                depths=parse_depths(args.depths),
+                finalists,
+                depths=depths,
                 reps=args.reps,
                 rounds=args.rounds,
                 ngl=args.ngl,
-                executable=find_llama_bench(args.llama_bench),
+                executable=executable,
+                measure=measure,
+                telemetry=supplied_telemetry or None,
+                telemetry_for=telemetry_for,
             )
+            if args.score:
+                try:
+                    depth_record["scoring"] = score_depth_record(
+                        depth_record,
+                        headroom_bytes=parse_name_float_spec(
+                            args.headroom, label="headroom") or None,
+                        load_time_s=parse_name_float_spec(
+                            args.load_time, label="load-time") or None,
+                        fits_memory=parse_fits_spec(args.fits) or None,
+                    )
+                except ValueError as exc:
+                    # Scoring unavailable is named, never invented, and
+                    # never upgrades or downgrades the depth verdict.
+                    depth_record["scoring"] = {"status": "unavailable", "reason": str(exc)}
         except (DepthProbeError, ValueError) as exc:
             print(f"[autotune] depth-confirm failed: {exc}", file=sys.stderr)
             return 1
-        text = json.dumps(record, sort_keys=True)
+        text = json.dumps(depth_record, sort_keys=True)
         print(text)
         if args.out:
             atomic_write_text(args.out, text + "\n")
         # 0 = certified at depth; 3 = provisional (see provisional_reasons).
         # The sweep must not treat 3 as certification.
-        return 0 if record["status"] == "certified" else 3
+        return 0 if depth_record["status"] == "certified" else 3
 
     if cmd == "basalt-probe":
         try:
@@ -756,17 +851,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rows = json.loads(Path(probe_path).read_text(encoding="utf-8"))
                 candidates[kv] = [DepthProbeRecord(**row) for row in rows]
                 telemetry[kv] = telemetry_from_samples(samples or None)
-            record = confirm_basalt_candidates(
+            basalt_record = confirm_basalt_candidates(
                 candidates, ctx=args.ctx, telemetry=telemetry,
             )
-        except Exception as exc:  # noqa: BLE001 - named refusal, never a record
+        except Exception as exc:  # noqa: BLE001 - named refusal, never a basalt_record
             print(f"[autotune] basalt-confirm failed: {exc}", file=sys.stderr)
             return 1
-        text = json.dumps(record, sort_keys=True)
+        text = json.dumps(basalt_record, sort_keys=True)
         print(text)
         if args.out:
             atomic_write_text(args.out, text + "\n")
-        return 0 if record["status"] == "certified" else 3
+        return 0 if basalt_record["status"] == "certified" else 3
 
     if cmd == "roofline":
         reading = RowReading(
@@ -849,7 +944,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tps=float(args.p2_tps) if args.p2_tps else None,
             drift_pct=float(args.drift_pct) if args.drift_pct else None,
         )
-        record = build_record(
+        history_record = build_record(
             model=args.model,
             box=args.box,
             ctx=args.ctx,
@@ -866,8 +961,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             second_position=second,
             meas_state=args.meas_state,
         )
-        append_record(args.file, record)
-        print(f"history: appended {args.file} (median {record.median} tps, p2 {second.state})")
+        append_record(args.file, history_record)
+        print(f"history: appended {args.file} (median {history_record.median} tps, p2 {second.state})")
         return 0
 
     if cmd == "write-result":

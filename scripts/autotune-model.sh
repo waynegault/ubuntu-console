@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 246
+# Module Version: 248
+#   v247 (2026-12-19): surrogate/scoring/telemetry wired into the sweep.
+#     Phase 2 probes up to LLM_AUTOTUNE_SURROGATE_PROBES (default 2,
+#     0 disables) GP/EI-suggested combos after the anchors, fail-soft
+#     to the greedy beam; quick probes are provisional evidence for
+#     the surrogate, never certified rows. After the save, the top
+#     measured combos are depth-confirmed at 0/8192 with sampled clock
+#     telemetry and multi-objective scoring, written to
+#     $LLM_STATE_DIR/autotune-depth-confirm.json as an advisory record
+#     (LLM_AUTOTUNE_DEPTH_CONFIRM=0 disables): provisional/clamped/
+#     disagreement is printed, never averaged, and the saved row's
+#     meas_state is neither upgraded nor demoted by it.
 #   v244 (2026-12-19): heavy-job entry is class-aware — pass through only
 #     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
 #     inside batch/serve it re-execs through `heavy-job --class measure`,
@@ -5732,6 +5743,44 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
     _a2=""
     for _a2 in "${FILTERED_ANCHORS[@]}"; do beam_eval "$_a2"; done
 
+    # Surrogate exploration (v247): greedy neighbours only confirm the
+    # anchor prior. Ask the GP/EI surrogate which unprobed combo is
+    # worth a quick probe next, bounded and fail-soft — any failure
+    # (no python, no suggestion, already seen) keeps the beam order.
+    _surr_probes="${LLM_AUTOTUNE_SURROGATE_PROBES:-2}"
+    [[ "$_surr_probes" =~ ^[0-9]+$ ]] || _surr_probes=2
+    _surr_i=0
+    while (( _surr_i < _surr_probes )); do
+        if ! _cuda_budget_has_headroom "$(( _POST_CERT_RESERVE + 2 ))"; then
+            echo "  surrogate: stopping to preserve CUDA cycle budget"
+            break
+        fi
+        _surr_space=""; _surr_measured=""; _surr_seen=""
+        for _sk in "${SPACE[@]}"; do
+            _surr_space="${_surr_space:+$_surr_space,}$_sk"
+        done
+        for _sk in "${!COMBO_TPS[@]}"; do
+            _surr_measured="${_surr_measured:+$_surr_measured,}$_sk=${COMBO_TPS[$_sk]}"
+        done
+        for _sk in "${!SEEN[@]}"; do
+            _surr_seen="${_surr_seen:+$_surr_seen,}$_sk"
+        done
+        _surr_next=""
+        if declare -F __autotune_surrogate_next_combo >/dev/null 2>&1; then
+            if ! _surr_next="$(__autotune_surrogate_next_combo \
+                "$_surr_space" "$_surr_measured" "$_surr_seen" 2>/dev/null)"; then # swallow-ok: fail-soft
+                _surr_next=""
+            fi
+        fi
+        if [[ -z "$_surr_next" || -n "${SEEN[$_surr_next]:-}" ]]; then
+            echo "  surrogate: no new combo suggested — keeping beam order"
+            break
+        fi
+        echo "  surrogate suggests $_surr_next (GP/EI over ${#COMBO_TPS[@]} provisional probes)"
+        beam_eval "$_surr_next"
+        _surr_i=$(( _surr_i + 1 ))
+    done
+
     _beam_flat_pct="${LLM_AUTOTUNE_BEAM_FLAT_PCT:-5}"
     _beam_min_gain_pct="${LLM_AUTOTUNE_BEAM_MIN_GAIN_PCT:-2}"
     _BEAM_MIN_TPS=""; _BEAM_MAX_TPS=""
@@ -5803,6 +5852,47 @@ fi
 if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && [[ $ANY_OK == true ]] \
     && __autotune_should_keep_certified_early "$_P1_CERT_OUTRANKED" "$_row_meas_state" \
         "$_tps" "$BEST_TPS" "${HAS_MTP:-0}" "${HAS_DFLASH:-0}"; then
+    # Depth-confirm finalists (v247, advisory): the saved winner was
+    # certified filled-cache; this probes the top measured combos at
+    # depth 0/8192 with sampled clock telemetry and multi-objective
+    # scoring, so a depth flip or a clamped probe is on the record.
+    # It never rewrites the saved row or its meas_state.
+    if [[ "${LLM_AUTOTUNE_DEPTH_CONFIRM:-1}" != "0" \
+        && "${AUTOTUNE_SELFTEST:-0}" != "1" \
+        && -n "${MODEL_FILE:-}" \
+        && -n "${LLM_STATE_DIR:-}" ]] \
+        && declare -F __autotune_depth_confirm_finalists >/dev/null 2>&1 \
+        && declare -p COMBO_TPS >/dev/null 2>&1 \
+        && (( ${#COMBO_TPS[@]} >= 2 )); then
+        _dc_finalists=()
+        while IFS= read -r _dc_combo; do
+            [[ -n "$_dc_combo" ]] || continue
+            _dc_b="${_dc_combo%%:*}"; _dc_u="${_dc_combo##*:}"
+            _dc_finalists+=("$_dc_combo=-b $_dc_b -ub $_dc_u -ctk ${WIN_KVK:-q8_0} -ctv ${WIN_KVV:-q8_0}")
+        done < <(
+            for _dc_k in "${!COMBO_TPS[@]}"; do
+                printf '%s|%s\n' "${COMBO_TPS[$_dc_k]}" "$_dc_k"
+            done | sort -t'|' -k1,1nr | head -n 3 | cut -d'|' -f2
+        )
+        if (( ${#_dc_finalists[@]} >= 2 )); then
+            echo ""
+            echo "  ── Depth confirmation (advisory, depths 0/8192) ──"
+            _dc_rc=0
+            AUTOTUNE_DEPTH_CONFIRM_NGL="${WIN_NGL:-}" \
+                __autotune_depth_confirm_finalists "$MODEL_FILE" \
+                "$LLM_STATE_DIR/autotune-depth-confirm.json" \
+                "${_dc_finalists[@]}" >/dev/null || _dc_rc=$?
+            if (( _dc_rc == 0 )); then
+                echo "  depth-confirm: certified at depth (record: $LLM_STATE_DIR/autotune-depth-confirm.json)"
+            elif (( _dc_rc == 3 )); then
+                echo "  depth-confirm: PROVISIONAL at depth — see $LLM_STATE_DIR/autotune-depth-confirm.json"
+                echo "    (saved row unchanged; depth verdict is advisory, not a demotion)"
+            else
+                echo "  depth-confirm: could not run (rc=$_dc_rc) — saved row unchanged"
+            fi
+        fi
+    fi
+
     _autotune_set_phase "Summary"
     echo ""
     echo "  ── Summary & save ──"
