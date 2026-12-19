@@ -204,3 +204,24 @@ def test_sweep_shell_wiring() -> None:
     assert "surrogate-next" in helper
     assert "--score" in helper
     assert "--sample-telemetry" in helper
+
+
+def test_depth_confirm_called_after_full_path_save() -> None:
+    """v253: depth-confirm must not live only in the early-keep branch.
+
+    Hardware 2026-12-19: models 1/2 took the full path and no
+    depth-confirm ran, despite v247 claiming "after the save".
+    Pin a call site after the full-path Summary & save, outside the
+    early-keep block (which exits before Phases 3-6).
+    """
+    root = Path(__file__).resolve().parent.parent
+    sweep = (root / "scripts" / "autotune-model.sh").read_text(encoding="utf-8")
+    calls = [i for i in range(len(sweep))
+             if sweep.startswith("    _autotune_depth_confirm_advisory\n", i)]
+    assert len(calls) >= 2, "expected early-keep AND full-path call sites"
+    early = sweep.index("__autotune_should_keep_certified_early")
+    early_exit = sweep.index("    exit 0\nfi", early)
+    full_summary = sweep.rindex("Summary & save")
+    assert any(early < c < early_exit for c in calls), "early-keep call missing"
+    assert any(c > full_summary for c in calls), \
+        "no depth-confirm call after the full-path save"
