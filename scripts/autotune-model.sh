@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 252
+# Module Version: 254
+#   v253 (2026-12-19): depth-confirm advisory also runs after the
+#     full-path save, not only on early-keep. Extracted to
+#     _autotune_depth_confirm_advisory; model 1/2 hardware runs
+#     2026-12-19 saved/kept via full path and never reached the
+#     early-keep-only call, contradicting v247 "after the save".
 #   v251 (2026-12-19): KV geometry line reports a derived head_dim as
 #     derived (field 8 of __gguf_metadata), and the fallback warning names
 #     only the geometry actually missing instead of always blaming both
@@ -2636,6 +2641,51 @@ __autotune_should_keep_certified_early() {
     [[ "$p1_flag" == "1" ]] || return 1
     [[ "$has_mtp" != "1" && "$has_dflash" != "1" ]] || return 1
     __autotune_certified_outranks "$state" "$rec" "$best"
+}
+
+
+# _autotune_depth_confirm_advisory — advisory depth confirmation of the
+# top measured combos (v247 wiring, v253 extracted). Called on BOTH the
+# early-keep path and after the full-path save: a row that goes through
+# Phases 3-6 and saves must get the same record. Never rewrites the
+# saved row or its meas_state; provisional/clamped is printed, not averaged.
+_autotune_depth_confirm_advisory() {
+    if [[ "${LLM_AUTOTUNE_DEPTH_CONFIRM:-1}" != "0" \
+        && "${AUTOTUNE_SELFTEST:-0}" != "1" \
+        && -n "${MODEL_FILE:-}" \
+        && -n "${LLM_STATE_DIR:-}" ]] \
+        && declare -F __autotune_depth_confirm_finalists >/dev/null 2>&1 \
+        && declare -p COMBO_TPS >/dev/null 2>&1 \
+        && (( ${#COMBO_TPS[@]} >= 2 )); then
+        local -a _dc_finalists=()
+        local _dc_combo _dc_b _dc_u _dc_k _dc_rc=0
+        while IFS= read -r _dc_combo; do
+            [[ -n "$_dc_combo" ]] || continue
+            _dc_b="${_dc_combo%%:*}"; _dc_u="${_dc_combo##*:}"
+            _dc_finalists+=("$_dc_combo=-b $_dc_b -ub $_dc_u -ctk ${WIN_KVK:-q8_0} -ctv ${WIN_KVV:-q8_0}")
+        done < <(
+            for _dc_k in "${!COMBO_TPS[@]}"; do
+                printf '%s|%s\n' "${COMBO_TPS[$_dc_k]}" "$_dc_k"
+            done | sort -t'|' -k1,1nr | head -n 3 | cut -d'|' -f2
+        )
+        if (( ${#_dc_finalists[@]} >= 2 )); then
+            echo ""
+            echo "  ── Depth confirmation (advisory, depths 0/8192) ──"
+            AUTOTUNE_DEPTH_CONFIRM_NGL="${WIN_NGL:-}" \
+                __autotune_depth_confirm_finalists "$MODEL_FILE" \
+                "$LLM_STATE_DIR/autotune-depth-confirm.json" \
+                "${_dc_finalists[@]}" >/dev/null || _dc_rc=$?
+            if (( _dc_rc == 0 )); then
+                echo "  depth-confirm: certified at depth (record: $LLM_STATE_DIR/autotune-depth-confirm.json)"
+            elif (( _dc_rc == 3 )); then
+                echo "  depth-confirm: PROVISIONAL at depth — see $LLM_STATE_DIR/autotune-depth-confirm.json"
+                echo "    (saved row unchanged; depth verdict is advisory, not a demotion)"
+            else
+                echo "  depth-confirm: could not run (rc=$_dc_rc) — saved row unchanged"
+            fi
+        fi
+    fi
+    return 0
 }
 
 # _autotune_print_saved_row — print the compact saved= summary line for $MODEL_FILE.
@@ -5988,46 +6038,7 @@ fi
 if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && [[ $ANY_OK == true ]] \
     && __autotune_should_keep_certified_early "$_P1_CERT_OUTRANKED" "$_row_meas_state" \
         "$_tps" "$BEST_TPS" "${HAS_MTP:-0}" "${HAS_DFLASH:-0}"; then
-    # Depth-confirm finalists (v247, advisory): the saved winner was
-    # certified filled-cache; this probes the top measured combos at
-    # depth 0/8192 with sampled clock telemetry and multi-objective
-    # scoring, so a depth flip or a clamped probe is on the record.
-    # It never rewrites the saved row or its meas_state.
-    if [[ "${LLM_AUTOTUNE_DEPTH_CONFIRM:-1}" != "0" \
-        && "${AUTOTUNE_SELFTEST:-0}" != "1" \
-        && -n "${MODEL_FILE:-}" \
-        && -n "${LLM_STATE_DIR:-}" ]] \
-        && declare -F __autotune_depth_confirm_finalists >/dev/null 2>&1 \
-        && declare -p COMBO_TPS >/dev/null 2>&1 \
-        && (( ${#COMBO_TPS[@]} >= 2 )); then
-        _dc_finalists=()
-        while IFS= read -r _dc_combo; do
-            [[ -n "$_dc_combo" ]] || continue
-            _dc_b="${_dc_combo%%:*}"; _dc_u="${_dc_combo##*:}"
-            _dc_finalists+=("$_dc_combo=-b $_dc_b -ub $_dc_u -ctk ${WIN_KVK:-q8_0} -ctv ${WIN_KVV:-q8_0}")
-        done < <(
-            for _dc_k in "${!COMBO_TPS[@]}"; do
-                printf '%s|%s\n' "${COMBO_TPS[$_dc_k]}" "$_dc_k"
-            done | sort -t'|' -k1,1nr | head -n 3 | cut -d'|' -f2
-        )
-        if (( ${#_dc_finalists[@]} >= 2 )); then
-            echo ""
-            echo "  ── Depth confirmation (advisory, depths 0/8192) ──"
-            _dc_rc=0
-            AUTOTUNE_DEPTH_CONFIRM_NGL="${WIN_NGL:-}" \
-                __autotune_depth_confirm_finalists "$MODEL_FILE" \
-                "$LLM_STATE_DIR/autotune-depth-confirm.json" \
-                "${_dc_finalists[@]}" >/dev/null || _dc_rc=$?
-            if (( _dc_rc == 0 )); then
-                echo "  depth-confirm: certified at depth (record: $LLM_STATE_DIR/autotune-depth-confirm.json)"
-            elif (( _dc_rc == 3 )); then
-                echo "  depth-confirm: PROVISIONAL at depth — see $LLM_STATE_DIR/autotune-depth-confirm.json"
-                echo "    (saved row unchanged; depth verdict is advisory, not a demotion)"
-            else
-                echo "  depth-confirm: could not run (rc=$_dc_rc) — saved row unchanged"
-            fi
-        fi
-    fi
+    _autotune_depth_confirm_advisory
 
     _autotune_set_phase "Summary"
     echo ""
@@ -8260,6 +8271,9 @@ PY
     echo "  envelope: ctx=$(fmt "$BEST_CTX") / parallel ${WIN_PARALLEL}"
 
     _autotune_print_saved_row
+
+    # v253: depth-confirm after the full-path save too (advisory only).
+    _autotune_depth_confirm_advisory
 
     # Measurement context (2026-09-16).  A certified tps is only comparable to another
     if [[ "$_row_load" =~ ^[0-9.]+$ && "$_row_cores" =~ ^[0-9]+$ ]] \
