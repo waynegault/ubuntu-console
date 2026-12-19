@@ -423,12 +423,18 @@ EOF
         _bench_acquired_heavy=0
         __bench_heavy_lock_acquire _bench_heavy_fd || { echo "acquire failed"; exit 1; }
         [[ -n "$_bench_heavy_fd" ]] || { echo "fd not bound in the caller"; exit 2; }
+        echo "HELD=$HEAVY_JOB_HELD"
+        grep -q "^class=measure " "$HEAVY_JOB_LOCK.serve" && echo SERVE_RECORD
         __bench_heavy_lock_release
         if flock -n "$HEAVY_JOB_LOCK" -c true; then echo RELEASED; else echo STILL_HELD; fi
+        if flock -n "$HEAVY_JOB_LOCK.serve" -c true; then echo SERVE_RELEASED; else echo SERVE_STILL_HELD; fi
     ' _ "$_lock" "$REPO_ROOT"
 
     [ "$status" -eq 0 ]
-    [ "$output" = "RELEASED" ]
+    [ "$output" = "HELD=measure
+SERVE_RECORD
+RELEASED
+SERVE_RELEASED" ]
 }
 
 # end of file

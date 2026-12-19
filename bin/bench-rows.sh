@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 22
+# Module Version: 23
+#   v23 (2026-12-19): heavy-job entry is class-aware — pass through only
+#     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
+#     inside batch/serve it re-execs through `heavy-job --class measure`,
+#     which takes the missing lock or refuses measure-inside-serve (exit 4).
 #   v22 (2026-12-10): delegate suspend hold, CI gate, clean-room entry/restore, and
 #     VRAM baseline wait to shared _tac_measurement_window_enter / _exit helpers in
 #     bin/_tac-lib-cleanroom.sh.
@@ -112,12 +116,11 @@ source "$_SCRIPT_DIR/_tac-bin-lib.sh"
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
 # At most ONE heavy job runs on this box at a time: two of them oversubscribe all
 # 16 cores and starve every interactive turn (bin/heavy-job records the
-# measurement).  Re-entrant — an enclosing heavy-job exports HEAVY_JOB_HELD, so a
-# bench invoked from inside another heavy flow passes through instead of
-# deadlocking on the lock its own parent holds.  Resolved from this script's own
+# measurement).  Class-aware re-entrancy: only a measure session passes through; a
+# batch/serve ancestor re-execs through heavy-job --class measure (below).  Resolved from this script's own
 # location so the guard does not depend on ~/.local/bin being on PATH.
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$_SCRIPT_REPO/bin/heavy-job" \
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; then
+    exec "$_SCRIPT_REPO/bin/heavy-job" --class measure \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
 

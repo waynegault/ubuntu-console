@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-19): heavy-job exit codes split — 3 lock busy (retryable),
+#     4 measure-inside-serve policy refusal; comment only, guard unchanged.
 #   v11 (2026-12-19): lock classes — --serve/plain hold takes heavy-job
 #     --class serve (never blocked by CI batch, never blocks it), while
 #     --smoke/--autotune take --class measure (excludes batch and serve).
@@ -91,7 +93,7 @@ if [[ "$_BASALT_HELD" != "measure" && "$_BASALT_HELD" != "$_BASALT_CLASS" ]]
 then
     exec "$_SCRIPT_REPO/bin/heavy-job" --class "$_BASALT_CLASS" \
         --timeout "${BASALT_LOCK_WAIT_S:-120}" \
-        "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"   # exit 3 = lock still busy, holder named
+        "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"   # exit 3 = lock busy, 4 = measure-in-serve refusal
 fi
 
 REPO="${REPO:-$_SCRIPT_REPO}"

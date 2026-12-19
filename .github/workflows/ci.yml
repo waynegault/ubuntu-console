@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # `closed` is listed ONLY so a merged/closed PR cancels its own queued suite (see the
+    # concurrency block): every job below is gated off `closed`, so that run takes no
+    # runner time.  The other three are the defaults, spelled out because naming any
+    # type replaces the default set.
+    types: [opened, synchronize, reopened, closed]
   # workflow_dispatch is the second half of CI-PORTABILITY-001's non-push home for
   # the unit suite: the `python-unit` job below runs on PRs AND on a manual dispatch
   # (it is gated off `push`), so the suite can be run on demand without a push.
@@ -31,12 +36,26 @@ permissions:
 # On MAIN the same rule cost FOUR verdicts in one evening (runs 48838822946, 48894704065,
 # 48904199543, 48906042970): three lanes push to main, Behavioral BATS takes ~21 minutes on
 # one serial runner, so a peer landing mid-suite cancelled the job — and a cancelled job is
-# not a not-run, it is a verdict nobody can read.  A queued run on main WAITS instead: the
-# runner is serial, so the newer tip's run starts after the older one finishes, and every
-# commit keeps its verdict.  The alternative — cancelling — guaranteed that no tip with
-# concurrent pushes was ever judged.
+# not a not-run, it is a verdict nobody can read.  A queued run on main WAITS instead.
+#
+# What waiting does NOT promise (corrected 2026-12-19): the default `queue: single` holds
+# one running + one pending run per group, so a THIRD main push while one runs cancels and
+# replaces the pending one — an intermediate commit can lose its verdict.  The tip is
+# always judged, which is what the CI verdict gate reads, and that is the accepted
+# behaviour: preserving every main verdict needs `queue: max`, which cannot combine with
+# the PR cancel expression below and would re-create the 2026-12-18 queue (seven merged
+# PRs' suites stacked on the one runner, starving a Basalt autotune until cancelled by
+# hand).
+#
+# The group is keyed by PR NUMBER, never by ref alone: on a merged PR's `closed` event
+# `github.ref` is refs/heads/main, so a ref-keyed closed run would join MAIN's group and
+# — with cancel-in-progress true for pull_request — cancel main's run instead of the PR's.
+# Keyed by number, the closed run joins its own PR's group, GitHub cancels that PR's
+# queued/running suite at once, and every job is gated off `closed` so the cancelling
+# run itself takes no runner time.  Push/dispatch have no pull_request payload, so they
+# fall back to the ref exactly as before.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON.  `pytest.ini` puts `. scripts tools
@@ -70,6 +89,7 @@ jobs:
   # Adding or retiring a box is now a config edit, not a workflow edit.
   boxes:
     name: CI box matrix
+    if: github.event.action != 'closed'
     # The ONE bare-label job.  It DERIVES the matrix, so it cannot consume one; it must run
     # on whichever box takes it.  tools/ci-boxes.sh reads config/hosts.d, so the output is
     # the same on either box.
@@ -93,6 +113,7 @@ jobs:
 
   lint:
     name: Lint & Static Analysis
+    if: github.event.action != 'closed'
     needs: boxes
     runs-on:
       - self-hosted
@@ -178,6 +199,7 @@ jobs:
 
   test:
     name: Fast Test Suite
+    if: github.event.action != 'closed'
     needs: boxes
     runs-on:
       - self-hosted
@@ -268,6 +290,7 @@ jobs:
 
   docs-sync:
     name: Docs Sync Check
+    if: github.event.action != 'closed'
     needs: boxes
     runs-on:
       - self-hosted
@@ -289,6 +312,7 @@ jobs:
 
   behavioral:
     name: Behavioral BATS (unit + integration) (${{ matrix.box }})
+    if: github.event.action != 'closed'
     # PER-BOX MATRIX (2026-11-16).  Two runners answer the `wsl-console` label —
     # wsl-console-x64 (X64, on the XPS 15) and wsl-console-arm64 (this box) — and a bare
     # label lets GitHub give this job to either.  Measured: run 43907073203 on 6bd3ad12
@@ -529,6 +553,7 @@ jobs:
 
   module-count:
     name: Module Integrity
+    if: github.event.action != 'closed'
     needs: boxes
     runs-on:
       - self-hosted
@@ -621,6 +646,7 @@ jobs:
 
   python:
     name: Python Lint & Tests
+    if: github.event.action != 'closed'
     needs: boxes
     runs-on:
       - self-hosted
@@ -705,7 +731,7 @@ jobs:
     # (test_bats_bridge.py, test_bats_unittest.py); the push lane excludes them with
     # `-m "not host_coupled"` but still collects every other suite.  There is
     # deliberately no `-x`: stopping at the first failure would hide every later one.
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && github.event.action != 'closed'
     # PER-BOX, same reason as `behavioral`: this job runs the HOST-COUPLED cases, whose
     # expectations are the running box's profile.  It fires only on PRs and dispatch, so
     # a second arm costs nothing on the push lane.

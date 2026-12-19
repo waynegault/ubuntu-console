@@ -78,7 +78,7 @@ _hold_lock() {
 @test "heavy-job: an unusable lock path is an ERROR, not a false BUSY or free" {
     run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$BATS_TEST_TMPDIR/no/such/dir/hj.lock" \
         "$HJ" --status
-    [ "$status" -eq 4 ]
+    [ "$status" -eq 5 ]
     [[ "$output" == *"cannot create or read the lock file"* ]]
 }
 
@@ -539,4 +539,86 @@ _hold_class() {
     run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" "$HJ" --class bogus true
     [ "$status" -eq 2 ]
     [[ "$output" == *"unknown class bogus"* ]]
+}
+
+@test "heavy-job classes: measure inside serve is a policy refusal (exit 4), not busy (3)" {
+    # Busy is retryable; measure-inside-serve can never succeed inside that
+    # session, so callers must be able to tell them apart by status alone.
+    run env HEAVY_JOB_HELD=serve HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure echo measured
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"refusing measure inside a serve session"* ]]
+    [[ "$output" != *"measured"* ]]
+}
+
+@test "heavy-job classes: --status semantics — plain is main-only, explicit measure aggregates" {
+    _hold_class serve
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" "$HJ" --status
+    [ "$status" -eq 0 ]
+    [[ "$output" == "heavy-job: free"* ]]
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" "$HJ" --class serve --status
+    [[ "$output" == "heavy-job: BUSY"* ]]
+    [[ "$output" == *"class=serve"* ]]
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" "$HJ" --class measure --status
+    [[ "$output" == "heavy-job: BUSY"* ]]
+    [[ "$output" == *"main free"* ]]
+    [[ "$output" == *"serve busy"* ]]
+    kill "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: holder may have exited; cleanup only
+    wait "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: reaping a killed holder
+}
+
+@test "heavy-job classes: measure queued behind serve does not starve batch (serve-first)" {
+    # Serve-first order: the queued measure holds nothing batch needs, so a
+    # batch job runs beside the queue instead of waiting out the serve hold.
+    _hold_class serve
+    env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure sleep 1 &
+    local _measure_pid=$!
+    sleep 0.5
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class batch --timeout 2 echo batched
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"batched"* ]]
+    kill "$_measure_pid" 2>/dev/null || true # swallow-ok: queued measure may have run; cleanup only
+    wait "$_measure_pid" 2>/dev/null || true # swallow-ok: reaping the queued measure
+    kill "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: holder may have exited; cleanup only
+    wait "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: reaping a killed holder
+}
+
+@test "heavy-job classes: completing the pair exports HEAVY_JOB_HELD=measure" {
+    # Batch ancestor + serve here (or the reverse) holds both locks between
+    # them, which IS measure; the mark must say so or a descendant measure
+    # queues on — or is refused by — a lock its own family holds.
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class batch "$HJ" --class serve printenv HEAVY_JOB_HELD
+    [ "$status" -eq 0 ]
+    [ "$output" = "measure" ]
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class serve "$HJ" --class batch printenv HEAVY_JOB_HELD
+    [ "$status" -eq 0 ]
+    [ "$output" = "measure" ]
+}
+
+@test "heavy-job classes: measurement entries route through --class measure, not a legacy pass-through" {
+    # The legacy `[[ -z HEAVY_JOB_HELD ]]` guard passed a measurement through
+    # inside ANY session — inside batch it measured beside serving, inside
+    # serve beside the lane.  Every measurement entry must instead let
+    # heavy-job decide (take the missing lock, or refuse exit 4).
+    local f
+    for f in scripts/autotune-model.sh \
+             bin/autotune-rows.sh \
+             bin/bench-rows.sh \
+             bin/bench-spec-ab.sh \
+             scripts/spec-decode-bench.sh \
+             scripts/run-autotune-batch.sh \
+             scripts/retune-band-chunk.sh; do
+        grep -q 'bin/heavy-job" --class measure' "$REPO_ROOT/$f" || {
+            echo "measurement entry not routed through --class measure: $f"
+            return 1
+        }
+        ! grep -qF 'if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then' "$REPO_ROOT/$f" || {
+            echo "legacy any-session pass-through still present: $f"
+            return 1
+        }
+    done
 }

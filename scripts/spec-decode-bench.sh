@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-19): heavy-job entry is class-aware — pass through only
+#     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
+#     inside batch/serve it re-execs through `heavy-job --class measure`,
+#     which takes the missing lock or refuses measure-inside-serve (exit 4).
 #   v14 (2026-11-18): classify all remaining swallow sites so spec-decode-bench.sh has zero
 #   unclassified swallows in tools/contracts-swallows-baseline.tsv.
 #   v13 (2026-10-02): the profile modules are loaded through the shared sub-module loader,
@@ -50,13 +54,12 @@ set -uo pipefail
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
 # At most ONE heavy job runs on this box at a time: two of them oversubscribe all
 # 16 cores and starve every interactive turn (bin/heavy-job records the
-# measurement).  Re-entrant — an enclosing heavy-job exports HEAVY_JOB_HELD, so a
-# nested call (a heavy flow invoking this bench) passes through instead of
-# deadlocking on the lock its own parent holds.  The path is resolved from this
+# measurement).  Class-aware re-entrancy: only a measure session passes through; a
+# batch/serve ancestor re-execs through heavy-job --class measure (below).  The path is resolved from this
 # script's own location so the guard does not depend on ~/.local/bin being on PATH
 # (a CI runner's PATH is not the box's).
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" \
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; then
+    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" --class measure \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
 

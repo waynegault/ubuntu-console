@@ -6,6 +6,14 @@ on:
     - cron: '23 3 * * *'
   workflow_dispatch:
 
+# A manual dispatch and the 03:23 UTC schedule must never stack two full suites
+# on the single self-hosted runner.  cancel-in-progress stays false: a running
+# nightly is allowed to finish (its verdict is the point), a second run waits
+# as the one pending run, and a third replaces that pending one.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON — the same block, and the same reason, as
 # ci.yml: this suite's `Run Python tests` step starts `scripts/check_ci_status.py` and
 # `python -m kgraph` as SUBPROCESSES, and a subprocess inherits the environment, not the

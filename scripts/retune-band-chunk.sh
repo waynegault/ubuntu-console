@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-19): heavy-job entry is class-aware — pass through only
+#     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
+#     inside batch/serve it re-execs through `heavy-job --class measure`,
+#     which takes the missing lock or refuses measure-inside-serve (exit 4).
 #   v12 (2026-12-04): the documented example read follows gguf_ctx (8) — tps 18, p2_tps 26.
 #   v11 (2026-11-20): the empty-lane refusal now comes AFTER the usage exit.  v9 put it above the
 #   usage block, so a no-argument call — what tests/unit/38-heavy-job.bats uses to prove the
@@ -66,13 +70,12 @@ set -uo pipefail
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
 # At most ONE heavy job runs on this box at a time: two of them oversubscribe all
 # 16 cores and starve every interactive turn (bin/heavy-job records the
-# measurement).  Re-entrant — an enclosing heavy-job exports HEAVY_JOB_HELD, so a
-# nested call (this wrapper calling run-autotune-batch.sh) passes through instead
-# of deadlocking on the lock its own parent holds.  The path is resolved from this
+# measurement).  Class-aware re-entrancy: only a measure session passes through; a
+# batch/serve ancestor re-execs through heavy-job --class measure (below).  The path is resolved from this
 # script's own location so the guard does not depend on ~/.local/bin being on PATH
 # (a CI runner's PATH is not the box's).
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" \
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; then
+    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" --class measure \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
 
