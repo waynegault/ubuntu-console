@@ -16,7 +16,7 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 61
+# Module Version: 62
 #   v61 (2026-12-19): suspend acquire is re-entrant for its own pid —
 #     refreshing an own-shell serve marker instead of refusing it.
 #   v59 (2026-12-18): suspend marker records pid, /proc start-time, purpose
