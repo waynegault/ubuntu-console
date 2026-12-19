@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 219
+# Module Version: 220
+#   v220 (2026-12-19): own-shell serve marker no longer wedges the next
+#     model use/stop from that shell (GGUF claim stamps the interactive
+#     shell pid; claim refused its own hold, stop would not release it —
+#     Wayne had to rm the marker by hand). Active pointer re-asserted
+#     before the ONLINE witness kills a healthy server: Basalt->GGUF
+#     restore loaded in ~179s then failed the witness and was stopped.
 #   v219 (2026-12-19): Basalt preflight recognises a class-less legacy
 #     pytest holder as batch — a queued CI run from a pre-class commit
 #     writes no class= field, and reading that as measure starved
@@ -1292,6 +1298,16 @@ function __model_basalt_validate() {
     return 0
 }
 
+# __model_use_record_active <file> — atomically record the active pointer
+# (unique tmp, so a concurrent writer cannot tear it) and read it back.
+function __model_use_record_active() {
+    local _tmp="${ACTIVE_LLM_FILE}.tmp.$$"
+    # swallow-ok: write/mv failure is the return value; stderr adds nothing
+    { printf '%s\n' "$1" > "$_tmp" && mv "$_tmp" "$ACTIVE_LLM_FILE"; } 2>/dev/null \
+        || { rm -f "$_tmp"; return 1; }
+    __llm_active_state_recorded "$1"
+}
+
 # __model_basalt_lane_pid_file — where `model use` records the lane it started.
 function __model_basalt_lane_pid_file() {
     printf '%s\n' "${BASALT_LANE_PID_FILE:-${LLM_STATE_DIR:-$HOME/.llm}/basalt-lane.pid}"
@@ -1509,8 +1525,7 @@ function __model_use_basalt() {
     do
         if __model_basalt_health_ok
         then
-            if ! { printf '%s\n' "$file" > "${ACTIVE_LLM_FILE}.tmp" \
-                && mv "${ACTIVE_LLM_FILE}.tmp" "$ACTIVE_LLM_FILE"; }
+            if ! __model_use_record_active "$file"
             then
                 __tac_info "Error" \
                     "[Basalt is serving but $ACTIVE_LLM_FILE could not be written]" "$C_Error"
@@ -3511,7 +3526,17 @@ function __model_use_claim_cuda_card() {
     #     DEAD owner reads as NOT HELD (_tac_suspend_held checks the pid), so a killed
     #     holder can never wedge `model use`.
     local _ancestor_suspend_held=0
-    if declare -f _tac_suspend_held &>/dev/null && _tac_suspend_held "$_cuda_suspend"
+    # Our OWN shell's serve marker is this console's previous claim, not a
+    # foreign sweep: the GGUF claim stamps $$, which in an interactive
+    # shell outlives the server, so refusing it wedged every later
+    # model use from that shell until the marker was rm'd by hand.
+    local _claim_owner=""
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    _claim_owner="$(_tac_suspend_pid "$_cuda_suspend" 2>/dev/null)"
+    if [[ "$_claim_owner" == "$$" ]]
+    then
+        _ancestor_suspend_held=1
+    elif declare -f _tac_suspend_held &>/dev/null && _tac_suspend_held "$_cuda_suspend"
     then
         # Under __BENCH_MODE=1, an ancestor hold belongs to our own bench/sweep wrapper
         # (__model_bench or bin/bench-rows.sh) keeping the card down for the whole run.
@@ -3657,7 +3682,10 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
     #    OWNER-STAMPED (v62): the marker carries THIS shell's pid, so a holder that
     #    is killed without running its trap no longer wedges the lane — the readers
     #    see a dead owner and treat the mark as not held.
-    if (( _ancestor_suspend_held == 0 )) \
+    local _suspend_owner=""
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    _suspend_owner="$(_tac_suspend_pid "$_cuda_suspend" 2>/dev/null)"
+    if { (( _ancestor_suspend_held == 0 )) || [[ "$_suspend_owner" == "$$" ]]; } \
        && ! TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$_cuda_suspend" \
        && [[ "$(_tac_suspend_pid "$_cuda_suspend")" != "$$" ]]
     then
@@ -4636,7 +4664,7 @@ function __model_use_launch_server() {
     # the gateway) at a DIFFERENT model, and the scan's own archive pass could then move
     # the model that was actually serving.
     # swallow-ok: the compound's status is what the if tests, so a marker that cannot be written is not ignored
-    if ! { echo "$file" > "${ACTIVE_LLM_FILE}.tmp" 2>/dev/null && mv "${ACTIVE_LLM_FILE}.tmp" "$ACTIVE_LLM_FILE"; }
+    if ! __model_use_record_active "$file"
     then
         __tac_info "Warning" "[Could not save state]" "$C_Warning"
     fi
@@ -4777,12 +4805,19 @@ function __model_use_wait_healthy() {
         # one every consumer will resolve.  It is re-asserted here, not only after
         # the write, because the pointer can be removed in between (a concurrent
         # `model stop`, a /dev/shm clean, a failed mv) and the echo is the claim.
-        if ! __llm_active_state_recorded "$file"
+        # The pointer can be cleared/overwritten during a multi-minute
+        # load (Basalt restore, 2026-12-19: loaded, witness failed, the
+        # healthy server was stopped). This launch owns the claim, so
+        # re-assert its pointer once before treating mismatch as failure.
+        if ! __llm_active_state_recorded "$file" \
+            && ! __model_use_record_active "$file"
         then
             __llm_server_stop
-            local _witness_msg
+            local _witness_msg _witness_actual=""
+            [[ -f "$ACTIVE_LLM_FILE" ]] && _witness_actual=$(< "$ACTIVE_LLM_FILE")
             _witness_msg="[FAILED: the server answered but the active-model state does not"
-            _witness_msg+=" record $file — refusing to report ONLINE]"
+            _witness_msg+=" record $file (holds '${_witness_actual:-nothing}')"
+            _witness_msg+=" — refusing to report ONLINE]"
             __tac_info "Error" "$_witness_msg" "$C_Error"
             # No swallows on the cleanup: this branch is already the loud failure,
             # and a remove or sync that also fails belongs in front of the reader.
@@ -4873,6 +4908,10 @@ function __model_use() {
     if [[ -n "$(__model_basalt_lane_pid)" ]]
     then
         __model_basalt_stop_lane || return 1
+        # The pack is no longer active; leaving its pointer standing
+        # through claim/configure/launch makes every reader resolve a
+        # model that is not serving (and the launch witness race it).
+        rm -f "$ACTIVE_LLM_FILE"
     fi
     __model_use_ensure_downloaded || return 1
     __model_use_select_backend || return 1
@@ -5047,6 +5086,11 @@ function __model_stop() {
     if [[ -f "${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}" || -f "${LLM_AUTOTUNE_LOCK_FILE:-/tmp/llm-autotune.lock}" ]]
     then
         __tac_info "CUDA" "card mark left in place (a bench/autotune run owns the card)" "$C_Dim"
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    elif [[ "$(_tac_suspend_pid "$_cuda_suspend" 2>/dev/null)" == "$$" ]]
+    then
+        rm -f "$_cuda_suspend"
+        __tac_info "CUDA" "card released — the CUDA lane may start again" "$C_Dim"
     elif _tac_suspend_held "$_cuda_suspend"
     then
         # v62: a LIVE owner holds it — leave it.  Only the holder (or a stale/dead

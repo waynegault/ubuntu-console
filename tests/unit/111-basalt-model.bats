@@ -436,3 +436,36 @@ STUB
     [ "$status" -eq 0 ] || { echo "sampler start hung/failed: $output"; return 1; }
     [[ "$output" =~ ^[0-9]+$ ]] || { echo "no sampler pid: $output"; return 1; }
 }
+
+@test "suspend: own-shell serve marker does not wedge claim; stop releases it" {
+    # 2026-12-19: GGUF claim stamps the interactive shell pid purpose=serve;
+    # the next model use from that shell refused its own hold and model
+    # stop would not release it — Wayne rm'd the marker by hand.
+    source "$REPO_ROOT/bin/_tac-bin-lib.sh"
+    export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$TMP/cuda.suspend"
+    TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
+    __llm_gpu_foreign_owner() { return 1; }
+    _tac_vram_holder_identities() { return 0; }
+    systemctl() { return 1; }
+    export LLAMA_CUDA_LANE_UNIT="" LLAMA_LANE_SPECS="" LLAMA_LANE_KEEP_UNITS=""
+    run __model_use_claim_cuda_card
+    [ "$status" -eq 0 ] || { echo "own-shell marker refused claim: $output"; return 1; }
+    [[ "$output" != *"held by a live sweep"* ]] || { echo "own hold named foreign: $output"; return 1; }
+    # Re-acquire is re-entrant for the owner pid.
+    TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+}
+
+@test "active pointer: record re-asserts over a stale Basalt pointer" {
+    # 2026-12-19 Basalt->GGUF restore: server loaded, witness found the
+    # pointer no longer recording the GGUF file and stopped the healthy
+    # server. The launch re-asserts its own pointer before failing.
+    printf 'qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt\n' > "$ACTIVE_LLM_FILE"
+    run __model_use_record_active "alpha.gguf"
+    [ "$status" -eq 0 ] || { echo "record failed: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+    rm -f "$ACTIVE_LLM_FILE"
+    run __model_use_record_active "alpha.gguf"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "alpha.gguf" ]
+}
