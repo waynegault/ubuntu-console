@@ -1,8 +1,66 @@
 # Bayesian autotune — design note
 
-Status: proposal, 2026-12-13. Companion to `docs/autotune-explained.md` and
-`docs/box-sensitive-code.md`. Nothing here is implemented yet; the sequencing
-at the end is the point.
+Status: proposal, 2026-12-13; status refreshed 2026-12-19 against
+current `main`. Companion to `docs/autotune-explained.md` and
+`docs/box-sensitive-code.md`. The original claim that nothing here is
+implemented is no longer true: several pieces now exist as tested seams
+(see "Status at refresh" below), but the modelled search is not yet
+wired into the GGUF sweep, and the sequencing at the end is still the
+point.
+
+## Status at refresh (2026-12-19)
+
+Implemented as seams, with tests, in `tools/autotune/`:
+
+- **Selection honesty / depth confirmation.**
+  `confirmation.py` re-measures top-k finalists interleaved, takes the
+  median per candidate, and reports the margin over the runner-up
+  against observed noise, separately per context depth (default depths
+  0 and 8192; depths are never pooled). `depth_probe.py` probes at
+  depth via `llama-bench -d`, `depth_confirm.py` certifies only when
+  every finalist measured at every depth, the same finalist wins at
+  each depth, and each margin exceeds noise (otherwise provisional,
+  with named reasons), and `telemetry.py` forces provisional on
+  measured clock-clamp evidence. This is reachable as
+  `tools.autotune depth-confirm`, has a shell wrapper
+  (`__autotune_depth_confirm_finalists` in
+  `scripts/11b-llm-autotune.sh`, no sweep caller yet), and the Basalt
+  lane's probe/confirm path uses the same depth-confirmation logic.
+  Wiring it into the GGUF sweep's certification is still open.
+- **Surrogate.** `surrogate.py` is a pure-logic Gaussian-process seam:
+  numeric flag features, expected improvement (or UCB) per second of
+  probe cost, noise from each probe's own stddev, certified rows at
+  full weight and provisional rows discounted (default weight 0.25).
+  It is exported and unit-tested but has no caller in the sweep yet,
+  and its prior mean is a baseline pulled toward an external claim —
+  not yet the mechanistic roofline mean, feasibility mask, or
+  residual-from-physics target proposed below.
+- **Collective prior.** `recipe_prior.py` judges external recipe
+  records identity-first (a model mismatch zeroes the similarity
+  weight) and discounts by hardware/backend/OS/precision/variant
+  mismatch. It fetches nothing and is not yet fed by a scraper; the
+  surrogate consumes this kind of similarity weight as its prior
+  discount.
+- **Multi-objective scoring.** `multi_objective.py` scores prefill,
+  decode, memory headroom and load time per depth (never pooled),
+  with explicit weights, a Pareto frontier alongside the weighted
+  ranking, and hard-constraint exclusions named rather than scored
+  around. Pure logic, exported and tested, not yet wired into
+  certification.
+- **Noise-floor analysis.** `retro.py` (CLI: `tools.autotune retro`)
+  reports within-row spread, signed second-position drift and a
+  gate replay from rows already paid for, withholding conclusions
+  below a minimum n. It changes no threshold: deriving the sweep's
+  spread/convergence constants from that floor is still open.
+
+Still not implemented: warm-start / partial pooling from certified
+rows, baseline A/B/A re-probes between phases, the mechanistic mean
+function and feasibility mask feeding the surrogate, probabilistic
+constraint models, and build-effect estimation on llama.cpp rebuilds
+(depth records carry build provenance, but nothing yet estimates or
+applies a build effect). The three-layer prior, residual-from-physics
+target, noise floor, warm-start and build-effect sections below
+remain the design argument for those steps.
 
 ## Problem
 
@@ -90,11 +148,15 @@ such prior so it can be audited and retired.
   ASUS serving configuration (4 slots). Minimum viable fix: record a
   Pareto note (decode, prefill, TTFT) in the row; better: a small
   multi-objective score at the workload's actual prompt-length mix.
+  `multi_objective.py` now provides that scoring seam (per depth,
+  Pareto frontier included); wiring it into the row/certification is
+  the remaining step.
 
 ## Selection honesty (prerequisite, not optional)
 
-Bayesian machinery fed biased selection is confidently wrong. Before any
-surrogate work:
+Bayesian machinery fed biased selection is confidently wrong. The
+surrogate seam now exists; before it is allowed to drive the sweep,
+selection honesty has to be wired in, not just available:
 
 1. **Top-k interleaved re-measurement.** Re-measure the top 3-5 candidates
    interleaved, median-of-5 each, select on that, and record the margin
@@ -126,16 +188,30 @@ weekly — without paying full re-certification each time, and it turns
 
 ## Sequencing
 
-1. Top-k interleaved re-measurement + margin recording. (Selection honesty.)
-2. Noise floor per box from `autotune-history.jsonl`; derived thresholds.
-3. Warm start / partial pooling from certified rows. (Empirical prior.)
+1. Top-k interleaved re-measurement + margin recording. (Selection
+   honesty.) Seam implemented (`confirmation.py`, `depth_probe.py`,
+   `depth_confirm.py`, `telemetry.py`); GGUF-sweep wiring outstanding.
+2. Noise floor per box from `autotune-history.jsonl`; derived
+   thresholds. Analysis seam implemented (`retro.py`); derived
+   thresholds outstanding.
+3. Warm start / partial pooling from certified rows. (Empirical
+   prior.) Not implemented; `recipe_prior.py` covers only the
+   collective layer.
 4. Mechanistic mean function + feasibility mask from sizing/roofline.
-5. GP surrogate + cost-aware acquisition, residual-from-physics target.
-6. Build-effect estimation wired into the rebuild path.
+   Sizing/roofline arithmetic exists (`sizing.py`, `estimate.py`);
+   feeding it to the surrogate as mean/mask is outstanding.
+5. GP surrogate + cost-aware acquisition, residual-from-physics
+   target. GP seam implemented (`surrogate.py`, EI/UCB per probe
+   cost); residual-from-physics target and sweep wiring outstanding.
+6. Build-effect estimation wired into the rebuild path. Not
+   implemented.
 
 Each step pays for itself in launches saved before the next is built.
 Steps 1-3 need no new dependencies; step 5 should be judged against the
-launch budget it actually saves on both boxes, not on elegance.
+launch budget it actually saves on both boxes, not on elegance. The
+seams landing ahead of their wiring does not change that order: a
+surrogate that drives probes before selection honesty and the noise
+floor are in the loop would optimise the winner's curse faster.
 
 ## Risks and open questions
 
