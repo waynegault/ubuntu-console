@@ -1,19 +1,104 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 49
-#   v49 (2026-11-20): __autotune_split_shards_missing — the shards a split GGUF's own
-#     -NNNNN-of-NNNNN name requires and its directory does not hold (AUTOTUNE-SHARD-001).  A
-#     half-downloaded set reached the launch, failed to load, and was reported as "unsupported
-#     model" — a durable verdict about the model drawn from an unfinished download, which
-#     bin/llm-archive-unusable.sh may act on.  __autotune_staged_shard_bytes already sums the
-#     shards it FINDS, so it silently sizes a partial set as if it were the whole model; this
-#     helper is the test that says the set is not the whole model.  Pure (no logging, no
-#     profile deps) so a test can drive it against fixture shards.  __autotune_fa_retry also
-#     gains an incomplete_download arm: no flag pair makes an absent file loadable, so an
-#     FA-off retry would only spend a CUDA cycle and record the row as a load failure.
-#     Ported onto current main from fix/autotune-shard-attr.
-# Module Version: 48
+# Module Version: 65
+#   v65 (2026-12-19): __autotune_split_shards_missing / __autotune_split_refusal — the shards
+#     a split GGUF's own -NNNNN-of-NNNNN name requires and its directory does not hold
+#     (AUTOTUNE-SHARD-001, PR #3 updated onto current main; suite renumbered 91 -> 112).
+#     A half-downloaded set reached the launch, failed to load, and was reported as
+#     "unsupported model" — a durable verdict about the model drawn from an unfinished
+#     download, which bin/llm-archive-unusable.sh may act on.  __autotune_staged_shard_bytes
+#     already sums the shards it FINDS, so it silently sizes a partial set as if it were the
+#     whole model; these helpers are the test that says the set is not the whole model.
+#     Pure (no logging, no profile deps) so a test can drive them against fixture shards.
+#     __autotune_fa_retry also gains an incomplete_download arm: no flag pair makes an absent
+#     file loadable, so an FA-off retry would only spend a CUDA cycle and record the row as
+#     a load failure.
+# Module Version: 64
+#   v64 (2026-12-15): v63's export is WITHDRAWN — it was the wrong site.
+#     v63 exported the KV budget and MiB/1k from this function's locals so the ctx ceiling could
+#     use them.  Measured 23:19 the same evening, the clamp saw an empty pair and returned 0, so
+#     the climb went to ctx 61,440 again and the log carried no "ctx ceiling:" line at all: these
+#     are a DIFFERENT quantity (a VRAM-derived start floor, not the printed KV budget) on a
+#     different code path.  The export now lives in autotune-model.sh where BUDGET and the
+#     geometry are derived and printed, so the clamp uses exactly the numbers a reader sees.
+#     The lesson is the one that keeps recurring: export from the deriving source, not from a
+#     local that merely looks like it.  This function's figures are unchanged.
+#   v63 (2026-12-15): the KV budget and the KV cost per 1k are EXPORTED, so the ceiling can
+#     use them.  They were locals feeding only the start floor; measured 2026-12-15 19:15,
+#     the preflight printed "kv budget 1840 MiB" and "59.36 MiB/1k" and the climb still took
+#     ctx to 61,440, where the q8_0 KV needs 3,562 MiB — the row certified 6.06 tps instead of
+#     the ~49 its empty-cache probe promised.  autotune-model.sh v233 now clamps MAX_CTX with
+#     the same pair; the debug line carries both so a run can be explained from its log.
+#   v62 (2026-12-11): ONE header per file.  The module's history was being kept as
+#     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
+#     version drifted from the canonical total; tests/unit/11-module-versions.bats
+#     refuses it.  Each duplicate header is now its `#   vNN (date):` entry, unchanged.
+#   v61 (2026-12-10): add typed Pydantic v2 __llm_autotune_profile_save_json backed by
+#     tools.autotune_record (update-registry + verify-registry) and share
+#     __llm_autotune_backup_registry across both registry save paths.
+#   v60 (2026-12-10): __llm_autotune_profile_save supports spec_type="__CLEAR__" to clear
+#     stale spec_* columns ($28-$33) when a re-tune drops speculation, fsyncs + os.replace
+#     the registry via __llm_atomic_replace_file, and verifies meas_state ($45) on read-back.
+#   v59 (2026-12-09): the v57/v56 history lines lose their own `# Module Version:` markers,
+#     so the module carries ONE anchored header.  The loader sums every anchored match, so
+#     three headers read this module as 171 rather than 58 — a miscount, not formatting —
+#     and tests/unit/11-module-versions.bats refuses the tree for it.
+#   v58 (2026-12-08): __llm_autotune_done_for_model read the backend from field 14,
+#     which is fit_target_mb — backend is field 15 (schema v7; profile_save's own
+#     writer says "$14 = fit; $15 = backend").  norm_backend("256") never matched a
+#     real backend, so the check answered "not done" for EVERY row and `model bench`
+#     re-ran a full autotune sweep on models already certified — measured live
+#     2026-12-08 on row 1, which entered a 262144-ctx probe despite autotuned=yes.
+#   v57 (2026-12-08): a complete split model is no longer refused as a short file.  Two
+#   faults made Qwen3-Coder-Next Q4_K_M (4 parts, byte-exact against the hub) refuse in
+#   pre-flight as loader_vintage after 74 s: the layout census skipped u16 values, so its
+#   split.count (u16 here) read 0 and max_blk 44 of 48 looked like a missing tail; and a
+#   split was refused even when every part sat beside part 1, although llama.cpp loads the
+#   set from part 1 by that naming convention.  The census now reads u16/u8 values, and
+#   __gguf_layout_verdict takes the file path and answers ok for a complete set.
+#   v56 (2026-12-08): the gguf_ctx insert-at-8 in profile_save and the snapshot
+#     remap now fires only on PRE-gguf_ctx rows (NF <= 49).  Keyed on NF < ncols,
+#     the engram column's arrival (header 51 wide) would have shifted every live
+#     50-field row's fields 8..50 right and blanked gguf_ctx on the next save —
+#     post-gguf_ctx short rows pad at the end instead.
+#   v55 (2026-12-07): profile_save takes engram at slot 38 and writes col 51 — the
+#     certified engram-offload verdict ("" / on / off).  An unrecognised value is
+#     DROPPED with a warning, and an empty one leaves the column alone, exactly like
+#     moe_placement at slot 37.
+#   v54 (2026-12-04): every positional read/write follows gguf_ctx (8), inserted left of
+#     ctx.  profile_save records what was SERVED (ctx 9, tps 18, autotuned 19), and the
+#     remap normalises a pre-gguf_ctx row by INSERTING the blank window at 8 before it
+#     pads the tail — appending instead would leave ctx at 8 and misread every field.
+#   v53 (2026-11-25): profile_save takes moe_placement at slot 37 and writes col 49, in the
+#     forms 01-constants documents; an unrecognised value is DROPPED with a warning rather
+#     than stored as a label, and an empty one leaves the column alone.
+#   v52 (2026-11-25): add __autotune_batch_descent <batch> <ubatch> so an OOM during
+#     context discovery, climb, or filled-cache certification steps down one batch/ubatch
+#     rung (preserving ubatch <= batch down to 256:128) at the SAME ctx before descending
+#     the context window.
+#   v51 (2026-11-24): the GGUF layout census, and what it cost to write.  Two autotune
+#     rows failed on load-time tensor checks that their own headers decided: Calme-4x7B-MoE
+#     (row 1) was a pre-2024 per-expert conversion — hash-perfect, per the Hub LFS oid, so
+#     re-fetching it could never help — and Inkling-2-Mini (row 4) declared
+#     block_count=48 over physical blocks 0..23, where 24 physical blocks looped over
+#     [6,18) three times IS its 48 cache slots.  __gguf_layout_census reads the header in
+#     its own 128 MB window and reports declared blocks, split.count, the highest physical
+#     blk.<N> and the tensor count; __gguf_layout_verdict turns that into ok/short/split/
+#     unknown.  Deliberately a SEPARATE reader, not a mode on __gguf_metadata: that is every
+#     row's hot path (256 KB, ~47 ms), and threading the census through its awk walk broke
+#     the program three times in one session.
+#     Two awk traps are recorded here because each cost a debugging round: `split` is an awk
+#     BUILTIN, so assigning it is a syntax error (the variable is n_split); and a line of the
+#     form `function u32(p) {` is read by the §18.3 9.5 ratchet as a SHELL definition with no
+#     comment above it, so the awk helper carries a comment line directly above its definition.
+#     max_blk -1/-2 mean "not measured"/"walk stopped", and the verdict maps both to unknown,
+#     never to a pass.
+#   v50 (2026-11-23): capture --version stderr in __llm_llama_build_id (build 667 logs on stderr);
+#     accept float accept_len values in __autotune_spec_worth_keeping; add optional slots 35/36
+#     (mmap_mode, flash_attn) to __llm_autotune_profile_save.
+#   v49 (2026-11-21): normalise warn to `function warn()` so the module uses one function
+#     declaration style throughout (inspection 8.2.1).
 #   v48 (2026-11-18): fix positional argument collision in __llm_autotune_profile_save where
 #     threads_override read ${29:-} (colliding with meas_drift_pct) instead of ${34:-} (the
 #     position autotune-model.sh passes $TUNE_THREADS in), and remove the duplicate
@@ -131,7 +216,7 @@ __TAC_MOD_11B_LLM_AUTOTUNE_LOADED=1
 # warn — the module's ONE stderr path, so every warning has the same shape and a caller can
 # grep it (style item 10.7).  Nothing in this module writes to stderr by hand.
 # ---------------------------------------------------------------------------
-warn() { printf '%s\n' "$*" >&2; }
+function warn() { printf '%s\n' "$*" >&2; }
 
 # ---------------------------------------------------------------------------
 # __llm_llama_build_id <binary> — the build the MEASURING binary reports, as it reports it.
@@ -152,7 +237,7 @@ function __llm_llama_build_id() {
     [[ -n "$bin" ]] || return 0
     # A binary that cannot report its version yields an empty id; a guess is worse than empty.
     # swallow-ok: an unreadable or non-versioned binary leaves out empty, which records no build id
-    out="$("$bin" --version 2>/dev/null | sed -n '1s/^version: *//p')" || out=""
+    out="$("$bin" --version 2>&1 | sed -n 's/^version: *//p' | head -n 1)" || out=""
     printf '%s\n' "$out"
 }
 
@@ -353,6 +438,43 @@ function __autotune_descent_candidates() {
 }
 
 # ---------------------------------------------------------------------------
+# __autotune_batch_descent <batch> <ubatch> — the next SMALLER batch/ubatch pair, or
+#   empty when there is nothing smaller to try.
+#   stdout: "batch:ubatch" | ""
+#
+# WHY A BATCH DESCENT EXISTS (2026-11-25, Wayne's decision).  The sweep treats an OOM
+# as one diagnosis and moves to the next ctx.  Measured on row 4 at 00:19: the SAME ctx
+# that had just served 28.8 tps at 1024/512 and 28.8 tps at 512/128 died at 1024/512
+# allocating a 101,566 MiB compute buffer — the batch, not the window, was too large.
+# Marking that combo OOM discards a config the model can serve, so an OOM now buys one
+# smaller pair at the same ctx before anything descends.  The ladder honours the
+# ubatch <= batch invariant the candidate space enforces, and it stops at 256/128: below
+# that the prefill is slow enough that the descent is worth more than the pair.
+# Pure arithmetic — no card, no registry — so it is unit-tested beside the ctx bounds.
+# ---------------------------------------------------------------------------
+function __autotune_batch_descent() {
+    local b="${1:-0}" u="${2:-0}"
+
+    if ! [[ "$b" =~ ^[0-9]+$ ]] || ! [[ "$u" =~ ^[0-9]+$ ]]; then
+        warn "WARN: batch descent asked for '$1:$2', which is not two integers — no smaller pair"
+        return 0
+    fi
+
+    if (( u > 128 )); then
+        local nu=$(( u / 2 ))
+        (( nu > b )) && nu=$b
+        printf '%s:%s\n' "$b" "$nu"
+        return 0
+    fi
+    if (( b > 256 )); then
+        # The batch halves WITH its ubatch, so the pair stays inside ubatch <= batch.
+        printf '%s:%s\n' $(( b / 2 )) $(( u < b / 2 ? u : b / 2 ))
+        return 0
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # __autotune_fa_retry — should a failed launch be retried with --flash-attn off?
 #   args: fail_type (load_fail|oom|other)  fa_state (on|off)  kv_v (cache-type-v)
 #   stdout: retry | descend | noop | stop | fa_required
@@ -459,11 +581,11 @@ function __autotune_oom_evidence() {
 # ---------------------------------------------------------------------------
 function __autotune_spec_worth_keeping() {
     local accept_len="${1:-0}" accept_rate="${2:-}"
-    [[ "$accept_len" =~ ^[0-9]+$ ]] || return 1
-    (( accept_len > 0 )) || return 1
-    if [[ -n "$accept_rate" ]] && [[ "$accept_rate" =~ ^[0-9]+([.][0-9]+)?$ ]]
-    then
-        [[ "$accept_rate" != "0" && "$accept_rate" != "0.0" ]] || return 1
+    [[ "$accept_len" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+    awk -v al="$accept_len" 'BEGIN{exit !(al + 0 > 0)}' || return 1
+    if [[ -n "$accept_rate" ]]; then
+        [[ "$accept_rate" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+        awk -v ar="$accept_rate" 'BEGIN{exit !(ar + 0 > 0)}' || return 1
     fi
     return 0
 }
@@ -502,7 +624,7 @@ function __llm_backend_normalize() {
 # ---------------------------------------------------------------------------
 # __llm_autotune_done_for_model — Check autotune status for a model/backend.
 # models.conf schema (single supported format):
-# ...|backend(14)|mmap_mode(15)|flash_attn(16)|tps(17)|autotuned(18)|...
+# ...|fit_target_mb(14)|backend(15)|mmap_mode(16)|flash_attn(17)|tps(18)|autotuned(19)|...
 # @returns 0 when autotuned=yes for the requested backend, 1 otherwise.
 # ---------------------------------------------------------------------------
 function __llm_autotune_done_for_model() {
@@ -538,13 +660,119 @@ function __llm_autotune_done_for_model() {
         }
         $3==f {
             found=1
-            row_backend=norm_backend($14)
-            if ($18 == "yes" && (want_backend == "" || row_backend == want_backend)) exit 0
+            row_backend=norm_backend($15)
+            if ($19 == "yes" && (want_backend == "" || row_backend == want_backend)) exit 0
             exit 1
         }
         END   {if (!found) exit 1}
     # swallow-ok: an unreadable or absent registry file returns non-zero (not autotuned)
     ' "$LLM_REGISTRY" 2>/dev/null
+}
+
+# __llm_atomic_replace_file <tmp> <dest> — fsync tmp and atomically replace dest via mv.
+function __llm_atomic_replace_file() {
+    local _tmp="$1" _dest="$2"
+    if [[ -n "${TAC_PYTHON:-}" && -x "${TAC_PYTHON}" ]]; then
+        "$TAC_PYTHON" - "$_tmp" <<'PY' || return 1
+import os, sys
+with open(sys.argv[1], "r+b") as fh:
+    fh.flush()
+    os.fsync(fh.fileno())
+PY
+    fi
+    mv "$_tmp" "$_dest"
+}
+
+# ---------------------------------------------------------------------------
+# __llm_autotune_backup_registry — copy LLM_REGISTRY into backups/ and prune >50.
+# ---------------------------------------------------------------------------
+function __llm_autotune_backup_registry() {
+    local profile_file="$1"
+    local _backup_dir _bk_dest _bk_err _old_backup
+    _backup_dir="$(dirname "$profile_file")/backups"
+    mkdir -p "$_backup_dir"
+    _bk_dest="$_backup_dir/models.conf.$(date +%Y%m%d-%H%M%S)"
+    if ! _bk_err=$(cp "$profile_file" "$_bk_dest" 2>&1); then
+        warn "autotune: backup FAILED ($_bk_err) — continuing with no rollback copy at $_bk_dest"
+    fi
+    while IFS= read -r _old_backup
+    do
+        # swallow-ok: rm stderr is replaced by the explicit warn helper on the same line
+        rm -f -- "$_old_backup" 2>/dev/null || warn "autotune: could not prune old backup $_old_backup"
+    done < <(
+        # swallow-ok: an unreadable backup dir yields no files to prune
+        find "$_backup_dir" -maxdepth 1 -type f -name 'models.conf.*' -printf '%T@|%p\n' 2>/dev/null \
+            | sort -t'|' -k1,1nr \
+            | tail -n +51 \
+            | cut -d'|' -f2-
+    )
+}
+
+# ---------------------------------------------------------------------------
+# __llm_autotune_record_python — locate .venv Python and repo root for tools.autotune_record.
+# ---------------------------------------------------------------------------
+function __llm_autotune_record_python() {
+    local _mod_repo _rec_repo _py=""
+    _mod_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    _rec_repo="${TAC_HARNESS_ORIG_REPO:-${TACTICAL_REPO_ROOT:-$_mod_repo}}"
+    if ! declare -F _tac_python_path >/dev/null 2>&1 && [[ -f "$_rec_repo/tools/python-runtime.sh" ]]; then
+        # shellcheck source=../tools/python-runtime.sh
+        source "$_rec_repo/tools/python-runtime.sh"
+    fi
+    if declare -F _tac_python_path >/dev/null 2>&1; then
+        _py="$(_tac_python_path "$_rec_repo")" || return 1
+    elif [[ -x "$_rec_repo/.venv/bin/python3" ]]; then
+        _py="$_rec_repo/.venv/bin/python3"
+    else
+        return 1
+    fi
+    printf '%s|%s\n' "$_py" "$_rec_repo"
+}
+
+# ---------------------------------------------------------------------------
+# __autotune_depth_confirm_finalists — depth confirmation for sweep finalists.
+# The sweep explores at empty context; a finalist fastest at depth 0 can
+# collapse at working depth (ASUS Llama-3.2-1B: tg 276.0 -> 197.3 tps,
+# depth 0 -> 8192). After the sweep picks top-k finalists, call this to
+# probe each at depths 0,8192 via llama-bench and confirm a winner per
+# depth (tools.autotune depth-confirm). llama-bench discovery is the
+# Python side's job ($AUTOTUNE_LLAMA_BENCH, PATH, ~/llama.cpp builds);
+# AUTOTUNE_LLAMA_BENCH may be set by the host profile.
+# Signature: __autotune_depth_confirm_finalists <model> <out.json> <finalist>...
+#   finalist = NAME[=EXTRA llama-bench args], e.g. 'q8kv=-ctk q8_0 -ctv q8_0'
+# @returns 0 certified at depth, 3 provisional (JSON record still written;
+#   caller must not certify), 1 could not run (no record; fail soft, warn).
+# ---------------------------------------------------------------------------
+function __autotune_depth_confirm_finalists() {
+    local _model="${1:-}" _out="${2:-}"
+    if [[ -z "$_model" || -z "$_out" || $# -lt 3 ]]; then
+        warn "autotune: depth-confirm needs <model> <out.json> <finalist>..."
+        return 1
+    fi
+    shift 2
+    local _py_repo _py _repo
+    _py_repo="$(__llm_autotune_record_python)" || {
+        warn "autotune: depth-confirm skipped — no .venv Python located; result stays provisional"
+        return 1
+    }
+    _py="${_py_repo%%|*}"
+    _repo="${_py_repo#*|}"
+    local -a _args=(--model "$_model" --depths "${AUTOTUNE_DEPTH_CONFIRM_DEPTHS:-0,8192}"
+        --reps "${AUTOTUNE_DEPTH_CONFIRM_REPS:-3}" --out "$_out")
+    local _f
+    for _f in "$@"; do
+        _args+=(--finalist "$_f")
+    done
+    [[ -n "${AUTOTUNE_LLAMA_BENCH:-}" ]] && _args+=(--llama-bench "$AUTOTUNE_LLAMA_BENCH")
+    PYTHONPATH="$_repo" "$_py" -m tools.autotune depth-confirm "${_args[@]}"
+    local _rc=$?
+    if [[ $_rc -eq 3 ]]; then
+        warn "autotune: depth confirmation PROVISIONAL (see $_out) — do not certify on empty-context probes alone"
+    elif [[ $_rc -ne 0 ]]; then
+        warn "autotune: depth confirmation could not run (rc=$_rc) — result stays provisional"
+        return 1
+    fi
+    return $_rc
 }
 
 # ---------------------------------------------------------------------------
@@ -569,7 +797,8 @@ function __llm_autotune_done_for_model() {
 #       [spec_type] [spec_draft_model] [spec_n_max] [spec_ngl] [spec_device]
 #       [spec_accept_len] [workload] [ttft_ms] [meas_load] [meas_n]
 #       [meas_spread_pct] [meas_drift_pct] [meas_state] [ctx_policy]
-#       [llama_build] [gpu_carve] [threads_override]
+#       [llama_build] [gpu_carve] [threads_override] [mmap_mode] [flash_attn]
+#       [moe_placement] [engram]
 #   Profile 1 (existing columns) = max-ctx config; prefill_tps (col 21) is its
 #   prompt-eval throughput. Profile 2 (cols 22-26) = max-decode-TPS config for
 #   interactive flows. kv_quant (col 5, "QUANT/type-k/type-v"), ngl (col 7)
@@ -622,11 +851,32 @@ function __llm_autotune_profile_save() {
     # had, and what a skipped probe must do rather than silently resetting the column.
     # Slot 34 (after gpu_carve at 33); slot 29 is meas_drift_pct.
     local threads_override="${34:-}"
+    local mmap_mode_override="${35:-}"
+    local flash_attn_override="${36:-}"
+    # moe_placement (col 49) — where this row's EXPERT weights live.  Slot 37, after the
+    # three overrides, so no existing positional caller shifts.  Empty means "this caller has
+    # no placement to report" and the awk leaves the column ALONE, exactly like gpu_carve: a
+    # caller that did not place the experts must not erase the placement a measured run
+    # recorded.
+    local moe_placement="${37:-}"
+    # engram (col 51) — the certified per-layer-embedding offload verdict.  Slot 38,
+    # after moe_placement, so no existing positional caller shifts.  Empty means "this
+    # caller has no verdict to report" and the awk leaves the column ALONE: a re-tune
+    # that never reached the sweep must not erase a recorded choice.
+    local engram="${38:-}"
     if [[ -n "$threads_override" ]] && [[ ! "$threads_override" =~ ^[1-9][0-9]*$ ]]
     then
         warn "  ERROR: threads must be a positive integer (got '$threads_override')"
         return 1
     fi
+    case "$mmap_mode_override" in
+        ""|auto|on|off) ;;
+        *) mmap_mode_override="" ;;
+    esac
+    case "$flash_attn_override" in
+        ""|on|off) ;;
+        *) flash_attn_override="" ;;
+    esac
     local profile_file="$LLM_REGISTRY"
 
     # $1 is a row NUMBER or a model FILE name; both are accepted so existing callers
@@ -665,7 +915,10 @@ function __llm_autotune_profile_save() {
     [[ "$p2_prefill" =~ ^[0-9]+(\.[0-9]+)?$ ]] || p2_prefill=""
     kv_quant=$(__llm_autotune_sanitize_token "$kv_quant")
     [[ "$ngl" =~ ^[0-9]+$ ]] || ngl=""
+    local _clear_spec=0
+    [[ "$spec_type" == "__CLEAR__" ]] && _clear_spec=1
     spec_type=$(__llm_autotune_sanitize_token "$spec_type")
+    (( _clear_spec == 1 )) && spec_type="__CLEAR__"
     spec_draft_model=$(__llm_autotune_sanitize_token "$spec_draft_model")
     [[ "$spec_n_max" =~ ^[0-9]+$ ]] || spec_n_max=""
     [[ "$spec_ngl" =~ ^[0-9]+$ ]] || spec_ngl=""
@@ -689,6 +942,26 @@ function __llm_autotune_profile_save() {
     # carve", and the awk below then leaves the column ALONE — a caller that cannot read the
     # card must not erase the pool a measured run recorded.
     [[ "$gpu_carve" =~ ^[0-9]+$ ]] || gpu_carve=""
+    # moe_placement (col 49): accepted in exactly the forms the header documents, anything
+    # else DROPPED rather than written.  A rejected value is reported, not silently discarded:
+    # a placement label that did not land is a row mislabelled as GPU-only, which is the
+    # reading this column exists to prevent.
+    if [[ -n "$moe_placement" ]] \
+        && ! [[ "$moe_placement" =~ ^(cpu-moe(:[0-9]+)?|tensor|moe-cache:[0-9]+(,(0\.[0-9]+|1(\.0+)?))?)$ ]]
+    then
+        warn "  ERROR: moe_placement '$moe_placement' is not a recorded form" \
+             "(cpu-moe, cpu-moe:N, tensor, moe-cache:MiB[,share]) — column left unchanged"
+        moe_placement=""
+    fi
+    # engram (col 51): the only recorded verdicts are on/off — anything else is a
+    # caller bug, dropped with a warning like moe_placement rather than stored.
+    case "$engram" in
+        ""|on|off) ;;
+        *)
+            warn "  ERROR: engram '$engram' is not a recorded verdict (on|off) — column left unchanged"
+            engram=""
+            ;;
+    esac
 
     # Registry hygiene: persist measured floats at a maximum of 2 decimal
     # places. The server timings carry full float64 precision (e.g. prefill
@@ -705,31 +978,8 @@ function __llm_autotune_profile_save() {
     # 17 (tps), 18 (autotuned); optional 5 (kv quant), 7 (ngl), 21-26
     # (prefill + profile 2). Legacy 20-column rows are padded to 26 so the
     # registry converges to the v4 schema on first save.
-    # Auto-backup registry before mutating, so 3 days of tuning data
-    # is never lost to a single command (model scan, machine reboot, etc.).
-    local _backup_dir
-    _backup_dir="$(dirname "$profile_file")/backups"
-    mkdir -p "$_backup_dir"
-    # A failed backup must not refuse the write — the row's own read-back is what decides that —
-    # but it must not be SILENT either: this copy is the only rollback before the mutation below,
-    # and the old `|| true` reported success whether or not a backup existed.
-    _bk_dest="$_backup_dir/models.conf.$(date +%Y%m%d-%H%M%S)"
-    if ! _bk_err=$(cp "$profile_file" "$_bk_dest" 2>&1); then
-        warn "autotune: backup FAILED ($_bk_err) — continuing with no rollback copy at $_bk_dest"
-    fi
-    # Keep only the 50 most recent backups
-    while IFS= read -r _old_backup
-    do
-        # -f: a backup a concurrent run already pruned is gone, which is the state sought.
-        # swallow-ok: rm stderr is replaced by the explicit warn helper on the same line
-        rm -f -- "$_old_backup" 2>/dev/null || warn "autotune: could not prune old backup $_old_backup"
-    done < <(
-        # swallow-ok: an unreadable backup dir yields no files to prune
-        find "$_backup_dir" -maxdepth 1 -type f -name 'models.conf.*' -printf '%T@|%p\n' 2>/dev/null \
-            | sort -t'|' -k1,1nr \
-            | tail -n +51 \
-            | cut -d'|' -f2-
-    )
+    # Auto-backup registry before mutating via shared helper.
+    __llm_autotune_backup_registry "$profile_file"
 
     local _thread_cap="${LLAMA_THREAD_CAP:-6}"
     [[ "$_thread_cap" =~ ^[0-9]+$ ]] || _thread_cap=6
@@ -769,8 +1019,12 @@ function __llm_autotune_profile_save() {
         -v ctx_policy_val="$ctx_policy" \
         -v llama_build_val="$llama_build" \
         -v gpu_carve_val="$gpu_carve" \
+        -v moe_placement_val="$moe_placement" \
+        -v engram_val="$engram" \
         -v thread_cap="$_thread_cap" \
         -v threads_override="$_threads_override" \
+        -v mmap_val="$mmap_mode_override" \
+        -v fa_val="$flash_attn_override" \
         -v header="$LLM_REGISTRY_HEADER" \
         'BEGIN {
             OFS="|"
@@ -785,13 +1039,25 @@ function __llm_autotune_profile_save() {
             # Pad legacy rows to the CURRENT schema (ncols, from the header) BEFORE
             # any field writes — awk extends NF only as far as the highest assigned
             # column, so a later write would otherwise cap the padded row at that
-            # column.
-            if (NF >= 20 && NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
+            # column.  A pre-gguf_ctx row has ctx AT 8 (the schema width before the
+            # column existed was 49 fields, so NF <= 49 is exactly that case), so the
+            # blank window is INSERTED there (shifting 8..oldNF up by one); appending
+            # instead would leave ctx at 8 and misread every field after it.  A
+            # post-gguf_ctx row short of the header — every live row the day the
+            # engram column landed — is missing TRAILING columns only, so it pads at
+            # the end; an insert at 8 would shift every field right and blank
+            # gguf_ctx.
+            if (NF <= 49) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
+            else if (NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
             if ($3 == f) {
-                $8 = ctx; $10 = batch; $11 = ubatch; $12 = parallel
-                $13 = fit; $14 = backend
-                if ($16 == "") $16 = "on"
-                $17 = tps_val
+                # gguf_ctx (8) belongs to the model FILE and is written by scan, never
+                # here: a save records what was SERVED (ctx, 9), not the ceiling it was
+                # measured under.
+                $9 = ctx; $11 = batch; $12 = ubatch; $13 = parallel
+                $14 = fit; $15 = backend
+                if (mmap_val != "") $16 = mmap_val
+                if (fa_val != "") { $17 = fa_val } else if ($17 == "") { $17 = "on" }
+                $18 = tps_val
                 # Field 18 is the SCOPE key, not merely a flag: the --all-but-done
                 # selector in bin/autotune-rows.sh takes rows whose field 18 is neither
                 # "yes" nor "slow".  A row below LLM_MIN_TPS at EVERY ctx is DONE — it was
@@ -800,80 +1066,94 @@ function __llm_autotune_profile_save() {
                 # 39.8 GB 70B plateaued at 5.5-6.2 tps across 4096..131072, 13 probes).
                 # The caller sets AUTOTUNE_SAVE_STATE=slow for that verdict; anything else
                 # keeps "yes", so a certified save is unchanged.
-                $18 = (ENVIRON["AUTOTUNE_SAVE_STATE"] == "slow" ? "slow" : "yes")
+                $19 = (ENVIRON["AUTOTUNE_SAVE_STATE"] == "slow" ? "slow" : "yes")
                 if (kv_quant_val != "") $5 = kv_quant_val
                 if (ngl_val != "") $7 = ngl_val
-                if (prefill_val != "") $21 = prefill_val
+                if (prefill_val != "") $22 = prefill_val
                 if (p2_ctx_val != "") {
-                    $22 = p2_ctx_val; $23 = p2_batch_val; $24 = p2_ubatch_val
-                    $25 = p2_tps_val; $26 = p2_prefill_val
+                    $23 = p2_ctx_val; $24 = p2_batch_val; $25 = p2_ubatch_val
+                    $26 = p2_tps_val; $27 = p2_prefill_val
                 }
-                if (spec_type_val != "") $27 = spec_type_val
-                if (spec_draft_model_val != "") $28 = spec_draft_model_val
-                if (spec_n_max_val != "") $29 = spec_n_max_val
-                if (spec_ngl_val != "") $30 = spec_ngl_val
-                if (spec_device_val != "") $31 = spec_device_val
-                if (spec_accept_len_val != "") $32 = spec_accept_len_val
-                if (workload_val != "") $33 = workload_val
-                if (ttft_ms_val != "") $34 = ttft_ms_val
+                if (spec_type_val == "__CLEAR__") {
+                    $28 = ""; $29 = ""; $30 = ""; $31 = ""; $32 = ""; $33 = ""
+                } else {
+                    if (spec_type_val != "") $28 = spec_type_val
+                    if (spec_draft_model_val != "") $29 = spec_draft_model_val
+                    if (spec_n_max_val != "") $30 = spec_n_max_val
+                    if (spec_ngl_val != "") $31 = spec_ngl_val
+                    if (spec_device_val != "") $32 = spec_device_val
+                    if (spec_accept_len_val != "") $33 = spec_accept_len_val
+                }
+                if (workload_val != "") $34 = workload_val
+                if (ttft_ms_val != "") $35 = ttft_ms_val
                 # 2b: columns 40-44 carry the measurement provenance, one block so
                 # they are set together and a partial write cannot half-fill them.
                 if (meas_state_val != "") {
-                    $40 = meas_load_val; $41 = meas_n_val; $42 = meas_spread_val
-                    $43 = meas_drift_val; $44 = meas_state_val
+                    $41 = meas_load_val; $42 = meas_n_val; $43 = meas_spread_val
+                    $44 = meas_drift_val; $45 = meas_state_val
                 }
-                # ctx_policy (45) is written only when a verdict was requested, so a
+                # ctx_policy (46) is written only when a verdict was requested, so a
                 # caller that does not evaluate the observed profile leaves it alone.
-                if (ctx_policy_val != "") $45 = ctx_policy_val
-                # BUILD IDENTITY (46-47, card 8d144104).  Col 46 is the build the binary that
-                # MEASURED this row reported; col 47 keeps the build it replaced when a re-bench
+                if (ctx_policy_val != "") $46 = ctx_policy_val
+                # BUILD IDENTITY (47-48, card 8d144104).  Col 47 is the build the binary that
+                # MEASURED this row reported; col 48 keeps the build it replaced when a re-bench
                 # ran under a DIFFERENT one, so the older measurement stays distinguishable
-                # rather than being silently overwritten.  The same build re-saved leaves 47
+                # rather than being silently overwritten.  The same build re-saved leaves 48
                 # alone, so a repeat run does not erase the history.
                 if (llama_build_val != "") {
-                    if ($46 != "" && $46 != llama_build_val) $47 = $46
-                    $46 = llama_build_val
+                    if ($47 != "" && $47 != llama_build_val) $48 = $47
+                    $47 = llama_build_val
                 }
                 # GPU CARVE (48): the pool this measurement was taken in.  REPLACED rather than
                 # kept beside an older value — col 17 is replaced by this same save, so a carve
                 # left over from the previous run would name a pool the new figure was not
                 # measured in.
-                if (gpu_carve_val != "") $48 = gpu_carve_val
-                # THREADS (9): the tuner measured this count, so it is written where every
+                if (gpu_carve_val != "") $49 = gpu_carve_val
+                # MOE EXPERT PLACEMENT (49): where this row of experts lives.  Written only
+                # when the caller states it, so a caller with nothing to report cannot erase a
+                # placement a measured run recorded.  An empty value is therefore NOT a way to
+                # clear the column; that needs an editor on the row.  No apostrophes or double
+                # quotes below: the awk program is single-quoted and either would end it early.  No double quotes below:
+                # the awk program is single-quoted, and one would end it early.
+                if (moe_placement_val != "") $50 = moe_placement_val
+                # ENGRAM OFFLOAD VERDICT (51): on/off only, written when the sweep
+                # reached a verdict; empty leaves a previously recorded choice alone.
+                if (engram_val != "") $51 = engram_val
+                # THREADS (10): the tuner measured this count, so it is written where every
                 # launch reads it.  The CLAMP below still applies afterwards, so a probe
                 # can never store more than the host allows.
-                if (threads_override > 0) $9 = threads_override
+                if (threads_override > 0) $10 = threads_override
             }
             # SPEC-DEC-002: clamp the stored thread count to the host
             # LLAMA_THREAD_CAP (0 = uncapped, 6 on i9-12900HK P-cores).
-            if (thread_cap > 0 && $9 != "" && $9 + 0 > thread_cap) $9 = thread_cap
+            if (thread_cap > 0 && $10 != "" && $10 + 0 > thread_cap) $10 = thread_cap
             print
-        }' "$profile_file" > "${profile_file}.tmp"
+        }' "$profile_file" > "${profile_file}.tmp.$$"
 
     # Safety: never replace the registry with an empty or truncated file.
-    if [[ -s "${profile_file}.tmp" ]] && [[ "$(wc -l < "${profile_file}.tmp")" -ge 2 ]]
+    if [[ -s "${profile_file}.tmp.$$" ]] && [[ "$(wc -l < "${profile_file}.tmp.$$")" -ge 2 ]]
     then
-        mv "${profile_file}.tmp" "$profile_file" || return 1
+        __llm_atomic_replace_file "${profile_file}.tmp.$$" "$profile_file" || {
+            rm -f "${profile_file}.tmp.$$"
+            return 1
+        }
     else
-        rm -f "${profile_file}.tmp"
+        rm -f "${profile_file}.tmp.$$"
         return 1
     fi
 
     # Write verification (2026-10-12).  A registry write has silently VANISHED before
     # (2026-09-22: the row-21 retune's saved tps never persisted), and an awk whose $3
     # matched no row changed nothing and still returned 0.  Read the row BACK after the
-    # mv and fail closed unless field 17 is the requested tps and field 18 is 'yes' —
-    # and, when a ctx_policy was requested, unless field 45 is exactly that verdict too.
+    # mv and fail closed unless field 18 is the requested tps and field 19 is 'yes' —
+    # and, when a ctx_policy was requested, unless field 46 is exactly that verdict too.
     # No message here: the CALLER must treat a non-zero return as fatal, not a warning.
-    local _verified="" _v_tps="" _v_autotuned="" _v_policy="" _v_rest=""
+    local _verified="" _v_tps="" _v_autotuned="" _v_meas_state="" _v_policy=""
     if ! _verified="$(awk -F'|' -v f="$model_file" \
-            '$3 == f {print $17 "|" $18 "|" $45; exit}' "$profile_file")"; then
+            '$3 == f {print $18 "|" $19 "|" $45 "|" $46; exit}' "$profile_file")"; then
         _verified=""
     fi
-    _v_tps="${_verified%%|*}"
-    _v_rest="${_verified#*|}"
-    _v_autotuned="${_v_rest%%|*}"
-    _v_policy="${_v_rest#*|}"
+    IFS='|' read -r _v_tps _v_autotuned _v_meas_state _v_policy <<< "$_verified"
     # The expected state, not a hardcoded "yes": a below-floor save legitimately writes
     # "slow" (2026-11-03) and this verifier is what refused it — the write was correct and
     # the check insisted on the certified value.
@@ -882,9 +1162,49 @@ function __llm_autotune_profile_save() {
     if [[ "$_v_tps" != "$tps" || "$_v_autotuned" != "$_want_state" ]]; then
         return 1
     fi
+    if [[ -n "$meas_state" && "$_v_meas_state" != "$meas_state" ]]; then
+        return 1
+    fi
     if [[ -n "$ctx_policy" && "$_v_policy" != "$ctx_policy" ]]; then
         return 1
     fi
+}
+
+# ---------------------------------------------------------------------------
+# __llm_autotune_profile_save_json <json_path> — Pydantic v2 validated save + read-back.
+# ---------------------------------------------------------------------------
+function __llm_autotune_profile_save_json() {
+    local json_path="${1:-}"
+    local profile_file="$LLM_REGISTRY"
+    [[ -r "$json_path" && -f "$profile_file" ]] || return 1
+
+    local _py_pair _py _rec_repo
+    _py_pair="$(__llm_autotune_record_python)" || return 1
+    _py="${_py_pair%%|*}"
+    _rec_repo="${_py_pair#*|}"
+
+    __llm_autotune_backup_registry "$profile_file"
+    if ! PYTHONPATH="$_rec_repo" "$_py" -m tools.autotune_record update-registry \
+        --registry "$profile_file" \
+        --tmp "${profile_file}.tmp.$$" \
+        --json "$json_path" \
+        --header "$LLM_REGISTRY_HEADER" >/dev/null
+    then
+        rm -f "${profile_file}.tmp.$$"
+        return 1
+    fi
+    if [[ ! -s "${profile_file}.tmp.$$" ]] || [[ "$(wc -l < "${profile_file}.tmp.$$")" -lt 2 ]]
+    then
+        rm -f "${profile_file}.tmp.$$"
+        return 1
+    fi
+    __llm_atomic_replace_file "${profile_file}.tmp.$$" "$profile_file" || {
+        rm -f "${profile_file}.tmp.$$"
+        return 1
+    }
+    PYTHONPATH="$_rec_repo" "$_py" -m tools.autotune_record verify-registry \
+        --registry "$profile_file" \
+        --json "$json_path" || return 1
 }
 
 # (Removed 2026-09-20: __llm_autotune_verify_winner — its only caller was deleted in
@@ -946,7 +1266,7 @@ function __llm_autotune_mark_state() {
         $1 == "#" { next }
         {
             if (NF >= 20 && NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
-            if ($3 == f) { $44 = st }
+            if ($3 == f) { $45 = st }
             print
         }' "$LLM_REGISTRY" > "$_reg_tmp" || { rm -f "$_reg_tmp"; return 1; }
 
@@ -961,7 +1281,7 @@ function __llm_autotune_mark_state() {
     # Read the row BACK: an awk whose $3 matched nothing changed nothing and still exits 0
     # (the same trap the profile save closed on 2026-10-12).
     local _v_state
-    _v_state=$(awk -F'|' -v f="$model_file" '$3 == f {print $44; exit}' "$LLM_REGISTRY")
+    _v_state=$(awk -F'|' -v f="$model_file" '$3 == f {print $45; exit}' "$LLM_REGISTRY")
     [[ "$_v_state" == "$state" ]] || return 1
     return 0
 }
@@ -1016,7 +1336,7 @@ function __autotune_model_bytes() {
 # boolean: the refusal names the files.
 #
 # Siblings are looked for beside the named file, never in the store root: a nested download's
-# shards live in its own directory (11e v95 reunites a family, but a family that was never
+# shards live in its own directory (11e reunites a family, but a family that was never
 # complete has nothing to reunite).
 #
 # Pure on purpose — no logging, no profile dependencies — so a test can drive it against
@@ -1046,7 +1366,7 @@ function __autotune_split_shards_missing() {
 #
 # Pure on purpose: every input is an argument, nothing here touches the card, the registry or
 # the ledger, so the rule can be unit-tested without a GPU and without running the script
-# (tests/unit/91-autotune-split-shard.bats).
+# (tests/unit/112-autotune-split-shard.bats).
 function __autotune_split_refusal() {
     local path="${1:-}" _missing _count _expected=0 _present _list
     declare -f __autotune_split_shards_missing &>/dev/null || return 0
@@ -1215,6 +1535,203 @@ function __kv_geometry_known() {
 }
 
 # ---------------------------------------------------------------------------
+# __gguf_layout_verdict — is this file ONE model this build can load?
+#   args: block_count split_count max_blk   stdout: ok | short | split | unknown
+# A PURE predicate, like __kv_geometry_known, so the caller owns the wording.
+#
+#   short   — the header declares N blocks and the highest physical block index is
+#             below N-1, i.e. the file is missing its tail.  Measured 2026-11-24 on
+#             Inkling-2-Mini (declared 48, physical 0..23): the loader reports
+#             "check_tensor_dims: tensor 'blk.24.attn_q.weight' not found", which names
+#             the FIRST absent layer and never says the file is short.  It also reads
+#             as a loader/build problem, so the operator re-downloads the same revision
+#             or rebuilds llama.cpp — neither of which can fix a truncated file.
+#   split   — split.count > 1, so this file is one shard of a multi-part model.  It can
+#             only load beside its siblings; alone it looks exactly like `short`.
+#   unknown — max_blk is not a measurement (-1 = the census never reached the tensor
+#             table, -2 = it stopped part-way).  A LOW maximum would read as a pass, so
+#             an absent measurement must never be reported as one.
+#
+# Why declared-vs-physical and not tensor NAMES: this is the check that needs no table
+# of what llama.cpp currently calls a tensor, so it cannot itself go stale.  It catches
+# the Inkling class (geometry disagreeing with the file).  It does NOT catch a
+# same-geometry, different-layout conversion such as Calme-4x7B-MoE's per-expert vs
+# _exps naming — that class is only decidable by loading, and the loader_vintage message
+# carries the diagnosis.
+# ---------------------------------------------------------------------------
+function __gguf_layout_verdict() {
+    local blocks="${1:-}" split="${2:-}" max_blk="${3:-}"
+    [[ "$blocks"  =~ ^[0-9]+$ ]] || blocks=0
+    [[ "$split"   =~ ^[0-9]+$ ]] || split=0
+    [[ "$max_blk" =~ ^-?[0-9]+$ ]] || max_blk=-1
+    if (( split > 1 )); then
+        # A SPLIT IS BROKEN ONLY WHEN A PART IS MISSING (v57).  llama.cpp loads part 1 by
+        # naming convention when every `-0000N-of-0000M` sibling sits beside it, so the path
+        # decides: measured 2026-12-08, Qwen3-Coder-Next Q4_K_M's four parts were all present
+        # and the row was still refused as "a shard cannot load alone".
+        if [[ -n "${4:-}" ]] && __gguf_split_set_complete "${4}" "$split"; then
+            printf 'ok\n'
+        else
+            printf 'split\n'
+        fi
+        return 0
+    fi
+    if (( blocks <= 0 || max_blk < 0 )); then
+        printf 'unknown\n'
+        return 0
+    fi
+    if (( max_blk < blocks - 1 )); then
+        printf 'short\n'
+    else
+        printf 'ok\n'
+    fi
+}
+
+# __gguf_split_set_complete <path> <count> — do all the shards of a split sit beside <path>?
+# llama.cpp's naming is <prefix>-NNNNN-of-MMMMM.gguf, and it loads the set from part 1, so a
+# part-1 whose declared count matches and whose siblings are all present is loadable.
+function __gguf_split_set_complete() {
+    local path="${1:-}" count="${2:-}" dir base prefix declared i cand
+    [[ -n "$path" && "$count" =~ ^[0-9]+$ ]] || return 1
+    [[ -f "$path" ]] || return 1
+    dir="$(dirname -- "$path")"
+    base="$(basename -- "$path")"
+    [[ "$base" =~ ^(.+)-[0-9]{5}-of-([0-9]{5})\.gguf$ ]] || return 1
+    prefix="${BASH_REMATCH[1]}"
+    declared="${BASH_REMATCH[2]}"
+    (( 10#$declared == count )) || return 1
+    for (( i = 1; i <= count; i++ )); do
+        printf -v cand '%s/%s-%05d-of-%05d.gguf' "$dir" "$prefix" "$i" "$count"
+        [[ -f "$cand" ]] || return 1
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# __gguf_layout_census <file> — the compatibility census, one line:
+#   block_count|split_count|max_blk|n_tensors
+# max_blk is the highest physical `blk.<N>` index found in the tensor table:
+#   -1  the census could not read the header at all (no measurement)
+#   -2  the metadata or the table could not be walked to the end (incomplete)
+# Neither is ever reported as a number, because a low maximum reads as a pass.
+#
+# A PURPOSE-BUILT reader rather than a mode on __gguf_metadata, because that function
+# is the estimator's hot path (every row pays for it, and its 256 KB window costs ~47 ms
+# while a 128 MB one cost ~25 s) and a threaded mode through its awk walk proved
+# fragile: three separate splices broke the program.  Here the whole program is one
+# function's own body, so a parse error is immediate and local.
+#
+# Why a tensor-table walk at all: the loader reports an absent LAYER, never an incomplete
+# file.  Measured 2026-11-24, Inkling-2-Mini declared inkling2.block_count=48 over
+# physical blocks 0..23 and llama.cpp said only
+# "check_tensor_dims: tensor 'blk.24.attn_q.weight' not found" — which reads as a stale
+# build and sends the operator to rebuild llama.cpp against a file that cannot load.
+# It deliberately does NOT try to catch a same-geometry layout change (Calme-4x7B-MoE's
+# per-expert tensors vs llama.cpp's `_exps` naming): that is only decidable by loading.
+# ---------------------------------------------------------------------------
+function __gguf_layout_census() {
+    local fpath="${1:-}"
+    if [[ -z "$fpath" || ! -r "$fpath" ]]; then
+        printf '0|0|-1|0\n'
+        return 0
+    fi
+    # A file shorter than 128 MB makes dd exit 1 after copying all it can, which is the
+    # normal case for every model under 128 MB; the bytes are what matter, and an
+    # unreadable file yields an empty stream that the END block reports as `0|0|-1|0`.
+    # swallow-ok: dd exits 1 on a short read; the header bytes are what matter and an empty stream becomes an explicit "no measurement".
+    dd if="$fpath" bs=1048576 count=128 2>/dev/null | od -A n -vt u1 -v | LC_ALL=C awk '
+        # Little-endian u32 at byte offset p.  Deliberately NOT `function u32(p) {...}`:
+        # §18.3 9.5 reads a line of that shape as a SHELL definition with no comment above
+        # it, because awk and shell spell a function the same way at line start.  The
+        # leading comment line above this one is what satisfies 9.5, and the `function`
+        # keyword is required for awk to accept a definition here at all.
+        function rd_u32(p) { return b[p] + b[p+1]*256 + b[p+2]*65536 + b[p+3]*16777216 }
+        { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+        END {
+            if (n < 24 || b[0] != 71 || b[1] != 71 || b[2] != 85 || b[3] != 70) {
+                print "0|0|-1|0"; exit
+            }
+            nten = rd_u32(8)
+            nkv  = rd_u32(16)
+            blocks = 0; n_split = 0
+            off = 24
+            # ---- metadata, EVERY pair consumed ----
+            for (k = 0; k < nkv; k++) {
+                if (off + 8 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                kl = rd_u32(off); off += 8
+                if (kl < 0 || kl > 4096 || off + kl + 4 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                key = ""
+                for (i = 0; i < kl; i++) key = key sprintf("%c", b[off+i])
+                off += kl
+                vt = rd_u32(off); off += 4
+                if (vt == 8) {
+                    if (off + 8 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                    sl = rd_u32(off); off += 8 + sl
+                } else if (vt == 4 || vt == 5 || vt == 6) {
+                    val = rd_u32(off); off += 4
+                    if (key == "general.architecture") arch = "seen"
+                    if (key == "split.count") n_split = val
+                    if (key ~ /^[A-Za-z0-9_.-]+\.block_count$/) blocks = val
+                } else if (vt == 0 || vt == 1 || vt == 7) {
+                    val = b[off]
+                    off += 1
+                    if (key == "split.count") n_split = val
+                } else if (vt == 2 || vt == 3) {
+                    # u16/i16 VALUES are read, not skipped (v53).  Measured 2026-12-08 on
+                    # Qwen3-Coder-Next Q4_K_M: its split.no/split.count are u16, the reader
+                    # advanced two bytes without taking the value, split.count read 0, and a
+                    # complete 4-part model was refused as "MISSING ITS TAIL" — a certification
+                    # run spent 74 s to produce a false loader_vintage.
+                    val = b[off] + b[off+1]*256
+                    off += 2
+                    if (key == "split.count") n_split = val
+                    if (key ~ /^[A-Za-z0-9_.-]+\.block_count$/) blocks = val
+                } else if (vt == 10 || vt == 11 || vt == 12) {
+                    val = rd_u32(off); off += 8
+                    if (key == "split.count") n_split = val
+                    if (key ~ /^[A-Za-z0-9_.-]+\.block_count$/) blocks = val
+                } else if (vt == 9) {
+                    if (off + 12 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                    at = rd_u32(off); off += 4
+                    al = rd_u32(off); off += 8
+                    if      (at == 0 || at == 1 || at == 7)    off += al
+                    else if (at == 2 || at == 3)               off += al * 2
+                    else if (at == 4 || at == 5 || at == 6)    off += al * 4
+                    else if (at == 10 || at == 11 || at == 12) off += al * 8
+                    else if (at == 8) {
+                        for (a = 0; a < al; a++) {
+                            if (off + 8 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                            es = rd_u32(off); off += 8 + es
+                        }
+                    }
+                    else { print blocks "|" n_split "|-2|" nten; exit }
+                } else {
+                    print blocks "|" n_split "|-2|" nten; exit
+                }
+            }
+            # ---- tensor table ----
+            maxb = -1
+            for (t = 0; t < nten; t++) {
+                if (off + 8 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                tl = rd_u32(off); off += 8
+                if (tl < 0 || tl > 512 || off + tl > n) { print blocks "|" n_split "|-2|" nten; exit }
+                tn = ""
+                for (i = 0; i < tl; i++) tn = tn sprintf("%c", b[off+i])
+                off += tl
+                if (off + 4 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                nd = rd_u32(off); off += 4
+                if (nd > 16 || off + nd * 8 + 12 > n) { print blocks "|" n_split "|-2|" nten; exit }
+                off += nd * 8 + 4 + 8
+                if (match(tn, /^blk\.[0-9]+\./)) {
+                    bn = substr(tn, 5) + 0
+                    if (bn > maxb) maxb = bn
+                }
+            }
+            print blocks "|" n_split "|" maxb "|" nten
+        }'
+}
+
+# ---------------------------------------------------------------------------
 # __llm_autotune_estimate_ctx_start — Estimate a useful initial ctx probe.
 # Uses saved ctx/TPS plus rough model-size and free-VRAM heuristics so autotune
 # starts near the likely throughput-stable range instead of a flat default.
@@ -1348,7 +1865,7 @@ function __llm_autotune_estimate_ctx_start() {
     (( estimate < 512 )) && estimate=512
 
     # Debug surface: explain how the probe anchor was derived.
-    __LLM_AUTOTUNE_START_CTX_INFO="model_mb=${model_mb} free_vram_mb=${free_vram_mb} baseline=${model_baseline_ctx} dynamic_floor=${dynamic_start_floor} source=${start_floor_source} max_ctx=${max_ctx} min_floor=${min_ctx_floor}"
+    __LLM_AUTOTUNE_START_CTX_INFO="model_mb=${model_mb} free_vram_mb=${free_vram_mb} baseline=${model_baseline_ctx} dynamic_floor=${dynamic_start_floor} source=${start_floor_source} max_ctx=${max_ctx} min_floor=${min_ctx_floor} kv_budget_mb=${__LLM_AUTOTUNE_KV_BUDGET_MB:-} kv_mb_per_1k=${__LLM_AUTOTUNE_KV_MB_PER_1K:-}"
     printf '%s\n' "$estimate"
 }
 
@@ -1385,8 +1902,17 @@ function __llm_autotune_profiles_remap_by_registry() {
             # Old snapshot: remember every carryable column, keyed by model FILE
             # name.  Whatever width the snapshot has is carried; columns beyond it
             # simply do not exist in the new row and are left blank.
+            #
+            # Normalise a PRE-gguf_ctx row to the new width FIRST by inserting the
+            # blank window at 8 — the same rule the writers apply.  Judging by the
+            # snapshot header instead would be wrong for the exact case this guards:
+            # a current header sitting over rows written before the column existed.
+            # NF <= 49 is exactly pre-gguf_ctx (the schema was 49 fields wide before
+            # the column); a wider short row is post-gguf_ctx missing only TRAILING
+            # columns, which the positional capture below already reads correctly.
             if ($1 != "#" && NF >= 8) {
                 key = $3
+                if (NF <= 49) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
                 for (i = 8; i <= NF && i <= ncols; i++) old[key, i] = $i
                 oldnf[key] = NF
             }
@@ -1398,21 +1924,24 @@ function __llm_autotune_profiles_remap_by_registry() {
             # A row wider than the schema is preserved verbatim: a stray pipe must
             # not make model data vanish (same rule as sync_state).
             if (NF > ncols) { print; next }
-            # Pad a legacy short row up to the schema width first, so the carried
-            # values land in the right columns.
-            for (i = NF + 1; i <= ncols; i++) $i = ""
+            # Pad the NEW row up to the schema width first, so the carried values land
+            # in the right columns.  Pad at the END, never at 8: a fresh scan row
+            # already carries gguf_ctx at 8 and is short only in its TRAILING
+            # measurement columns, so an insert here would push ctx into gguf_ctx.
+            if (NF < ncols) { for (i = NF + 1; i <= ncols; i++) $i = "" }
             if (key in oldnf) {
-                # Carry every tuning/measurement column, EXCEPT is_default (19) and
-                # in_vram (20), which __llm_registry_sync_state recomputes.
+                # Carry every tuning/measurement column, EXCEPT gguf_ctx (8, the fresh
+                # header read), is_default (20) and in_vram (21), which
+                # __llm_registry_sync_state recomputes.
                 for (i = 8; i <= ncols; i++) {
-                    if (i == 19 || i == 20) continue
+                    if (i == 8 || i == 20 || i == 21) continue
                     if (i <= oldnf[key]) $i = old[key, i]
                 }
             }
-            if ($16 == "") $16 = "on"
+            if ($17 == "") $17 = "on"
             # SPEC-DEC-002: clamp the carried thread count to the host
             # LLAMA_THREAD_CAP (0 = uncapped, 6 on i9-12900HK P-cores).
-            if (thread_cap > 0 && $9 != "" && $9 + 0 > thread_cap) $9 = thread_cap
+            if (thread_cap > 0 && $10 != "" && $10 + 0 > thread_cap) $10 = thread_cap
             _row = $1
             for (i = 2; i <= ncols; i++) _row = _row OFS $i
             print _row

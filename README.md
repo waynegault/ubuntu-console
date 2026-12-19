@@ -2,7 +2,7 @@
 
 > **Repo:** [`waynegault/ubuntu-console`](https://github.com/waynegault/ubuntu-console)
 > **Environment:** WSL2 Ubuntu 24.04 on Windows 11 Pro — x86_64 or arm64
-> **Hardware:** two machines, one repo. Intel i9 / Intel Iris Xe (iGPU) / RTX 3050 Ti 4 GB (CUDA) on the x86_64 box; an ASUS ProArt P16 (arm64, 20 cores, 39 GiB RAM) whose GPU reports as **NVIDIA RTX Spark N1X** (Blackwell, compute 12.1, 81920 MiB). Each machine's GPU, model store, tuning and lane set live in a **host profile** (`config/hosts.d/`), so no accelerator and no model is assumed.
+> **Hardware:** two machines, one repo. **Dell XPS15-9520** (x86_64): Intel Core i9-12900HK, **64 GB system RAM**, Intel Iris Xe iGPU plus an RTX 3050 Ti with 4 GB discrete CUDA VRAM. **ASUS ProArt P16** (arm64, 20 cores): **128 GB unified LPDDR5X** — the GPU's memory *is* the system pool — reporting as **NVIDIA RTX Spark N1X** (Blackwell, compute 12.1, 81920 MiB). Each machine's GPU, model store, tuning and lane set live in a **host profile** (`config/hosts.d/`), so no accelerator and no model is assumed.
 > **Shell:** Bash 5.2+
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/waynegault/ubuntu-console)
@@ -103,12 +103,15 @@ and read by `install.sh` before it links a single systemd unit.
 
 | Profile | Machine | Accelerators | Resident lanes |
 |---|---|---|---|
-| `intel-xe-cuda` | Intel i9, WSL2 x86_64 | Intel Iris Xe iGPU + RTX 3050 Ti 4 GB (CUDA) | five: 3 Xe, 1 CUDA, 1 CPU |
-| `asus-n1n-rtx-spark` | ASUS ProArt P16, WSL2 aarch64 | RTX Spark N1X (Blackwell, compute 12.1), no Intel iGPU | none declared — that box's models are its own |
+| `intel-xe-cuda` | Dell XPS15-9520, Intel i9-12900HK, 64 GB RAM, WSL2 x86_64 | Intel Iris Xe iGPU + RTX 3050 Ti 4 GB (CUDA) | five: 3 Xe, 1 CUDA, 1 CPU |
+| `asus-n1n-rtx-spark` | ASUS ProArt P16, 128 GB unified RAM, WSL2 aarch64 | RTX Spark N1X (Blackwell, compute 12.1), no Intel iGPU | none declared — that box's models are its own |
 
 The arm64 profile's measured facts (2026-10-30, over SSH from this box) are recorded in the
-profile's header: 20 CPUs, 39 GiB RAM, the card reporting 81920 MiB, `/dev/dri` and `/dev/dxg`
-present, one model under `~/models`, and no CUDA build of llama.cpp yet.
+profile's header: 20 CPUs, **128 GiB unified LPDDR5X installed** (measured 2026-12-10:
+`Win32_PhysicalMemory` reports one 128 GiB module; Windows sees 102.5 GiB usable and the WSL guest
+94 GiB, the rest reserved), the GPU pool at 81920 MiB *of that one pool*, `/dev/dri` and `/dev/dxg`
+present, one model under `~/models`, and no CUDA build of llama.cpp yet. The "39 GiB RAM" this
+paragraph used to carry was `free -g`'s **free** column, not the box's total.
 
 Two **shape** facts joined the profile with them, because a store and a memory model are not the
 same on every box:
@@ -118,9 +121,10 @@ same on every box:
   exists" and the profile names `LLAMA_MODEL_DIR` directly (flat store, not `<root>/active`).
   The old unconditional `mountpoint` test refused a legitimate store.
 - **`TAC_HOST_PROFILE_SHARED_MEMORY`** — the arm64 box's GPU memory *is* the system pool: the card
-  reports 81920 MiB against 39 GiB of RAM, so `__tac_vram_total_bytes` clamps to physical RAM
-  (read from `/proc/meminfo` — measured, not a constant) and falls back to RAM when the card cannot
-  be read. Sizing against the card's figure there would mark models "fits GPU" that can only OOM.
+  reports 81920 MiB out of one unified pool, so `__tac_vram_total_bytes` clamps to the RAM the guest
+  actually has (read from `/proc/meminfo` — measured, not a constant) and falls back to RAM when the
+  card cannot be read. Sizing against the card's figure there would mark models "fits GPU" that can
+  only OOM.
   The recommender uses the same helper, so the two cannot disagree.
 
 What a profile carries: the model-store root, `gpu_layers` / thread / fit-target
@@ -213,7 +217,7 @@ up             # Run 20-step system maintenance
 | `model doctor` | LLM | Validate registry/default/GPU/watchdog/ports |
 | `model recommend` | LLM | Rank models for a 4 GB VRAM system |
 | `model info N` | LLM | Full details for model #N |
-| `model scan` | LLM | Scan GGUF files, read metadata, rebuild registry |
+| `model scan` | LLM | Scan GGUF files (and `.basalt` packs on the Spark profile), read metadata, rebuild registry |
 | `model download` | LLM | Fetch from HuggingFace (warns on discouraged quants) |
 | `model delete N` | LLM | Delete model #N from disk (`--dry-run`) |
 | `model archive N` | LLM | Move model #N to archive (`--dry-run`) |
@@ -575,7 +579,7 @@ Each network/package step has a cooldown in `~/.openclaw/maintenance_cooldowns.t
 
 ## Testing
 
-The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3073 total tests: 2161 BATS + 912 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`.
+The project uses two test frameworks: **BATS** (bash automated testing) for shell functions, and **pytest** for Python code. A bridge module (`tests/test_bats_bridge.py`) exposes each individual BATS `@test` block as a separate pytest test, giving a **unified test view** in VS Code's Python Test Explorer 3878 total tests: 2632 BATS + 1246 Python. A second bridge (`tests/test_bats_unittest.py`) runs the same suites under the standard library's `unittest` — one case per suite file — for an interpreter that has `bats` but no `pytest`. Both read the suite list from `tests/bats-suites.tsv`.
 
 ### Running Tests
 
@@ -589,16 +593,46 @@ The project uses two test frameworks: **BATS** (bash automated testing) for shel
 | `bats tests/tactical-console-fast.bats --timing` | Single BATS file directly | ~2 min |
 | `.venv/bin/python3 -m mypy` | Type checks (mypy; config in `pyproject.toml`) | ~30s |
 | `.venv/bin/pyright` | Type checks (pyright; config in `pyproject.toml`) | ~30s |
-| VS Code Testing panel (flask icon) | All tests unified in one tree — click ► on any test | Varies |
+| VS Code Testing panel (flask icon) | pytest tree alone — click ► on any test | Varies |
 | `tools/test-count.sh` | The accurate test count, with the BATS/Python split | ~1 s |
 
 **Counting tests: use `tools/test-count.sh`, not the Testing view's headline number.** The view sums
-every registered provider, and the `kherring.bats-test-runner` extension lists each `.bats` file and
-each `@test` a *second* time beside the pytest bridge — so its total is pytest's count plus a
-duplicated BATS half (measured 2026-11-05: the view read 4,3xx against a pytest collection of 2,577,
-and moved whenever either half changed). That extension finds `@test` with a regex, so it also invents
-cases from `@test` inside comments and `printf` strings. pytest counts each test once, because the
-bridge makes every BATS case a pytest item.
+every registered provider, and it used to sum two here: pytest plus `kherring.bats-test-runner`,
+which listed each `.bats` file and each `@test` a *second* time beside the pytest bridge (measured
+2026-11-05: the view read 4,3xx against a pytest collection of 2,577, and moved whenever either half
+changed). That extension also finds `@test` with a regex, so it invents cases from `@test` text in
+comments and `printf` strings. **It was removed from both boxes and from
+`.vscode/extensions.json` on 2026-12-12**, so the view now lists pytest alone — and
+`tools/test-count.sh` prints the panel's figure with the providers it sums, so neither headline is
+mistaken for a count. pytest counts each test once, because the bridge makes every BATS case a
+pytest item.
+
+**Measured on the ASUS ProArt P16 at `d3c96b23` (2026-12-12)** — the same repo, the same tree, two
+numbers, both correct for what they count:
+
+```bash
+.venv/bin/python3 -m pytest tests --collect-only -q   # 4011 collected
+#   = 1470 non-bridge items + 2541 bridge items (the BATS population)
+tools/test-count.sh                                   # 3600 = 2526 BATS + 1074 Python
+```
+
+The panel figure is **pytest's collection plus the BATS extension's own tree**, so 4011 is neither
+pytest's count nor the repo's; `tools/test-count.sh` is the figure the docs gate and CI count. The two
+must not be compared, and a panel total that moves by ~2,500 has gained or lost the extension, not tests.
+
+**The testing stack differs per repo, deliberately — not per box.** Both boxes read the same
+`.vscode/settings.json` (all three files are tracked), so anything that must differ between machines
+belongs in the *machine* scope (`~/.vscode-server/data/Machine/settings.json`), never here:
+
+| Repo | Interpreter manager | Testing providers |
+|---|---|---|
+| `ubuntu-console` | `python-envs.defaultEnvManager: ms-python.python:venv` | pytest (`python.testing.pytestEnabled`) — the BATS tree comes from `tests/test_bats_bridge.py`, one item per case |
+| `investigator` | `python.useEnvironmentsExtension: false`, `python.venvPath` | pytest only |
+
+So a contributor moving between the two sees different interpreter resolution and a different panel
+total — by design. When changing this file, remember `python-envs.globalSearchPaths` is **`scope:
+machine`** and its default already covers `.venv`: a `${workspaceFolder}` value placed there cannot
+resolve, and was removed from this box's machine settings on 2026-12-12 (`# CE-VSCODE-SCOPE`).
 
 **Per-box bootstrap — the venv is not tracked, so a NEW box has none.** Every command above
 named `.venv/bin/python3`, and nothing in this repo created that venv: measured 2026-10-30 on
@@ -649,15 +683,15 @@ Counts are enforced by `tools/docs-sync-check.sh`; the suite list and its per-ca
 
 | Suite | File | Count | Per-case timeout | Whole-file timeout |
 |-------|------|-------|------------------|--------------------|
-| Full behavioural | `tactical-console.bats` | 397 | 900s | 2700s |
-| Fast static analysis | `tactical-console-fast.bats` | 68 | 300s | 900s |
+| Full behavioural | `tactical-console.bats` | 402 | 900s | 2700s |
+| Fast static analysis | `tactical-console-fast.bats` | 70 | 300s | 900s |
 | Function availability | `tactical-console-function-availability.bats` | 2 | 60s | 300s |
-| Unit | `tests/unit/*.bats` | 1524 |
-| Integration | `tests/integration/*.bats` | 170 | 300s | 1200s |
-| Python | `tests/test_*.py` | 912 | 1000s (`pytest.ini`) | — |
-| **Total** | | **3073** | | |
+| Unit | `tests/unit/*.bats` | 1985 | 300s | 1200s |
+| Integration | `tests/integration/*.bats` | 173 | 300s | 1200s |
+| Python | `tests/test_*.py` | 1246 | 1000s (`pytest.ini`) | — |
+| **Total** | | **3878** | | |
 
-**Run pytest from the virtualenv:** `.venv/bin/python3 -m pytest …`. Every pytest on this box is **9.1.1** (checked 2026-09-23, `pytest-timeout` 2.4.0 throughout) and CI pins those two versions. A bare `pytest` is safe here too: `~/.local/bin/pytest` is a **wrapper** that execs the *enclosing project's* `.venv/bin/pytest` (nearest ancestor wins, falling back to the investigator venv outside any project). It used to always exec the investigator venv, so a bare run in this directory used python 3.12.3 with the investigator's site-packages instead of this venv's python 3.14.3 — fixed 2026-09-23, though naming the interpreter remains the unambiguous form. The apt `python3-pytest` (7.4.4) was removed the same day, so the **system python3.12 has no pytest** (and PEP 668 blocks a pip replacement) — nothing here needs it, since CI, VS Code (`python.testing.pytestPath`) and these docs all resolve a virtualenv. `pytest.ini` carries `--strict-markers --strict-config` so a misspelled marker or ini key fails loudly instead of silently filtering nothing, and every marker the BATS bridge applies dynamically (`bats`, `bats_unit`, `bats_fast`, `bats_full`, `bats_integration`, `slow`) is registered there. There is deliberately no `bats_default`: each suite's marker now comes by name from `tests/bats-suites.tsv`, so a name the table gets wrong fails collection instead of quietly filing the suite under a marker no `-m` selection asks for. **Do not add `-n`/`pytest-xdist`**: `tests/conftest.py` serialises each BATS file with an `flock` so two suites never run one file at once, and parallelism fights that. A run that selects BATS suites also takes the box's `bin/heavy-job` lock at collection, so it **queues** behind an autotune or bench instead of competing with it: `bin/heavy-job --status` names the holder, and `TAC_HEAVY_JOB_WAIT_S` (default 3600) bounds the wait before the session exits 3 without running anything. Wait for the lock rather than killing the run — the earlier behaviour, starting beside a heavy job, made suites 8-15x slower and reported failures that pass in isolation (measured 2026-11-04 at load average 181). Note also that the full run is ~30 min because it bridges all 397 BATS cases, and one of them restarts the **live gateway** — prefer targeted files.
+**Run pytest from the virtualenv:** `.venv/bin/python3 -m pytest …`. Every pytest on this box is **9.1.1** (checked 2026-09-23, `pytest-timeout` 2.4.0 throughout) and CI pins those two versions. A bare `pytest` is safe here too: `~/.local/bin/pytest` is a **wrapper** that execs the *enclosing project's* `.venv/bin/pytest` (nearest ancestor wins, falling back to the investigator venv outside any project). It used to always exec the investigator venv, so a bare run in this directory used python 3.12.3 with the investigator's site-packages instead of this venv's python 3.14.3 — fixed 2026-09-23, though naming the interpreter remains the unambiguous form. The apt `python3-pytest` (7.4.4) was removed the same day, so the **system python3.12 has no pytest** (and PEP 668 blocks a pip replacement) — nothing here needs it, since CI, VS Code (`python.testing.pytestPath`) and these docs all resolve a virtualenv. `pytest.ini` carries `--strict-markers --strict-config` so a misspelled marker or ini key fails loudly instead of silently filtering nothing, and every marker the BATS bridge applies dynamically (`bats`, `bats_unit`, `bats_fast`, `bats_full`, `bats_integration`, `slow`) is registered there. There is deliberately no `bats_default`: each suite's marker now comes by name from `tests/bats-suites.tsv`, so a name the table gets wrong fails collection instead of quietly filing the suite under a marker no `-m` selection asks for. **Do not add `-n`/`pytest-xdist`**: `tests/conftest.py` serialises each BATS file with an `flock` so two suites never run one file at once, and parallelism fights that. A run that selects BATS suites also takes the box's `bin/heavy-job` lock at collection, so it never competes with an autotune or bench: `bin/heavy-job --status` names the holder, and the wait is bounded — `TAC_HEAVY_JOB_WAIT_S` (default 3600) before the session exits 3 without running anything. A **VS Code Testing panel** run gets a short bound instead (`TAC_HEAVY_JOB_WAIT_S_PANEL`, default 120s): the panel streams nothing while a collection-time wait runs, so an hour-long queue there is indistinguishable from a hung run (measured 2026-12-07 — a live `model bench` held the lock and every BATS selection sat silent), and it now fails within two minutes naming the holder. Wait for the lock rather than killing the run — the earlier behaviour, starting beside a heavy job, made suites 8-15x slower and reported failures that pass in isolation (measured 2026-11-04 at load average 181). Note also that the full run bridges all **2,536** BATS cases — the figure the counts table carries, not the 397 this line claimed until 2026-12-12 — so it takes tens of minutes, and one of them restarts the **live gateway**: prefer targeted files.
 
 ---
 
@@ -1205,7 +1239,6 @@ where it was last present.)
 │   ├── llama-gpu-clear.sh             # ExecStartPre: clear VRAM + kill crash orphans
 │   ├── gpu-busy.sh                    # Proves the CUDA card is executing work, not just named
 │   ├── gpu-passthrough-check.sh       # WSL2 CUDA passthrough verdict (context mint, two arms); resolves its probe through a symlink
-│   ├── gpu-watch-selfcheck.sh         # Is the GPU-passthrough watch automation running? Re-states a stuck fault hourly
 │   ├── llama-cuda-server              # CUDA lane launcher (which build serves the card)
 │   ├── llama-xe-server                # Xe lane launcher (fleet + embed)
 │   ├── llama-cpu-server               # CPU tier launcher
@@ -1256,7 +1289,7 @@ where it was last present.)
 │   ├── grpo-vram-probe.py             #   Measures the GRPO/QLoRA training VRAM budget (card UBC-GRPO-003)
 │   ├── qwen-memory-index-check.py     #   Re-runnable witness: every ~/.qwen memory index, entries + broken links
 │   ├── qwen-transcript-retention.sh   #   Age out unregistered chat + subagent transcripts (dry run by default)
-│   └── kgraph/                        #   Knowledge graph Python package (25 modules)
+│   └── kgraph/                        #   Knowledge graph Python package (27 modules)
 │       ├── models.py                  #     GraphNode, GraphEdge, Graph, GraphBuilder
 │       └── templates/kgraph.html      #     Cytoscape.js viewer template
 ├── tools/                             # Standalone utility scripts (not sourced)
@@ -1274,7 +1307,7 @@ where it was last present.)
 │   └── sync-openclaw-completion.sh    #   Refresh OpenClaw bash completions
 ├── docs/                              # Reference documentation
 │   ├── AGENT-GUIDELINES.md            #   AI agent operating manual
-│   ├── audit-findings.md              #   Retired audit record; open follow-ups are cards AUD-FU-001–003
+│   ├── box-sensitive-code.md          #   The two-box standard: box table, dependency builds, per-box state, verification
 │   ├── grpo-serving-path.md           #   Serving a trained artifact: the path, provenance, prompt contract (UBC-GRPO-004)
 │   ├── grpo-supervision.md            #   Supervising a long training run, and how the console shows it (UBC-GRPO-002)
 │   ├── grpo-training-env.md           #   Isolated training/rollout environments (UBC-GRPO-005) + their pins
@@ -1295,8 +1328,8 @@ where it was last present.)
 │   ├── _bats_suites.py                # Parser for the suite table below (rejects a malformed row)
 │   ├── _kgraph_fixtures.py            # Shared kgraph test fixtures + scripts/ sys.path bootstrap
 │   ├── bats-suites.tsv                # Canonical BATS suite table: glob, marker, per-case + whole-file timeouts
-│   ├── tactical-console.bats          # BATS full suite (397 tests, ~5-15 min)
-│   ├── tactical-console-fast.bats     # Fast subset (68 tests, ~2 min)
+│   ├── tactical-console.bats          # BATS full suite (402 tests, ~5-15 min)
+│   ├── tactical-console-fast.bats     # Fast subset (70 tests, ~2 min)
 │   ├── tactical-console-function-availability.bats  # Function availability checks (2 tests)
 │   ├── test_bats_bridge.py            # BATS→pytest bridge: exposes each @test as an individual pytest test
 │   ├── test_bats_unittest.py          # BATS→unittest bridge: one generated case per suite file (pytest ignores it)
@@ -1326,14 +1359,12 @@ where it was last present.)
 │   ├── test_report.py                 # Tests for kgraph.report
 │   ├── test_update.py                 # Tests for kgraph.update
 │   ├── test_validate.py               # Tests for kgraph.validate
-│   ├── unit/                          # BATS unit tests (1524 tests: 46+43+14+7+5+11+63+4+12+10+8+53+59+34+6+1+9+10+2+3+3+20+23+59+41+15+33+6+8+11+8+3+4+6+13+36+29+16+9+17+21+6+4+4+6+3+31+4+5+4+13+2+10+27+1+8+6+14+28+34+23+5+7+2+13+36+31+2+11+8+8+10+6+4+5+24+6+10+5+4+3+3+13+36+1+4+15+9+8+10+6+6+15+16+9+17+6+8+4+13+15+10+16+4+9+6+7+13+9+3+11+4+4))
-│   └── integration/                   # BATS integration tests (170 tests: 14+50+10+64+3+29)
+│   ├── unit/                          # BATS unit tests (1985 tests: 47+50+14+7+5+12+86+6+4+109+10+31+6+15+30+17+7+5+5+5+6+8+4+21+16+57+70+42+6+1+15+13+2+3+3+20+32+46+41+15+33+6+8+11+8+3+4+6+17+39+29+16+9+17+30+6+4+4+6+3+34+4+5+4+13+8+2+12+30+1+8+6+17+28+34+26+7+2+14+38+35+2+11+11+8+8+10+6+4+5+27+8+10+12+4+6+3+13+39+1+4+15+14+8+12+6+7+15+23+9+24+6+9+21+13+15+12+4+12+8+12+13+13+9+5+11+4+4+10))
+│   └── integration/                   # BATS integration tests (173 tests: 14+52+10+64+3+30)
 ├── systemd/
     ├── system/                        #   SYSTEM scope: copied to /etc/systemd/system (root)
-    │   └── tac-loopback0.service      #     WSL mirrored-networking 127.0.0.2, at boot
+    │   └── tac-loopback0.service      #     127.0.0.2/8 on lo, at boot
     ├── openclaw-refresh-keys.service  #   Re-bridge credentials into the manager env, once per boot
-    ├── gpu-watch-selfcheck.service    #   Is the GPU-passthrough Watch automation still firing?
-    ├── gpu-watch-selfcheck.timer      #   Runs that self-check hourly
     ├── llama-watchdog.service         #   Llama Server Health Watchdog
     ├── llama-watchdog.timer
     ├── llama-watchdog-guard.service   #   Re-arms the watchdog when nothing claims the GPU
@@ -1343,8 +1374,7 @@ where it was last present.)
     ├── llama-xe-llama32-3b-chat.service         # Xe, Llama-3.2-3B, chat (18085)
     ├── llama-xe-embeddinggemma-embed.service    # Xe, embeddinggemma-300m, embed (18080)
     ├── llama-cuda-llama32-3b-chat.service       # CUDA, Llama-3.2-3B, chat (18083)
-    ├── llama-cuda-qwen35-4b-pipeline.service    # CUDA, Qwen3.5-4B, investigator pipeline (8081)
-    └── llama-cpu-qwen25-3b-chat.service         # CPU tier, Qwen2.5-3B, chat (18084)
+    └── llama-cuda-qwen35-4b-pipeline.service    # CUDA, Qwen3.5-4B, investigator pipeline (8081)
 └── nas/
     └── butler/                        #   Versioned mirror of the NAS (butler) tooling (see below)
 ```
@@ -1364,8 +1394,8 @@ sampler report only ports this host can serve.
 | `~/.local/bin/oc-update-enhanced.sh` | `scripts/oc-update-enhanced.sh` |
 | `~/.local/bin/import-windows-env.sh` | `tools/import-windows-env.sh` — the Windows env bridge `load-vault-env.sh` execs, probed by absolute path from that installed copy |
 | `~/.openclaw/workspace/scripts/oc-health-check.py` | `scripts/oc-health-check.py` — the "enhanced" checker `oc health` prefers; the probe reads that path specifically, so the file is linked there rather than left in the repo |
-| `~/.config/systemd/user/<unit>` | Every file in `systemd/`, plus **relative** legacy-name symlinks (`llama-server.service` → `llama-xe-minicpm5-1b-chat.service`, …). Relative on purpose: an absolute alias makes systemd load a second unit for the same service. `install.sh` links and `daemon-reload`s but **never enables** — enabling any unit stays an explicit act, and `openclaw-refresh-keys.service` / `gpu-watch-selfcheck.timer` each need one `systemctl --user enable` (`enable --now gpu-watch-selfcheck.timer` also starts the clock) |
-| `/etc/systemd/system/<unit>` | Every file in `systemd/system/` — **copied**, not symlinked, then enabled by `install.sh` (its only `sudo` step). Copied because a root-owned unit pointing into a user's home is a boot-time dependency on that home being mounted and readable. Currently `tac-loopback0.service`, which provides `loopback0`/`127.0.0.2` at boot |
+| `~/.config/systemd/user/<unit>` | Every file in `systemd/`, plus **relative** legacy-name symlinks (`llama-server.service` → `llama-xe-minicpm5-1b-chat.service`, …). Relative on purpose: an absolute alias makes systemd load a second unit for the same service. `install.sh` links and `daemon-reload`s but **never enables** — enabling any unit stays an explicit act, and `openclaw-refresh-keys.service` needs one `systemctl --user enable` |
+| `/etc/systemd/system/<unit>` | Every file in `systemd/system/` — **copied**, not symlinked, then enabled by `install.sh` (its only `sudo` step). Copied because a root-owned unit pointing into a user's home is a boot-time dependency on that home being mounted and readable. Currently `tac-loopback0.service`, which adds `127.0.0.2/8` to `lo` at boot |
 
 ---
 
@@ -1384,8 +1414,9 @@ exec bash        # reload profile
 `/etc/systemd/system` and enables them — its only privileged step. It uses
 `sudo -n` (it never prompts), and with no passwordless sudo it skips that step
 with the commands to run by hand, so an unprivileged install still completes.
-`tac-loopback0.service` is what keeps the WSL mirrored-networking interface
-(`loopback0` / `127.0.0.2`) present after a restart; without it that repair is
+`tac-loopback0.service` is what keeps `127.0.0.2/8` on `lo` after a restart (never an
+interface named `loopback0` — WSL mirrored networking owns that name, and a dummy of it
+breaks Windows↔WSL localhost forwarding); without it that repair is
 on-demand only (`up`, `tac-exec __tac_fix_loopback`).
 
 ### Workflow
@@ -1634,10 +1665,10 @@ unit and `oc-refresh-keys` run, and the cache lasts 1 hour.
 
 [![CI](.github/workflows/ci.yml)](.github/workflows/ci.yml)
 
-- **Fast tests:** `bats tests/tactical-console-fast.bats` (68 tests)
-- **Full tests:** `bats tests/tactical-console.bats` (397 BATS unit tests)
-- **Unit suites (1364 tests in CI):** the exact set is the literal path list under "Run unit tests" in `.github/workflows/ci.yml`; nightly adds `05`–`08`, `12` and `38`. `04-llama-cpp-inventory` is excluded from both — it performs live downloads and mutates the host — and `12-gpu-exclusivity` is excluded from the CI job because it takes the CUDA card lock this box also lends to investigator's GPU pipelines.
-- **Integration suites (170 tests overall):** both run `tests/integration/01`–`05` plus `e2e-bench-autotune` (the e2e suite re-runs its own regression subset, so it is the slow part of the gate).
+- **Fast tests:** `bats tests/tactical-console-fast.bats` (70 tests)
+- **Full tests:** `bats tests/tactical-console.bats` (402 BATS unit tests)
+- **Unit suites (1783 tests in CI):** the exact set is the literal path list under "Run unit tests" in `.github/workflows/ci.yml`; nightly adds `05`–`08` and `12`. `04-llama-cpp-inventory` is excluded from both — it performs live downloads and mutates the host — and `12-gpu-exclusivity` is excluded from the CI job because it takes the CUDA card lock this box also lends to investigator's GPU pipelines. `38-heavy-job` moved from nightly to the CI list on 2026-11-21: while it was nightly-only, a push could break it without any CI red (37f6bee06 went CI-green while the nightly was red on the same commit).
+- **Integration suites (173 tests overall):** both run `tests/integration/01`–`05` plus `e2e-bench-autotune` (the e2e suite re-runs its own regression subset, so it is the slow part of the gate).
 - **Lint:** `tools/lint.sh` (bash -n + shellcheck + Unicode safety) with three modes — whole repo (default), `--staged` (staged `.sh`, used by the pre-commit hook) and `--files F...` (an explicit list, used by the BATS suites) — so the shellcheck flags live in exactly one place, and shellcheck runs `-x --source-path`, which lets the module-graph pass follow the modules by name so the SC1090/SC1091 class needs no suppression *there* — the loaders' own computed paths, the optional files they source, and the tests' run-time generated copies still carry one narrow directive each (item 17.1 of `docs/inspection.md` counts 20 such lines across 13 files as of 2026-09-18, down from 68; re-measure with that item's own command, and note a looser grep over-counts, because several module headers *document* a removed file-wide disable without carrying one). shellcheck itself is pinned to 0.11.0 via `tools/install-shellcheck.sh`, which CI runs so local and CI diagnostics cannot drift (0.9.0 reported SC2317 where 0.11.0 reports SC2329 for the same code). bats is pinned the same way: `tools/install-bats.sh` installs bats-core 1.11.1, and `tools/lint.sh` resolves it by version — because the `.bats` branch asks `bats --count` whether a suite parses, and apt's 1.10.0 accepts a malformed suite that 1.11.1 rejects, so without the pin the same tree lints clean or blocks on PATH order alone. The Python side is pinned the same way: CI installs `ruff==0.15.20`, because an unpinned `ruff` took a newer release whose rule set flagged code the venv's 0.15.20 passes — pinning the version, rather than disabling a rule, is what makes local and CI agree. `pyproject.toml` carries a `[tool.ruff]` config (`line-length = 120`, `target-version = "py314"`, plus `[tool.ruff.format]`) but keeps ruff's default rule set (`E4`/`E7`/`E9`/`F`), so `ruff check` still reports what it always did; a whole-repo `ruff format --check` is deliberately not a gate — formatting converges incrementally (format-on-save, pre-commit's `ruff-format` on the staged set, and the agent's post-edit hook).
 - **Git hooks:** tracked in `tools/hooks/` (`pre-commit`, `post-commit`, `post-merge`) and activated by `git config core.hooksPath <repo>/tools/hooks`, which `install.sh` sets. They are tracked because `.git/hooks/` is not version-controlled — an inlined copy of the shellcheck loop there drifted from `tools/lint.sh` on 2026-09-15, when only one of the two copies of the flags was updated. The `pre-commit` hook additionally runs the `pre-commit` framework (`.pre-commit-config.yaml` — ruff lint/format plus file hygiene) over the staged set when `.venv/bin/pre-commit` is present, so Python quality fires at commit time alongside the shell/secret gates.
 - **Docs sync:** `tools/docs-sync-check.sh` (docs drift guard — fails CI on stale module counts, versions, or test totals, wherever they are stated)

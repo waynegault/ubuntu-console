@@ -78,6 +78,36 @@ STUB
     [ ! -s "$log" ]
 }
 
+@test "autotune-127b: the restorer survives a shell that never held the record (v67)" {
+    # Measured 2026-12-12 14:23 on row 3: the engine's EXIT trap died on
+    # `environment: line 1: __LLM_LANES_STOPPED: unbound variable` under `set -u`, before the
+    # result file and the clean-room restore, so a row that had measured a figure was filed
+    # "failed (exit 3)".  Catches: any consumer that reaches the restorer in a shell where
+    # this file's file-scope array was never read.
+    local stub="$TMPDIR_BATS/bin2" log="$TMPDIR_BATS/systemctl2.log"
+    mkdir -p "$stub"
+    cat > "$stub/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+exit 0
+STUB
+    chmod +x "$stub/systemctl"
+    : > "$log"
+    run env PATH="$stub:$PATH" STUB_LOG="$log" bash -c '
+        source "$1/scripts/01-constants.sh" >/dev/null 2>&1
+        source "$1/scripts/11d-llm-gpu.sh" >/dev/null 2>&1
+        set -u
+        unset __LLM_LANES_STOPPED
+        warn() { printf "%s\n" "$*" >&2; }
+        __llm_restore_stopped_lanes
+        printf "rc=%s\n" "$?"' _ "$REPO_ROOT"
+    [[ "$output" == *"unbound variable"* ]] \
+        && { echo "the restorer expanded an absent record: $output"; return 1; }
+    [[ "$output" == *"rc=0"* ]]
+    # Nothing was recorded, so nothing may be started.
+    [ ! -s "$log" ]
+}
+
 @test "autotune-001: prompt sets resolve per workload (shared with spec-decode-bench)" {
     __resolve_prompt_set legal
     [[ "${#PROMPTS[@]}" -eq 5 ]]
@@ -114,7 +144,7 @@ EOF
     # number that goes stale the next time the schema grows.  The col-33 check below
     # pins the content.
     [[ "$(echo "$row" | awk -F'|' '{print NF}')" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
-    [[ "$(echo "$row" | cut -d'|' -f33)" == "legal" ]]
+    [[ "$(echo "$row" | cut -d'|' -f34)" == "legal" ]]
     local header
     header=$(head -1 "$LLM_REGISTRY")
     # The header is the schema: pin its provenance block BY NAME, in order, and the current
@@ -141,23 +171,23 @@ EOF
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" "24576"
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "24576" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "24576" ]]
     # A re-tune at a DIFFERENT carve REPLACES it: col 17 is replaced by the same save, so a
     # carve kept from the previous run would name a pool this tps was not measured in.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "11.9" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" "32768"
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "32768" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "32768" ]]
     # A caller that cannot read the card passes nothing and must NOT erase what was recorded.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "11.9" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" ""
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "32768" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "32768" ]]
     # A non-numeric carve is dropped, not written as a label.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "11.9" \
         "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" \
         "" "" "" "" "" "" "" "" "" "auto"
-    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $48}' "$LLM_REGISTRY")" == "32768" ]]
+    [[ "$(awk -F'|' '$3=="model-one.gguf"{print $49}' "$LLM_REGISTRY")" == "32768" ]]
     # The row still agrees with the header the same writer emitted.
     local _ncols
     _ncols=$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")
@@ -187,19 +217,19 @@ EOF
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
         "" "" "" "" "" "" "" "Q4_K_M/q8_0/q8_0" "24" \
         "" "" "" "" "" "" "legal" "" "" "" "" "" "" "profile-over:5120"
-    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f45)" == "profile-over:5120" ]]
+    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f46)" == "profile-over:5120" ]]
     # A verdict outside the helper's grammar is dropped, never written unchecked:
     # the column keeps its previous value rather than taking the bad label.
     __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
         "" "" "" "" "" "" "" "Q4_K_M/q8_0/q8_0" "24" \
         "" "" "" "" "" "" "legal" "" "" "" "" "" "" "not-a-verdict"
-    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f45)" == "profile-over:5120" ]]
+    [[ "$(grep "^1|" "$LLM_REGISTRY" | cut -d'|' -f46)" == "profile-over:5120" ]]
     # The read-back must FAIL when col 45 is not what was requested.  Tamper with
     # the row between the writer's mv and its verification: a save that reports
     # success here has no ctx_policy verification at all.
     mv() {
         command mv "$@"
-        awk -F'|' -v OFS='|' '$1 == "1" { $45 = "tampered" } { print }' \
+        awk -F'|' -v OFS='|' '$1 == "1" { $46 = "tampered" } { print }' \
             "$LLM_REGISTRY" > "${LLM_REGISTRY}.tamper"
         command mv "${LLM_REGISTRY}.tamper" "$LLM_REGISTRY"
     }
@@ -209,6 +239,63 @@ EOF
         echo "a tampered ctx_policy must fail the write verification" >&2
         return 1
     fi
+}
+
+@test "autotune-draft: a draft head is refused before the lock, naming why" {
+    # Measured 2026-11-23: row 7 of the live registry is
+    # NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf — a 1.26 GiB `dflash` DRAFT.
+    # A draft is passed beside its target as --spec-draft-model, so measuring it alone can
+    # only fail.  Catches: a sweep that launches a draft and certifies a row for a model that
+    # can never serve; and a refusal placed AFTER bin/heavy-job, which would queue behind the
+    # box-wide lock to deliver a message that needed no lock at all.
+    local sandbox="$BATS_TEST_TMPDIR/draft"
+    # The box profile re-derives LLAMA_MODEL_DIR as $HOME/models/active (config/hosts.d/
+    # asus-n1n-rtx-spark.conf:95), so an exported LLAMA_MODEL_DIR is discarded and the
+    # fixture has to live where the profile looks.
+    mkdir -p "$sandbox/home/models/active" "$sandbox/bin"
+    truncate -s 400M "$sandbox/home/models/active/draft-LiLiCorr.gguf"
+    # A systemctl that records and changes nothing, and AUTOTUNE_SELFTEST=1 so 11d's
+    # process reaper refuses to run.  This case asserts a refusal that comes BEFORE the lane
+    # stand-down, but the guard is a claim until something proves it: 11d's
+    # `__llm_stand_down_cuda_lanes` now guards on TAC_TEST_TMPDIR as well, and the reaper kills
+    # by PROCESS, so a systemctl stub alone is not enough — measured under this case's own
+    # mutation, 2026-11-23, which stopped the live chat and measure lanes.  The stub plus the
+    # selftest guard make "no production unit was touched" an assertion.
+    local syslog="$sandbox/systemctl.log"
+    : > "$syslog"
+    cat > "$sandbox/bin/systemctl" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$syslog"
+case "\$*" in *is-active*) exit 1 ;; esac
+exit 0
+EOS
+    chmod +x "$sandbox/bin/systemctl"
+    {
+        printf '%s\n' "$LLM_REGISTRY_HEADER"
+        printf '%s\n' '1|Draft Head|draft-LiLiCorr.gguf|0.4G|unknown/q8_0/q8_0|dflash|999|4096|6|1024|256|1|256|native|auto|on|0|no|no|no'
+    } > "$sandbox/models.conf"
+
+    run env -u VIRTUAL_ENV -u HEAVY_JOB_HELD HOME="$sandbox/home" \
+        PATH="$sandbox/bin:$PATH" TAC_TEST_TMPDIR="$sandbox" \
+        AUTOTUNE_SELFTEST=1 \
+        LLAMA_DRIVE_ROOT="$sandbox/home/models" \
+        LLM_REGISTRY="$sandbox/models.conf" \
+        LLM_STATE_DIR="$sandbox/.llm" TAC_STATE_DIR="$sandbox/tac-state" \
+        HEAVY_JOB_LOCK="$sandbox/heavy-job.lock" \
+        bash "$REPO_ROOT/scripts/autotune-model.sh" draft-LiLiCorr.gguf 2>&1
+
+    [ "$status" -eq 1 ] || { echo "expected a refusal, got rc=$status:"; printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"speculative draft head"* ]] \
+        || { echo "the refusal did not name the reason:"; printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"--spec-draft-model"* ]] \
+        || { echo "the refusal did not say what to do instead"; return 1; }
+    # The lock file is created by bin/heavy-job.  Its absence is what makes "before the
+    # lock" an observation rather than a claim.
+    [ ! -e "$sandbox/heavy-job.lock" ] \
+        || { echo "the refusal ran AFTER the heavy-job lock was taken"; return 1; }
+    # And the lane stand-down was never reached.
+    ! grep -q ' stop ' "$syslog" \
+        || { echo "a refused draft still stood a lane down:"; grep ' stop ' "$syslog"; return 1; }
 }
 
 @test "autotune-001: autotune-model.sh accepts --workload and env default chat" {
@@ -250,17 +337,19 @@ EOF
         "" "" "" "" "" "" "legal" "145.5"
     local row
     row=$(grep "^1|" "$LLM_REGISTRY")
-    [[ "$(echo "$row" | cut -d'|' -f34)" == "145.5" ]]
+    [[ "$(echo "$row" | cut -d'|' -f35)" == "145.5" ]]
     # DERIVED, as above: agreement with the header, not a frozen width.
     [[ "$(echo "$row" | awk -F'|' '{print NF}')" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
 }
 
 @test "autotune-003: autotune-model.sh measures TTFT via a streaming probe" {
-    local src
+    local src py_probe
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    py_probe=$(< "$REPO_ROOT/tools/autotune/http_probe.py")
     [[ "$src" == *"ttft_probe"* ]]
-    [[ "$src" == *'"stream": True'* ]]
-    [[ "$src" == *"time_starttransfer"* ]] || [[ "$src" == *"delta.get(\"content\")"* ]]
+    [[ "$src" == *"tools.autotune ttft-stream"* ]]
+    [[ "$py_probe" == *'"stream": True'* ]]
+    [[ "$py_probe" == *'delta.get("content")'* ]]
     [[ "$src" == *"TTFT_MS"* ]]
     [[ "$src" == *"ttft_ms=%s"* ]]
 }
@@ -276,7 +365,7 @@ EOF
     local row
     row=$(grep "^1|" "$LLM_REGISTRY")
     # parallel column (field 12 incl. model number) = the measured envelope.
-    [[ "$(echo "$row" | cut -d'|' -f12)" == "2" ]]
+    [[ "$(echo "$row" | cut -d'|' -f13)" == "2" ]]
 }
 
 @test "autotune-004: --parallel is pinned to 1 and the window invariant is asserted" {
@@ -432,6 +521,25 @@ _selftest_run() {
     export -f sleep
     mkdir -p "$sandbox/home/.llm" "$sandbox/drive/active" "$sandbox/home/models"
     _selftest_isolate
+    # The autotune paces its VRAM read through `timeout ... nvidia-smi`, which EXECS a PATH
+    # binary and never sees the exported bash FUNCTION above — so the function stub left the
+    # read on the REAL card.  Measured 2026-12-04 on a dxgkrnl wedge: `nvidia-smi --query-gpu=
+    # memory.total` segfaulted (rc 139) and these cases read total='' free='', refusing to
+    # autotune for a reason that was the box's, not the code's.  An executable stub FIRST on
+    # PATH makes the fixture hermetic on a wedged card, which is what a selftest must be.
+    mkdir -p "$sandbox/bin"
+    cat > "$sandbox/bin/nvidia-smi" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    *memory.free*|*memory.total*) printf '81920\n' ;;
+    *memory.used*) printf '0\n' ;;
+    *pstate*) printf 'P0\n' ;;
+    *clocks_throttle_reasons.active*) printf '0x0\n' ;;
+    *temperature.gpu*) printf '45, 1500\n' ;;
+    *) printf '0\n' ;;
+esac
+STUB
+    chmod +x "$sandbox/bin/nvidia-smi"
     # _SELFTEST_FIXTURE=<case> plants a REAL metadata fixture (make-gguf-fixture.py) instead
     # of the unparseable stub.  The capacity ctx comes from the GGUF's <arch>.context_length,
     # so a test that needs a ceiling ABOVE MIN_CTX must use one: 'plain-ctx' declares
@@ -483,6 +591,7 @@ _selftest_run() {
     # its run log under $LLM_STATE_DIR/autotune-logs, so a direct run of this suite
     # put fixture logs beside the live ones (286 rows-999 logs measured 2026-11-19).
     env -u VIRTUAL_ENV HOME="$sandbox/home" LLAMA_DRIVE_ROOT="$sandbox/drive" \
+        PATH="$sandbox/bin:$PATH" \
         LLM_REGISTRY="$_reg" LLM_STATE_DIR="$sandbox/.llm" \
         TAC_STATE_DIR="$sandbox/tac-state" \
         HEAVY_JOB_LOCK="$sandbox/heavy-job.lock" \
@@ -662,11 +771,12 @@ _selftest_run() {
     [[ "$src" == *'launch failed (no load-failure signature)'* ]]
     # ...the ONE legitimate load-failure retry (FA off) is still attempted...
     [[ "$src" == *'_launch_server || true'* ]]
-    # ...and the ctx walk consults the classification before halving.  The spelling moved to
-    # the one predicate when incomplete_download was added (AUTOTUNE-SHARD-001): the call
-    # sites each wrote `== "load_fail"` by hand, so a new unloadable class would have been
-    # honoured only at the sites someone remembered.  The property is unchanged.
+    # ...and the ctx walk consults the classification before halving.
     [[ "$src" == *'_lft=$(last_fail_type)'* ]]
+    # The spelling moved to the one predicate when incomplete_download was added
+    # (AUTOTUNE-SHARD-001): the call sites each wrote `== "load_fail"` by hand, so a new
+    # unloadable class would have been honoured only at the sites someone remembered.
+    # The property is unchanged.
     [[ "$src" == *'if _gguf_unrunnable; then'* ]]
 }
 
@@ -690,9 +800,26 @@ _selftest_run() {
 @test "autotune-dxg: consecutive launch stalls halt as the degradation signature" {
     local sb="$BATS_TEST_TMPDIR/stalled"
     mkdir -p "$sb"
+    # v160 resets a prior row's stall file at row start; verify the clean start first...
     printf '12\n' > "$sb/cycles"
     printf '2\n' > "$sb/stalls"
     run _selftest_run "$sb" CUDA_CYCLE_FILE="$sb/cycles" CUDA_STALL_FILE="$sb/stalls"
+    [[ "$status" -eq 0 ]]
+    # ...and verify _cuda_guard_or_exit still halts with exit 3 when stalls hit the bound mid-row.
+    printf '12\n' > "$sb/cycles"
+    printf '2\n' > "$sb/stalls"
+    run bash -c '
+        _cuda_cycles() { cat "'"$sb"'/cycles"; }
+        _cuda_stalls() { cat "'"$sb"'/stalls"; }
+        _preflight_refuse() { echo "REFUSE:$1:$2:$3"; exit "$2"; }
+        warn() { printf "%s\n" "$*" >&2; }
+        CUDA_CYCLE_BUDGET=60
+        CUDA_DEGRADE_CONSECUTIVE_STALLS=2
+        AUTOTUNE_SELFTEST=1
+        _VRAM_BOOT_BASELINE_FILE="'"$sb"'/none"
+        eval "$(awk "/^_cuda_guard_or_exit\(\) \{/,/^\}/" "'"$REPO_ROOT"'/scripts/autotune-model.sh")"
+        _cuda_guard_or_exit
+    '
     [[ "$status" -eq 3 ]]
     [[ "$output" == *"consecutive launches stalled"* ]]
 }
@@ -725,6 +852,26 @@ _selftest_run() {
     [[ "$output" == *"winner:"* ]]
 }
 
+@test "autotune-dxg: a certification that takes the last cycle is SAVED, not discarded" {
+    # Measured 2026-12-03 18:13-18:20 GMT (`model autotune 1 5 13 15 16 17`): the run
+    # started at ledger 53/60 with seven cycles left.  Row 1's ctx walk, four beam anchors
+    # and the filled bench took six, and the median-of-5 certification took the seventh —
+    # so the guard AFTER the certification read 60 >= 60 and discarded a healthy 28.73 tps
+    # row with "nothing was certified this run"; the batch then halted having certified
+    # nothing (exit 4).  Catches: a spent budget refusing a measurement already taken.
+    # The canned curve spends no cycles by itself, so the certification seam is stated.
+    local sb="$BATS_TEST_TMPDIR/cert-at-ceiling"
+    mkdir -p "$sb"
+    printf '53\n' > "$sb/cycles"
+    : > "$sb/stalls"
+    run _selftest_run "$sb" CUDA_CYCLE_FILE="$sb/cycles" CUDA_STALL_FILE="$sb/stalls" \
+        _SELFTEST_CERT_TAKES_LAST_CYCLE=1
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SAVING this row"* ]]
+    [[ "$output" == *"winner:"* ]]
+    [[ "$output" != *"nothing was certified this run"* ]]
+}
+
 # The (p2_ctx, p2_tps) pair written to the registry must describe ONE real
 # measurement. Applying the ctx clamp after the certification rewrote P2_CTX
 # while leaving P2_TPS measured at the un-clamped ctx, so a row could carry a
@@ -748,6 +895,35 @@ _selftest_run() {
 # NOTHING and looked like dead wiring; three probes concluded wrongly.  The model is
 # an argument now, and the run records its own policy.
 
+@test "thread-candidates: the profile's own base is offered even below the recorded count" {
+    # Catches: an overshoot that can never be corrected.  Row 1 recorded 16 of 20
+    # threads on a box whose profile names 10 (the 10 X925 cores); the old candidate
+    # rule offered only values ABOVE the recorded one, so 10 was never launched and
+    # could not win (measured 2026-12-08).
+    eval "$(sed -n '/^__autotune_thread_candidates()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+
+    run __autotune_thread_candidates 16 10 20
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"10"* ]]
+    [[ "$output" == *"20"* ]]
+
+    # A count equal to the recorded one costs a launch and settles nothing.
+    run __autotune_thread_candidates 10 10 20
+    [[ "$output" == "20" ]]
+    run __autotune_thread_candidates 20 10 20
+    [[ "$output" == "10" ]]
+    # Nothing to probe when the profile and the recorded count agree.
+    run __autotune_thread_candidates 20 20 20
+    [[ -z "$output" ]]
+}
+
+@test "thread-candidates: a non-numeric profile fact probes nothing" {
+    eval "$(sed -n '/^__autotune_thread_candidates()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    run __autotune_thread_candidates 16 "" 20
+    [[ "$status" -eq 0 ]]
+    [[ -z "$output" ]]
+}
+
 @test "sampler-args: the model is an argument, and a bare call refuses loudly" {
     # Catches: the hidden-global shape answering "no flags" for a model that HAS them —
     # a false negative that reads as "the autotune does not apply the sampler".
@@ -757,13 +933,20 @@ _selftest_run() {
         echo "the model must not come from a caller-scope MODEL_PATH"
         return 1
     }
-    [[ "$src" == *'local _f="${1##*/}"'* ]]
+    # The registry key is the row's `file` value, NOT a basename: 11a matches that column
+    # with `==`, and every `file` in the live registry carries sub-directories, so the
+    # basename shape resolved no row at all and the probe launched without the row's
+    # sampler (measured 2026-12-08, autotune-model.sh:2333's note).
+    [[ "$src" == *'local _f _rp="" _rln=""'* ]]
+    [[ "$src" != *'local _f="${1##*/}"'* ]]
+    [[ "$src" == *'_f=$(_sampler_registry_key "$1")'* ]]
     # ...and both spawn sites pass it explicitly, so neither can silently emit nothing.
     local _sites
     _sites=$(grep -c 'mapfile -t sampler_args < <(_sampler_args "$MODEL_PATH")' \
         "$REPO_ROOT/scripts/autotune-model.sh")
     [[ "$_sites" -eq 2 ]]
 
+    eval "$(sed -n '/^_sampler_registry_key()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^_sampler_args()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     # The refusal goes through the UI helper (ratchet 10.7 forbids a hand-written >&2),
     # so the helper has to be loaded here — the shipped script sources it.
@@ -777,6 +960,7 @@ _selftest_run() {
     # Catches: the spawn flags drifting from the registry column (the drift the function
     # exists to prevent), and a blank column emitting a flag with NO value — which would
     # hand llama-server a bare `--repeat-penalty`.
+    eval "$(sed -n '/^_sampler_registry_key()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^_sampler_args()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
 
     cat > "$LLM_REGISTRY" <<'EOF'
@@ -797,6 +981,25 @@ EOF
     run _sampler_args plain.gguf
     [[ "$status" -eq 0 ]]
     [[ -z "$output" ]]
+}
+
+@test "sampler-args: a model in a sub-directory still gets its row's policy" {
+    # Catches: the shape every live row has — `file` = "qwen4-35b-a3b/UD-Q8_K_XL/…gguf",
+    # reached through MODEL_PATH="$LLAMA_MODEL_DIR/$file".  Keyed on the basename, this
+    # resolved no row, emitted no flags, and reported the columns as blank, so the run
+    # certified a tps under llama.cpp's defaults while the served lane applied 1.1/256.
+    eval "$(sed -n '/^_sampler_registry_key()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^_sampler_args()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|repeat_penalty|repeat_last_n
+1|Nested|sub/dir/nested.gguf|1.1|256
+EOF
+
+    run _sampler_args "$LLAMA_MODEL_DIR/sub/dir/nested.gguf"
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"--repeat-penalty"* ]]
+    [[ "$output" == *"1.1"* ]]
 }
 
 @test "cuda-suspend: live owner refuses, stale is taken over, release is owner-checked" {
@@ -1025,7 +1228,7 @@ STUB
     run __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3"
     [[ "$status" -ne 0 ]] || { echo "a save that wrote NOTHING was reported as success"; return 1; }
     # Control: prove the write really did no-op (the case is not green by accident).
-    [[ "$(grep '^1|' "$LLM_REGISTRY" | cut -d'|' -f17)" != "12.3" ]] \
+    [[ "$(grep '^1|' "$LLM_REGISTRY" | cut -d'|' -f18)" != "12.3" ]] \
         || { echo "premise failed: the write DID land, so this case tested nothing"; return 1; }
 }
 
@@ -1097,8 +1300,19 @@ STUB
     # adapter as a slow model (7.84 -> 2.19 tps mid-row, saved autotuned=slow).
     eval "$(sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^record_best()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    # record_best snapshots the cert spread (v176), so the helper it calls must be present
+    # in the fixture too — extracting only the caller made the case red with 127.
+    eval "$(sed -n '/^__autotune_capture_cert_spread()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     declare -f __autotune_collapse_verdict >/dev/null
+    declare -f __autotune_capture_cert_spread >/dev/null
     declare -f record_best >/dev/null
+
+    # v228: record_best reads the finished probe's regime.  The helpers are STUBBED here because
+    # this case is about the arm (two same-regime probes that halve must collapse); the regime
+    # decisions themselves are pinned in tests/test_autotune_pkg.py.  Without them the fixture
+    # calls functions it does not have and fails 127 — the stale-fixture trap.
+    __autotune_clock_low_pct() { printf '86\n'; }
+    __autotune_probe_regime() { printf 'boosted\n'; }
 
     MIN_TPS=10
     BEST_TPS=0; BEST_COMBO=""; BEST_CTX=0; ANY_OK=false
@@ -1122,6 +1336,252 @@ STUB
     [[ "$_meas_collapse" -eq 0 ]] || { echo "a discrete-card ngl drop must not be read as a collapse"; return 1; }
 }
 
+@test "3c: a transient mid-sweep dip that recovers by certification does not abort the row" {
+    # Catches the 2026-11-21 row 8 false-positive exit 3: a mid-sweep thermal dip (8.10 -> 3.94)
+    # set _meas_collapse=1 and never cleared it when certification recovered to 8.05 vs 8.38 peak.
+    local src
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'transient mid-sweep tps dip recovered by certification'* ]]
+
+    eval "$(sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^__autotune_row_quick_collapsed()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_collapse_verdict >/dev/null
+    declare -f __autotune_row_quick_collapsed >/dev/null
+
+    # THE SIMULATION MIRRORS THE GUARD'S OWN TERMS (f74b4d15, 2026-12-12).  It used to call
+    # `__autotune_collapse_verdict` for the ROW comparison, which is the term that fix
+    # replaced: on a discrete card a cold quick probe against a filled certification is
+    # expected, so the comparison is asked through `__autotune_row_quick_collapsed`, which
+    # declines it there.  The flag is set explicitly, so this case reads the same on the
+    # shared-memory ASUS and the discrete Dell.
+    #
+    # Simulate row 8: transient dip set _meas_collapse=1, peak was 8.38, certified recovered to 8.05.
+    TAC_HOST_PROFILE_SHARED_MEMORY=1
+    _meas_collapse=1
+    _ROW_BEST_QUICK_TPS="8.38"
+    _tps="7.82"
+    BEST_TPS="8.05"
+    if [[ "${_meas_collapse:-0}" == "1" ]] \
+        && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        _meas_collapse=0
+    fi
+    [[ "$_meas_collapse" -eq 0 ]] || { echo "recovered certification (8.05 vs 8.38) must clear _meas_collapse"; return 1; }
+
+    # CONTROL: if certification itself is collapsed (2.19 vs 8.38), _meas_collapse must stay 1.
+    _meas_collapse=1
+    BEST_TPS="2.19"
+    if [[ "${_meas_collapse:-0}" == "1" ]] \
+        && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        _meas_collapse=0
+    fi
+    [[ "$_meas_collapse" -eq 1 ]] || { echo "truly collapsed certification (2.19 vs 8.38) must keep _meas_collapse=1"; return 1; }
+
+    # DISCRETE CARD (the reason f74b4d15 exists): a cold 34.46 tps probe against a 10.93 tps
+    # certification is NOT a collapse there — the ngl ladder probes partial offload, which is
+    # legitimately slower — so the row comparison is declined and the flag is cleared.  This
+    # measurement (2026-12-12 14:23, row 3, SM 1837 MHz) was discarded by the old term.
+    TAC_HOST_PROFILE_SHARED_MEMORY=0
+    _meas_collapse=1
+    _ROW_BEST_QUICK_TPS="34.46"
+    _tps="10.93"
+    BEST_TPS="10.93"
+    if [[ "${_meas_collapse:-0}" == "1" ]] \
+        && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
+        && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        _meas_collapse=0
+    fi
+    [[ "$_meas_collapse" -eq 0 ]] \
+        || { echo "on a discrete card the cold-probe comparison is declined, not a collapse"; return 1; }
+}
+
+@test "3c: thread baseline lifts legacy rows below LLAMA_CPU_THREADS_BASE" {
+    # Catches legacy rows (threads=6) staying stuck at 6 on the 10-P-core RTX Spark profile.
+    local src
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'LLAMA_CPU_THREADS_BASE'* ]]
+    [[ "$src" == *'_thr_init="$LLAMA_CPU_THREADS_BASE"'* ]]
+}
+
+@test "3c: the clock terms pass a steady loaded card and demote a trending or clamped one" {
+    # v151.  Row 8's mid-sweep 8.10 -> 3.94 dip was an honest reading of a MOVING clock, and
+    # neither the position term nor the SW-thermal bit saw it (the bit was clear at 8.05).  A
+    # second term reads the LEVEL, because the Modern Standby clamp is perfectly steady and
+    # would pass a trend-only gate at a third of the throughput (2026-11-04 rows A3 vs A3R).
+    # Drift compares half-window MEDIANS: oscillation under a power limit is normal and a
+    # max-min spread would demote every healthy laptop run.
+    eval "$(sed -n '/^__autotune_clock_state()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_clock_state >/dev/null
+    declare -f __autotune_clock_verdict >/dev/null
+
+    AUTOTUNE_PLATEAU_SAMPLES=6
+    AUTOTUNE_PLATEAU_INTERVAL_S=0
+    AUTOTUNE_PLATEAU_TOL_PCT=10
+    AUTOTUNE_CLOCK_FLOOR_PCT=60
+
+    local stub="$BATS_TEST_TMPDIR/smi"
+    cat > "$stub" <<'EOF'
+#!/usr/bin/env bash
+printf '2400, 3003\n'
+EOF
+    chmod +x "$stub"
+    run __autotune_clock_state "$stub"
+    [[ "$status" -eq 0 ]] || { echo "a steady loaded card must be readable (rc=$status out=$output)"; return 1; }
+    [[ "$output" == "0,79" ]] || { echo "steady 2400 of 3003 must read drift 0 / level 79, got $output"; return 1; }
+    [[ "$(__autotune_clock_verdict 0 79)" == "ok" ]] || { echo "0/79 must certify"; return 1; }
+
+    # THE OBSERVED CLAMP, as it actually reads on this box: steady at 656 of 3003 (level 21).
+    # A trend-only term passes this; the level term is what stops it.
+    cat > "$stub" <<'EOF'
+#!/usr/bin/env bash
+printf '656, 3003\n'
+EOF
+    chmod +x "$stub"
+    run __autotune_clock_state "$stub"
+    [[ "$output" == "0,21" ]] || { echo "a clamped 656 of 3003 must read 0,21, got $output"; return 1; }
+    [[ "$(__autotune_clock_verdict 0 21)" == "floor" ]] || { echo "level 21 must be demoted as floor"; return 1; }
+
+    # A monotonic ramp from the clamp upward: halves 900 vs 1500 MHz = 40% drift, level median
+    # 1200/3003 = 39%.  BOTH terms fire, and `floor` outranks `trend` — the clamp is the better
+    # explanation of a row at a third of its clock than "the clock moved".
+    cat > "$stub" <<'EOF'
+#!/usr/bin/env bash
+n=$(cat "$SEQ_N" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$SEQ_N"
+clk=$(sed -n "${n}p" "$SEQ_FILE")
+printf '%s, 3003\n' "$clk"
+EOF
+    chmod +x "$stub"
+    export SEQ_N="$BATS_TEST_TMPDIR/n" SEQ_FILE="$BATS_TEST_TMPDIR/seq"
+    printf '700\n900\n1100\n1300\n1500\n1700\n' > "$SEQ_FILE"
+    run __autotune_clock_state "$stub"
+    [[ "$status" -eq 0 ]] || { echo "a readable ramp must return 0 (rc=$status out=$output)"; return 1; }
+    [[ "$output" == "40,39" ]] || { echo "the ramp must read drift 40 / level 39, got $output"; return 1; }
+    [[ "$(__autotune_clock_verdict 40 39)" == "floor" ]] || { echo "level 39 must outrank the trend as floor"; return 1; }
+
+    # The row-8 shape: a card LOSING clock to heat while still well above the floor
+    # (2700 -> 2200, halves 2650 vs 2300 = 13%, level 2500/3003 = 83%).
+    printf '2700\n2650\n2600\n2400\n2300\n2200\n' > "$SEQ_FILE"
+    : > "$SEQ_N"
+    run __autotune_clock_state "$stub"
+    [[ "$output" == "13,83" ]] || { echo "a 2700->2200 ramp must read 13,83, got $output"; return 1; }
+    [[ "$(__autotune_clock_verdict 13 83)" == "trend" ]] || { echo "drift 13 at level 83 must be a trend"; return 1; }
+
+    # Oscillation around a plateau is NOT a trend (2300/2500/2400 in both halves).
+    printf '2300\n2500\n2400\n2400\n2500\n2300\n' > "$SEQ_FILE"
+    : > "$SEQ_N"
+    run __autotune_clock_state "$stub"
+    [[ "$output" == "0,79" ]] || { echo "oscillation around a plateau must read 0,79, got $output"; return 1; }
+
+    # The bounds are INCLUSIVE: exactly 10% drift and exactly 60% level both certify, so a
+    # boundary value cannot demote a row on rounding.
+    [[ "$(__autotune_clock_verdict 10 60)" == "ok" ]] || { echo "the bounds must be inclusive"; return 1; }
+    [[ "$(__autotune_clock_verdict 11 60)" == "trend" ]]
+    [[ "$(__autotune_clock_verdict 0 59)" == "floor" ]]
+    [[ "$(__autotune_clock_verdict '' 79)" == "unknown" ]]
+
+    # A driver that does not expose the clocks is a DIFFERENT fact from a moving or clamped one.
+    cat > "$stub" <<'EOF'
+#!/usr/bin/env bash
+printf '[N/A], [N/A]\n'
+EOF
+    chmod +x "$stub"
+    run __autotune_clock_state "$stub"
+    [[ "$status" -eq 2 ]] || { echo "an unreadable clock must return 2, not demote (rc=$status)"; return 1; }
+
+    # WIRING: both terms run at certification.  A TRENDING clock demotes the row to
+    # indicative; a CLAMPED one refuses it outright (v187, see the case below).
+    local src
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    # The SMI path is RESOLVED (TAC_SMI_BIN, the suite's own stub seam), so the literal
+    # `… nvidia-smi` the v151 case asserted no longer exists; the wiring is the same call.
+    [[ "$src" == *'__autotune_clock_state "${TAC_SMI_BIN:-nvidia-smi}"'* ]]
+    [[ "$src" == *'was not at a steady clock'* ]]
+    [[ "$src" == *'VOID: card clamped at'* ]]
+}
+
+@test "3d: a CLAMPED card is refused as VOID, not stamped indicative and saved" {
+    # Criterion: Wayne's 2026-12-02 ruling ("there is absolutely no point running bench when
+    # the pc is clamped") as implemented for `model bench` in 11e (__bench_clock_note writes
+    # VOID).  Autotune only stamped meas_state=indicative and SAVED the figure, which is how
+    # the autotune-1 run of 2026-12-08 persisted 20.54 tps at 27% of max clock beside the real
+    # 50.32 — a clamp measures the HOST's power state, so any tps derived from it is a lie.
+    #
+    # WHAT THIS CASE CATCHES: the floor arm regressing to a demotion, the refusal losing its
+    # classification, and the refusal being placed AFTER the profile save (a gate that fires
+    # too late to stop the write).  The floor arm is inline top-level code, so this is a
+    # SOURCE assertion — it pins the form of the fix, not a run; the label is exercised for
+    # real below, because that one is a function.
+    local src floor_line save_line
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'_PREFLIGHT_STAGE="clock"'* ]] \
+        || { echo "the clamp refusal must not be filed as a preflight refusal"; return 1; }
+    [[ "$src" == *'_preflight_refuse card_clamped 1'* ]] \
+        || { echo "a clamped row must be refused with the card_clamped classification"; return 1; }
+    if grep -qF 'floor — stamping this row INDICATIVE' "$REPO_ROOT/scripts/autotune-model.sh"; then
+        echo "the floor arm must not demote-and-save any more"; return 1
+    fi
+
+    # ORDER: the refusal must precede the save, or the row is written anyway.
+    floor_line=$(grep -nF '_preflight_refuse card_clamped 1' "$REPO_ROOT/scripts/autotune-model.sh" \
+        | head -1 | cut -d: -f1)
+    save_line=$(grep -nF '__llm_autotune_profile_save "$MODEL_FILE"' \
+        "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    [[ -n "$floor_line" && -n "$save_line" && "$floor_line" -lt "$save_line" ]] \
+        || { echo "the clamp refusal must run before the profile save (clamp=$floor_line save=$save_line)"; return 1; }
+
+    # BEHAVIOURAL: the classification renders the reason an operator reads, naming the lift.
+    run bash -c '
+        set -u
+        '"$(sed -n '/^__autotune_failure_label() {/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"'
+        __autotune_failure_label card_clamped'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"CLAMPED"* ]]
+    [[ "$output" == *"60% clock floor"* ]]
+    [[ "$output" == *"standby-keeper"* ]]
+    [[ "$output" != *"unclassified"* ]]
+}
+
+@test "3e: a clamped row WAITS and re-measures once before refusing (v188)" {
+    # Criterion: `model bench` waits a bounded budget for the host to lift a clamp and retries
+    # the row (11e __bench_clock_note).  v187 brought the refusal to autotune but not the wait;
+    # Wayne ordered parity.  Three things must hold: the wait is bounded and disableable, the
+    # cycle budget is consulted, and a lift RE-MEASURES rather than merely waiting.
+    #
+    # ORDER is the part that makes it sound.  The position verdict must sit BELOW the clamp
+    # gate: judged earlier it describes the measurement the wait just discarded — the same
+    # shape that let a clamped p2 read as model instability and stamped a good row indicative.
+    local src
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'AUTOTUNE_CLAMP_WAIT_SECONDS="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"'* ]] \
+        || { echo "the wait must default to 300 s and be overridable"; return 1; }
+    [[ "$src" == *'(( _clamp_wait > 0 ))'* ]] \
+        || { echo "AUTOTUNE_CLAMP_WAIT_SECONDS=0 must disable the wait"; return 1; }
+    [[ "$src" == *'sleep "$_clamp_wait"'* ]]
+    [[ "$src" == *'_BENCH_WARM_LABEL="drift-p2-lift"'* ]] \
+        || { echo "the lift must RE-MEASURE the position, not only wait"; return 1; }
+    [[ "$src" == *'__autotune_window_clock_state'* ]] \
+        || { echo "the retry must re-read the loaded window, not a bare clock"; return 1; }
+
+    # v189: the re-measure must RECOMPUTE _meas_drift_pct from the new p2 — v188 reassigned
+    # _meas_pos2 but left drift holding the clamped measurement's figure, so the reordered
+    # verdict still scored the discarded measurement.  Pin the assignment between the
+    # re-measure and the clock re-read.
+    local lift_seg
+    lift_seg=$(sed -n '/_BENCH_WARM_LABEL="drift-p2-lift"/,/__autotune_window_clock_state/p' \
+        "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$lift_seg" == *'_meas_drift_pct=$(__autotune_position_drift'* ]] \
+        || { echo "the lift re-measure must recompute _meas_drift_pct, not reuse the clamped one"; return 1; }
+
+    local gate_line drift_line
+    gate_line=$(grep -nF 'VOID: card clamped at' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    drift_line=$(grep -nF 'if (( _pos2_skipped == 1 )); then' "$REPO_ROOT/scripts/autotune-model.sh" \
+        | head -1 | cut -d: -f1)
+    [[ -n "$gate_line" && -n "$drift_line" && "$gate_line" -lt "$drift_line" ]] \
+        || { echo "the drift verdict must follow the clamp gate (gate=$gate_line drift=$drift_line)"; return 1; }
+}
+
 @test "3c: a collapsed row exits 3 BEFORE the profile save" {
     # Catches the shape that let the 2026-11-16 rows be written: the guard warned and
     # the row was saved anyway.  The exit must sit between the guard and the save, and
@@ -1129,16 +1589,35 @@ STUB
     local src joined guard_line save_line
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
     # The condition is wrapped across lines, so match a copy whose continuations are
-    # joined: that pins the RULE (which flag reaches the guard), not the line's shape.
+    # joined: that pins the RULE (which signals reach the guard), not the line's shape.
     joined=$(sed -e ':a' -e '/\\$/{N;s/\\\n//;ba' -e '}' "$REPO_ROOT/scripts/autotune-model.sh" \
         | tr -s '[:space:]' ' ')
-    [[ "$joined" == *'[[ "${_meas_collapse:-0}" == "1" ]] || __autotune_collapse_verdict'* ]]
+    # THREE SIGNALS REACH THE GUARD (f74b4d15, 2026-12-12): the sticky flag, the row's OWN
+    # quick-vs-certified comparison, and the registry comparison.  The middle term replaced
+    # a bare `__autotune_collapse_verdict "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}"`
+    # because pitting a cold quick probe against a filled certification is EXPECTED on a
+    # discrete card, not a collapse — it discarded row 3's best certifying figure (10.93
+    # tps at SM 1837 MHz, against a 34.46 tps cold probe).  Suite 08 is nightly-only, so
+    # this case went red when the guard changed and no push CI saw it: pin the three.
+    [[ "$joined" == *'[[ "${_meas_collapse:-0}" == "1" ]] || __autotune_row_quick_collapsed'* ]] \
+        || { echo "the sticky collapse flag must still reach the guard"; return 1; }
+    [[ "$joined" == *'|| __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"'* ]] \
+        || { echo "the REGISTRY comparison must still reach the guard"; return 1; }
     [[ "$src" == *'NOT SAVING this row'* ]]
-    guard_line=$(grep -nF 'NOT SAVING this row' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    # THE GUARD IS THE ECHO, NOT THE FIRST MENTION OF IT (2026-12-12): the phrase also
+    # appears in `__autotune_row_quick_collapsed`'s docstring, so `head -1` anchored the
+    # line number to a COMMENT ~3000 lines above the branch and the window below it held no
+    # `exit 3`.  The emitted text names the rule; the comment only describes it.
+    guard_line=$(grep -nF 'NOT SAVING this row: a collapsed measurement' \
+        "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
     save_line=$(grep -nF '__llm_autotune_profile_save "$MODEL_FILE"' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
     [[ -n "$guard_line" && -n "$save_line" && "$guard_line" -lt "$save_line" ]] \
         || { echo "the collapse guard must run before the profile save (guard=$guard_line save=$save_line)"; return 1; }
-    sed -n "${guard_line},$((guard_line + 4))p" "$REPO_ROOT/scripts/autotune-model.sh" | grep -qF 'exit 3' \
+    # The guard's own block is echo, the baseline choice, the _COLLAPSE_DETAIL assignment, a
+    # comment, `exit 3`.  The headroom is ELEVEN because v229 made the detail name the baseline
+    # that fired (an if/else, so the printed pair can be checked against the rule it cites);
+    # it still stops well short of the next branch.
+    sed -n "${guard_line},$((guard_line + 11))p" "$REPO_ROOT/scripts/autotune-model.sh" | grep -qF 'exit 3' \
         || { echo "the collapse guard must exit 3, the adapter backstop"; return 1; }
 }
 
@@ -1195,6 +1674,114 @@ STUB
     [[ -z "$output" ]] || { echo "an absent first position must yield no drift (got '$output')"; return 1; }
     run __autotune_position_drift "?" 23
     [[ -z "$output" ]] || { echo "a non-numeric figure must yield no drift (got '$output')"; return 1; }
+}
+
+@test "1a: each drift position waits for the decode to reach the card (bus, not SM)" {
+    # Catches: a position taken before the decode is actually running on the card.  Measured
+    # 2026-12-01 — Calme p1 26.30 against p2 44.48 (40.87% drift) — and 2026-12-13, where a
+    # 60% SM floor expired on 9 of 13 rows while memory read 5501/5501 (100%), util.gpu 94%,
+    # util.mem 62%: the workload is bandwidth-bound, so the SM never boosts and the SM floor
+    # was measuring the wrong axis.  Readiness is now utilization.memory.
+    local dir="$BATS_TEST_TMPDIR/warm" bin="$BATS_TEST_TMPDIR/warm/bin"
+    mkdir -p "$bin"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+n=0; [[ -f "$WARM_COUNT" ]] && n=$(cat "$WARM_COUNT")
+n=$((n + 1)); printf '%s\n' "$n" > "$WARM_COUNT"
+if [[ "${WARM_UNREADABLE:-0}" == 1 ]]; then echo "N/A, N/A"; exit 0; fi
+# SM, SM-max, gpu util, MEMORY util.  The SM stays at 21% on purpose — that is the measured
+# shape on this card — while the first read is idle (bus 5%) and every later read shows the
+# bus carrying the work (70%).
+if (( n == 1 )); then echo "650, 3003, 0, 5"; else echo "650, 3003, 30, 70"; fi
+EOS
+    cat > "$bin/curl" <<'EOS'
+#!/usr/bin/env bash
+printf 'warm\n' >> "$WARM_CURL"
+exit 0
+EOS
+    chmod +x "$bin/nvidia-smi" "$bin/curl"
+    # The warm-up is four functions since v212 (sampler, fold, expiry reporter, card), so the
+    # case extracts all four — a single-function extraction would leave the subshell calling an
+    # undefined helper and the red would look like a behaviour change.
+    eval "$(for _f in __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired \
+                       __autotune_warm_expired_clock __autotune_warm_signal \
+                       __autotune_warm_card; do
+                sed -n "/^${_f}()/,/^}/p" "$REPO_ROOT/scripts/autotune-model.sh"
+            done)"
+    declare -f __autotune_warm_card >/dev/null
+
+    # An idle first read must be followed by a warm-up request and a second read whose BUS
+    # shows the decode running — with the SM still far below any clock floor.
+    run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
+        LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p1"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"memory bus 70% busy"* ]] || { echo "must report the bus level it reached (got '$output')"; return 1; }
+    [[ "$output" == *"SM under the floor: bandwidth-bound, so the bus is the signal"* ]] \
+        || { echo "must say the SM was below the clock floor while the bus was busy (got '$output')"; return 1; }
+    [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "must send one warm-up request before the second read"; return 1; }
+
+    # A decode that never reaches the bus is reported as such, and the helper answers 1.  The
+    # sentence is a WARM-UP note, not a verdict on the position: v172 stopped claiming the
+    # position "was measured below the clock floor" before it was measured.
+    rm -f "$dir/count" "$dir/curl"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+echo "650, 3003, 2, 5"
+EOS
+    chmod +x "$bin/nvidia-smi"
+    run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" \
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=80 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
+        LLM_AUTOTUNE_WARM_MAX_SECONDS=0 \
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p2"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"warm-up p2: decoder never reached"* || "$output" == *"the decode did not reach 50% memory-bus utilisation"* ]] \
+        || { echo "a bus that is never reached must be named (got '$output')"; return 1; }
+    [[ "$output" != *"was measured below the clock floor"* ]] || { echo "the warm-up must not pre-empt the in-window verdict (got '$output')"; return 1; }
+
+    # An unreadable clock must not block the measurement (a box that cannot report clocks is not
+    # made worse), and must say so rather than silently sampling a cold card.
+    rm -f "$dir/count"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+n=0; [[ -f "$WARM_COUNT" ]] && n=$(cat "$WARM_COUNT")
+n=$((n + 1)); printf '%s\n' "$n" > "$WARM_COUNT"
+if [[ "${WARM_UNREADABLE:-0}" == 1 ]]; then echo "N/A, N/A"; exit 0; fi
+if (( n == 1 )); then echo "650, 3003, 0, 5"; else echo "650, 3003, 30, 70"; fi
+EOS
+    chmod +x "$bin/nvidia-smi"
+    run env PATH="$bin:$PATH" WARM_COUNT="$dir/count" WARM_CURL="$dir/curl" WARM_UNREADABLE=1 \
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p1"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"clocks unreadable"* ]] || { echo "an unreadable clock must be named (got '$output')"; return 1; }
+
+    # A card that is BUSY ONLY WHILE THE DECODE RUNS.  This is the shape measured on
+    # 2026-12-12: the decode runs, the response returns, and a dedicated card is back at idle
+    # by the time a post-hoc sample is taken.  The stub reports the busy level only while the
+    # request is in flight, so a single post-request read answers 780/2100 with bus 5% and
+    # returns 1; the concurrent sampler sees the peak.
+    rm -f "$dir/count" "$dir/curl" "$dir/inflight"
+    cat > "$bin/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+if [[ -f "$WARM_INFLIGHT" ]]; then echo "1900, 2100, 97, 80"; else echo "780, 2100, 0, 5"; fi
+EOS
+    cat > "$bin/curl" <<'EOS'
+#!/usr/bin/env bash
+touch "$WARM_INFLIGHT"
+sleep 1
+rm -f "$WARM_INFLIGHT"
+printf 'warm\n' >> "$WARM_CURL"
+exit 0
+EOS
+    chmod +x "$bin/nvidia-smi" "$bin/curl"
+    run env PATH="$bin:$PATH" WARM_CURL="$dir/curl" WARM_INFLIGHT="$dir/inflight" \
+        LLM_AUTOTUNE_WARM_FLOOR_PCT=60 LLM_AUTOTUNE_WARM_MEM_UTIL_PCT=50 \
+        LLM_AUTOTUNE_WARM_MAX_SECONDS=10 \
+        bash -c "$(declare -f __autotune_warm_sampler __autotune_warm_fold __autotune_warm_expired __autotune_warm_expired_clock __autotune_warm_signal __autotune_warm_card); __autotune_warm_card p1"
+    [ "$status" -eq 0 ] || { echo "a decode that reaches the bus must pass (got '$output')"; return 1; }
+    [[ "$output" == *"memory bus 80% busy"* ]] || { echo "the bus peak found during the decode must be reported (got '$output')"; return 1; }
+    [ "$(wc -l < "$dir/curl")" -eq 1 ] || { echo "one request is enough once the bus clears the floor"; return 1; }
 }
 
 @test "1a: the certification measures a SECOND position and stamps indicative above 25%" {
@@ -1317,7 +1904,7 @@ STUB
     #    and the message says so rather than implying a verdict on the model.
     [[ "$output" == *"row left unchanged"* ]]
     local reg; reg=$(_selftest_registry_path "$sb")
-    [[ -z "$(awk -F'|' '$1=="1"{print $44}' "$reg")" ]]
+    [[ -z "$(awk -F'|' '$1=="1"{print $45}' "$reg")" ]]
 }
 
 @test "def-024: an unsupported architecture is classified as such and the row is marked not-certified" {
@@ -1332,7 +1919,7 @@ STUB
     # of this row — so the DECISION is printed and the registry is proven untouched.)
     [[ "$output" == *"would mark meas_state=unacceptable"* ]]
     local reg; reg=$(_selftest_registry_path "$sb")
-    [[ -z "$(awk -F'|' '$1=="1"{print $44}' "$reg")" ]]
+    [[ -z "$(awk -F'|' '$1=="1"{print $45}' "$reg")" ]]
     # ...and the REAL (non-selftest) path calls that writer — the wiring, not just the pieces.
     grep -qF '__llm_autotune_mark_state "$MODEL_FILE" "unacceptable"' "$REPO_ROOT/scripts/autotune-model.sh"
 }
@@ -1344,7 +1931,7 @@ STUB
     # the result writer's preflight branch, and the consumer that turns it into a sentence.
     eval "$(sed -n '/^__autotune_failure_label()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^__autotune_write_result()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
-    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11e-llm-model.sh")"
+    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11g-llm-bench.sh")"
     local out="$BATS_TEST_TMPDIR/preflight.result"
     (
         _PREFLIGHT_CLASS=resource_exhausted
@@ -1383,7 +1970,7 @@ STUB
     # read the same as a model that would not load.
     eval "$(sed -n '/^__autotune_failure_label()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^__autotune_write_result()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
-    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11e-llm-model.sh")"
+    eval "$(sed -n '/^function __bench_autotune_failure_why()/,/^}/p' "$REPO_ROOT/scripts/11g-llm-bench.sh")"
     local out="$BATS_TEST_TMPDIR/collapse.result"
     (
         _COLLAPSE_DETAIL="certified 2.19 tps vs 7.84 tps earlier (>=2x drop)"
@@ -1413,7 +2000,7 @@ STUB
     [[ "$output" != *"unsupported architecture"* ]]
     [[ "$output" != *"would mark"* ]]
     grep -qx 'classification=unclassified' "$sb/autotune.result"
-    [[ "$(awk -F'|' '$1=="1"{print $44}' "$(_selftest_registry_path "$sb")")" == "" ]]
+    [[ "$(awk -F'|' '$1=="1"{print $45}' "$(_selftest_registry_path "$sb")")" == "" ]]
 }
 
 @test "def-024 CONTROL: a configuration that succeeds certifies and prints NO failure block" {
@@ -1429,7 +2016,7 @@ STUB
     [[ "$output" != *"would mark"* ]]
     grep -qx 'outcome=certified' "$sb/autotune.result"
     grep -qx 'stage=certified' "$sb/autotune.result"
-    [[ "$(awk -F'|' '$1=="1"{print $44}' "$(_selftest_registry_path "$sb")")" == "" ]]
+    [[ "$(awk -F'|' '$1=="1"{print $45}' "$(_selftest_registry_path "$sb")")" == "" ]]
 }
 
 @test "def-024: __llm_autotune_mark_state writes meas_state=unacceptable and verifies the read-back" {
@@ -1440,13 +2027,13 @@ STUB
         printf '%s\n' '2|Beta|beta.gguf|1.5G|Q4_K_M/q8_0|gpt-oss|0|8192|6|1024|256|1|1024|llama_server|auto|on|0|no|no|no'
     } > "$LLM_REGISTRY"
     __llm_autotune_mark_state "beta.gguf" "unacceptable"
-    [[ "$(awk -F'|' '$3=="beta.gguf"{print $44}' "$LLM_REGISTRY")" == "unacceptable" ]]
+    [[ "$(awk -F'|' '$3=="beta.gguf"{print $45}' "$LLM_REGISTRY")" == "unacceptable" ]]
     # ...and it lands on THAT row only, matched by FILE (a rescan may renumber).
-    [[ "$(awk -F'|' '$3=="alpha.gguf"{print $44}' "$LLM_REGISTRY")" == "" ]]
+    [[ "$(awk -F'|' '$3=="alpha.gguf"{print $45}' "$LLM_REGISTRY")" == "" ]]
     [[ "$(awk -F'|' 'NR>1{print NF}' "$LLM_REGISTRY" | sort -u)" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
     # The file name is accepted even when the row NUMBER is what the caller holds.
     __llm_autotune_mark_state "2" "unacceptable"
-    [[ "$(awk -F'|' '$3=="beta.gguf"{print $44}' "$LLM_REGISTRY")" == "unacceptable" ]]
+    [[ "$(awk -F'|' '$3=="beta.gguf"{print $45}' "$LLM_REGISTRY")" == "unacceptable" ]]
     # Refusals: a state outside the terminal vocabulary, an unknown model, a missing registry.
     ! __llm_autotune_mark_state "beta.gguf" "certified"
     ! __llm_autotune_mark_state "nosuch.gguf" "unacceptable"
@@ -1474,9 +2061,388 @@ STUB
     [[ "$output" == *"unacceptable"* ]]
     [[ "$output" == *"NOT CERTIFIED"* ]]
 
-    run __model_list
+    # v165 dropped the STATE column from the human table for width; the state still
+    # reaches consumers through --json/--plain and `model info N`.
+    run __model_list --json
     [[ "$status" -eq 0 ]]
-    # The word must SURVIVE the column: at 10 chars the table printed "unacceptab".
-    [[ "$output" == *"unacceptable"* ]]
-    [[ "$output" != *"unacceptab "* ]]
+    [[ "$output" == *'"meas_state":"unacceptable"'* ]]
+}
+
+# ==============================================================================
+# AUTOTUNE-003, 2026-12-04: a TTFT probe that produced no token is NOT a measurement.
+# Measured in the row-2 log (autotune-20261204-124829-rows-2_to_2.log): llama-server
+# aborted mid-prefill with `CUDA error: unknown error`, /tmp/at-ttft-body-557409 stayed
+# 0 bytes, and the run printed `sample 1: ttft 0 ms (per-step decode 0 ms/token)` — then
+# SAVED ttft_ms=0.  0 ms/step is impossible beside a 36.30 tps row (27.5 ms/step), and 0
+# is the probe's unmeasured sentinel, so a crash read as the best possible latency.
+# ==============================================================================
+
+# _ttft_server <portfile> — a local completions endpoint with two arms:
+#   /silent  a cleanly framed 200 text/event-stream with a zero-byte body (the crash)
+#   /token   one content delta then [DONE] (the control)
+# Binds port 0 and writes the chosen port to <portfile>, so no free-port race.
+_ttft_server() {
+    "$TAC_PYTHON" - "$1" <<'PY' &
+import http.server, socketserver, sys
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self.path == "/silent":
+            body = b""
+        else:
+            body = (b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+                    b"data: [DONE]\n\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+    with open(sys.argv[1], "w") as handle:
+        handle.write(str(server.server_address[1]))
+    server.serve_forever()
+PY
+}
+
+# _ttft_port <portfile> — the bound port, or empty when the server never announced one.
+_ttft_port() {
+    local file="$1" i=0
+    while (( i < 200 )); do
+        if [[ -s "$file" ]]; then
+            head -1 "$file"
+            return 0
+        fi
+        sleep 0.05
+        i=$(( i + 1 ))
+    done
+    return 1
+}
+
+@test "autotune-003: a TTFT stream with NO content token is a failed probe, never 0 ms" {
+    # CATCHES exactly the row-2 defect: a framed 200 whose body is empty.  The old probe
+    # printed `0|0` and exited 0, so the caller stored ttft_ms=0.
+    local am payload="$TMPDIR_BATS/payload.json" portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
+    am=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$am" == *"tools.autotune ttft-stream"* ]]
+    printf '%s\n' '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":true}' \
+        > "$payload"
+    _ttft_server "$portfile"
+    local srv=$!
+    local port; port=$(_ttft_port "$portfile")
+    run env PYTHONPATH="$REPO_ROOT" "$TAC_PYTHON" -m tools.autotune ttft-stream \
+        --url "http://127.0.0.1:${port:-1}/silent" \
+        --payload "$payload" \
+        --start-ns "$(date +%s%N)" \
+        --body "$body"
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null || true
+    [[ -n "$port" ]]
+    [ "$status" -eq 1 ]
+    # The refusal names what it saw, where the evidence is: bytes read and tokens.
+    [[ "$output" == *"without a content token"* ]]
+    [[ "$output" != *"0|0"* ]]
+}
+
+@test "autotune-003 CONTROL: a stream WITH a content token still yields a figure" {
+    # CATCHES a guard so blunt it refuses a healthy probe (the failure mode would be a
+    # blank ttft column on every row).
+    local payload="$TMPDIR_BATS/payload.json" portfile="$TMPDIR_BATS/port" body="$TMPDIR_BATS/body"
+    printf '%s\n' '{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":true}' \
+        > "$payload"
+    _ttft_server "$portfile"
+    local srv=$!
+    local port; port=$(_ttft_port "$portfile")
+    run env PYTHONPATH="$REPO_ROOT" "$TAC_PYTHON" -m tools.autotune ttft-stream \
+        --url "http://127.0.0.1:${port:-1}/token" \
+        --payload "$payload" \
+        --start-ns "$(date +%s%N)" \
+        --body "$body"
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null || true
+    [[ -n "$port" ]]
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ ^[0-9]+\|1$ ]]
+}
+
+@test "autotune-003: an UNMEASURED ttft saves a blank column, not 0" {
+    # The writer treats "" as unmeasured and 0 as a real number (col 35, v6 schema), so
+    # the caller's default is what decides whether a skipped or failed probe can be read
+    # afterwards as the best possible latency.
+    local src
+    src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'TTFT_MS=""; TTFT_PER_STEP=""'* ]]
+
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
+1|Model One|model-one.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|4096|6|1024|256|1|1024|llama_server|auto|on|0|no|no|no
+EOF
+    __llm_autotune_profile_save "1" "native" "4608" "1024" "256" "1" "256" "12.3" \
+        "" "" "" "" "" "" "" "Q4_K_M/q8_0/q8_0" "24" \
+        "" "" "" "" "" "" "legal" ""
+    local row
+    row=$(grep "^1|" "$LLM_REGISTRY")
+    [[ -z "$(echo "$row" | cut -d'|' -f35)" ]]
+    # The zero above is what the row-2 log proved wrong; make sure it stays gone.
+    [[ "$(echo "$row" | cut -d'|' -f35)" != "0" ]]
+}
+
+# _am_nested_fn <name> — extract an INDENTED function from autotune-model.sh.  ttft_probe's
+# helpers live at four spaces; a top-level extractor anchored on `name() {` at column 0
+# finds nothing, and an empty extraction then reads as the subject doing nothing.
+_am_nested_fn() {
+    awk -v n="$1" '
+        $0 == "    " n "() {" { on = 1 }
+        on { print }
+        on && /^    }$/ { exit }
+    ' "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
+@test "autotune-003: a failed TTFT probe names its class and its log, never a bare 'failed'" {
+    # CATCHES the row-2 run of 2026-12-04: the crash's only evidence (`CUDA error:
+    # unknown error`, prompt progress 0.71) was inside /tmp/at-ttft-<model>-c<ctx>.log,
+    # and `sample 1: failed` pointed at nothing.  Behavioural: the helper is CALLED.
+    local fn="$BATS_TEST_TMPDIR/witness.sh"
+    _am_nested_fn _ttft_witness > "$fn"
+    [ -s "$fn" ]
+
+    run bash -c '
+        c=4096 MODEL=test-model
+        warn() { printf "%s\n" "$*"; }
+        fmt() { printf "%s" "$1"; }
+        source "$1"
+        : > "/tmp/at-ttft-metrics-$$"
+        _ttft_witness "failed"
+        printf "0|0|window_timeout\n" > "/tmp/at-ttft-metrics-$$"
+        _ttft_witness "timed out"
+        rm -f "/tmp/at-ttft-metrics-$$"
+    ' _ "$fn"
+    [ "$status" -eq 0 ]
+    # The ordinary arm names the log and does NOT guess a class.
+    [[ "${lines[0]}" == *"ttft probe failed at ctx=4096"* ]]
+    [[ "${lines[0]}" == *"/tmp/at-ttft-test-model-c4096.log"* ]]
+    [[ "${lines[0]}" != *"class"* ]]
+    # The readiness-expiry arm names the class it wrote, proving the file is READ.
+    [[ "${lines[1]}" == *"class window_timeout"* ]]
+    [[ "${lines[1]}" == *"/tmp/at-ttft-test-model-c4096.log"* ]]
+}
+
+@test "autotune-003: the timeout class is written BEFORE the line that reads it" {
+    # CATCHES the dead-artifact shape: the class file was written by the timeout arm and
+    # read by nothing.  A reader placed above its writer would report the PREVIOUS rung's
+    # class, so the ordering is the property, not the presence of either line.
+    local am="$REPO_ROOT/scripts/autotune-model.sh" w_line r_line f_line
+    w_line=$(grep -nF 'echo "0|0|window_timeout" > "/tmp/at-ttft-metrics-$$"' "$am" | cut -d: -f1)
+    r_line=$(grep -nF '_ttft_witness "timed out"' "$am" | cut -d: -f1)
+    f_line=$(grep -nF '_ttft_witness "failed"' "$am" | cut -d: -f1)
+    [ -n "$w_line" ] && [ -n "$r_line" ] && [ -n "$f_line" ]
+    (( r_line > w_line ))
+
+    # The per-PID class file must also be cleared per probe: the name outlives a rung.
+    run grep -cF ': > "/tmp/at-ttft-metrics-$$"' "$am"
+    [ "$output" -ge 1 ]
+}
+
+# ==============================================================================
+# v180, 2026-12-04: a CERTIFIED row is not replaced by a slower re-tune.
+# Measured on row 5 (73.3 GiB): certified 13.57 tps at ctx 40960, batch 4096/4096; this
+# run measured 10.21 at ctx 146432, batch 1024/256 — above the floor, so the
+# all-weights-ceiling stop never fired — and was heading for a save that would have
+# replaced the certified config with a slower INDICATIVE one at another window AND batch.
+# ==============================================================================
+
+@test "autotune-v180: a certified recorded figure outranks a slower measurement" {
+    # CATCHES exactly the row-5 trajectory, and each arm that must NOT hold the row.
+    local fn="$BATS_TEST_TMPDIR/outranks.sh"
+    awk 'index($0, "__autotune_certified_outranks() {") == 1 { on = 1 } on { print } on && /^}/ { exit }' \
+        "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"
+    [ -s "$fn" ]
+    run bash -c '
+        source "$1"
+        if __autotune_certified_outranks certified 13.57 10.21; then echo "slower=keep"; else echo "slower=save"; fi
+        if __autotune_certified_outranks certified 13.57 13.80; then echo "faster=keep"; else echo "faster=save"; fi
+        if __autotune_certified_outranks certified 13.57 13.57; then echo "equal=keep"; else echo "equal=save"; fi
+        if __autotune_certified_outranks indicative 13.57 10.21; then echo "indicative=keep"; else echo "indicative=save"; fi
+        if __autotune_certified_outranks certified "" 10.21; then echo "norecorded=keep"; else echo "norecorded=save"; fi
+        if __autotune_certified_outranks certified 13.57 ""; then echo "nomeasured=keep"; else echo "nomeasured=save"; fi
+        if __autotune_certified_outranks certified 13.57 0; then echo "zero=keep"; else echo "zero=save"; fi
+    ' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"slower=keep"* ]]
+    [[ "$output" == *"faster=save"* ]]
+    # Equal is not slower: a re-measure at the same figure may still update the row.
+    [[ "$output" == *"equal=save"* ]]
+    # An indicative recorded figure is not evidence to hold a row against.
+    [[ "$output" == *"indicative=save"* ]]
+    [[ "$output" == *"norecorded=save"* ]]
+    [[ "$output" == *"nomeasured=save"* ]]
+    [[ "$output" == *"zero=save"* ]]
+}
+
+@test "autotune-v180: the climb stops on the certified bar, and the save is guarded by it" {
+    # CATCHES a guard placed after the climb (a wasted 16-minute load) and one placed
+    # after the save (the row already overwritten).
+    local am="$REPO_ROOT/scripts/autotune-model.sh" stop_line climb_line guard_line save_line
+    stop_line=$(grep -nF '__autotune_certified_outranks "$_row_meas_state" "$_tps" "$tps"' "$am" | cut -d: -f1 | head -1)
+    climb_line=$(grep -nF '# Always climb past the first success' "$am" | cut -d: -f1 | head -1)
+    guard_line=$(grep -nF '__autotune_certified_outranks "$_row_meas_state" "$_tps" "$BEST_TPS"' "$am" | cut -d: -f1 | head -1)
+    save_line=$(grep -nF '__llm_autotune_profile_save "$MODEL_FILE"' "$am" | cut -d: -f1 | head -1)
+    [ -n "$stop_line" ] && [ -n "$climb_line" ] && [ -n "$guard_line" ] && [ -n "$save_line" ]
+    (( stop_line < climb_line ))
+    (( guard_line < save_line ))
+    # The row's OWN state must be read (col 45) or the guard can never see "certified".
+    grep -qF '$3 == f {print $45; exit}' "$am"
+}
+
+# ── v228 (2026-12-15): a ratio is not a cause ────────────────────────────────
+# Measured 2026-12-14 22:06 on row 4: the probes split 37.30 / 13.20 tps while the card moved
+# between P0 (2587 MHz, 48 W) and P8 (663-780 MHz, 3.3 W).  The guard called it "GPU may be
+# degraded (WSL2 dxgkrnl leak)" and told the operator to restart WSL, which cannot lift an idle
+# clock.  These cases pin the three answers the arm must be able to give.
+
+@test "v228: a clock-regime change is not a tps collapse, and a real collapse still is" {
+    # Catches: a >=2x ratio setting the sticky collapse flag no matter what the clock did —
+    # the shape that threw away the only row of the 22:06 run.
+    eval "$(sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^record_best()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^__autotune_capture_cert_spread()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f record_best >/dev/null
+
+    # The DECISIONS are pinned in tests/test_autotune_pkg.py (collapse_cause).  Here the point
+    # is the WIRING: which cause reaches the sticky flag and the log.
+    __autotune_clock_low_pct() { printf '%s\n' "${STUB_LOW:-86}"; }
+    __autotune_probe_regime() { printf '%s\n' "${STUB_REGIME:-boosted}"; }
+    __autotune_collapse_cause() { printf '%s\n' "${STUB_CAUSE:-degraded}"; }
+    # `run` executes in a subshell, so the globals record_best sets would be lost; capture the
+    # warning through a file and call the function in THIS shell (as the v144 case does).
+    WARN_LOG="$BATS_TEST_TMPDIR/warn.log"
+    warn() { printf 'WARN: %s\n' "$*" >> "$WARN_LOG"; }
+
+    MIN_TPS=10
+    TAC_HOST_PROFILE_SHARED_MEMORY=1
+    reset_row() {
+        BEST_TPS=0; BEST_COMBO=""; BEST_CTX=0; ANY_OK=false
+        P2_TPS=0; P2_CTX=0; P2_B=""; P2_U=""
+        _ROW_BEST_QUICK_TPS=0; _meas_collapse=0; _COLLAPSE_CAUSE=""
+        _ROW_BEST_REGIME="unknown"; _ROW_BEST_REGIME_LOW=""
+    }
+
+    # (1) The incident: 37.30 then 13.20 on a card that changed regime.  The row must NOT be
+    # discarded as a collapse — the figures are simply not comparable.
+    reset_row
+    record_best 4096 37.30 2048 512
+    STUB_CAUSE=clock STUB_REGIME=clamped
+    : > "$WARN_LOG"
+    record_best 4096 13.20 1024 256
+    local _warned; _warned=$(cat "$WARN_LOG")
+    [[ "$_COLLAPSE_CAUSE" == "clock" ]] || { echo "cause=$_COLLAPSE_CAUSE"; return 1; }
+    [[ "$_warned" == *"not a collapse"* ]] || { echo "warn=$_warned"; return 1; }
+    [[ "$_warned" != *"WSL2 dxgkrnl leak"* ]] || { echo "a clock cause must not name dxgkrnl: $_warned"; return 1; }
+    # The baseline is still the BOOSTED 37.30 probe (it outranks 13.20), so the recorded regime
+    # must keep describing that probe — not the trough that just failed to beat it.  A regime
+    # stamp taken from the losing probe would mislabel every later comparison.
+    [[ "$_ROW_BEST_REGIME" == "boosted" ]] || { echo "regime=$_ROW_BEST_REGIME"; return 1; }
+    [[ "$_ROW_BEST_QUICK_TPS" == "37.30" ]] || { echo "baseline=$_ROW_BEST_QUICK_TPS"; return 1; }
+
+    # A probe that DOES beat the baseline takes over its regime stamp, so the next ratio is
+    # compared against the probe it is measured against.
+    STUB_CAUSE=degraded STUB_REGIME=boosted STUB_LOW=86
+    record_best 4096 41.00 2048 512
+    [[ "$_ROW_BEST_QUICK_TPS" == "41.00" && "$_ROW_BEST_REGIME" == "boosted" ]] \
+        || { echo "baseline/regime not updated: $_ROW_BEST_QUICK_TPS/$_ROW_BEST_REGIME"; return 1; }
+
+    # (2) Two boosted probes that halve: a real degradation, and the flag must be set.
+    reset_row
+    record_best 4096 37.30 2048 512
+    STUB_CAUSE=degraded STUB_REGIME=boosted STUB_LOW=86
+    : > "$WARN_LOG"
+    record_best 4096 13.20 1024 256
+    _warned=$(cat "$WARN_LOG")
+    [[ "$_meas_collapse" -eq 1 ]] || { echo "both-boosted halving must collapse"; return 1; }
+    [[ "$_warned" == *"degradation, not a regime change"* ]] || { echo "warn=$_warned"; return 1; }
+
+    # (3) CONTROL, the pre-v228 behaviour that must survive: a normal few-percent re-measure is
+    # not a collapse at all.
+    reset_row
+    record_best 4096 37.30 2048 512
+    record_best 4096 36.90 2048 512
+    [[ "$_meas_collapse" -eq 0 ]] || { echo "a 1% re-measure must not collapse"; return 1; }
+}
+
+@test "v228: the warm-up falls back to the clock where the bus cannot report" {
+    # Catches the 2026-12-14 22:20-22:24 expiries: both attempts stopped at "bus util 0%" on a
+    # card doing 13.6 tps of real work, because utilization.memory reads 0 in every sample on
+    # this box's unified memory (measured 2026-12-15) and never reaches the 50% floor.
+    eval "$(sed -n '/^__autotune_warm_signal()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_warm_signal >/dev/null
+
+    # A silent bus and a boosted clock: the clock is the readiness signal.
+    [[ "$(__autotune_warm_signal 0 85 60 50)" == "clock" ]] \
+        || { echo "a silent bus with a boosted clock must read clock"; return 1; }
+    # A silent bus and a clamped clock: nothing has answered yet, so keep sampling.
+    [[ "$(__autotune_warm_signal 0 22 60 50)" == "wait" ]] \
+        || { echo "a silent bus under the clock floor must wait"; return 1; }
+    # A readable bus at the floor still wins, even with the clock low (v212's bandwidth-bound
+    # case must not regress).
+    [[ "$(__autotune_warm_signal 62 22 60 50)" == "bus" ]] \
+        || { echo "a bus at its floor must still be the signal"; return 1; }
+    # An unreadable bus value is not a reading.
+    [[ "$(__autotune_warm_signal "" 85 60 50)" == "clock" ]] \
+        || { echo "an absent bus value must fall through to the clock"; return 1; }
+
+    # The loop must actually consult it, and the expiry must say which signal was missing.
+    local am="$REPO_ROOT/scripts/autotune-model.sh"
+    grep -qF '_sig=$(__autotune_warm_signal' "$am" \
+        || { echo "the warm-up loop must use the helper"; return 1; }
+    grep -qF 'utilization.memory never reported above 0% on this card' "$am" \
+        || { echo "a silent-bus expiry must say the bus never reported"; return 1; }
+}
+
+@test "v228: only a degraded cause advises a WSL restart" {
+    # Catches the halt text that told the operator to reboot for a clock-regime change.
+    eval "$(sed -n '/^__rab_collapse_policy()/,/^}/p' "$REPO_ROOT/scripts/run-autotune-batch.sh")"
+    declare -f __rab_collapse_policy >/dev/null
+
+    [[ "$(__rab_collapse_policy 'certified 13.60 tps vs 37.30 tps earlier (>=2x drop; cause: clock)')" == "0" ]] \
+        || { echo "a clock cause must not ask for a restart"; return 1; }
+    [[ "$(__rab_collapse_policy 'certified 13.60 tps vs 37.30 tps earlier (>=2x drop; cause: degraded)')" == "1" ]] \
+        || { echo "a degraded cause must ask for a restart"; return 1; }
+    [[ "$(__rab_collapse_policy 'certified 13.60 tps vs 37.30 tps earlier (>=2x drop; cause: unattributable)')" == "1" ]] \
+        || { echo "an unread cause keeps the conservative reading"; return 1; }
+    # A detail from an older row (no cause field) must not silently lose the restart advice.
+    [[ "$(__rab_collapse_policy 'certified 9 tps vs 30 tps earlier (>=2x drop)')" == "1" ]] \
+        || { echo "an absent cause must keep the restart advice"; return 1; }
+}
+
+@test "v229: a steady window at 22% of the clock is refused without a clamp bit" {
+    # CATCHES the 2026-12-15 07:57 certification: row 4 held SM 669-692 MHz (22-23% of 3003) for
+    # its whole length, the card reported NO clamp evidence, and a perfectly STEADY window passed
+    # the clock terms — so a 14.37 tps figure taken at the idle clock was certified, and the
+    # collapse guard then refused it with a pair that was not a 2x drop.  A level under the floor
+    # is the finding when nothing else can speak; the bus is what may defend the level, and on
+    # this box it never answers.
+    eval "$(sed -n '/^__autotune_clock_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_clock_verdict >/dev/null
+    AUTOTUNE_CLOCK_FLOOR_PCT=60
+    AUTOTUNE_PLATEAU_TOL_PCT=10
+
+    # drift 4 (steady), level 23%, clamp READABLE AND ABSENT ("0"), bus unreadable, low end 22.
+    [[ "$(__autotune_clock_verdict 4 23 0 "" 22)" == "floor" ]] \
+        || { echo "a steady 23% window with no clamp bit must be refused as floor"; return 1; }
+
+    # THE v212 CONTRACT SURVIVES: a READABLE bus at the same level is a bandwidth-bound row,
+    # not a clamp, so the figure stands.
+    [[ "$(__autotune_clock_verdict 4 23 0 4 22)" == "ok" ]] \
+        || { echo "a readable bus at 23% must still certify (v212)"; return 1; }
+
+    # And a boosted window is untouched by the new arm.
+    [[ "$(__autotune_clock_verdict 4 82 0 "" 80)" == "ok" ]] \
+        || { echo "a steady 82% window must certify"; return 1; }
 }
