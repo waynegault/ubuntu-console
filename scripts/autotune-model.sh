@@ -1,6 +1,31 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 248
+# Module Version: 250
+#   v249 (2026-12-19): an INCOMPLETE split GGUF is refused before launch as
+#     incomplete_download (AUTOTUNE-SHARD-001; PR #3 updated onto current main, suite
+#     renumbered 91 -> 112).  A row names one file of a -NNNNN-of-NNNNN set and llama.cpp
+#     opens every shard, so a set missing a member could not load at ANY ctx; the run
+#     walked the whole ladder, retried with --flash-attn off (a hypothesis that cannot
+#     help an absent file), printed "unsupported model" and left the reader concluding
+#     the QUANT was broken on this card.  Measured 2026-11-02: three of eight rows were
+#     shard 1 of N with the rest absent.  Pieces, all keyed off the CLASSIFIER:
+#       * __autotune_split_refusal (pure, in 11b v67) refuses above the CUDA cleanup and
+#         the lane stand-down, so a refusal stops no serving lane and spends no cycle;
+#       * _preflight_refuse writes the result file EAGERLY, because that gate runs before
+#         the EXIT trap is installed and an absent result reads as "no cause recorded";
+#       * the classifier (now tools/autotune/failures.py, which __autotune_classify_failure
+#         and __autotune_failure_label delegate to) gains an incomplete_download arm
+#         ordered BEFORE the load regex, whose "no such file" would otherwise claim it,
+#         plus its label; _startup_fail_type names the same class so the FA-retry arm in
+#         11b is reachable when a shard vanishes between the gate and the launch; and
+#         _gguf_unrunnable carries the class to both ctx walks so a missing shard never
+#         descends;
+#       * the failure report and the per-line label say DOWNLOAD fault, never "unsupported
+#         model", and the row is left unchanged (not model-attributable, so
+#         bin/llm-archive-unusable.sh never archives it).
+#     tests/unit/112 pins all of it (16 cases) and 08's ctx-walk assertion follows the
+#     predicate.
+#   v248 (2026-12-19): executable-bit restore after snapshot merge.
 #   v247 (2026-12-19): surrogate/scoring/telemetry wired into the sweep.
 #     Phase 2 probes up to LLM_AUTOTUNE_SURROGATE_PROBES (default 2,
 #     0 disables) GP/EI-suggested combos after the anchors, fail-soft
@@ -1344,10 +1369,20 @@ __autotune_failure_label() {
 # warn is defined near the top of this file, ahead of the early refusals.
 
 # _preflight_refuse <classification> <exit-rc> [detail] — end a run that never launched a
+# server, recording WHY for the result file.  The caller has already printed its own message;
+# this carries the verdict (and an optional one-line detail) to the result writer.
 _preflight_refuse() {
     _PREFLIGHT_CLASS="${1:-unclassified}"
     _PREFLIGHT_RC="${2:-1}"
     _PREFLIGHT_DETAIL="${3:-}"
+    # Write the verdict HERE as well as in the EXIT trap.  A refusal raised BEFORE the trap is
+    # installed (the incomplete-split gate is one: it runs above the lane stand-down so that a
+    # refusal cannot stop a serving lane) would otherwise exit with no result file at all, and
+    # the batch reads the ABSENCE of a result as "no cause recorded".  Idempotent: when the trap
+    # does run it writes the same bytes again.  __autotune_write_result is defined just below;
+    # bash resolves it at call time, and every caller runs after both definitions.
+    # swallow-ok: the EXIT trap repeats this write with the same bytes, so a failure here still lands the verdict
+    __autotune_write_result "$_PREFLIGHT_RC" 2>/dev/null || true
     exit "$_PREFLIGHT_RC"
 }
 
@@ -1631,6 +1666,37 @@ _cuda_budget_has_headroom() {
     _c=$(_cuda_cycles)
     (( _c + _reserve < CUDA_CYCLE_BUDGET ))
 }
+
+# ---------------------------------------------------------------------------
+# INCOMPLETE SPLIT GGUF (AUTOTUNE-SHARD-001) — refuse BEFORE anything is stood down.
+#
+# A row names one file of a -NNNNN-of-NNNNN set; llama.cpp opens every shard.  A set with
+# a member missing cannot load at ANY ctx, so the run used to walk the whole ladder (and
+# retry with --flash-attn off, a quant/attention hypothesis that cannot help), report
+# "unsupported model", and leave the reader concluding the QUANT was broken on this card.
+# Measured 2026-11-02: three of eight rows on disk were shard 1 of N with the rest absent.
+#
+# THE CLASS IS incomplete_download, NOT unsupported_arch.  DEF-024's rule is that only a
+# durable verdict about the MODEL marks meas_state; an unfinished download is a property of
+# a transfer, so the row is left exactly as it is and the operator is told which files to
+# fetch.  This gate is the reason the classifier's incomplete_download arm is a backstop
+# rather than the control.
+#
+# Placed HERE — after _preflight_refuse and __autotune_write_result exist, and BEFORE the
+# CUDA cleanup and the lane stand-down below (and before the EXIT trap is installed, which
+# is why _preflight_refuse writes the result file eagerly) — because a refusal must not
+# stop a serving lane, spawn a server, or spend a CUDA cycle to discover that a file was
+# never downloaded.
+if declare -f __autotune_split_refusal &>/dev/null; then
+    _incomplete_detail=$(__autotune_split_refusal "$MODEL_PATH") || _incomplete_detail=""
+    if [[ -n "$_incomplete_detail" ]]; then
+        warn "ERROR: incomplete split GGUF: ${_incomplete_detail}"
+        warn "       ${MODEL_FILE} is one file of a split set and this box does not hold all of it."
+        warn "       Nothing was launched and the registry row is unchanged: this is a DOWNLOAD fault," \
+             "not an unsupported model."
+        _preflight_refuse incomplete_download 1 "incomplete split GGUF: ${_incomplete_detail}"
+    fi
+fi
 
 # VRAM-baseline guarantee: the KV-math START_CTX below is only trustworthy
 if [[ -z "${TAC_TEST_TMPDIR:-}" ]]; then
@@ -3971,6 +4037,9 @@ _bench_class_from_startup() {
         oom) printf 'resource_exhausted' ;;
         # Carried through under its own name: this is not an OOM, and filing it as one is the defect
         loader_crash_unknown) printf 'loader_crash_unknown' ;;
+        # Carried under its own name for the same reason: a missing shard is not a load
+        # failure the model owns (AUTOTUNE-SHARD-001).
+        incomplete_download) printf 'incomplete_download' ;;
         *)   printf '' ;;
     esac
 }
@@ -4176,7 +4245,18 @@ _bench_spawn() {
         return 0
     }
 
-    # _startup_fail_type <quiet> — load_fail | oom | loader_crash_unknown, from the log and the kernel.
+    # _startup_missing_shard — 0 when the log names a split-GGUF shard this box does not hold.
+    # The filename alone is not enough (an OOM on a split model names a shard too): the
+    # absent-file verb must also be present.  Mirrors the incomplete_download arm in
+    # tools/autotune/failures.py, which is the classifier of record for the result file.
+    _startup_missing_shard() {
+        # swallow-ok: an unreadable log names no missing shard, and the arms below decide
+        grep -qiE '[-]00[0-9]{3}-of-00[0-9]{3}\.gguf' "$_BENCH_LOG" 2>/dev/null || return 1
+        # swallow-ok: same unreadable-log reading as above
+        grep -qiE 'no such file|cannot open|failed to open|not found' "$_BENCH_LOG" 2>/dev/null
+    }
+    # _startup_fail_type <quiet> — load_fail | incomplete_download | oom | loader_crash_unknown,
+    # from the log and the kernel.
     _startup_fail_type() {
         # OOM OUTRANKS the load-failure signature, because a failed allocation IS one.
         # Measured 2026-11-23 on row 4 (NVFP4 120B, 73.3 GiB): llama.cpp printed
@@ -4191,6 +4271,10 @@ _bench_spawn() {
         if _oom_witness_present; then
             declare -f _tac_dxg_record_oom_refusal >/dev/null && _tac_dxg_record_oom_refusal
             printf 'oom'
+        elif _startup_missing_shard; then
+            # Before load_fail, whose "no such file" would otherwise claim a missing shard
+            # and make the row model-attributable (AUTOTUNE-SHARD-001).
+            printf 'incomplete_download'
         elif _startup_load_fail "${1:-}"; then
             printf 'load_fail'
         else
@@ -4308,6 +4392,17 @@ _bench_spawn() {
                 return 1
                 ;;
             stop) _bench_stop_unknown; return 1 ;;
+            incomplete_download)
+                # A shard named by this split set is absent.  No flag pair, no smaller ctx and no
+                # --load-mode makes a file that is not there loadable, so this row stops here with
+                # the DOWNLOAD class recorded — not load_fail, which bin/llm-archive-unusable.sh
+                # counts as model-attributable and would retire a half-downloaded model.
+                warn "  a shard named by this split set is missing — stopping this row (no descent, no FA retry)"
+                _bench_stop "${_BENCH_PID:-}"
+                _bench_record_failure "$c" "$b" "$u" "$effective_ngl" "$kv_k/$kv_v" "incomplete_download"
+                echo "0|0|incomplete_download" > "/tmp/at-metrics-$$"; _BENCH_FAIL_TYPE="incomplete_download"
+                return 1
+                ;;
             *)
                 # Unreachable through __autotune_fa_retry, but a silent fall-through
                 warn "  unrecognised fa-retry decision '${_fa_act}' — leaving flash attention as it is"
@@ -5195,6 +5290,7 @@ _last_fail_label() {
     case "$_t" in
         oom)                  printf '%s\n' "OOM" ;;
         load_fail)            printf '%s\n' "unsupported model" ;;
+        incomplete_download)  printf '%s\n' "incomplete download (shard missing)" ;;
         window_timeout)       printf '%s\n' "readiness timeout" ;;
         # The three transport classes and the plumbing gap (v218).  Each is a DIFFERENT next
         # step, so none of them may collapse into "crash": a request timeout means the sample
@@ -5209,6 +5305,33 @@ _last_fail_label() {
         loader_crash_unknown) printf '%s\n' "unclassified crash" ;;
         "")                   printf '%s\n' "unclassified crash (no failure token recorded)" ;;
         *)                    printf '%s\n' "unclassified crash (token: $_t)" ;;
+    esac
+}
+
+# _gguf_unrunnable — is the last failure one a SMALLER CTX cannot fix?
+# @returns 0 for load_fail and incomplete_download, 1 for anything else (oom, empty).
+#
+# One predicate, because the ctx-walk call sites had each spelled the test as a literal
+# `== "load_fail"`, and every one of them would have had to be found and edited by hand
+# when incomplete_download was added — the listed-scope failure mode.  Shrinking the ctx
+# is pointless for both: an unloadable file does not become loadable, and neither does
+# a file that is not there.  Everything else still descends.
+_gguf_unrunnable() {
+    case "$(last_fail_type)" in
+        load_fail|incomplete_download) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# _fail_label_for_unrunnable — the operator-facing per-line label for the two classes
+# _gguf_unrunnable stops on.  Naming them apart is the whole point: "unsupported model"
+# for a missing shard is the sentence AUTOTUNE-SHARD-001 exists to delete.
+# @stdout the label; empty when the last failure is not one of these classes.
+_fail_label_for_unrunnable() {
+    case "$(last_fail_type)" in
+        load_fail)           printf 'unsupported model' ;;
+        incomplete_download) printf 'incomplete download (shard missing)' ;;
+        *)                   printf '' ;;
     esac
 }
 
@@ -5375,7 +5498,7 @@ for combo in "${COMBOS[@]}"; do
             _lft=$(last_fail_type)
             fail_label=$(_last_fail_label "$_lft")
             # STOP, do not halve, on a hard load failure, timeout, or unclassified crash:
-            if [[ "$_lft" == "load_fail" ]]; then
+            if _gguf_unrunnable; then
                 break
             fi
             if [[ "$_lft" == "loader_crash_unknown" || "$_lft" == "window_timeout" ]]; then
@@ -5566,7 +5689,7 @@ for combo in "${COMBOS[@]}"; do
                 _lft=$(last_fail_type)
                 fail_label=$(_last_fail_label "$_lft")
                 # Same stop-on-load-fail rule as the mmap walk: an unloadable GGUF
-                if [[ "$_lft" == "load_fail" ]]; then
+                if _gguf_unrunnable; then
                     break
                 fi
                 if [[ "$_lft" == "loader_crash_unknown" || "$_lft" == "window_timeout" ]]; then
@@ -7487,6 +7610,9 @@ _autotune_failure_report() {
             echo "  failed: the server rejected its launch before it could be measured — not certified on this run" ;;
         loader_vintage)
             echo "  failed: the file and the loader disagree about a required GGUF key — NOT CERTIFIED" ;;
+        incomplete_download)
+            echo "  failed: the split GGUF is INCOMPLETE — shards are missing, so nothing was" \
+                 "launched and the row is not at fault" ;;
         *)
             echo "  failed: no configuration could be measured — not certified on this run" ;;
     esac

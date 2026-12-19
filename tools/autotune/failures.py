@@ -57,6 +57,17 @@ _RE_UNSUPPORTED = re.compile(
     re.IGNORECASE,
 )
 
+# A SHARD the set declares and this box does not hold (AUTOTUNE-SHARD-001).  Ordered
+# BEFORE _RE_LOAD in classify_failure, whose "no such file" would otherwise claim it:
+# the loader naming a missing -NNNNN-of-NNNNN member is a DOWNLOAD fault, not a model
+# that cannot be loaded.  The class matters because unsupported_arch is
+# model-attributable in bin/llm-archive-unusable.sh, so a repeated partial download
+# could otherwise archive 40-70 GiB of weights.  The filename alone is not enough —
+# an OOM on a split model names a shard too — so _RE_SHARD_ABSENT must also match,
+# and the resource arm still outranks both.
+_RE_SHARD = re.compile(r"-00\d{3}-of-00\d{3}\.gguf", re.IGNORECASE)
+_RE_SHARD_ABSENT = re.compile(r"no such file|cannot open|failed to open|not found", re.IGNORECASE)
+
 _RE_LOAD = re.compile(
     r"failed to load model|"
     r"error loading model|"
@@ -108,6 +119,12 @@ _STATIC_LABELS: dict[str, str] = {
         "the row's HOST footprint (weights not offloaded at this ngl, plus any staged shard) "
         "exceeds MemAvailable — guest RAM is the wall, not the GPU pool"
     ),
+    "incomplete_download": (
+        "an incomplete split GGUF — the model is one file of a -NNNNN-of-NNNNN set and this "
+        "box does not hold every shard, so llama.cpp cannot load the weights that are absent.  "
+        "The file is unfinished, not unsupported: re-download or complete the set.  This run "
+        "made no verdict about the model and left the row unchanged"
+    ),
     "loader_crash_unknown": (
         "the launch died with no OOM witness and no load signature "
         "(unexplained — stopped without a descent, so nothing was measured)"
@@ -135,6 +152,8 @@ def classify_failure(log_path: Path) -> str:
         return "resource_exhausted"
     if _RE_UNSUPPORTED.search(text):
         return "unsupported_arch"
+    if _RE_SHARD.search(text) and _RE_SHARD_ABSENT.search(text):
+        return "incomplete_download"
     if _RE_LOAD.search(text) or _RE_LAUNCH.search(text):
         return "launch_error"
     return "unclassified"

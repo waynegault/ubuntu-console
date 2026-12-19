@@ -396,6 +396,30 @@ def test_classify_failure_priority_and_labels(tmp_path: Path) -> None:
     arch.write_text("llama_model_load: error loading model: unknown model architecture: 'gpt-oss'\n", encoding="utf-8")
     assert classify_failure(arch) == "unsupported_arch"
 
+    # AUTOTUNE-SHARD-001: a missing split-GGUF shard is a download fault, ordered
+    # before the load regex whose "no such file" would otherwise claim it; an OOM
+    # on the same split set still wins, and the label never says "unsupported"
+    # as a verdict on the model.
+    shard = tmp_path / "shard.log"
+    shard.write_text(
+        "llama_model_load: error loading model: failed to open "
+        "'/models/AD-00002-of-00003.gguf' for reading: No such file or directory\n",
+        encoding="utf-8",
+    )
+    shard_res = classify_and_label(shard)
+    assert shard_res.classification == "incomplete_download"
+    assert "incomplete split GGUF" in shard_res.label
+    assert "not unsupported" in shard_res.label and "row unchanged" in shard_res.label
+
+    shard_oom = tmp_path / "shard-oom.log"
+    shard_oom.write_text(
+        "llama_model_load: loading model from '/models/AD-00001-of-00003.gguf'\n"
+        "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 61440.00 MiB: "
+        "cudaMalloc failed: out of memory\n",
+        encoding="utf-8",
+    )
+    assert classify_failure(shard_oom) == "resource_exhausted"
+
     launch = tmp_path / "launch.log"
     launch.write_text('error while handling argument "--nonsense": invalid argument\n', encoding="utf-8")
     assert classify_failure(launch) == "launch_error"
