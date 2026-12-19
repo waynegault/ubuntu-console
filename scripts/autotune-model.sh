@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 251
+# Module Version: 252
 #   v251 (2026-12-19): KV geometry line reports a derived head_dim as
 #     derived (field 8 of __gguf_metadata), and the fallback warning names
 #     only the geometry actually missing instead of always blaming both
