@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 13
+# Module Version: 14
 #   v12 (2026-12-19): heavy-job exit codes split — 3 lock busy (retryable),
 #     4 measure-inside-serve policy refusal; comment only, guard unchanged.
 #   v11 (2026-12-19): lock classes — --serve/plain hold takes heavy-job

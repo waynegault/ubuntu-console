@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Module Version: 4
+# Module Version: 5
 #   v3 (2026-12-09): LANES and both health ports come from the HOST PROFILE, not literals.
 #     The constants named llama-cuda-qwen3coder-30b-chat.service and :18087 while the ASUS
 #     primary lane had become Qwen4-35B on :18091 (12de1ef3) — so on that box the monthly
