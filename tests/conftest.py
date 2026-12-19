@@ -250,7 +250,7 @@ def acquire_heavy_job_lock(
         # box to this session rather than to the previous holder.
         started = datetime.now().astimezone().isoformat(timespec="seconds")
         os.ftruncate(fd, 0)
-        os.write(fd, f"pid={os.getpid()} started={started} cmd={owner}\n".encode())
+        os.write(fd, f"class=batch pid={os.getpid()} started={started} cmd={owner}\n".encode())
         return fd
 
 
@@ -279,7 +279,10 @@ def ensure_heavy_job_session(
     global _HEAVY_JOB_FD
     if _HEAVY_JOB_FD is not None:
         return
-    if collect_only or os.environ.get("HEAVY_JOB_HELD"):
+    # Class-aware: measure/batch (legacy "1" = measure) already hold the main
+    # lock this session needs; a serve ancestor does not, so fall through and
+    # take main beside it — the pair then reads as measure below.
+    if collect_only or os.environ.get("HEAVY_JOB_HELD") in ("measure", "batch", "1"):
         return
     if not any(_is_bats_item(item) for item in items):
         return
@@ -330,7 +333,10 @@ def ensure_heavy_job_session(
             flush=True,
         )
         return
-    os.environ["HEAVY_JOB_HELD"] = "1"
+    # Inside serve, taking main completes the pair: both locks held = measure.
+    os.environ["HEAVY_JOB_HELD"] = (
+        "measure" if os.environ.get("HEAVY_JOB_HELD") == "serve" else "batch"
+    )  # saturating, not measuring: serving runs beside a plain batch
     config.add_cleanup(_release_heavy_job_session)
 
 

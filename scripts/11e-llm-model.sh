@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 215
+# Module Version: 217
+#   v217 (2026-12-19): heavy-job exit codes split (3 busy / 4 measure-in-
+#     serve refusal) named at the build steps; the rebuild quiet gate asks
+#     explicit --class measure --status (both locks), plain --status being
+#     main-only for legacy parsers.  The ~1506 HEAVY_JOB_HELD check is a
+#     diagnostic note, not a measurement entry — left as is, by design.
+#   v216 (2026-12-19): Basalt serve preflight is class-aware — a batch
+#     holder (CI pytest) no longer refuses model use; only a measure
+#     holder on the main lock or another serve on the serve lock does.
 #   v214 (2026-12-18): Basalt /health probe matches the real json.dumps
 #     shape ('"loaded": true', space after colon) and rejects loading.
 #     PR #16 validation 4: server loaded in 11.7 s, probe waited 240 s.
@@ -1357,13 +1365,16 @@ function __model_basalt_stop_lane() {
     return 0
 }
 
-# __model_basalt_lock_preflight — refuse BEFORE launching when the box-wide
-# heavy-job lock is held by someone else.  The lane takes that lock first
+# __model_basalt_lock_preflight — refuse BEFORE launching when a measure
+# or serve holder owns the locks serving needs (batch never refuses).  The lane takes that lock first
 # and only then stands the production lane down (measurement window), so
 # waiting behind an unrelated holder can never succeed by stopping
 # production ourselves — it just burns the load timeout and orphans a
 # wrapper.  Name the holder so the refusal is actionable.
 function __model_basalt_lock_preflight() {
+    # Any enclosing class is fine here: measure/serve already hold serve,
+    # and batch deliberately runs beside serving — the lane's own bounded
+    # serve wait is the backstop for a serve holder this skip cannot see.
     [[ -n "${HEAVY_JOB_HELD:-}" ]] && return 0
     local _hj="${BASALT_HEAVY_JOB_BIN:-}"
     if [[ -z "$_hj" ]]
@@ -1373,11 +1384,25 @@ function __model_basalt_lock_preflight() {
         _hj="${_src%/*}/../bin/heavy-job"
     fi
     [[ -x "$_hj" ]] || return 0
-    local _status=""
+    local _status="" _serve_status=""
     # swallow-ok: an unreadable status is not proof of BUSY; the lane's own
     # bounded lock wait is the backstop
     _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above
-    if [[ "$_status" == *"BUSY"* ]]
+    # swallow-ok: same advisory read for the serve lock
+    _serve_status="$("$_hj" --class serve --status 2>/dev/null || true)" # swallow-ok: see note above
+    # Serving is not measurement: a batch holder (CI pytest, test suite)
+    # saturates CPU but takes no measurement, so it must not starve
+    # model use.  Refuse only a measure holder (class=measure, or a
+    # legacy record with no class, which predates classes and reads as
+    # measure) or another serve already holding the serve lock.
+    if [[ "$_serve_status" == *"BUSY"* ]]
+    then
+        local _msg="[Basalt lane not started — $_serve_status; active model unchanged."
+        _msg+=" Wait for it to clear (bin/heavy-job --class serve --status), then retry]"
+        __tac_info "Error" "$_msg" "$C_Error"
+        return 1
+    fi
+    if [[ "$_status" == *"BUSY"* && "$_status" != *"class=batch"* ]]
     then
         local _msg="[Basalt lane not started — $_status; active model unchanged."
         _msg+=" Wait for it to clear (bin/heavy-job --status), then retry]"
@@ -1486,6 +1511,9 @@ function __model_use_basalt() {
         ((++_waited))
     done
     local _lock_note=""
+    # Diagnostic only, not a measurement entry point: inside any heavy
+    # session the status line would name our own family, so it is skipped
+    # rather than routed through heavy-job --class measure.
     if [[ -z "${HEAVY_JOB_HELD:-}" ]]
     then
         # swallow-ok: status is diagnostic only; the log tail follows regardless
@@ -7060,8 +7088,8 @@ function __llm_build_opencl() {
             -DLLAMA_BUILD_SERVER=ON \
             2>&1 | tail -5
         rc_configure=${PIPESTATUS[0]}
-        # 3 is bin/heavy-job's lock-timeout status, as at the CUDA configure above.
-        if (( rc_configure == 3 )); then
+        # 3 = lock busy, 4 = measure-in-serve refusal (bin/heavy-job): both refuse.
+        if (( rc_configure == 3 || rc_configure == 4 )); then
             __tac_info "Refused" "heavy-job lock not acquired for the OpenCL configure" "$C_Error"
         elif (( rc_configure != 0 )); then
             __tac_info "Error" "OpenCL configuration failed (exit=${rc_configure})" "$C_Error"
@@ -7075,7 +7103,7 @@ function __llm_build_opencl() {
         __tac_info "OpenCL" "compiling llama-server (${jobs} threads) ..." "$C_Info"
         "$heavy_job" --timeout "$lock_wait" cmake --build "$odir" --target llama-server -j"$jobs" 2>&1 | tail -5
         rc_build=${PIPESTATUS[0]}
-        if (( rc_build == 3 )); then
+        if (( rc_build == 3 || rc_build == 4 )); then
             __tac_info "Refused" "heavy-job lock not acquired for the OpenCL build" "$C_Error"
         elif (( rc_build != 0 )); then
             __tac_info "Error" "OpenCL build failed (exit=${rc_build})" "$C_Error"
@@ -7183,13 +7211,23 @@ function llm-build() {
     local heavy_job="${TACTICAL_REPO_ROOT:?}/bin/heavy-job"
     local lock_wait="${LLAMA_BUILD_LOCK_WAIT_S:-0}"
     local lock_busy=false lock_note="free"
-    if [[ -n "${HEAVY_JOB_HELD:-}" ]]
+    if [[ "${HEAVY_JOB_HELD:-}" == "measure" || "${HEAVY_JOB_HELD:-}" == "1" ]]
     then
-        lock_note="inside a heavy-job session (already held)"
+        lock_note="inside a measure heavy-job session (already held)"
     else
+        # A batch ancestor holds main itself, so only serve can block the
+        # rebuild; anyone else asks the aggregate measure status (plain
+        # --status is main-only, legacy).  A serve ancestor reads BUSY
+        # there, correctly: measure inside serve is refused (exit 4).
         local lock_state=""
-        # swallow-ok: an unreadable lock state is treated as NOT quiet by the branch below
-        lock_state="$("$heavy_job" --status 2>&1)"
+        if [[ "${HEAVY_JOB_HELD:-}" == "batch" ]]
+        then
+            # swallow-ok: an unreadable lock state is treated as NOT quiet below
+            lock_state="$("$heavy_job" --class serve --status 2>&1)"
+        else
+            # swallow-ok: an unreadable lock state is treated as NOT quiet below
+            lock_state="$("$heavy_job" --class measure --status 2>&1)"
+        fi
         case "$lock_state" in
             *"heavy-job: free"*) ;;
             *BUSY*) lock_busy=true; lock_note="${lock_state#heavy-job: }" ;;
@@ -7500,9 +7538,10 @@ function llm-build() {
         # between the pipeline and the assignment clobbers PIPESTATUS (measured), and
         # the expansion happens before the builtin runs, so this form is correct.
         local configure_rc=${PIPESTATUS[0]}
-        # 3 is bin/heavy-job's own status for "lock not acquired within --timeout" - not a
-        # cmake failure: the box stopped being quiet between the gate and this step.
-        if [[ $configure_rc -eq 3 ]]; then
+        # 3 = lock busy within --timeout, 4 = measure-in-serve refusal
+        # (bin/heavy-job) - neither is a cmake failure: the box stopped
+        # being quiet between the gate and this step.
+        if [[ $configure_rc -eq 3 || $configure_rc -eq 4 ]]; then
             __tac_info "Refused" "heavy-job lock not acquired for configure - box not quiet, nothing built" "$C_Error"
             return 1
         fi
@@ -7521,8 +7560,8 @@ function llm-build() {
     # success and the script then reported a binary it had not produced.  Captured in
     # the same command as `local` — see the configure check above for why.
     local rc=${PIPESTATUS[0]}
-    # 3 is bin/heavy-job's lock-timeout status, as at the configure step above.
-    if [[ $rc -eq 3 ]]; then
+    # 3 = lock busy, 4 = measure-in-serve refusal, as at configure above.
+    if [[ $rc -eq 3 || $rc -eq 4 ]]; then
         __tac_info "Refused" "heavy-job lock not acquired for the build - box not quiet" "$C_Error"
         return 1
     fi

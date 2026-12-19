@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-19): heavy-job entry is class-aware — pass through only
+#     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
+#     inside batch/serve it re-execs through `heavy-job --class measure`,
+#     which takes the missing lock or refuses measure-inside-serve (exit 4).
 #   v8 (2026-12-10): delegate suspend hold, CI gate, clean-room entry/restore, and
 #     VRAM baseline wait to shared _tac_measurement_window_enter / _exit helpers.
 # Module Version: 7
@@ -339,8 +343,8 @@ fi
 source "$_AB_SCRIPT_DIR/_tac-freeze.sh"
 __tac_freeze_reexec "${_AB_ORIG_ARGS[@]}"
 
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$REPO/bin/heavy-job" "${BASH:-bash}" "$_AB_SCRIPT_PATH" "${_AB_ORIG_ARGS[@]}"
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; then
+    exec "$REPO/bin/heavy-job" --class measure "${BASH:-bash}" "$_AB_SCRIPT_PATH" "${_AB_ORIG_ARGS[@]}"
 fi
 
 mkdir -p "$LOGDIR"
