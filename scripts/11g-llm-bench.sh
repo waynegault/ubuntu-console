@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 13
+# Module Version: 14
 #   v12 (2026-12-19): bench heavy lock is class-aware measure — serve lock
 #     first, then main (bin/heavy-job's order), class=measure holder
 #     records, HEAVY_JOB_HELD=measure; inside batch it takes only serve,

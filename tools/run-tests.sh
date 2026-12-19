@@ -13,7 +13,7 @@
 #   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 14
+# Module Version: 15
 #   v14 (2026-12-19): class-aware re-entrancy — pass through only inside a
 #     measure/batch session; inside serve it re-execs through
 #     `heavy-job --class batch` and takes the main lock it does not hold.
