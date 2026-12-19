@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 247
+# Module Version: 248
 #   v247 (2026-12-19): surrogate/scoring/telemetry wired into the sweep.
 #     Phase 2 probes up to LLM_AUTOTUNE_SURROGATE_PROBES (default 2,
 #     0 disables) GP/EI-suggested combos after the anchors, fail-soft
