@@ -13,7 +13,9 @@
 #   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-19): heavy-job --class batch — a test suite saturates
+#     but measures nothing, so it must not starve serving (model use).
 #   v12 (2026-12-13): add --jobs/-j N (and BATS_JOBS) for parallel BATS execution
 #   inside _run_bats_file, and classify all remaining swallow sites explicitly.
 #   v11 (2026-11-19): the sandbox's failure line goes through test_line, the file's
@@ -73,7 +75,7 @@ set -uo pipefail
 # script's own location, so the guard does not depend on ~/.local/bin being on
 # PATH (a CI runner's PATH is not the box's).
 if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$(cd "$(dirname "$0")/.." && pwd)/bin/heavy-job" \
+    exec "$(cd "$(dirname "$0")/.." && pwd)/bin/heavy-job" --class batch \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
 

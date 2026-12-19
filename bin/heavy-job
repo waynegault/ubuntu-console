@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
-# heavy-job — serialise the box's HEAVY lane jobs behind ONE exclusive lock.
+# heavy-job — serialise the box's HEAVY lane jobs behind classed locks.
+# Version: 1.2.0 (2026-12-19: lock CLASSES.  Serving is not measurement:
+#          `model use 5` was refused for 25+ min because a CI pytest session
+#          (batch: saturating, but taking no measurement) held the one lock,
+#          and a serving lane in turn held that lock for its whole lifetime,
+#          starving every measurement behind it.  Classes: measure (default,
+#          legacy semantics — exclusive main lock AND serve lock), batch
+#          (exclusive main lock only; CI/pytest/test suites), serve (serve
+#          lock only, exclusive among serves).  Serve therefore runs beside
+#          batch, measure still excludes both, and batch still excludes
+#          measure.  Lock order is always main then serve, so no cycle.)
 # Version: 1.1.1 (2026-11-28: end-of-file sentinel added — the hygiene sweep found
 #          this file was one of five shipped shell files without one.)
 # Version: 1.1.0 (2026-10-01: RE-ENTRANT.  Every heavy entry point in this repo now routes
@@ -50,40 +60,81 @@
 # change and was not what was approved.
 #
 # USAGE
-#   heavy-job <command> [args...]      run <command> holding the lock
-#   heavy-job --status                 report free/busy and, if busy, the holder
-#   heavy-job --timeout <secs> <cmd>   give up rather than queue forever (exit 3)
+#   heavy-job [--class measure|batch|serve] [--timeout <secs>] <command> [args...]
+#   heavy-job [--class measure|batch|serve] --status
+#                                      report free/busy and, if busy, the holder
+#   --timeout <secs>                   give up rather than queue forever (exit 3)
+#   --class measure (default)          measurement: main + serve locks, exclusive
+#   --class batch                      saturating non-measurement (CI/pytest):
+#                                      main lock only — never blocks serving
+#   --class serve                      serving lane: serve lock only, exclusive
+#                                      among serves — never blocks batch
 #
 # ENV
-#   HEAVY_JOB_LOCK   lock path (default /tmp/heavy-job.lock)
+#   HEAVY_JOB_LOCK        main lock path (default /tmp/heavy-job.lock)
+#   HEAVY_JOB_SERVE_LOCK  serve lock path (default $HEAVY_JOB_LOCK.serve)
 
 set -euo pipefail
 
 LOCK="${HEAVY_JOB_LOCK:-/tmp/heavy-job.lock}"
+SERVE_LOCK="${HEAVY_JOB_SERVE_LOCK:-$LOCK.serve}"
+CLASS="measure"
+TIMEOUT=""
+STATUS=0
 
+# warn — one stderr line, so call sites carry no hand-written redirect.
+warn() { printf '%s\n' "$*" >&2; }
+
+# usage — print the USAGE block from this file's header.
 usage() {
     sed -n 's/^# \{0,1\}//p' "$0" | sed -n '/^USAGE/,/^$/p'
 }
 
-# The body is an advisory record, so an absent or unreadable file means "no holder recorded"
-# — which is exactly what an empty string renders as.  This read IS the answer, and ownership
-# is decided by the flock below, never by this.
-read_holder() {
-    cat "$LOCK" 2>/dev/null || true # swallow-ok: the body is advisory — absence means "no holder recorded" and the flock decides ownership
+while (( $# )); do
+    case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --status) STATUS=1; shift ;;
+        --timeout)
+            TIMEOUT="${2:?heavy-job: --timeout needs a number of seconds}"
+            shift 2 ;;
+        --class)
+            CLASS="${2:?heavy-job: --class needs measure, batch or serve}"
+            shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+
+case "$CLASS" in
+    measure | batch | serve) ;;
+    *)
+        warn "heavy-job: unknown class $CLASS (measure, batch or serve)"
+        exit 2 ;;  # 2 = usage error
+esac
+
+# class_lock — the lock file a class's --status reports on: serve has its
+# own; measure and batch share the main lock (measure also takes serve).
+class_lock() {
+    if [[ "$CLASS" == "serve" ]]; then printf '%s\n' "$SERVE_LOCK"; else printf '%s\n' "$LOCK"; fi
 }
 
+# read_holder <lock> — advisory holder record; absence means none recorded.
+read_holder() {
+    # swallow-ok: the body is advisory — absence means "no holder recorded" and the flock decides ownership
+    cat "$1" 2>/dev/null || true
+}
+
+# show_status — free/busy for this class's lock, naming the holder.
 show_status() {
-    local holder
-    holder="$(read_holder)"
-    if ! touch "$LOCK"; then
-        # Not swallowed: without a lock file the flock below cannot mean anything, so printing
-        # "free" would be a claim about a check that never happened.
-        printf 'heavy-job: cannot create or read the lock file %s — refusing to report a state\n' \
-            "$LOCK" >&2
+    local lock holder
+    lock="$(class_lock)"
+    holder="$(read_holder "$lock")"
+    if ! touch "$lock"; then
+        warn "heavy-job: cannot create or read the lock file $lock — refusing to report a state"
         return 4
     fi
     # swallow-ok: the flock's own diagnostic is noise on a status line — its EXIT STATUS is the answer
-    if flock -n "$LOCK" -c true 2>/dev/null; then
+    if flock -n "$lock" -c true 2>/dev/null; then
         printf 'heavy-job: free'
         [ -n "$holder" ] && printf ' (last holder: %s)' "$holder"
         printf '\n'
@@ -94,73 +145,79 @@ show_status() {
     fi
 }
 
-case "${1:-}" in
-    -h | --help)
-        usage
-        exit 0
-        ;;
-    --status)
-        show_status
-        exit $?
-        ;;
-    --timeout)
-        TIMEOUT="${2:?heavy-job: --timeout needs a number of seconds}"
-        shift 2
-        ;;
-    *)
-        TIMEOUT=""
-        ;;
-esac
+if (( STATUS )); then
+    show_status
+    exit $?
+fi
 
 if [ "$#" -eq 0 ]; then
-    printf 'heavy-job: no command given\n\n' >&2
+    warn 'heavy-job: no command given'
     usage >&2
-    exit 2
+    exit 2  # 2 = usage error
 fi
 
-# NESTED INVOCATION — already inside a heavy-job session.  The wrapped command
-# inherits HEAVY_JOB_HELD (set below, just before the exec), and a heavy script
-# that another heavy script calls passes that on: the autotune batch calling the
-# per-model autotuner, the band re-tune calling the batch, the oc-kgraph reindex
-# called from a heavy flow.  Such a call must NOT take the lock again — flock is
-# held per open file description, so a fresh open by our own descendant does not
-# re-enter, it BLOCKS, and the flow then deadlocks against its own parent.
-# Inside the session there is nothing left to serialise, so pass straight through.
-if [[ -n "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$@"
-fi
+# NESTED INVOCATION — HEAVY_JOB_HELD carries the enclosing class (legacy
+# "1" reads as measure, the pre-class semantics).  A measure session holds
+# both locks, so every nested class passes through.  A batch session holds
+# the main lock: nested batch passes, nested serve still takes the serve
+# lock (free unless a lane is serving), nested measure must still take the
+# serve lock.  A serve session holds only the serve lock: nested serve
+# passes; nested measure would deadlock against its own ancestor's serve
+# lock, so it is refused by name instead of queueing.
+HELD="${HEAVY_JOB_HELD:-}"
+[[ "$HELD" == "1" ]] && HELD="measure"
+case "$HELD" in
+    measure) exec "$@" ;;
+    batch)
+        [[ "$CLASS" == "batch" ]] && exec "$@"
+        ;;
+    serve)
+        if [[ "$CLASS" == "serve" ]]; then exec "$@"; fi
+        if [[ "$CLASS" == "measure" ]]; then
+            warn 'heavy-job: refusing measure inside a serve session — it would deadlock on the serve lock its ancestor holds'
+            exit 3  # 3 = lock not acquired
+        fi
+        ;;
+    *) ;;  # no enclosing session, or an unrecognised mark: take the locks
+esac
 
-exec 9>"$LOCK"
-
-if [ -n "${TIMEOUT:-}" ]; then
-    if ! flock -x -w "$TIMEOUT" 9; then
-        printf 'heavy-job: lock still busy after %ss — giving up rather than queueing\n' \
-            "$TIMEOUT" >&2
-        holder="$(read_holder)"
-        [ -n "$holder" ] && printf 'heavy-job: holder was %s\n' "$holder" >&2
-        exit 3
+# take_lock <lock> — flock one lock, bounded by --timeout when given.
+take_lock() {
+    local fd lock="$1" holder
+    exec {fd}>>"$lock"  # append: > would truncate the live holder record before flock
+    if [ -n "$TIMEOUT" ]; then
+        if ! flock -x -w "$TIMEOUT" "$fd"; then
+            warn "heavy-job: $CLASS lock still busy after ${TIMEOUT}s — giving up rather than queueing"
+            holder="$(read_holder "$lock")"
+            [ -n "$holder" ] && warn "heavy-job: holder was $holder"
+            exit 3  # 3 = lock not acquired within --timeout
+        fi
+    elif ! flock -x -n "$fd"; then
+        holder="$(read_holder "$lock")"
+        warn "heavy-job: waiting for the heavy-job lock ($CLASS)${holder:+ (held by $holder)}..."
+        flock -x "$fd"
     fi
-else
-    if ! flock -x -n 9; then
-        holder="$(read_holder)"
-        printf 'heavy-job: waiting for the heavy-job lock' >&2
-        [ -n "$holder" ] && printf ' (held by %s)' "$holder" >&2
-        printf '...\n' >&2
-        flock -x 9
-    fi
+}
+
+# Lock order is always main then serve: serve takes only serve,
+# batch only main, measure both — no ordering cycle exists.
+if [[ "$CLASS" != "serve" && "$HELD" != "batch" ]]; then
+    take_lock "$LOCK"
+fi
+if [[ "$CLASS" != "batch" ]]; then
+    # A batch ancestor already holds main; measure nested in it still needs
+    # serve.  A serve ancestor was handled above.
+    take_lock "$SERVE_LOCK"
 fi
 
-# Advisory "last holder" record, for --status.  Written while the lock is held, and left
-# behind on purpose — see the header note on why nothing runs after the exec below.
-printf 'pid=%s started=%s cmd=%s\n' "$$" "$(date -Is)" "$*" >"$LOCK"
+# Advisory holder record on every lock taken, class first so a serving
+# preflight can tell a batch holder (serve beside it) from a measure
+# holder (refuse).  Left behind on purpose — see the header.
+RECORD="$(printf 'class=%s pid=%s started=%s cmd=%s' "$CLASS" "$$" "$(date -Is)" "$*")"
+if [[ "$CLASS" != "serve" && "$HELD" != "batch" ]]; then printf '%s\n' "$RECORD" >"$LOCK"; fi
+if [[ "$CLASS" != "batch" ]]; then printf '%s\n' "$RECORD" >"$SERVE_LOCK"; fi
 
-# Mark the session for every descendant: a heavy script invoked FROM the command
-# below sees this and passes through instead of deadlocking (see the nested
-# invocation note above).  Exported, never written back to the invoking shell —
-# the exec below replaces this process, so only the locked command's own tree
-# ever sees it.
-export HEAVY_JOB_HELD=1
-
+export HEAVY_JOB_HELD="$CLASS"
 exec "$@"
 
 # end of file

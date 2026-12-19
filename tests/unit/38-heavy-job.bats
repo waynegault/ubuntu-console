@@ -477,3 +477,66 @@ _hold_lock() {
     (( stale_line < hold_line ))
     (( stale_line < count_line ))
 }
+
+# ── Lock classes: serving is not measurement (2026-12-19) ───────────────────
+# `model use 5` was refused 25+ min behind a CI pytest (batch) holder, and a
+# serving lane held the one lock for its lifetime, starving measurements.
+# Classes: batch = main lock only, serve = serve lock only, measure = both.
+
+# Hold one class lock with a real heavy-job until demonstrably held.
+_hold_class() {
+    env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" "$HJ" --class "$1" sleep 5 &
+    _HOLDER_PID=$!
+    local _i
+    for _i in $(seq 1 60); do
+        env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" "$HJ" --class "$1" --status \
+            | grep -q BUSY && return 0
+        sleep 0.1
+    done
+    echo "the $1 holder never took its lock" >&2
+    return 1
+}
+
+@test "heavy-job classes: serve runs beside a batch holder (CI does not starve model use)" {
+    _hold_class batch
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class serve --timeout 2 echo served
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"served"* ]]
+    kill "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: holder may have exited; cleanup only
+    wait "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: reaping a killed holder
+}
+
+@test "heavy-job classes: measure is refused beside a serve holder, holder named" {
+    _hold_class serve
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure --timeout 1 echo measured
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"class=serve"* ]]
+    [[ "$output" != *"measured"* ]]
+    kill "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: holder may have exited; cleanup only
+    wait "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: reaping a killed holder
+}
+
+@test "heavy-job classes: batch runs beside serve, and measure excludes batch" {
+    _hold_class serve
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class batch --timeout 2 echo batched
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"batched"* ]]
+    kill "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: holder may have exited; cleanup only
+    wait "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: reaping a killed holder
+    _hold_class batch
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure --timeout 1 echo measured
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"class=batch"* ]]
+    kill "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: holder may have exited; cleanup only
+    wait "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: reaping a killed holder
+}
+
+@test "heavy-job classes: an unknown class is a usage error, never a silent default" {
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" "$HJ" --class bogus true
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"unknown class bogus"* ]]
+}

@@ -250,7 +250,7 @@ def acquire_heavy_job_lock(
         # box to this session rather than to the previous holder.
         started = datetime.now().astimezone().isoformat(timespec="seconds")
         os.ftruncate(fd, 0)
-        os.write(fd, f"pid={os.getpid()} started={started} cmd={owner}\n".encode())
+        os.write(fd, f"class=batch pid={os.getpid()} started={started} cmd={owner}\n".encode())
         return fd
 
 
@@ -330,7 +330,7 @@ def ensure_heavy_job_session(
             flush=True,
         )
         return
-    os.environ["HEAVY_JOB_HELD"] = "1"
+    os.environ["HEAVY_JOB_HELD"] = "batch"  # saturating, not measuring: serving runs beside it
     config.add_cleanup(_release_heavy_job_session)
 
 

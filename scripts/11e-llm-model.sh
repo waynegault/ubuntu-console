@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 215
+# Module Version: 216
+#   v216 (2026-12-19): Basalt serve preflight is class-aware — a batch
+#     holder (CI pytest) no longer refuses model use; only a measure
+#     holder on the main lock or another serve on the serve lock does.
 #   v214 (2026-12-18): Basalt /health probe matches the real json.dumps
 #     shape ('"loaded": true', space after colon) and rejects loading.
 #     PR #16 validation 4: server loaded in 11.7 s, probe waited 240 s.
@@ -1357,8 +1360,8 @@ function __model_basalt_stop_lane() {
     return 0
 }
 
-# __model_basalt_lock_preflight — refuse BEFORE launching when the box-wide
-# heavy-job lock is held by someone else.  The lane takes that lock first
+# __model_basalt_lock_preflight — refuse BEFORE launching when a measure
+# or serve holder owns the locks serving needs (batch never refuses).  The lane takes that lock first
 # and only then stands the production lane down (measurement window), so
 # waiting behind an unrelated holder can never succeed by stopping
 # production ourselves — it just burns the load timeout and orphans a
@@ -1373,11 +1376,25 @@ function __model_basalt_lock_preflight() {
         _hj="${_src%/*}/../bin/heavy-job"
     fi
     [[ -x "$_hj" ]] || return 0
-    local _status=""
+    local _status="" _serve_status=""
     # swallow-ok: an unreadable status is not proof of BUSY; the lane's own
     # bounded lock wait is the backstop
     _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above
-    if [[ "$_status" == *"BUSY"* ]]
+    # swallow-ok: same advisory read for the serve lock
+    _serve_status="$("$_hj" --class serve --status 2>/dev/null || true)" # swallow-ok: see note above
+    # Serving is not measurement: a batch holder (CI pytest, test suite)
+    # saturates CPU but takes no measurement, so it must not starve
+    # model use.  Refuse only a measure holder (class=measure, or a
+    # legacy record with no class, which predates classes and reads as
+    # measure) or another serve already holding the serve lock.
+    if [[ "$_serve_status" == *"BUSY"* ]]
+    then
+        local _msg="[Basalt lane not started — $_serve_status; active model unchanged."
+        _msg+=" Wait for it to clear (bin/heavy-job --class serve --status), then retry]"
+        __tac_info "Error" "$_msg" "$C_Error"
+        return 1
+    fi
+    if [[ "$_status" == *"BUSY"* && "$_status" != *"class=batch"* ]]
     then
         local _msg="[Basalt lane not started — $_status; active model unchanged."
         _msg+=" Wait for it to clear (bin/heavy-job --status), then retry]"
