@@ -56,11 +56,13 @@ except ImportError as exc:
         exc,
     )
 
-# Louvain is expensive on large graphs (quadratic-ish refinement passes).
-# Above this node count, requests for Louvain fall back to greedy modularity
-# so `kgraph update` / `kgraph communities` cannot stall silently on a huge
-# merged graph.
-LOUVAIN_MAX_NODES = 10_000
+# Method names accepted by detect_communities.  "leiden_like" is the historic
+# default name; there is no Leiden implementation here, and it used to fall
+# through to greedy modularity — measured on this repo's symbol projection
+# (6,360 nodes / 32,007 edges, 2026-12-19) greedy took ~92 s for modularity
+# 0.593 while Louvain took ~0.9 s for 0.645.  The alias now maps to Louvain,
+# the algorithm actually run, and meta.community_method records that name.
+_METHOD_ALIASES = {"leiden_like": "louvain", "louvain": "louvain", "greedy": "greedy"}
 
 
 def communities_available() -> bool:
@@ -210,16 +212,9 @@ def detect_communities(graph: Graph | dict, method: str = "leiden_like", **kwarg
 
     node_labels = {n.id: ((n.rel_path or n.label) if n.type == "file" else (n.label or n.id)) for n in graph.nodes}
 
-    # Louvain on a huge merged graph is what makes builds appear hung: fall
-    # back to greedy modularity (still good clusters, far faster) above the
-    # size threshold, and always report elapsed time.
-    effective_method = method
-    if method == "louvain" and G.number_of_nodes() > LOUVAIN_MAX_NODES:
-        logger.warning(
-            "Graph has %d nodes — Louvain too slow at this size; using greedy modularity",
-            G.number_of_nodes(),
-        )
-        effective_method = "greedy"
+    if method not in _METHOD_ALIASES:
+        raise ValueError(f"unknown community method {method!r}; expected one of {sorted(_METHOD_ALIASES)}")
+    effective_method = _METHOD_ALIASES[method]
 
     started = time.monotonic()
     try:
@@ -264,6 +259,80 @@ def detect_communities(graph: Graph | dict, method: str = "leiden_like", **kwarg
     return graph
 
 
+def _eigenvector_centrality(G: Any) -> tuple[dict[str, float], list[set]]:
+    """Eigenvector centrality per connected component, plus the components.
+
+    A disconnected graph has no single dominant eigenvector, so calling
+    ``eigenvector_centrality_numpy`` on the whole graph is guaranteed to raise
+    ``AmbiguousSolution`` — and this graph is disconnected BY CONSTRUCTION:
+    the file projection joins files only through resolved calls, so the shell
+    files (157) and the Python files (118) form separate components with 21
+    isolates (measured 2026-12-19).  That is expected structure, not missing
+    edges and not a failure, so it must not warn on every update.  Each
+    nontrivial component is scored on its own dominant-eigenvector scale
+    (numpy/scipy when available, power iteration otherwise); isolated nodes
+    stay at 0.0.  A warning is logged only when a component genuinely cannot
+    be scored by either method.
+    """
+    components = [set(c) for c in nx.connected_components(G)]
+    eigenvector: dict[str, float] = {}
+    for component in components:
+        if len(component) < 2:
+            continue
+        subgraph = G.subgraph(component)
+        # Capture — and log — any warnings numpy emits for ill-conditioned
+        # components rather than hiding them behind a blanket filter.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                if len(component) == 2:
+                    # scipy eigs cannot run at k >= N-1 (N=2): it warns, then
+                    # raises TypeError.  Power iteration is exact here.
+                    raise TypeError("two-node component: power iteration is exact")
+                ev = nx.eigenvector_centrality_numpy(subgraph, weight="weight")
+            except (
+                ImportError,
+                nx.AmbiguousSolution,
+                ValueError,
+                TypeError,
+                ZeroDivisionError,
+                ArithmeticError,
+            ) as exc:
+                # ImportError: no numpy/scipy in this environment.  The rest:
+                # this component defeated the eigensolver.  Power iteration is
+                # the answer either way; a missing optional accelerator must
+                # not kill the whole update.
+                logger.debug(
+                    "eigenvector_centrality_numpy unavailable for component of %d nodes (%s); using power iteration",
+                    len(component),
+                    exc,
+                )
+                try:
+                    ev = nx.eigenvector_centrality(subgraph, max_iter=200, weight="weight")
+                except (
+                    nx.PowerIterationFailedConvergence,
+                    ValueError,
+                    TypeError,
+                    ZeroDivisionError,
+                    ArithmeticError,
+                ) as exc2:
+                    logger.warning(
+                        "Eigenvector centrality failed for component of %d nodes: %s",
+                        len(component),
+                        exc2,
+                    )
+                    continue
+        for warning in caught:
+            logger.warning(
+                "eigenvector_centrality_numpy warning at %s:%s: %s",
+                warning.filename,
+                warning.lineno,
+                warning.message,
+            )
+        eigenvector.update(ev)
+    return eigenvector, components
+
+
 def compute_centrality(graph: Graph | dict, *, symbol_only: bool = False) -> dict:
     """Compute degree, betweenness, and eigenvector centrality.
 
@@ -302,60 +371,14 @@ def compute_centrality(graph: Graph | dict, *, symbol_only: bool = False) -> dic
         logger.warning("Betweenness centrality computation failed: %s", exc)
         betweenness = {}
 
-    # Capture — and log — any warnings numpy emits for ill-conditioned /
-    # disconnected graphs rather than hiding them behind a blanket filter.
-    # (A `simplefilter("ignore")` would silence a real signal; here every
-    # captured warning is logged with its source location.)  The exception
-    # path below still falls back to per-component power iteration.
-    eigenvector: dict[str, float] = {}
-    with warnings.catch_warnings(record=True) as caught_warnings:
-        warnings.simplefilter("always")
-        try:
-            eigenvector = nx.eigenvector_centrality_numpy(G, weight="weight")
-        except (ImportError, nx.AmbiguousSolution, ValueError, TypeError, ZeroDivisionError, ArithmeticError) as exc:
-            # numpy eigenvector centrality is undefined for disconnected graphs
-            # (nx.AmbiguousSolution), and ImportError means this environment has no
-            # numpy/scipy at all. Either way the fallback below is the answer — a
-            # missing optional accelerator must not kill the whole update.
-            # Fall back to per-component power iteration:
-            # each connected component is scored on its own dominant-eigenvector
-            # scale; isolated nodes stay at 0.0.
-            logger.warning("Eigenvector centrality (numpy) failed (%s); using per-component fallback", exc)
-            eigenvector = {}
-            for component in nx.connected_components(G):
-                if len(component) < 2:
-                    continue
-                try:
-                    ev = nx.eigenvector_centrality(G.subgraph(component), max_iter=200, weight="weight")
-                except (
-                    nx.PowerIterationFailedConvergence,
-                    ValueError,
-                    TypeError,
-                    ZeroDivisionError,
-                    ArithmeticError,
-                ) as exc2:
-                    logger.warning(
-                        "Eigenvector centrality fallback failed for component of %d nodes: %s",
-                        len(component),
-                        exc2,
-                    )
-                    continue
-                eigenvector.update(ev)
-    for warning in caught_warnings:
-        logger.warning(
-            "eigenvector_centrality_numpy warning at %s:%s: %s",
-            warning.filename,
-            warning.lineno,
-            warning.message,
-        )
+    eigenvector, components = _eigenvector_centrality(G)
     if symbol_only:
         # Eigenvector centrality is normalised PER COMPONENT, so a small island's
         # centre scores ~0.7 and outranks a real hub (measured 2026-11-28:
         # `_main_with`, degree 6, ranked first).  Scale each component by its share of
         # the largest one, so a 7-node island contributes sqrt(7/N) of its score.
-        components = [len(c) for c in nx.connected_components(G)]
-        largest = max(components, default=1)
-        for component in nx.connected_components(G):
+        largest = max((len(c) for c in components), default=1)
+        for component in components:
             factor = (len(component) / largest) ** 0.5
             for nid in component:
                 eigenvector[nid] = eigenvector.get(nid, 0.0) * factor
@@ -404,7 +427,9 @@ def _rank_nodes(centralities: dict) -> list[dict]:
     return scored
 
 
-def find_god_nodes(graph: Graph | dict, top_n: int = 10, *, symbol_only: bool = True) -> list[dict]:
+def find_god_nodes(
+    graph: Graph | dict, top_n: int = 10, *, symbol_only: bool = True, centralities: dict | None = None
+) -> list[dict]:
     """Identify 'god nodes' — the most central, highly-connected nodes.
 
     Combines degree, betweenness, and eigenvector centrality into a
@@ -416,7 +441,8 @@ def find_god_nodes(graph: Graph | dict, top_n: int = 10, *, symbol_only: bool = 
     function projection a common method name (`split`, `get`) still collects false
     callers that resolution cannot attribute with certainty.
     """
-    centralities = compute_centrality(graph, symbol_only=symbol_only)
+    if centralities is None:
+        centralities = compute_centrality(graph, symbol_only=symbol_only)
     if not centralities:
         return []
     ranked = _rank_nodes(centralities)
@@ -484,32 +510,36 @@ def digest_communities(
     god_ids = {entry["id"] for entry in ranked[:10]}
     rank_by_id = {entry["id"]: entry for entry in ranked}
 
-    for community in graph.meta.communities:
-        members = [str(m) for m in (community.get("members") or [])]
-        member_set = set(members)
+    # Boundary edges in ONE pass over the edge list: an edge is a boundary
+    # edge of exactly the communities containing one endpoint but not the
+    # other (the symmetric difference of the endpoints' memberships).  The
+    # former per-community rescan was O(communities x edges) — 46 x 64k on
+    # this repo — for the same result.
+    membership: dict[str, set[int]] = {}
+    for idx, community in enumerate(graph.meta.communities):
+        for member in community.get("members") or []:
+            membership.setdefault(str(member), set()).add(idx)
+    boundaries: list[list[CommunityBoundaryEdge]] = [[] for _ in graph.meta.communities]
+    for e in graph.edges:
+        for idx in membership.get(e.source, set()) ^ membership.get(e.target, set()):
+            boundaries[idx].append(
+                {
+                    "source": e.source,
+                    "target": e.target,
+                    "label": e.label,
+                    "direction": "out" if idx in membership.get(e.source, set()) else "in",
+                }
+            )
 
+    for idx, community in enumerate(graph.meta.communities):
+        members = [str(m) for m in (community.get("members") or [])]
         picks = [rank_by_id[m] for m in members if m in rank_by_id]
         picks.sort(key=lambda r: (-r["composite_score"], r["id"]))
         community["central_nodes"] = [
             {"id": r["id"], "label": r["label"], "composite_score": r["composite_score"]} for r in picks[:central_nodes]
         ]
         community["god_nodes"] = [{"id": r["id"], "label": r["label"]} for r in picks if r["id"] in god_ids]
-
-        boundary: list[CommunityBoundaryEdge] = []
-        for e in graph.edges:
-            src_in = e.source in member_set
-            dst_in = e.target in member_set
-            if src_in == dst_in:
-                continue
-            boundary.append(
-                {
-                    "source": e.source,
-                    "target": e.target,
-                    "label": e.label,
-                    "direction": "out" if src_in else "in",
-                }
-            )
-        boundary.sort(key=lambda b: (b["source"], b["target"], b["label"]))
+        boundary = sorted(boundaries[idx], key=lambda b: (b["source"], b["target"], b["label"]))
         community["boundary_edge_count"] = len(boundary)
         community["boundary_edges"] = boundary[:boundary_edges]
         community["digest_version"] = COMMUNITY_DIGEST_VERSION

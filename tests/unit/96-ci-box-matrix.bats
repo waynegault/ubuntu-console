@@ -129,6 +129,27 @@ profile() {
     # (2026-12-12).  The literal `true` must not come back.
     grep -q '^concurrency:$' "$ci"
     grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci"
+    # The group is keyed by PR NUMBER: a merged PR's closed event carries
+    # refs/heads/main, so a ref-only key would cancel main's run, not the PR's
+    # (2026-12-18 queue).  `closed` must be a listed type and every job gated
+    # off it, or the cancelling run would take runner time itself: seven plain
+    # gates plus python-unit's combined one.
+    grep -qF 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}' "$ci"
+    grep -qF 'types: [opened, synchronize, reopened, closed]' "$ci"
+    [ "$(grep -c "^    if: github.event.action != 'closed'$" "$ci")" -eq 7 ]
+    grep -qF "if: github.event_name != 'push' && github.event.action != 'closed'" "$ci"
+    # Secret scan drops superseded full-history scans (a newer tip covers an
+    # older one) with the same PR-number key and closed gate; nightly can
+    # never stack a dispatch on the schedule.
+    local ss="$REPO_ROOT/.github/workflows/secret-scan.yml"
+    grep -q '^concurrency:$' "$ss"
+    grep -qF 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}' "$ss"
+    grep -qF 'types: [opened, synchronize, reopened, closed]' "$ss"
+    grep -qF "if: github.event.action != 'closed'" "$ss"
+    local nt="$REPO_ROOT/.github/workflows/nightly.yml"
+    grep -q '^concurrency:$' "$nt"
+    grep -qF 'group: ${{ github.workflow }}' "$nt"
+    grep -qF 'cancel-in-progress: false' "$nt"
     # The literal must not come back.
     run grep -n 'box: \[ARM64, X64\]' "$ci"
     [ "$status" -ne 0 ]
