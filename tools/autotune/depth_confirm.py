@@ -133,6 +133,7 @@ def confirm_finalists_at_depth(
     runner: Runner | None = None,
     measure: Callable[[Finalist], Sequence[DepthProbeRecord]] | None = None,
     telemetry: Mapping[str, ProbeTelemetry] | None = None,
+    telemetry_for: Callable[[Finalist], ProbeTelemetry | None] | None = None,
 ) -> dict[str, Any]:
     """Probe finalists at each depth and confirm a winner per depth.
 
@@ -167,12 +168,22 @@ def confirm_finalists_at_depth(
             runner=runner,
         )
 
+    sampled_telemetry: dict[str, ProbeTelemetry] = {}
     for finalist in finalists:
         try:
             records[finalist.name] = list(_measure(finalist))
         except Exception as exc:  # noqa: BLE001 - unmeasured, never zero; forces provisional
             records[finalist.name] = []
             errors[finalist.name] = f"{type(exc).__name__}: {exc}"
+        if telemetry_for is not None:
+            # Telemetry sampled during this finalist's own probe window;
+            # a sampler failure is unknown, never a fabricated clock.
+            try:
+                sampled = telemetry_for(finalist)
+            except Exception:  # noqa: BLE001 - fail-soft, named unknown below
+                sampled = ProbeTelemetry(status="unknown", reason="telemetry sampler failed")
+            if sampled is not None:
+                sampled_telemetry[finalist.name] = sampled
 
     def probe(name: str, depth: int) -> float | None:
         for record in records.get(name, []):
@@ -183,7 +194,7 @@ def confirm_finalists_at_depth(
     results = confirm_top_k_at_depths(names, probe, rounds=rounds, depths=checked_depths)
 
     reasons: list[str] = []
-    telemetry_map = dict(telemetry or {})
+    telemetry_map = {**dict(telemetry or {}), **sampled_telemetry}
     for name in names:
         tele = telemetry_map.get(name)
         if tele is not None and tele.status == "clamped":
@@ -227,11 +238,17 @@ def confirm_finalists_at_depth(
                 (r for r in records.get(cand.name, []) if r.test == "tg" and r.depth == depth),
                 None,
             )
+            pp_record = next(
+                (r for r in records.get(cand.name, []) if r.test == "pp" and r.depth == depth),
+                None,
+            )
             candidates.append(
                 {
                     "name": cand.name,
                     "mean_tps": record.mean_tps if record else None,
                     "stddev_tps": record.stddev_tps if record else None,
+                    "pp_mean_tps": pp_record.mean_tps if pp_record else None,
+                    "pp_stddev_tps": pp_record.stddev_tps if pp_record else None,
                     "median_tps": cand.median_tps,
                     "failures": cand.failures,
                     "engine_build": record.engine_build if record else None,

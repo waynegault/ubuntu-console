@@ -134,6 +134,15 @@ from tools.autotune.sizing import (
     reasoning_flags,
 )
 from tools.autotune.surrogate import rank_candidates, recommend_next
+from tools.autotune.sweep_wire import (
+    ClockSampler,
+    parse_combo,
+    parse_fits_spec,
+    parse_measured_spec,
+    parse_name_float_spec,
+    score_depth_record,
+    suggest_next_combo,
+)
 from tools.autotune.verdicts import (
     beam_anchors_flat,
     beam_round_improved,
@@ -243,6 +252,7 @@ __all__ = [
     "power_trend",
     "probe_regime",
     "rank_candidates",
+    "ClockSampler",
     "read_depth_record",
     "recommend_next",
     "reasoning_flags",
@@ -263,4 +273,10 @@ __all__ = [
     "validate_depth_record",
     "write_autotune_result",
     "write_depth_record",
+    "parse_combo",
+    "parse_fits_spec",
+    "parse_measured_spec",
+    "parse_name_float_spec",
+    "score_depth_record",
+    "suggest_next_combo",
 ]

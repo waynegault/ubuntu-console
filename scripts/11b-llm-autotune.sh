@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 64
+# Module Version: 65
+#   v65 (2026-12-19): wire surrogate/scoring/telemetry into the GGUF sweep.
+#     __autotune_surrogate_next_combo asks tools.autotune surrogate-next
+#     (GP/EI over provisional quick probes) for the next Phase 2 combo,
+#     fail-soft. __autotune_depth_confirm_finalists now passes --score
+#     (multi-objective per-depth scoring; headroom/load flagged missing
+#     when unmeasured, never invented) and --sample-telemetry (clocks
+#     sampled during each finalist probe; clamped forces provisional),
+#     each disableable by env, plus AUTOTUNE_DEPTH_CONFIRM_NGL.
 #   v64 (2026-12-15): v63's export is WITHDRAWN — it was the wrong site.
 #     v63 exported the KV budget and MiB/1k from this function's locals so the ctx ceiling could
 #     use them.  Measured 23:19 the same evening, the clamp saw an empty pair and returned 0, so
@@ -738,6 +746,13 @@ function __autotune_depth_confirm_finalists() {
     _repo="${_py_repo#*|}"
     local -a _args=(--model "$_model" --depths "${AUTOTUNE_DEPTH_CONFIRM_DEPTHS:-0,8192}"
         --reps "${AUTOTUNE_DEPTH_CONFIRM_REPS:-3}" --out "$_out")
+    # Scoring + sampled telemetry ride the same probe: a clamped finalist
+    # forces provisional, scoring disagreement is reported per depth.
+    [[ "${AUTOTUNE_DEPTH_CONFIRM_SCORE:-1}" != "0" ]] && _args+=(--score)
+    [[ "${AUTOTUNE_DEPTH_CONFIRM_SAMPLE_TELEMETRY:-1}" != "0" ]] && _args+=(--sample-telemetry)
+    if [[ "${AUTOTUNE_DEPTH_CONFIRM_NGL:-}" =~ ^[0-9]+$ ]]; then
+        _args+=(--ngl "$AUTOTUNE_DEPTH_CONFIRM_NGL")
+    fi
     local _f
     for _f in "$@"; do
         _args+=(--finalist "$_f")
@@ -752,6 +767,26 @@ function __autotune_depth_confirm_finalists() {
         return 1
     fi
     return $_rc
+}
+
+# ---------------------------------------------------------------------------
+# __autotune_surrogate_next_combo <space_csv> <measured_csv> <seen_csv>
+# Ask the GP/EI surrogate (tools.autotune surrogate-next) which Phase 2
+# batch:ubatch combo is worth probing next, given the provisional
+# empty-cache quick probes measured so far. Prints the combo, or
+# nothing when the space is exhausted / nothing measured yet.
+# @returns 0 with a suggestion or empty output, 1 could not run
+#   (fail soft: the caller keeps its greedy beam order).
+# ---------------------------------------------------------------------------
+function __autotune_surrogate_next_combo() {
+    local _space="${1:-}" _measured="${2:-}" _seen="${3:-}"
+    [[ -n "$_space" ]] || return 1
+    local _py_repo _py _repo
+    _py_repo="$(__llm_autotune_record_python)" || return 1
+    _py="${_py_repo%%|*}"
+    _repo="${_py_repo#*|}"
+    PYTHONPATH="$_repo" "$_py" -m tools.autotune surrogate-next \
+        --space "$_space" --measured "$_measured" --seen "$_seen"
 }
 
 # ---------------------------------------------------------------------------
