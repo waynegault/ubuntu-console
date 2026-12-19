@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Module Version: 3
+# Module Version: 4
 #   v3 (2026-12-09): LANES and both health ports come from the HOST PROFILE, not literals.
 #     The constants named llama-cuda-qwen3coder-30b-chat.service and :18087 while the ASUS
 #     primary lane had become Qwen4-35B on :18091 (12de1ef3) — so on that box the monthly
@@ -30,7 +30,7 @@
 #       cross-script guard and tools/check-module-versions.sh read (cf. bin/gpu-busy.sh, which
 #       carries both).  Added, so the file is governed like every other bin/ script.
 # AI INSTRUCTION: increment Version below on every edit
-# Version: 1.0.4
+# Version: 1.0.5
 # 1.0.4 (2026-12-09): the lane names and health ports are read from the host profile (see
 #           Module v3).  This is the same defect as 1.0.3 one level up: a name that stopped
 #           being true was still written here, and the run reported OK over a lane it never
@@ -122,6 +122,10 @@ if [[ -r "$TAC_HOST_PROFILE_LIB" ]]; then
         esac
     done <<< "${LLAMA_LANE_SPECS:-}"
 fi
+# Serving tree is a host fact too: ASUS build-cuda/, Dell build/ (the conf's
+# LLAMA_BUILD_DIR).  Naming build-cuda here made a Dell run move, check and
+# restore a tree that box does not serve from.
+: "${BUILD_DIR:=${LLAMA_BUILD_DIR:-$LLAMA_ROOT/build-cuda}}"
 : "${LANES:=${_primary_lane} ${_embed_lane}}"
 # Split ONCE, on IFS whitespace, so every later use can be quoted.  The unquoted form this
 # replaced also GLOBBED, so a unit name containing a wildcard would have expanded to filenames.
@@ -154,24 +158,24 @@ warn() {
 # restore - put the old tree back and restart the lanes. The only recovery path, so it runs on
 # every failure after the move, including a binary that does not report the pulled commit.
 restore() {
-    say "RESTORING $prev -> build-cuda and restarting the lanes"
+    say "RESTORING $prev -> $BUILD_DIR and restarting the lanes"
     # The tree being discarded may be a COMPLETED build whose deploy failed, not a wreck:
     # measured 2026-11-14 21:16:27, when a build of a956a852c was discarded because a latched
     # unit would not restart.  Move it aside under its own name so it survives for inspection or
     # a manual deploy; a later run prunes it by its own rule.  Only a tree that cannot be moved
     # is removed, because the move back needs the path free.
-    if [[ -d "$LLAMA_ROOT/build-cuda" ]]; then
+    if [[ -d "$BUILD_DIR" ]]; then
         # swallow-ok: the commit only names the kept tree; "unknown" is still a usable name
         built_commit=$(git -C "$LLAMA_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
-        failed_tree="$LLAMA_ROOT/build-cuda.failed-$built_commit-$(date -u +%H%M%S)"
-        if mv "$LLAMA_ROOT/build-cuda" "$failed_tree"; then
+        failed_tree="$BUILD_DIR.failed-$built_commit-$(date -u +%H%M%S)"
+        if mv "$BUILD_DIR" "$failed_tree"; then
             say "kept the replaced build for inspection: $failed_tree"
         else
-            say "WARN: could not move the built tree aside; removing it to free build-cuda"
-            rm -rf -- "$LLAMA_ROOT/build-cuda"
+            say "WARN: could not move the built tree aside; removing it to free $BUILD_DIR"
+            rm -rf -- "$BUILD_DIR"
         fi
     fi
-    mv "$prev" "$LLAMA_ROOT/build-cuda" || say "FAIL: could not move $prev back"
+    mv "$prev" "$BUILD_DIR" || say "FAIL: could not move $prev back"
     # reset-failed FIRST: a unit that latched "start request repeated too quickly" is not revived
     # by restart, so the rollback would put the tree back and report done over a dead lane.
     # Measured 2026-11-14 - the rollback's own restart failed for exactly this reason.
@@ -247,7 +251,7 @@ git -C "$LLAMA_ROOT" fetch --quiet origin 2>/dev/null ||
     say "WARN: fetch failed - comparing against the local origin/master, which may be stale"
 # swallow-ok: an unreadable ref prints unknown, and the comparison below then simply cannot SKIP
 remote_short=$(git -C "$LLAMA_ROOT" rev-parse --short origin/master 2>/dev/null || echo unknown)
-serving_short=$("$LLAMA_ROOT/build-cuda/bin/llama-server" --version 2>&1 |
+serving_short=$("$BUILD_DIR/bin/llama-server" --version 2>&1 |
     sed -n 's/.*commit \([0-9a-fA-F]\{7,\}\).*/\1/p')
 if [[ -n "$serving_short" ]] && [[ "$serving_short" = "$remote_short" ]]; then
     say "SKIP: already serving $serving_short, which is origin/master"
@@ -260,13 +264,13 @@ say "behind: serving ${serving_short:-unknown}, origin/master $remote_short"
 # swallow-ok: an unreadable HEAD stops the run at the brace below, which names the failure
 head_short=$(git -C "$LLAMA_ROOT" rev-parse --short HEAD 2>/dev/null) || {
     say "FAIL: $LLAMA_ROOT is not a git checkout"; exit 1; }
-prev=$LLAMA_ROOT/build-cuda.prev-$head_short
+prev=$BUILD_DIR.prev-$head_short
 if [[ -e "$prev" ]]; then
     say "FAIL: rollback target already exists ($prev) - refusing rather than nesting the move"
     exit 1
 fi
-if [[ ! -x "$LLAMA_ROOT/build-cuda/bin/llama-server" ]]; then
-    say "FAIL: no serving binary at build-cuda/bin/llama-server - nothing to move aside"
+if [[ ! -x "$BUILD_DIR/bin/llama-server" ]]; then
+    say "FAIL: no serving binary at $BUILD_DIR/bin/llama-server - nothing to move aside"
     exit 1
 fi
 
@@ -293,8 +297,8 @@ fi
 
 # ---- Move aside, then build. llm-build pulls --ff-only from origin/master, configures for the
 # ---- card's arch, and builds into the tree that the launcher resolves.
-mv "$LLAMA_ROOT/build-cuda" "$prev" || { say "FAIL: could not move build-cuda aside"; exit 1; }
-say "moved build-cuda aside -> $prev"
+mv "$BUILD_DIR" "$prev" || { say "FAIL: could not move $BUILD_DIR aside"; exit 1; }
+say "moved $BUILD_DIR aside -> $prev"
 
 out=$(bash -lc "source $CONSOLE/env.sh >/dev/null 2>&1; llm-build --yes" 2>&1)
 rc=$?
@@ -310,7 +314,7 @@ say "built from $new_head"
 
 # ---- Prove the artefact: the binary must report the commit just pulled. --version writes to
 # ---- STDERR, so 2>&1 is what makes this check able to pass at all.
-bin=$LLAMA_ROOT/build-cuda/bin/llama-server
+bin=$BUILD_DIR/bin/llama-server
 [[ -x "$bin" ]] || { say "FAIL: no binary at $bin"; restore; }
 version=$("$bin" --version 2>&1)
 say "version: $(printf '%s' "$version" | tr '\n' ' ')"
@@ -369,7 +373,7 @@ for u in "${_lane_units[@]}"; do
 done
 
 # ---- Keep this run's rollback for the next one; drop older ones.
-for old in "$LLAMA_ROOT"/build-cuda.prev-*; do
+for old in "$BUILD_DIR".prev-*; do
     [[ -e "$old" ]] || continue
     [[ "$old" = "$prev" ]] && continue
     say "pruning older rollback: $old"

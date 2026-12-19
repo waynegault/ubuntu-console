@@ -401,3 +401,14 @@ SP
     [[ ! -s "$ORDER" ]]
     [[ ! -f "$SANDBOX/state/rebuild.log" ]]
 }
+
+@test "rebuild: the serving tree comes from BUILD_DIR, not a build-cuda literal" {
+    # Catches: a Dell run (tree build/) moving/checking build-cuda, which that
+    # box does not serve from.  Dry-run proves the binary check reads BUILD_DIR.
+    mkdir -p "$SANDBOX/llama/build/bin"
+    cp "$SANDBOX/llama/build-cuda/bin/llama-server" "$SANDBOX/llama/build/bin/llama-server"
+    rm -rf "$SANDBOX/llama/build-cuda"
+    BUILD_DIR="$SANDBOX/llama/build" _run --dry-run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PLAN:"* ]]
+}

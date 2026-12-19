@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 69
+# Module Version: 70
 #   v69 (2026-12-18): __gguf_metadata drops NUL/control bytes when building
 #     key/value strings in awk.  sprintf("%c", 0) emitted a literal NUL into
 #     command substitution, so every scan of Wayne's store printed repeated
@@ -518,6 +518,58 @@ function __gpu_stale_context_verdict() {
 }
 
 # ---------------------------------------------------------------------------
+# __gpu_python_cuda_pids — candidate python CUDA holders, one pid per line.
+#
+# nvidia-smi's compute-app list is precise and wins whenever it answers.  On
+# WSL2 unified memory it can return EMPTY while a context is resident (the
+# same measured blind spot __llm_cuda_server_pids documents), so an empty
+# list falls back to /proc — but a python process is only a candidate with
+# CUDA EVIDENCE: libcuda mapped, or an open /dev/dxg or /dev/nvidia* fd.
+# Name alone would make every old unowned python a kill candidate, which is
+# the ownership-blind sweep the verdict above exists to prevent.
+# LLM_GPU_PROC_ROOT is the test seam.
+# ---------------------------------------------------------------------------
+function __gpu_python_cuda_pids() {
+    local _proc="${LLM_GPU_PROC_ROOT:-/proc}" _pid _d _comm _fd _target
+    local -a _listed=()
+    # swallow-ok: missing nvidia-smi leaves _listed empty, selecting the /proc fallback
+    while read -r _pid
+    do
+        [[ "$_pid" =~ ^[0-9]+$ ]] && _listed+=("$_pid")
+    done < <(nvidia-smi --query-compute-apps=pid --format=csv,noheader \
+        2>/dev/null || true)  # swallow-ok: empty selects /proc fallback
+    if (( ${#_listed[@]} > 0 ))
+    then
+        printf '%s\n' "${_listed[@]}"
+        return 0
+    fi
+    for _d in "$_proc"/[0-9]*
+    do
+        [[ -d "$_d" ]] || continue
+        # swallow-ok: a process that exited mid-scan has no comm and is not a candidate
+        _comm=$(cat "$_d/comm" 2>/dev/null || true)
+        [[ "$_comm" == python* ]] || continue
+        # swallow-ok: unreadable maps (exited, or another user's) is no CUDA evidence
+        if grep -q 'libcuda\.so' "$_d/maps" 2>/dev/null  # swallow-ok: unreadable maps is no evidence
+        then
+            printf '%s\n' "${_d##*/}"
+            continue
+        fi
+        for _fd in "$_d"/fd/*
+        do
+            # swallow-ok: an fd closed mid-scan has no target and proves nothing
+            _target=$(readlink "$_fd" 2>/dev/null || true)
+            case "$_target" in
+                /dev/dxg|/dev/nvidia*)
+                    printf '%s\n' "${_d##*/}"
+                    break ;;
+                *) ;;
+            esac
+        done
+    done
+}
+
+# ---------------------------------------------------------------------------
 # __gpu_clear_stale_processes — Kill stale Python/CUDA processes holding VRAM.
 # Bench/autotune call __model_stop which only kills llama-server. Python
 # processes holding CUDA contexts are not cleared, silently consuming VRAM.
@@ -571,8 +623,7 @@ function __gpu_clear_stale_processes() {
             fi
             count=$((count + 1))
         fi
-    # swallow-ok: missing nvidia-smi or zero compute apps yields empty stream cleanly
-    done < <(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null || true)
+    done < <(__gpu_python_cuda_pids)
     if (( count > 0 )); then
         __tac_info "VRAM" "killed ${count} stale GPU process(es)" "$C_Warning"
     fi

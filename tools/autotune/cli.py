@@ -10,6 +10,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from tools.fsutil import atomic_write_text
+
 from tools.autotune.basalt_bench import (
     BasaltBenchError,
     confirm_basalt_candidates,
@@ -724,7 +726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         text = json.dumps(record, sort_keys=True)
         print(text)
         if args.out:
-            Path(args.out).write_text(text + "\n", encoding="utf-8")
+            atomic_write_text(args.out, text + "\n")
         # 0 = certified at depth; 3 = provisional (see provisional_reasons).
         # The sweep must not treat 3 as certification.
         return 0 if record["status"] == "certified" else 3
@@ -741,7 +743,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         text = json.dumps([r.as_dict() for r in records], sort_keys=True)
         print(text)
         if args.out:
-            Path(args.out).write_text(text + "\n", encoding="utf-8")
+            atomic_write_text(args.out, text + "\n")
         return 0
 
     if cmd == "basalt-confirm":
@@ -763,7 +765,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         text = json.dumps(record, sort_keys=True)
         print(text)
         if args.out:
-            Path(args.out).write_text(text + "\n", encoding="utf-8")
+            atomic_write_text(args.out, text + "\n")
         return 0 if record["status"] == "certified" else 3
 
     if cmd == "roofline":

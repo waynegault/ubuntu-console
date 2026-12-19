@@ -86,3 +86,34 @@ setup() {
     # and the old bare-name kill is gone
     [[ "$body" != *'if [[ "$_gpu_cmd" == python* ]]'* ]]
 }
+
+@test "discovery: empty compute-apps falls back to /proc CUDA evidence only" {
+    # Catches: WSL2 unified memory returning an empty nvidia-smi table, making
+    # the stale sweep a silent no-op; and the opposite fix (every old python).
+    local proc="$BATS_TEST_TMPDIR/proc"
+    mkdir -p "$proc/101/fd" "$proc/102/fd" "$proc/103/fd" "$proc/104/fd"
+    printf 'python3\n' > "$proc/101/comm"
+    printf '7f00-7f10 r-xp 0 00:00 0 /usr/lib/libcuda.so.1\n' > "$proc/101/maps"
+    printf 'python3\n' > "$proc/102/comm"
+    printf '7f00-7f10 r-xp 0 00:00 0 /usr/lib/libc.so.6\n' > "$proc/102/maps"
+    printf 'python3\n' > "$proc/103/comm"
+    : > "$proc/103/maps"
+    ln -s /dev/dxg "$proc/103/fd/9"
+    printf 'llama-server\n' > "$proc/104/comm"
+    printf '7f00-7f10 r-xp 0 00:00 0 /usr/lib/libcuda.so.1\n' > "$proc/104/maps"
+    # nvidia-smi stub: present, lists nothing (the unified-memory answer)
+    local stub="$BATS_TEST_TMPDIR/bin"
+    mkdir -p "$stub"
+    printf '#!/bin/sh\nexit 0\n' > "$stub/nvidia-smi"
+    chmod +x "$stub/nvidia-smi"
+    PATH="$stub:$PATH" LLM_GPU_PROC_ROOT="$proc" run __gpu_python_cuda_pids
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"101"* ]]
+    [[ "$output" == *"103"* ]]
+    [[ "$output" != *"102"* ]]
+    [[ "$output" != *"104"* ]]
+    # and the sweep consumes the discovery helper, not nvidia-smi directly
+    local body
+    body=$(sed -n '/^function __gpu_clear_stale_processes/,/^}/p' "$MODULE")
+    [[ "$body" == *"__gpu_python_cuda_pids"* ]]
+}

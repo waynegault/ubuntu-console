@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 215
+# Module Version: 216
 #   v214 (2026-12-18): Basalt /health probe matches the real json.dumps
 #     shape ('"loaded": true', space after colon) and rejects loading.
 #     PR #16 validation 4: server loaded in 11.7 s, probe waited 240 s.
@@ -7039,7 +7039,20 @@ function __llm_build_opencl() {
     if [[ "$quick" != "true" || ! -f "$odir/CMakeCache.txt" ]]; then
         # No libOpenCL.so dev symlink exists on this box (only libOpenCL.so.1), so the
         # library is pinned by path rather than left to find_package.
-        local ocl_lib="${LLAMA_OPENCL_LIBRARY:-/usr/lib/x86_64-linux-gnu/libOpenCL.so.1}"
+        local ocl_lib="${LLAMA_OPENCL_LIBRARY:-}"
+        if [[ -z "$ocl_lib" ]]
+        then
+            # Arch-neutral: the multiarch dir differs (x86_64-linux-gnu on the
+            # Dell, aarch64-linux-gnu on the Spark), so ask the loader cache
+            # rather than naming one box's path in shared code.
+            # swallow-ok: no ldconfig or no libOpenCL leaves ocl_lib empty, refused below
+            ocl_lib=$(ldconfig -p 2>/dev/null | awk '/libOpenCL\.so\.1 /{print $NF; exit}' || true)
+        fi
+        if [[ -z "$ocl_lib" || ! -e "$ocl_lib" ]]
+        then
+            __tac_info "OpenCL" "no libOpenCL.so.1 found (set LLAMA_OPENCL_LIBRARY)" "$C_Error"
+            return 1
+        fi
         __tac_info "OpenCL" "configuring ${odir} from ${root} (target ${target}, adreno ${adreno_flag})" \
             "$C_Info"
         # -S is not decoration: `cmake -B` without it takes the CALLER's working directory as

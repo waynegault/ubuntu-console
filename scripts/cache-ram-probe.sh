@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 22
+# Module Version: 23
 #   v22 (2026-12-03): the ledger drain line says "card at start", not "card free before start" —
 #     it prints a USED figure, so the old label inverted its own direction.
 #   v21 (2026-11-18): build row-based BASE spec-decode flags through __spec_launch_flags
@@ -366,6 +366,12 @@ LANE="$(_tac_cuda_lane_unit)"
 NEEDS_CUDA_CARD=1
 HEALTH="http://127.0.0.1:${PORT}"
 LLAMA_BIN="${LLAMA_SERVER_BIN:-$HOME/llama.cpp/build-cuda/bin/llama-server}"
+# Dell tree is build/, ASUS build-cuda/: a fallback naming only one box's tree
+# points at nothing on the other.  Prefer whichever actually exists.
+if [[ ! -x "$LLAMA_BIN" && -x "$HOME/llama.cpp/build/bin/llama-server" ]]
+then
+    LLAMA_BIN="$HOME/llama.cpp/build/bin/llama-server"
+fi
 [[ -x "$LLAMA_BIN" ]] || { warn "FATAL: no llama-server at $LLAMA_BIN"; exit 1; }
 
 OUT_DIR="$OPT_OUT"
