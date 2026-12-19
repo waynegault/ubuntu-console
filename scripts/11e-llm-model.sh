@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 222
+# Module Version: 223
+#   v223 (2026-12-19): already-active ctx check runs BEFORE the lock
+#     preflight, and the preflight exempts our own lane's serve lock —
+#     `model use 5 --ctx-size 65536` while serving 32768 refused BUSY
+#     on its own lane and never reached the restart (Wayne, main c03dda47).
 #   v222 (2026-12-19): Basalt already-active early return compares the
 #     serving ctx (health max_context) with the requested ctx — a
 #     --ctx-size change restarts the lane instead of being silently
@@ -1445,7 +1449,14 @@ function __model_basalt_lock_preflight() {
     then
         _batch_holder=1
     fi
-    if [[ "$_serve_status" == *"BUSY"* ]]
+    # Our own lane holding the serve lock is not a foreign holder: a
+    # ctx-change restart (or a switch to another pack) stops that lane
+    # below, releasing the lock before the new lane takes it.  Refusing
+    # here wedged exactly that restart on its own lock (2026-12-19).
+    local _own_lane_pid=""
+    _own_lane_pid="$(__model_basalt_lane_pid)"
+    if [[ "$_serve_status" == *"BUSY"* ]] && \
+        { [[ -z "$_own_lane_pid" ]] || [[ "$_serve_status" != *"pid=$_own_lane_pid "* ]]; }
     then
         local _msg="[Basalt lane not started — $_serve_status; active model unchanged."
         _msg+=" Wait for it to clear (bin/heavy-job --class serve --status), then retry]"
@@ -1519,11 +1530,13 @@ function __model_use_basalt() {
     # swallow-ok: an absent hash column reads empty, i.e. no recorded hash to verify
     _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above
     __model_basalt_validate "$file" "$_recorded" || return 1
-    __model_basalt_lock_preflight || return 1
-
     local _ctx="${ctx:-32768}"
     [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    # Already-active BEFORE the lock preflight: the serving lane holds
+    # the serve lock, so preflighting first refuses a same-ctx reuse —
+    # and a ctx-change restart — on our own lock (2026-12-19).
     __model_basalt_already_active && return 0
+    __model_basalt_lock_preflight || return 1
     # A different lane (or a stale one) goes down first; its trap restores the
     # production lane before the new pack takes the card.
     __model_basalt_stop_lane || return 1

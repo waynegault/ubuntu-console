@@ -81,6 +81,12 @@ while :; do sleep 1; done
 STUB
     chmod +x "$BASALT_LANE_BIN"
     export BASALT_STUB_ARGV="$TMP/lane-argv.txt"
+    # Isolate the heavy-job locks: preflight must never read the real
+    # box locks, or a serving lane on the ASUS fails hermetic tests
+    # with its own BUSY record (2026-12-19).  Lock tests override this.
+    export BASALT_HEAVY_JOB_BIN="$TMP/heavy-job-free-stub"
+    printf '#!/bin/sh\necho "heavy-job: free"\n' > "$BASALT_HEAVY_JOB_BIN"
+    chmod +x "$BASALT_HEAVY_JOB_BIN"
     export BASALT_LOAD_TIMEOUT_S=30
     export BASALT_HEALTH_POLL_S=1
     export BASALT_STOP_TIMEOUT_S=10
@@ -524,6 +530,34 @@ STUB
         || { echo "ctx mismatch not named: $output"; return 1; }
     grep -A1 -x -- "--ctx" "$BASALT_STUB_ARGV" | grep -qx "65536" \
         || { echo "lane not relaunched at 65536: $(cat "$BASALT_STUB_ARGV")"; return 1; }
+    run curl -s "http://127.0.0.1:$BASALT_PORT/health"
+    [[ "$output" == *'"max_context": 65536'* ]] \
+        || { echo "health does not report 65536: $output"; return 1; }
+}
+
+@test "basalt: ctx-change restart is not refused by our own lane's serve lock" {
+    __model_scan >/dev/null
+    local n; n="$(basalt_num)"
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "first use failed: $output"; return 1; }
+    # The serving lane holds the serve lock under its own pid, exactly
+    # as on the ASUS: preflight must exempt it, not refuse the restart.
+    local lane_pid; lane_pid="$(cat "$LLM_STATE_DIR/basalt-lane.pid")"
+    export BASALT_HEAVY_JOB_BIN="$TMP/heavy-job-own-lane-stub"
+    cat > "$BASALT_HEAVY_JOB_BIN" <<STUB
+#!/bin/sh
+if [ "\$1" = "--class" ]; then
+    echo "heavy-job: BUSY — class=serve pid=$lane_pid started=2026-12-19T22:58:17+00:00 cmd=bash basalt-lane.sh --serve --ctx 32768"
+else
+    echo "heavy-job: free"
+fi
+STUB
+    chmod +x "$BASALT_HEAVY_JOB_BIN"
+    export TAC_CTX_SIZE=65536
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "ctx-change restart refused: $output"; return 1; }
+    [[ "$output" == *"restarting"* ]] \
+        || { echo "restart not named: $output"; return 1; }
     run curl -s "http://127.0.0.1:$BASALT_PORT/health"
     [[ "$output" == *'"max_context": 65536'* ]] \
         || { echo "health does not report 65536: $output"; return 1; }
