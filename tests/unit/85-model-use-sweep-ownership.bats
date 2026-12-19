@@ -128,7 +128,7 @@ _live_pid() { printf '%s\n' "$PPID"; }
 
     [ "$status" -eq 0 ]
     # And it now owns the mark itself.
-    [ "$(cat "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
+    [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
 }
 
 @test "no marker at all: the claim proceeds" {
