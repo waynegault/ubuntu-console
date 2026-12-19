@@ -2,7 +2,38 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 82
+# Module Version: 86
+#   v86 (2026-12-13): three `up` rows that fired on a healthy box — measured with one
+#     maintenance run at 13:29 GMT and each warning reproduced by hand.
+#     * [15/20] the disk audit skips READ-ONLY mounts.  WSL mounts its kernel-headers
+#       image (/usr/src/linux-headers-*, a fixed-size ext4 on /dev/sdb) ro and fully
+#       allocated, so the row reported LOW SPACE for a mount on which nothing can be
+#       freed — the same false issue v78 removed for the linux-tools VHD.  findmnt's
+#       flags are the authority and the ro set is read once per audit.
+#     * [6/20] `openclaw doctor` gets a measured 240 s budget.  v75's 30 s predates the
+#       checks that now run: OpenClaw 2026.12.10 completes in 115 s here (advisory
+#       `--json` 42 s), so the row could only ever print TIMED OUT, and the SIGKILL at
+#       35 s could land inside doctor's own config/state migrations.
+#     * [18/20] and `docs-sync` replay the checker's own DRIFT lines instead of
+#       discarding them.  The row said "the file the check named" while the name went to
+#       /dev/null, so a peer's uncommitted test (measured: five cases written at 13:22,
+#       committed with the README sync at 13:37) read as unattributable drift.
+#   v85 (2026-12-07): __tac_fix_loopback asks __tac_lo_has_127_0_0_2 (new) whether
+#     127.0.0.2 is reachable on `lo` — literally, or via a 127.0.0.0/8 supernet, which
+#     is what a default `lo` holds as 127.0.0.1/8.  The old grep for the literal
+#     "127.0.0.2/" could never match that default, so the idempotent path was skipped and
+#     the repair demanded sudo for an address that was already fine (measured 2026-12-07:
+#     no passwordless sudo, ECONNREFUSED to 127.0.0.2:1 proving it was addressable).
+#     The helper's `ip` read carries a one-line `# swallow-ok:` marker directly above it,
+#     which the contracts-swallows gate requires.
+#   v84 (2026-12-03): __tac_fix_loopback refuses a DUMMY `loopback0` BEFORE its idempotent
+#     return — on a mirrored box `lo` can already carry 127.0.0.2/8 while a leftover dummy
+#     still owns the name, so the repair reported success over broken host<->WSL forwarding.
+#     Inert on a `nat` box (no loopback0) and on a mirrored box's own vmbus device; the link
+#     is never deleted, another actor's interface is not this repair's to remove.
+#   v83 (2026-12-03): __tac_fix_loopback adds 127.0.0.2/8 to `lo` instead of creating a dummy
+#     `loopback0`, which collided with WSL mirrored networking's own loopback0 and broke
+#     host<->WSL localhost forwarding (Qwen Code could not reach its daemon).
 #   v82 (2026-11-10): removed __plugin_drift_check — it outlived its only caller
 #     when path-installed plugins were retired; __up_oc_plugins no longer calls it.
 #   v81 (2026-11-01): the R step feeds Rscript via stdin (`-`) instead of a multi-line
@@ -269,14 +300,33 @@ function __set_cooldown() {
 # Lightweight guardrail only: warns on obvious drift, does not rewrite docs.
 # Delegates to tools/docs-sync-check.sh — the single source of truth for the
 # README drift check, also run by CI (which fails the build on drift).
+# Usage: __docs_sync_check [report]
+#   report — on drift, replay the checker's own DRIFT/ERROR lines.  Without it the row
+#            said "the file the check named" while the name went to /dev/null, so the
+#            reader could not tell a stale README from a peer's uncommitted test file.
 # @returns 0 if the tracked facts match, 1 if README drift is detected.
 # ---------------------------------------------------------------------------
 function __docs_sync_check() {
+    local mode="${1:-quiet}"
     local check_script="${TACTICAL_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/tools/docs-sync-check.sh"
     if [[ -x "$check_script" ]]
     then
-        "$check_script" >/dev/null 2>&1
-        return $?
+        local out rc=0 _line
+        # The assignment itself carries the checker's status; `|| rc=$?` keeps that
+        # status without letting a non-zero read as "nothing was said".
+        out=$("$check_script" 2>&1) || rc=$?
+        if (( rc != 0 )) && [[ "$mode" == "report" ]]
+        then
+            while IFS= read -r _line
+            do
+                case "$_line" in
+                    "  DRIFT:"*|"  ERROR:"*|"DOCS DRIFT"*) printf '%s\n' "$_line" ;;
+                    # The checker's OK lines stay out of the row: only a failure needs naming.
+                    *) ;;
+                esac
+            done <<< "$out"
+        fi
+        return "$rc"
     fi
     return 1
 }
@@ -286,12 +336,12 @@ function __docs_sync_check() {
 # @returns 0 if docs are in sync, 1 if drift is detected.
 # ---------------------------------------------------------------------------
 function docs-sync() {
-    if __docs_sync_check
+    if __docs_sync_check report
     then
         __tac_info "Docs Sync" "[OK]" "$C_Success"
         return 0
     fi
-    __tac_info "Docs Sync" "[DRIFT DETECTED - update the file the check named]" "$C_Warning"
+    __tac_info "Docs Sync" "[DRIFT DETECTED - update the file named above]" "$C_Warning"
     return 1
 }
 
@@ -756,7 +806,13 @@ function __up_openclaw_doctor() {
         if [[ "$__TAC_OPENCLAW_OK" == "1" ]]
         then
             local doc_rc
-            timeout -k 5 30 openclaw doctor --non-interactive --no-workspace-suggestions >/dev/null 2>&1
+            # 240 s is the measured budget, not a guess.  Measured 2026-12-13 on this box
+            # (OpenClaw 2026.12.10): `doctor --non-interactive` completes in 115 s and the
+            # lighter advisory `doctor --json` takes 42 s, so v75's 30 s cap could only ever
+            # report TIMED OUT — and its SIGKILL at 35 s can land inside doctor's own config
+            # and state migrations.  The step runs once per 7-day cooldown, so the ceiling
+            # costs a weekly worst case, never a hang in the common path.
+            timeout -k 5 240 openclaw doctor --non-interactive --no-workspace-suggestions >/dev/null 2>&1
             doc_rc=$?
             if (( doc_rc == 0 ))
             then
@@ -1226,13 +1282,33 @@ function __up_temp_sanitation() {
 }
 
 # ---------------------------------------------------------------------------
-# __up_disk_audit — [15/20] Audit disk space and warn on mounts > 90%.
-# No cooldown. Excludes /snap/, Docker Desktop and the WSL linux-tools mounts
-# (a fixed-size tools VHD that is 100% full by design, not freeable space).
+# __up_disk_audit — [15/20] Audit disk space and warn on writable mounts > 90%.
+# No cooldown. Excludes /snap/, Docker Desktop, the WSL linux-tools mounts
+# (a fixed-size tools VHD that is 100% full by design, not freeable space) and
+# every READ-ONLY mount (nothing on one can be freed, so a LOW SPACE row there is
+# an alarm with no possible action).  The WSL kernel-headers image
+# (/usr/src/linux-headers-*, a fixed-size ext4 on /dev/sdb, mounted ro and fully
+# allocated) is the case measured on 2026-12-13 — same false issue as the VHD.
 # ---------------------------------------------------------------------------
 function __up_disk_audit() {
     local now="$1" force_mode="$2"
     local -n _up_err="$3"
+
+    # The mount flags live in findmnt, not df's output, so read them once into a set
+    # and skip those targets below.  OPTIONS is the LAST field (targets may contain
+    # spaces), so the split is from the right.
+    local -A _ro_mounts=()
+    local _ro_line _ro_target _ro_opts
+    while IFS= read -r _ro_line
+    do
+        _ro_target="${_ro_line% *}"
+        _ro_opts="${_ro_line##* }"
+        if [[ -n "$_ro_target" && ",${_ro_opts}," == *,ro,* ]]
+        then
+            _ro_mounts["$_ro_target"]=1
+        fi
+    # swallow-ok: no mount table means no skip set; the audit still runs and ro mounts read as writable
+    done < <(findmnt -rno TARGET,OPTIONS 2>/dev/null)
 
     # [15/20] Disk Space Audit — warn if any mount point exceeds 90%
     local disk_warn=0 _df_rows=0
@@ -1241,6 +1317,10 @@ function __up_disk_audit() {
         local pct_num=${pct%\%}
         # Validate pct_num is numeric before comparison
         [[ ! "$pct_num" =~ ^[0-9]+$ ]] && continue
+        if [[ -n "${_ro_mounts[$mount]:-}" ]]
+        then
+            continue
+        fi
         if (( pct_num >= 90 ))
         then
             __tac_line "[15/20] Disk: $mount" "[${pct} USED - LOW SPACE]" "$C_Error"
@@ -1505,11 +1585,11 @@ function __up_docs_sync() {
     # [18/20] Documentation drift guard — lightweight README accuracy check.
     if __check_cooldown "docs_sync" "$now" hours_left "$force_mode"
     then
-        if __docs_sync_check
+        if __docs_sync_check report
         then
             __tac_line "[18/20] Docs Sync" "[OK]" "$C_Success"
         else
-            __tac_line "[18/20] Docs Sync" "[DRIFT DETECTED]" "$C_Warning"
+            __tac_line "[18/20] Docs Sync" "[DRIFT DETECTED - update the file named above]" "$C_Warning"
             _up_err=$(( _up_err + 1 ))
         fi
         __set_cooldown "docs_sync" "$now"
@@ -1650,23 +1730,80 @@ function __up_npm_cache() {
 }
 
 # ---------------------------------------------------------------------------
-# __tac_fix_loopback — create the WSL mirrored-networking loopback (privileged).
+# __tac_lo_has_127_0_0_2 — does `lo` address 127.0.0.2 (literally, or via its /8)?
+#
+# 127.0.0.2 is a valid LOCAL address the moment `lo` carries ANY 127.0.0.0/8
+# assignment: a whole /8 on one host address makes every other address in the
+# block local, and connecting to 127.0.0.2:1 returns ECONNREFUSED rather than
+# EADDRNOTAVAIL (measured 2026-12-07).  So the question is "is 127.0.0.2
+# reachable on lo", not "is the literal string 127.0.0.2/ there" — the latter
+# can never match on a box whose lo holds 127.0.0.1/8, which is the DEFAULT
+# everywhere, and the warning it produced was a false positive that sent the
+# operator to a repair that would have failed for want of sudo.
+#
+# Accepts `inet 127.0.0.2/<mask>` for any mask, and `inet 127.0.0.X/8` where X is
+# 0..2 (a /8 rooted at 127.0.0.0, .1 or .2 all cover 127.0.0.2).  A /16 or /24
+# does NOT cover it unless it is that address, and 127.0.0.20/8 must not match:
+# the pattern anchors the third octet, so the 0 in `0.20` cannot be read as `2`.
+# Prints nothing; exit 0 = present, 1 = absent.
+# ---------------------------------------------------------------------------
+function __tac_lo_has_127_0_0_2() {
+    local _lo
+    # swallow-ok: an unreadable `ip` means "absent" — the caller reports that state
+    _lo="$(command ip addr show lo 2>/dev/null || true)"
+    [[ -n "$_lo" ]] || return 1
+    # 127.0.0.1/8, 127.0.0.0/8, 127.0.0.2/8 — a /8 anywhere in 127.0.0.0/8 covers
+    # 127.0.0.2.  Any mask on the 127.0.0.2 address itself is also accepted.
+    printf '%s\n' "$_lo" | grep -Eq 'inet 127\.0\.0\.(0|1|2)/8( |$)|inet 127\.0\.0\.2/[0-9]+( |$)'
+}
+
+# ---------------------------------------------------------------------------
+# __tac_fix_loopback — add 127.0.0.2/8 to `lo` for OpenClaw node-to-node traffic (privileged).
 #
 # Moved here on 2026-09-18 out of scripts/13-init.sh, which runs at source time in
 # every interactive shell: privileged work does not belong in the startup path
 # (item 2.3.1 of docs/inspection.md).  13-init still CHECKS and warns; this is the
 # repair, reachable from `up` and from `tac-exec __tac_fix_loopback`.
 #
+# The address goes on `lo`, never on an interface named loopback0: WSL mirrored
+# networking creates its own loopback0, and a dummy of that name removes the routing
+# rules that forward host<->WSL 127.0.0.1 (measured 2026-12-03).
+#
 # Idempotent and quiet.  Returns 0 when 127.0.0.2/8 is present afterwards, and 1
-# when it cannot get there (no passwordless sudo, or the interface refuses),
+# when it cannot get there (no passwordless sudo, or the address is refused),
 # logging the latter to ErrorLogPath.
 # ---------------------------------------------------------------------------
 function __tac_fix_loopback() {
-    # Idempotent FIRST: when 127.0.0.2/8 is already configured (the systemd unit
-    # installs it at boot), there is nothing to repair — and no sudo is needed to
-    # say so.  Only reach for sudo when the address is actually absent.
-    # swallow-ok: an absent loopback0 is the "needs repair" state, not an error — the grep below decides it
-    if command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
+    # A DUMMY NAMED loopback0 IS THE COLLISION ITSELF, so it is asked FIRST, before the
+    # idempotent return below.  On a mirrored box `lo` can already carry 127.0.0.2/8
+    # while a leftover dummy still owns the name, and the repair would then report
+    # success over broken host<->WSL forwarding.  A `nat` box has no loopback0 at all
+    # (WSL creates none), and a mirrored box's own is a vmbus device, so this is inert
+    # on both.  The link is never deleted here: another actor's interface is not this
+    # repair's to remove.
+    local _lb_dev=""
+    # swallow-ok: no loopback0 (nat) or an unreadable link line is the no-collision state
+    _lb_dev="$(command ip -d link show loopback0 2>/dev/null || true)"
+    if [[ -n "$_lb_dev" ]] && printf '%s\n' "$_lb_dev" | grep -qw dummy
+    then
+        printf '%s\n' \
+            "[loopback] REFUSING — an interface named loopback0 is a DUMMY, not WSL's vmbus device." \
+            "  A dummy of that name removes the rules that forward host<->WSL 127.0.0.1" \
+            "  (microsoft/WSL#41102, #40343), so 127.0.0.2 on lo is not the whole repair." \
+            "  Remove it and re-run: sudo ip link del loopback0" >&2
+        # swallow-ok: a durable COPY of an alarm that already reached stderr, and the destination defaults to /dev/null — failing to also write it cannot hide it
+        echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] dummy loopback0 owns the name" \
+            >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already on stderr
+        return 1
+    fi
+
+    # Idempotent next: when 127.0.0.2 is already reachable on `lo` — literally, or
+    # via the 127.0.0.0/8 supernet that a default lo already carries — there is
+    # nothing to repair, and no sudo is needed to say so.  Only reach for sudo
+    # when the address is actually absent.  Reaching for sudo on the /8 case is
+    # the 2026-12-07 defect: this box has no passwordless sudo, so the repair
+    # aborted here having asked for permission to fix something that was fine.
+    if __tac_lo_has_127_0_0_2
     then
         return 0
     fi
@@ -1679,26 +1816,14 @@ function __tac_fix_loopback() {
         printf '%s\n' "[loopback] cannot repair without passwordless sudo (sudo -n failed)" >&2
         return 1
     fi
-    if ! command ip link show loopback0 >/dev/null 2>&1
-    then
-        # swallow-ok: the verification below covers both loopback writes and reports their failure on stderr, to the log, and as rc 1
-        sudo ip link add loopback0 type dummy 2>/dev/null
-        # swallow-ok: NOT swallowed — the effect of both commands is verified by the ip-addr check below, whose failure is printed, logged and returned
-        # swallow-ok: the same verification follows both loopback writes and reports their failure on stderr, to the log, and as rc 1
-        sudo ip link set loopback0 up 2>/dev/null
-    fi
-    # swallow-ok: this IS the verification — a probe whose failure is the branch taken
-    if ! command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
-    then
-        # swallow-ok: the same verification follows it, and reports the result
-        sudo ip addr add 127.0.0.2/8 dev loopback0 2>/dev/null
-    fi
-    # swallow-ok: the verification the two writes above are judged by
-    if ! command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
+    # swallow-ok: the verification below judges this write and reports its failure on stderr, to the log, and as rc 1
+    sudo ip addr add 127.0.0.2/8 dev lo 2>/dev/null
+    # swallow-ok: the verification the write above is judged by
+    if ! __tac_lo_has_127_0_0_2
     then
         printf '%s\n' "[loopback] 127.0.0.2 unavailable — OpenClaw node-to-node traffic may fail" >&2
         # swallow-ok: a durable COPY of an alarm that already reached stderr, and the destination defaults to /dev/null — failing to also write it cannot hide it
-        echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] could not set up loopback0/127.0.0.2" \
+        echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] could not add 127.0.0.2 to lo" \
             >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already on stderr
         return 1
     fi

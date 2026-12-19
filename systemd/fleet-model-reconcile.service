@@ -1,0 +1,31 @@
+[Unit]
+# install-profile: any
+# Runs ONCE per boot, after the user session is up: the fleet's default model must not be
+# left on a paid lane because a clean-room was interrupted by a reboot.
+#
+# WHAT THIS EXISTS FOR.  Measured 2026-12-10 on asus-n1n-rtx-spark: three reboots/turnovers
+# in one day left `agents.defaults.model.primary` on the hosted sweep model with the saved
+# slot EMPTY, so `fleet-model.sh restore` correctly refused and the only recovery was a human
+# typing the line `fleet-model.sh status` printed.  `reconcile` is that line in code.
+#
+# WHAT IT MAY NOT DO.  It never starts or stops a serving lane: the lane's own unit owns
+# that, and a model default is not a reason to take the card.  It writes the model default
+# ONLY when a switch is pending (the slot) or when the fleet sits on the sweep model with no
+# slot (the state `status` calls RED); any other primary is a deliberate choice and is left
+# untouched.
+Description=Reconcile the fleet's default model after a boot (fleet-model.sh reconcile)
+Documentation=file:%h/github-wsl/ubuntu-console/README.md
+After=network-online.target openclaw-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# A oneshot must not be re-run for the session; the boot is the trigger.
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/fleet-model.sh reconcile
+# A reconcile that cannot reach the writer is SAID in the journal and does not block boot.
+SuccessExitStatus=0 1 2
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

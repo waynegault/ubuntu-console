@@ -16,7 +16,222 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 36
+# Module Version: 65
+#   v61 (2026-12-19): suspend acquire is re-entrant for its own pid —
+#     refreshing an own-shell serve marker instead of refusing it.
+#   v59 (2026-12-18): suspend marker records pid, /proc start-time, purpose
+#     and cmd; pid-reuse and aged legacy bare-shell markers read stale, while
+#     purpose=serve/measure live owners remain protected.
+#   v58 (2026-12-10): split GPU VRAM/health helpers into bin/_tac-lib-gpu.sh,
+#     CI runner gate into bin/_tac-lib-ci.sh (with bounded TAC_CI_PROMPT_TIMEOUT),
+#     and clean-room/window lifecycle into bin/_tac-lib-cleanroom.sh behind this facade.
+#   v57 (2026-12-10): (1) define _tac_gpu_free_mib (honouring TAC_SMI_BIN and multi-GPU min);
+#     (2) fix _tac_cleanroom_restore's reaped-snapshot fallback to prefer TAC_HARNESS_ORIG_REPO
+#     and verify BASH_SOURCE dir exists; (3) release $SUSPEND before _tac_cleanroom_restore in
+#     _tac_cleanroom_runner_refusal so llama-lane-arbiter does not skip lane restart, and
+#     record non-census _lane stops in _TAC_CLEANROOM_TENANTS_STOPPED; (4) make _tac_ci_gate [c]
+#     wait boundedly for async cancel + 2m Worker log cool-down and skip runs on other boxes;
+#     (5) add github-actions-runner*.service to _tac_cleanroom_runner_units, fix cgroup dedup
+#     for unit-owned Runner.Listener PIDs, and journal runner-sigstop-request.
+#   v56 (2026-12-10): `_tac_ci_gate` — the card must be OURS before a bench or a sweep, and the
+#     operator chooses how.  Wayne, verbatim: "keep refuse-by-default ... give the option to
+#     either cancel the ci and run the bench/autotune or wait for the ci to finish first.  I
+#     never want bench or autotune to run whilst something like ci is running."  So the arms are
+#     CANCEL (gh run cancel on the in_progress runs, named as they go), WAIT (the one in-flight
+#     predicate, bounded), or REFUSE — and REFUSE is the default, the answer to no question
+#     asked, and what a spent wait returns.  There is no arm that measures anyway: the old
+#     pre-flight waited 300 s, WARNED that rows would be "stamped INDICATIVE", and returned 0
+#     while the clean-room refused one line later for the same runner (measured 18:18-18:24,
+#     `model autotune 3`, log autotune-20261210-181818-rows-3_to_3.log) — a promise the run
+#     never kept.  The choice is ASKED of the operator and never taken; a non-tty run refuses.
+#   v55 (2026-12-10): the runner refusal no longer DISARMS the restore it then asks for.
+#   v55 (2026-12-10): the runner refusal no longer DISARMS the restore it then asks for.  It
+#     cleared `_TAC_CLEANROOM_ENTERED` and called `_tac_cleanroom_restore`, whose guard is
+#     `ENTERED == 1`, so the restore was a no-op while its own comment said "runners held so
+#     far released".  Measured 18:18-18:24 in `model autotune 3`
+#     (autotune-20261210-181818-rows-3_to_3.log): the entry switched the fleet primary to the
+#     hosted model and stopped the chat lane, the hold then found runner 454 mid-job and
+#     refused with 7, and the box kept BOTH — fleet on the paid lane with its slot intact, the
+#     chat lane down, and no restore line anywhere — until `fleet-model.sh reconcile` was run
+#     by hand.  `restore` now decides from the RECORD (a switch, a stopped watchdog/tenant/
+#     runner, a held runner) rather than from that one flag, and the refusal no longer clears
+#     it first.
+#   v54 (2026-12-10): the clean-room's fleet restore falls back to the REAL checkout when the
+#     run's frozen snapshot no longer has a fleet-model.sh — and says so.  Measured the same
+#     day: a finished `autotune-rows.sh 3` left the fleet on the sweep model with its slot
+#     intact and nothing on disk explaining it.  A long run executes from
+#     /tmp/llm-harness-snap.*, and another run's cleanup reaps those trees BY AGE, so a run
+#     can outlive its own copy of the tool; the old `if [[ -f ]]` then skipped the restore in
+#     SILENCE, which is the one outcome nobody can see.  The slot is an absolute path and
+#     `restore` is idempotent, so the real checkout answers; only when neither copy exists
+#     does it refuse by name with the command a human needs.  untested until now: no case
+#     exercised the fleet switch-or-restore path at all.
+#   v53 (2026-12-10): a `-12` (-ENOMEM) that lands AFTER the model load no longer refuses
+#     a card that then served.  The gate superseded a critical line only when it was older
+#     than the newest load, so a residency refusal raised mid-generation — the normal shape
+#     on a card sized near its ceiling — had nothing to supersede it.  Measured 17:12:58 on
+#     XPS15-9520: `dxgkio_make_resident: Ioctl failed: -12` at boot 503589.847, 0.7 s after
+#     the ctx-20480 load stamp (503589.14), and that same launch reported 28.76 tps eight
+#     seconds later; `model bench` refused model 2 of 18 and discarded a three-context quick
+#     scan, labelled "refused BEFORE any launch".  A completed generation now stamps a
+#     `serve` watermark (`_tac_dxg_record_model_served`, written by bench_once /
+#     bench_once_multi) and `_tac_dxg_alloc_watermark` takes the newer of it and the
+#     witnessed-OOM stamp for the `-12` arm.  `-75` and wait timeouts stay fatal, and a
+#     `-12` newer than the newest proof still refuses, so nothing was widened blindly.
+# Module Version: 52
+#   v52 (2026-12-10): a CI job in flight refuses the sweep BEFORE the fleet switch and before
+#     any stop, as a PURE READ.  On 05:40:25 the entry switched the fleet primary and stopped
+#     the serving lane, and only then did the runner hold name a busy runner and return 7 —
+#     a chat-lane outage for a sweep that measured nothing.  The later hold still asks the
+#     same question (a job can start in the gap) and still releases what it held.
+#   v51 (2026-12-10): the exclusive VRAM-baseline verdict charges a gap to a PROCESS only
+#     when one can be NAMED (`_tac_cuda_contenders`: CUDA llama builds by exe, unioned with
+#     compute-apps).  Measured 2026-12-10 12:33-12:47 on the XPS15-9520: `model bench`
+#     measured row 1, then refused rows 2-18 for 15 minutes with a 1431 MiB gap and an
+#     EMPTY "Held by:" list — that gap was the run's own post-boot dxgkrnl drift (row 1
+#     spent 27 of 60 CUDA cycles), so no process held the card and the run should have
+#     sized against the free figure it had.  An unattributed gap now passes as
+#     reason=post-boot-drift (with drift_mib=); a named holder still refuses.  A
+#     shared-memory box keeps the byte bound (its total is one boot's carve of the pool),
+#     and the census arm is untouched.
+# Module Version: 50
+#   v50 (2026-12-10): `_tac_cleanroom_runners_in_flight` is the ONE reader of "is CI busy".
+#     autotune-rows' pre-flight wait counted `Runner.Worker` processes while the clean-room
+#     refused on a Worker log written in the last two minutes, so the pre-flight announced
+#     "CI runner idle" one line before the clean-room refused with 7 (measured 2026-12-10
+#     05:47:51, `model autotune 1`: exit 5, nothing measured).  The wait now asks the same
+#     predicate the refusal does.
+# Module Version: 49
+#   v49 (2026-12-10): a CI runner that is NOT a systemd unit is counted, and when it is
+#     mid-job the clean-room REFUSES rather than reporting "0 runner" over a busy box.
+#     The hold enumerated actions.runner.* units only, and this box runs neither runner
+#     that way: `Runner.Listener run` under a supervisor, no unit in either scope.  So
+#     `model bench` printed "Clean-Room Isolated (0 tenant, 0 runner, 0 watchdog held)" at
+#     00:57 while a 105-file unit suite (since 00:48) and a 2 h+ integration job were both
+#     running, the bench's 45 G row loaded beside them, and at 01:19-01:23 a CI job on THIS
+#     box started llama.cpp's own server tests and a second llama-server on the shared card
+#     dropped the bench's load to ~1 MiB/s.  Two failures, two answers:
+#       * a mid-job runner is a REFUSAL.  The 2026-11-30 rule (never kill CI) gives a stop
+#         the safe direction of "leave it"; it gives a measurement the opposite one — a
+#         row taken beside CI is contaminated (8-15x, measured 2026-11-04), so there is no
+#         honest reading to take.  The running job is left to finish (bounded by its own
+#         run) and nothing is measured.
+#       * an IDLE runner is named and held at SIGSTOP — restorable (SIGCONT, idempotent,
+#         journalled and listed in the restore) where a kill is not, so this needs no
+#         busier type and no workflow-suspension API.
+#     A runner process is identified by its EXE, never argv (argv is forgeable; the same
+#     rule _tac_cuda_server_pids uses): the listener's own binary, .../bin/Runner.Listener.
+#     A job's `Runner.Worker spawnclient <n> <n>` execs Runner.Worker, a different binary,
+#     so one runner can never be counted twice (busy and idle).  A $3 == "run" argv test
+#     was tried and is wrong here: this box's cmdline carries only `Runner.Listener run`
+#     (measured 2026-12-10), so $3 is empty and the filter matched nothing.
+#       * systemctl stub:        no census (a stub must not ask the real /proc), and a pid
+#                                reaches the hold only through the test's own census
+#   v48 (2026-12-08): the runner hold sees BOTH systemd scopes.  It enumerated
+#     `systemctl --user` only, while systemd/runner-cpu-isolation.conf declares its drop-in
+#     destinations as `system/actions.runner.*` — i.e. it prepares SYSTEM units, whose
+#     <unit>.d lives in /etc/systemd/system.  A runner installed that way was invisible to
+#     this hold and to bin/ci-runner-guard.sh, so it would have competed for CPU through
+#     every measured row while both reported nothing to hold (unproven as a live failure:
+#     no actions.runner.* unit exists on this box in either scope today, which is precisely
+#     why the mismatch survived).  Listing needs no privilege in either scope; a system
+#     unit's stop/start goes through `sudo -n` (seam: _TAC_CLEANROOM_SUDO) and a refusal is
+#     NAMED, so a box without passwordless sudo reads as "could not hold", never as "clear".
+#     Under a `systemctl` function stub the system half is refused outright, because no such
+#     stub can cover the sudo path a test must never take.
+# Module Version: 47
+#   v47 (2026-12-08): _tac_cleanroom_drain_card settles on a TOLERANCE BAND (default
+#     64 MiB, TAC_CLEANROOM_DRAIN_TOL_MIB) instead of three bit-exact consecutive
+#     readings.  On the unified-memory box memory.used never repeats — the WSL2
+#     compositor holds 1.6-2.4 GiB and drifts (idle samples 2026-12-08: 1639 1619 1608
+#     1591 1612 1606 1604 1607 1608 1606 1605 1626) — so the equality form returned 1 on
+#     every run and stamped EVERY row INDICATIVE via AUTOTUNE_DRAIN_UNSETTLED.  The
+#     autotune-1 run of 2026-12-08 printed "still moving (2347 MiB) after 30s" beside a
+#     census that proved single tenancy (tenant_count=0, held 2361 of 6144).  The teeth
+#     that matter are kept: a tenant still unloading moves hundreds of MiB per sample.
+#   v46 (2026-12-07): _tac_suspend_journal creates its log directory and can no longer
+#     fail its caller.  It appended to `${TAC_SUSPEND_JOURNAL:-/home/wayne/logs/…}` without
+#     creating the directory, and this box had no /home/wayne/logs at all, so the append's
+#     redirection failed — and under the `set -e` a BATS test body runs under, that took the
+#     HOLD down with it ("suspend: NOT HELD — no marker" followed by the failed append, two
+#     reds in 08-autotune-workload).  The suite's own contract case missed it because it
+#     invokes the acquire through `bash -c` without errexit.  Journalling is best-effort by
+#     definition: the directory is now created, and a write that still cannot land loses
+#     the audit line, never the hold.
+# Module Version: 45
+#   v45 (2026-12-04): _tac_dxg_health_check reads the kernel stamp from the BRACKETED
+#     field, not from $1.  printk pads the seconds to five characters, so a line from the
+#     first ~2.7 h of a boot reads `[  152.418664]` and $1 is a bare `[`: the stamp parsed
+#     as 0, which the filter treats as unparsable and KEEPS, so the stale-after-load
+#     filter and the OOM watermark were both inert for short uptimes.  Measured on
+#     XPS15-9520: six `dxgkio_reserve_gpu_va: Ioctl failed: -75` lines at boot+152..164 s
+#     refused `model bench` at 16:19, 25 minutes after a 3B model had loaded cleanly at
+#     16:15 and while nvidia-smi read the card healthy — the remedy offered was a needless
+#     WSL restart.  The fixtures used five-digit `[13909.570765]` stamps, which are
+#     unpadded, so the suite could not disagree; padded cases are added beside them.
+# Module Version: 44
+#   v44 (2026-12-04): _tac_cleanroom_drain_card returns 1 when VRAM is still moving when
+#     its bounded window closes, and _tac_cleanroom_enter exports AUTOTUNE_DRAIN_UNSETTLED=1
+#     so the rows stamp INDICATIVE.  Measured 2026-12-03 (row-5 run): the drain printed
+#     "still moving (4311 MiB) after 30s", the census baseline then read verdict=pass, and a
+#     stale GPU process was killed later in row 5 — the term that is supposed to prove
+#     single-tenancy passed without proving it.  A stable drain, an unreadable card, and a
+#     host with no nvidia-smi still return 0: only a card seen MOVING is a refusal to certify.
+#   v43 (2026-12-03): _tac_suspend_held logs a HELD pid ONCE per process, not once per
+#     call.  The quiet gate, the pre-flight and the acquire all ask the same question, so a
+#     1-row autotune printed "suspend: HELD by live pid 2711803" three times before its first
+#     launch (measured 2026-12-03 14:45:30/33/34).  The first answer is the audit; a repeat
+#     of the same pid+file names nothing new, and the not-held/stale branches are untouched.
+#   v42 (2026-12-03): _tac_cleanroom_enter REFUSES to stand the box down for another
+#     tenant's run, and _tac_gpu_foreign_owner / _tac_gpu_lock_holder are the bin-side
+#     readers of the investigator's GPU lock.  Measured 2026-12-03 10:48-10:50 in
+#     ubuntu-console: `model autotune 10 11` passed the census baseline (6016 MiB held,
+#     cap 6144), stood down both census tenants, three CI runners, the watchdog timers,
+#     and the chat lane, and THEN the batch halted on exit 5 — "GPU owned by another
+#     agent's run (investigator GPU lock, pid 4041945)", an ingest that had been live
+#     since 00:13.  The baseline judges VRAM; it cannot see a lock whose holder has not
+#     allocated yet, so the tear-down was spent for a run that could never measure.
+#     A refused enter returns 5 and records NOTHING as entered, so restore() is a no-op
+#     and the fleet-model switch never happens.
+# Module Version: 41
+#   v41 (2026-12-02): _tac_cuda_lane_units' CONTRACT is now stated as what it does.  It lists
+#     the primary lane WHATEVER TIER IT IS, then the CUDA-tier tail: intel-xe-cuda declares an
+#     Xe lane as its primary, so on the XPS that lane is the only one a caller can act on, and
+#     a "CUDA-only" list would empty itself there.  No behaviour change — a box-blind case in
+#     tests/unit/101-uncovered-pure-helpers.bats asserted the CUDA-only reading and failed on
+#     the XPS while passing on the ASUS, so the fix is the case plus this contract.
+#   v40 (2026-11-30): the clean-room runner hold checks whether a JOB IS IN FLIGHT before
+#     stopping a runner.  `is-active` is true whenever the listener is up, so the hold killed
+#     CI mid-run: measured 11:22:51, the sweep took wsl-console-arm64 down 1s into its job and
+#     GitHub recorded the run as `failure` (exit 143, "The runner has received a shutdown
+#     signal") with 514 BATS cases passed and NONE failed -- a killed job is indistinguishable
+#     from a broken commit to every reader of the run icon.  The same sweep at 10:36:34 stopped
+#     all three runners mid-flight.  Each job writes `_diag/Worker_<ts>-utc.log`, so a Worker log
+#     with an mtime inside two minutes means hold-off; a contended reading is a cost, a killed CI
+#     run is a false red on main.
+#   v39 (2026-11-25): _tac_dxg_health_check tracks ephemeral autotune model-load and
+#   v39 (2026-11-25): _tac_dxg_health_check tracks ephemeral autotune model-load and
+#     witnessed allocation-OOM monotonic watermarks (_tac_dxg_record_model_load /
+#     _tac_dxg_record_oom_refusal).  An in-sweep candidate OOM (e.g. row 4 beam search
+#     1024/512 asking cudaMalloc for 101,566 MiB) causes WSL2 dxgkrnl to log
+#     `dxgkio_make_resident: Ioctl failed: -12` (-ENOMEM) into dmesg while ephemeral
+#     spawns log to /tmp/at-*.log rather than journalctl --user; stamping the monotonic
+#     clock on witnessed allocation refusals and healthy /health loads keeps candidate
+#     OOMs from falsely halting rows or batches as adapter corruption while preserving
+#     hard refusals on -75 (EOVERFLOW), wait timeouts, and unwitnessed -12 errors.
+# Module Version: 38
+#   v38 (2026-11-25): the runner hold leaves a JOURNAL, not only a stopped-list.  CI-RUNNER-OFFLINE-001:
+#     two autotune sweeps were hard-killed (00:13, 00:47) and restore() never ran, so all three
+#     actions.runner.* units stayed down and ubuntu-console CI received nothing.  Each hold now
+#     logs `clean-room: runner-hold-request <unit> pid=<pid> ts=<epoch>`; bin/ci-runner-guard.sh
+#     restarts a unit whose requester is gone and whose record is past the TTL.
+# Module Version: 37
+#   v37 (2026-11-23): _tac_dxg_health_check treats a critical dxg line OLDER than the
+#     newest successful model load as superseded, not current.  One stale
+#     `dxgkio_create_allocation: -12` from 16:47 refused the 17:39 sweep at preflight —
+#     nothing was attempted — while two lanes loaded cleanly at 17:41, and the batch
+#     reported "the adapter stalled" for a run that never launched.  A line still newer
+#     than the last load, or any line whose stamp cannot be read, is refused as before.
 #   v36 (2026-11-18): the VRAM baseline reads EVERY card, not the first one.  It used
 #     `memory.free | head -1` and `memory.total | head -1`, so on a box with more than one
 #     NVML device it judged card 0 and ignored the rest — the XPS's discrete RTX 3050 Ti is
@@ -247,6 +462,35 @@ _inv_gpu_lock_path() {
     printf '%s\n' "${INVESTIGATOR_GPU_LOCK:-${INVESTIGATOR_PRODUCTION_OUTPUT:-$HOME/investigator/production}/runtime/gpu.lock}"
 }
 
+# _tac_gpu_lock_holder — the pid the investigator recorded in its lock file, or empty.
+# The body is ADVISORY: ownership is decided by the flock below, never by this record,
+# because the file outlives the process that wrote it (measured 2026-11-22).
+_tac_gpu_lock_holder() {
+    local _lock_path
+    _lock_path="$(_inv_gpu_lock_path)"
+    [[ -r "$_lock_path" ]] || return 0
+    # A lock file that vanished between the -r test and here yields no pid,
+    # swallow-ok: and empty IS "unknown holder" for the caller — the flock decides
+    tr -dc '0-9' < "$_lock_path" 2>/dev/null || true
+}
+
+# _tac_gpu_foreign_owner — 0 when a FOREIGN process holds the investigator's GPU lock.
+# The module carries the same rule (scripts/11d-llm-gpu.sh::__llm_gpu_foreign_owner) for
+# the console's function tree; this is the reader for bin/ scripts, which source this
+# library and not that module.  Both are existence-gated — `flock -n` also fails on a
+# missing path, so a failed probe with no file is NOT "held" — and both probe with the
+# same non-blocking flock, pinned together by tests/unit/12-gpu-exclusivity.bats.
+_tac_gpu_foreign_owner() {
+    local _lock_path
+    _lock_path="$(_inv_gpu_lock_path)"
+    [[ -e "$_lock_path" ]] || return 1
+    # swallow-ok: a failed flock IS the "held by another owner" answer this predicate reports
+    if flock -n "$_lock_path" -c true 2>/dev/null; then
+        return 1   # we took it, so nobody else holds it
+    fi
+    return 0
+}
+
 # ── requested-stop attribution — WHO asked for a lane to go down ─────────────
 # The investigator records ONE line per lane stop it requests, BEFORE its own
 # `systemctl stop` (pipeline/gpu/_exclusive.py:645 records, then _stop_lane stops):
@@ -449,8 +693,23 @@ requested_stop_consume() {
 # _tac_suspend_pid <file> — the holder pid recorded in the suspend file, or empty.
 _tac_suspend_pid() {
     [[ -f "$1" ]] || return 0
-    # swallow-ok: an unreadable/empty file yields empty, which every caller reads as "no owner recorded"
-    tr -dc '0-9' < "$1" 2>/dev/null
+    # First field only: v59 markers carry start-time/purpose/cmd after the pid,
+    # and digit-stripping the whole file would concatenate them into a false pid.
+    # swallow-ok: unreadable/empty yields empty = "no owner recorded"
+    awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}' "$1" 2>/dev/null
+}
+
+# _tac_suspend_field <file> <n> — nth field of the marker's first line.
+_tac_suspend_field() {
+    [[ -f "$1" ]] || return 0
+    awk -v n="$2" 'NR==1 {print $n}' "$1" 2>/dev/null   # swallow-ok: absent field reads empty
+}
+
+# _tac_proc_start <pid> — /proc start-time (field 22), the pid-reuse witness.
+_tac_proc_start() {
+    # comm may contain spaces/parens: strip through the last ") " first.
+    # swallow-ok: unreadable stat yields empty, treated as unknown, never stale
+    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
 }
 
 # _tac_suspend_owner_is_ancestor <file> — 0 = the recorded holder is an ANCESTOR of this
@@ -493,7 +752,7 @@ _tac_suspend_owner_is_ancestor() {
 # ambiguous — it is either litter or a run that is still going — and that ambiguity is
 # exactly what made the last five days unreadable.
 _tac_suspend_journal() {
-    local _ev="$1" _f="$2" _log _cmd
+    local _ev="$1" _f="$2" _log _cmd _dir
     _log="${TAC_SUSPEND_JOURNAL:-/home/wayne/logs/llama-suspend-holds.log}"
     # swallow-ok: an unreadable cmdline yields empty, which the line records as unknown
     # Collapse NUL AND newline: an argv element can contain a newline (a shell -c script
@@ -504,10 +763,66 @@ _tac_suspend_journal() {
     _cmd=$(tr '\0\n' '  ' < "/proc/$$/cmdline" 2>/dev/null)   # swallow-ok: an unreadable cmdline is recorded as unknown; the audit line must not fail the hold
     # swallow-ok: journalling is best-effort by definition; the caller's rc is the result
     _cmd="${_cmd:0:200}"   # a full -c script is not an audit line; the head identifies the caller
+    # The log's directory may not exist yet (measured 2026-12-07: no /home/wayne/logs at
+    # all), and a failed append redirection is a failed command — under errexit that took
+    # the hold down with it.  Create the directory, and keep the write unable to fail its
+    # caller: journalling is best-effort by definition, the hold is the result.
+    _dir="${_log%/*}"
+    if [[ -n "$_dir" && ! -d "$_dir" ]]; then
+        # swallow-ok: a directory that cannot be created loses the audit line, never the hold
+        mkdir -p "$_dir" 2>/dev/null || true
+    fi
     printf '%s %s pid=%s ppid=%s marker=%s cmd=%s\n' \
         "$(date -u +%FT%TZ)" "$_ev" "$$" "$PPID" "$_f" "${_cmd:-unknown}" \
-        >> "$_log" 2>/dev/null   # swallow-ok: journalling is best-effort by definition; the caller's rc is the result
+        >> "$_log" 2>/dev/null || true   # swallow-ok: journalling is best-effort by definition; the caller's rc is the result
     return 0
+}
+
+# _tac_suspend_stale_owner <file> <pid> — 0 = stale (cleared), 1 = live owner.
+_tac_suspend_stale_owner() {
+    local _f="$1" _pid="$2"
+    # PID REUSE: recorded start-time must match the live process, else the
+    # owner died and an unrelated process inherited the pid (2026-12-18).
+    local _rec_start _live_start
+    _rec_start="$(_tac_suspend_field "$_f" 2)"
+    if [[ "$_rec_start" =~ ^[0-9]+$ ]]; then
+        _live_start="$(_tac_proc_start "$_pid")"
+        if [[ -n "$_live_start" && "$_live_start" != "$_rec_start" ]]; then
+            rm -f "$_f" 2>/dev/null   # swallow-ok: stale clear, answer is the result
+            log "suspend: NOT HELD — owner pid $_pid was recycled" \
+                "(start-time mismatch) ($_f); cleared the stale marker"
+            return 0
+        fi
+    fi
+    # AGED LEGACY BARE-SHELL MARKER: pre-v59 markers carry only a pid, and
+    # model use stamped the interactive shell's, which lives for days — pid
+    # liveness alone wedged Basalt behind a shell that held nothing
+    # (2026-12-18, owner bash aged 1h01m). A legacy marker whose owner is a
+    # bare shell and older than TAC_SUSPEND_SHELL_STALE_S (default 3600) is
+    # stale. v59 purpose=serve/measure markers are exempt: their owner is
+    # deliberately holding, however long it lives.
+    local _purpose _comm _age _stale_s
+    _purpose="$(_tac_suspend_field "$_f" 3)"
+    if [[ -z "$_purpose" ]]; then
+        # swallow-ok: unreadable comm reads empty and the marker stays HELD
+        _comm="$(cat "/proc/$_pid/comm" 2>/dev/null)"   # swallow-ok: conservative
+        _stale_s="${TAC_SUSPEND_SHELL_STALE_S:-3600}"
+        [[ "$_stale_s" =~ ^[0-9]+$ ]] || _stale_s=3600
+        # swallow-ok: unstat-able marker ages 0 and stays HELD (conservative)
+        _age=$(( $(date +%s) - $(stat -c %Y "$_f" 2>/dev/null || date +%s) ))   # swallow-ok: conservative
+        case "$_comm" in
+            # no *) arm: any other comm is a live owner, held by default
+            bash|sh|zsh|fish|-bash|-zsh)
+                if (( _age > _stale_s )); then
+                    rm -f "$_f" 2>/dev/null   # swallow-ok: stale clear, answer is the result
+                    log "suspend: NOT HELD — legacy marker owned by bare shell" \
+                        "pid $_pid, aged ${_age}s > ${_stale_s}s ($_f); cleared it"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    return 1
 }
 
 # _tac_suspend_held <file> — 0 = HELD, 1 = not held.  THE rule, for readers too.
@@ -566,7 +881,14 @@ _tac_suspend_held() {
             "cleared the stale marker"
         return 1
     fi
-    log "suspend: HELD by live pid $_pid (state ${_state:-unknown}) ($_f)"
+    if _tac_suspend_stale_owner "$_f" "$_pid"; then return 1; fi
+    # ONE LINE PER HOLDER, not one per poll: the quiet gate, the wrapper's pre-flight and
+    # the acquire all ask this same question in the same process, so a 1-row run printed the
+    # same pid three times before its first launch (measured 2026-12-03).
+    if [[ "${_TAC_SUSPEND_LOGGED:-}" != "$_pid|$_f" ]]; then
+        log "suspend: HELD by live pid $_pid (state ${_state:-unknown}) ($_f)"
+        _TAC_SUSPEND_LOGGED="$_pid|$_f"
+    fi
     return 0
 }
 
@@ -576,8 +898,20 @@ _tac_suspend_held() {
 # the lane down.
 _tac_suspend_acquire() {
     local _f="$1" _tmp
-    if _tac_suspend_held "$_f"; then
-        return 1
+    # Own hold: refresh it (purpose/timestamp) rather than refuse. The
+    # GGUF claim stamps the interactive shell, which outlives the server;
+    # refusing its own marker wedged the next model use from that shell.
+    if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]] && _tac_suspend_held "$_f"; then
+        # Serve-to-serve handover: a lane launched by the shell that took
+        # the GGUF serve claim inherits the card, not a foreign hold
+        # (2026-12-19 basalt-lane refused Wayne's own shell). Measure
+        # never takes an ancestor marker: the parent sweep owns it for
+        # the whole run and a child release would drop it early.
+        if [[ "${TAC_SUSPEND_PURPOSE:-measure}" != "serve" ]] \
+           || [[ "$(_tac_suspend_field "$_f" 3)" != "serve" ]] \
+           || ! _tac_suspend_owner_is_ancestor "$_f"; then
+            return 1
+        fi
     fi
     # Written to a temp file in the SAME directory (/dev/shm — one filesystem, so the
     # rename is atomic) and moved into place: a reader sees the old marker or the new
@@ -585,7 +919,11 @@ _tac_suspend_acquire() {
     # "empty" is NOT HELD — a torn write would let the watchdog restart the lane in
     # the microseconds an acquirer spends stamping it.
     _tmp="${_f}.tmp.$$"
-    if ! printf '%s\n' "$$" > "$_tmp" 2>/dev/null   # swallow-ok: the `if !` tests the failure and reports rc 2
+    local _purpose="${TAC_SUSPEND_PURPOSE:-measure}" _cmd
+    # swallow-ok: unreadable cmdline records unknown; the hold is the result
+    _cmd=$(tr '\0\n' '  ' < "/proc/$$/cmdline" 2>/dev/null)
+    if ! printf '%s %s %s %s\n' "$$" "$(_tac_proc_start "$$")" \
+        "$_purpose" "${_cmd:0:160}" > "$_tmp" 2>/dev/null # swallow-ok: if ! tests it, rc 2
     then
         rm -f "$_tmp" 2>/dev/null   # swallow-ok: best-effort drop of the temp; rc 2 reports the outcome
         return 2   # 2 = the marker could not be written; the caller refuses to start
@@ -667,404 +1005,17 @@ _tac_suspend_release() {
 # require the card to be genuinely free (_tac_gpu_wait_used_below).  Suspending first
 # inverts that and produces an unsatisfiable precondition.
 
-# _tac_gpu_used_mib — the MOST-used card's used VRAM in MiB, or EMPTY when the card
-# cannot be read.  MULTI-GPU SAFE (the query prints one line per card, and a bare
-# numeric test on the multi-line value never matches) and deliberately NOT silenced:
-# an unreadable card is not evidence of a free one, so every caller reads empty as
-# "not free" and fails closed.
-#
-# TAC_SMI_BIN is the seam.  `timeout` execs a BINARY, so a caller's shell FUNCTION
-# named nvidia-smi is invisible to it — measured 2026-11-06: tests/unit/57's
-# `nvidia-smi() { printf '100\n'; }` doubles were bypassed by the timeout wrapper
-# (added with the wedged-card fix), every "gate opens" control read the real card and
-# failed, and the fail-closed cases passed vacuously.  A path in TAC_SMI_BIN is exec'd
-# exactly as the resolved name was; unset keeps normal PATH resolution.
-_tac_gpu_used_mib() {
-    local _smi="${TAC_SMI_BIN:-nvidia-smi}"
-    # swallow-ok: the READING is the output, not the status — an nvidia-smi that fails leaves it EMPTY, and every caller treats empty as "not free" and fails closed, so its stderr adds nothing.
-    timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "$_smi" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
-        | tr -d ' ' \
-        | awk 'BEGIN{m=-1} /^[0-9]+$/{if ($1+0>m) m=$1+0} END{if (m<0) print ""; else print m}'
-}
 
-# _tac_gpu_wait_foreign_clear [timeout_s] [poll_s] — 0 when NO FOREIGN holder has the
-# card, 1 when the bound expires (or the detector cannot run: fail CLOSED).
+# _tac_streak_reached <consecutive_failures> <max> — has a repeating failure earned a halt?
 #
-# The detector is bin/gpu-busy.sh, the one that already exists.  ITS INVOCATION, read
-# from the tool rather than guessed: `--json` prints {"busy":…,"reasons":[…]} and the
-# EXIT CODE is the contract (0 = no foreign holder, 1 = held); a BARE invocation prints
-# nothing and gives only the exit code, which is why a bare call told us nothing.  It
-# excludes our own fleet's servers (LLAMA_CUDA_SERVER_BIN / LLAMA_XE_SERVER_BIN,
-# matched on /proc/PID/exe), so OUR lane holding ~3.4 GiB reads FREE — the distinction
-# a VRAM threshold cannot make.  Override the path for a sandbox with TAC_GPU_BUSY_SH.
-_tac_gpu_wait_foreign_clear() {
-    local _timeout="${1:-${TAC_GPU_WAIT_TIMEOUT:-600}}" _poll="${2:-${TAC_GPU_WAIT_POLL:-5}}"
-    local _sh="${TAC_GPU_BUSY_SH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu-busy.sh}"
-    local _waited=0 _json _rc
-    while :; do
-        if [[ ! -x "$_sh" ]]
-        then
-            log "gpu-wait: cannot run $_sh — failing CLOSED (cannot tell = not free)"
-            return 1
-        fi
-        # swallow-ok: the EXIT CODE is the contract and is checked immediately below; stderr is not part of it, and the JSON is only the message.
-        _json="$("$_sh" --json 2>/dev/null)"
-        _rc=$?
-        if (( _rc == 0 ))
-        then
-            log "gpu-wait: no foreign holder after ${_waited}s"
-            return 0
-        fi
-        log "gpu-wait: waiting (${_waited}s): ${_json:-<no reading>}"
-        if (( _waited >= _timeout ))
-        then
-            log "gpu-wait: EXHAUSTED after ${_waited}s — still held: ${_json:-<no reading>}; NOT proceeding"
-            return 1
-        fi
-        sleep "$_poll"
-        _waited=$(( _waited + _poll ))
-    done
-}
-
-# _tac_gpu_wait_used_below <max_mib> <timeout_s> [poll_s] — 0 when the MOST-used card
-# is strictly under <max_mib> MiB used, 1 otherwise.
-#
-# Call this ONLY AFTER our lane is suspended: the bound is chosen so it is satisfiable
-# once our own ~3.4 GiB is gone (e.g. 800), and it is unsatisfiable while our lane still
-# holds the card — which is exactly how the 5.6 h poll happened.
-#
-# An UNREADABLE card fails CLOSED immediately: the caller has already taken the hold and
-# needs PROOF the card freed, so "cannot tell" must never read as "free".  Exhaustion
-# returns non-zero with the LAST READING in the message — it never falls through,
-# because a wait that ends by proceeding is how a run lands on an occupied card.
-_tac_gpu_wait_used_below() {
-    local _max="$1" _timeout="$2" _poll="${3:-2}" _used _waited=0
-    while :; do
-        _used="$(_tac_gpu_used_mib)"
-        if [[ ! "$_used" =~ ^[0-9]+$ ]]
-        then
-            log "gpu-wait: cannot read used VRAM (last: '${_used:-<empty>}') after ${_waited}s — failing CLOSED"
-            return 1
-        fi
-        if (( _used < _max ))
-        then
-            log "gpu-wait: card free — ${_used} MiB used < ${_max} MiB (after ${_waited}s)"
-            return 0
-        fi
-        if (( _waited >= _timeout ))
-        then
-            log "gpu-wait: card did NOT free within ${_timeout}s" \
-                "(last: ${_used} MiB used, need < ${_max}) — NOT proceeding"
-            return 1
-        fi
-        sleep "$_poll"
-        _waited=$(( _waited + _poll ))
-    done
-}
-
-# ── The VRAM BASELINE — who may be resident while we measure? ────────────────
-#
-# WHY IT LIVES HERE (2026-11-05).  The row script and BOTH batch wrappers need the
-# same answer, and only this file is sourced by all three.  `scripts/11d-llm-gpu.sh`
-# is a profile module the wrappers do not load.
-#
-# THE QUESTION IT ANSWERS.  A byte bound ("is the card empty?") cannot express a box
-# with a permanent tenant: this box keeps its embedding lane (LLAMA_LANE_KEEP_UNITS),
-# and driver + lane measured 4094 MiB against a 3500 MiB bound, so every autotune and
-# bench aborted before its first row (2026-11-05 15:10:18; again 2026-11-04 13:23).
-# Raising the bound is not the fix — it silently admits a real serving lane.  The
-# census asks the actual question: WHICH processes are resident, and are they allowed?
-#
-# IDENTITY IS THE PROCESS TABLE, NOT nvidia-smi.  On WSL2 dxgkrnl, `nvidia-smi
-# --query-compute-apps` answers "No running processes found" even at 36 GiB used
-# (measured 2026-11-05), so a census built on it has no holders to check.  Every
-# llama-server process is enumerated by /proc/PID/exe (a command line can be forged,
-# an exe cannot), and its unit is the LEAF .service of /proc/PID/cgroup.
-#
-# TWO MODES:
-#   exclusive (no census) — free must sit within LLM_AUTOTUNE_BASELINE_GAP_MAX of the
-#     card total.  Right for a box with no resident tenant.
-#   census (LLM_AUTOTUNE_CENSUS set) — every derived holder must be named, and the
-#     whole-card gap must sit within LLM_AUTOTUNE_CENSUS_MAX_MIB.  A pass is
-#     CONTENDED: it prints and records baseline=census, so no summary can present its
-#     TPS beside a clean-room row.
-
-# _tac_cgroup_unit <cgroup-path> — the LEAF .service in a cgroup path, or empty.
-#
-# The FIRST match is the wrong one: a user unit's path is
-# /user.slice/user-1000.slice/user@1000.service/app.slice/llama-....service, and
-# `head -1` answers user@1000.service.  Measured 2026-11-05 in a real refusal:
-# "pid 242004 user@1000.service".  Pure: a string in, a unit out.
-_tac_cgroup_unit() {
-    local _cg="${1:-}" _u=""
-    [[ -n "$_cg" ]] || return 0
-    # swallow-ok: no .service segment means a non-systemd process; the census reads an empty unit as unlisted
-    _u="$(printf '%s' "$_cg" | grep -o '[^/]*\.service' | tail -n 1 || true)"
-    printf '%s\n' "$_u"
-}
-
-# _tac_cuda_server_pids — pids whose /proc/PID/exe names a CUDA llama-server.
-#
-# ONE definition (scripts/11d's __llm_cuda_server_pids is now a delegate), because
-# the two copies disagreed: this one matched ANY llama-server, including the Xe
-# embed lane built under build-opencl, while 11d's excluded it — so the same Xe
-# process was a card holder for one consumer and not for the other.
-#
-# _tac_cuda_lane_unit — THIS box's CUDA lane, from its host profile; empty when unresolved.
-#
-# One question, one definition, because the same answer had been hardcoded as the DELL
-# XPS's lane in five shared call sites (bin/autotune-rows.sh, bin/bench-rows.sh,
-# scripts/run-autotune-batch.sh, scripts/retune-band-chunk.sh, scripts/cache-ram-probe.sh):
-# `${LLAMA_CUDA_LANE_UNIT:-llama-cuda-llama32-3b-chat.service}`.  The profile always won, so
-# none of them had fired on this box — but on any shell where the profile did not load they
-# would have stopped, restored, or reported the WRONG machine's unit and called it success.
-#
-# Order: the profile's own lane, then the profile's PRIMARY lane (every profile declares
-# one — asus: the coder lane, intel: the Xe lane), then EMPTY.  Empty is a real answer: a
-# caller must refuse rather than guess, because acting on an unjustified unit name is worse
-# than acting on none.
-# @stdout the unit name, or nothing.
-_tac_cuda_lane_unit() {
-    local _u="${LLAMA_CUDA_LANE_UNIT:-${TAC_HOST_PRIMARY_LANE:-}}"
-    printf '%s\n' "$_u"
-}
-
-# _tac_cuda_lane_units — every CUDA lane THIS box declares, one per line.
-#
-# From the profile's LLAMA_LANE_SPECS (`<unit>|<port>` per line), filtered to the CUDA tier,
-# with the primary lane first and de-duplicated.  Empty when the profile is absent: a caller
-# that needs a list must then say so, not fall back to another box's names.
-# @stdout one unit per line.
-_tac_cuda_lane_units() {
-    local _primary _lane _port
-    _primary="$(_tac_cuda_lane_unit)"
-    [[ -n "$_primary" ]] && printf '%s\n' "$_primary"
-    while IFS='|' read -r _lane _port
-    do
-        [[ -n "$_lane" ]] || continue
-        [[ "$_lane" == llama-cuda-* ]] || continue
-        [[ "$_lane" == "$_primary" ]] && continue
-        printf '%s\n' "$_lane"
-    done <<< "${LLAMA_LANE_SPECS:-}"
-}
-
-# The Xe fleet is excluded BY BUILD PATH: a server built under build-opencl belongs
-# to the Intel iGPU.  A foreign server from another tree is still seen and can be
-# refused.  Identity is the exe, never argv: `exec -a` can forge a command line and
-# cannot forge /proc/PID/exe.
-_tac_cuda_server_pids() {
-    local _d _exe
-    for _d in /proc/[0-9]*
-    do
-        # swallow-ok: a process that exits mid-scan has no exe link; it cannot be named as a holder
-        _exe="$(readlink -f "$_d/exe" 2>/dev/null)" || continue
-        _exe="${_exe% (deleted)}"
-        [[ "${_exe##*/}" == "llama-server" ]] || continue
-        [[ "$_exe" == */llama.cpp/build-opencl* || "$_exe" == *build-cpu* ]] && continue
-        printf '%s\n' "${_d#/proc/}"
-    done
-}
-
-# _tac_vram_holder_identities — the resident CUDA servers as `pid|unit|exe`.
-#
-# INJECTION SEAM (LLM_AUTOTUNE_VRAM_HOLDERS_FILE): a gate whose input cannot be
-# injected cannot be tested, and a test that mocks the gate tests the mock.  When the
-# file is named and readable it IS the holder list; tests drive every arm through it.
-_tac_vram_holder_identities() {
-    local _f="${LLM_AUTOTUNE_VRAM_HOLDERS_FILE:-}"
-    if [[ -n "$_f" && -r "$_f" ]]
-    then
-        sed -e 's/[[:space:]]*$//' -e '/^$/d' "$_f"
-        return 0
-    fi
-    local _p _cg _unit _exe
-    while IFS= read -r _p
-    do
-        [[ -n "$_p" ]] || continue
-        # swallow-ok: a process that exits mid-scan leaves no cgroup; the empty unit reads as unlisted
-        _cg="$(ps -o cgroup= -p "$_p" 2>/dev/null)" || _cg=""
-        _unit="$(_tac_cgroup_unit "$_cg")"
-        # swallow-ok: the same exit leaves no exe; the empty basename is reported as unknown
-        _exe="$(readlink -f "/proc/$_p/exe" 2>/dev/null)" || _exe=""
-        _exe="${_exe% (deleted)}"
-        printf '%s|%s|%s\n' "$_p" "$_unit" "${_exe##*/}"
-    done < <(_tac_cuda_server_pids)
-}
-
-# _tac_unsupervised_cuda_pids — pids of resident CUDA servers that NO systemd unit owns.
-#
-# Built on _tac_vram_holder_identities, so the same injection seam drives it in tests
-# and the same identity rules apply (exe, never argv; Xe and CPU builds excluded).  A
-# unit-owned server is excluded: its unit is the thing to stop, and stopping it by pid
-# would let systemd restart it.  These are exactly the census's `no-unit` holders.
-_tac_unsupervised_cuda_pids() {
-    local _pid _unit _exe
-    while IFS='|' read -r _pid _unit _exe
-    do
-        [[ "${_pid:-}" =~ ^[0-9]+$ ]] || continue
-        [[ -z "$_unit" ]] || continue
-        printf '%s\n' "$_pid"
-    done < <(_tac_vram_holder_identities)
-}
-
-# _tac_vram_baseline_verdict <free_mib> <total_mib> — may a measurement start?
-#
-# @stdout key=value: mode=, verdict=pass|refuse, reason=, held_mib=, held_cap_mib=,
-#         tenants=, tenant_count=, unlisted=
-# @returns 0 pass, 1 refusal, 2 census misconfigured (a census with no bound is not a gate)
-_tac_vram_baseline_verdict() {
-    local _free="${1:-}" _total="${2:-}"
-    local _gap_max="${LLM_AUTOTUNE_BASELINE_GAP_MAX:-800}"
-    local _census="${LLM_AUTOTUNE_CENSUS:-}"
-    local _cap="${LLM_AUTOTUNE_CENSUS_MAX_MIB:-}"
-    local _gap _pid _unit _exe _t _matched _count _unlisted _holders _listed _keeplist
-    if ! [[ "$_free" =~ ^[0-9]+$ && "$_total" =~ ^[0-9]+$ ]]
-    then
-        printf 'mode=unknown\nverdict=refuse\nreason=unreadable-vram\n'
-        return 1
-    fi
-    # A free reading ABOVE the total is not a clean card; it is a card we cannot read.
-    if (( _free > _total ))
-    then
-        printf 'mode=unknown\nverdict=refuse\nreason=free-exceeds-total\n'
-        return 1
-    fi
-    _gap=$(( _total - _free ))
-    if [[ -z "$_census" ]]
-    then
-        printf 'mode=exclusive\nheld_mib=%s\nheld_cap_mib=%s\n' "$_gap" "$_gap_max"
-        if (( _gap > _gap_max ))
-        then
-            printf 'verdict=refuse\nreason=gap-exceeds-bound\n'
-            return 1
-        fi
-        printf 'verdict=pass\n'
-        return 0
-    fi
-    if ! [[ "$_cap" =~ ^[0-9]+$ ]] || (( _cap <= 0 ))
-    then
-        printf 'mode=census\nheld_mib=%s\nverdict=refuse\nreason=census-unbounded\n' "$_gap"
-        return 2  # 2 = a census with no bound is not a gate
-    fi
-    _holders="$(_tac_vram_holder_identities)"
-    _count=0
-    _unlisted=""
-    # A KEPT LANE IS LISTED, THOUGH IT IS NOT A CENSUS TENANT (2026-11-15T11:06Z).
-    #
-    # The match below originally tested the holder against $_census alone.  That is correct
-    # only while LLAMA_LANE_KEEP_UNITS and LLM_AUTOTUNE_CENSUS are disjoint -- which they
-    # were NOT: the census named the kept embedding lane, so the lane was 'listed' by
-    # accident, while the lane the census omitted (chat) was the one reported as unlisted.
-    #
-    # Correcting the census to SPECS-KEEP made the kept lane resident-and-omitted by
-    # DESIGN, so the match started refusing the clean-room's own intended end state:
-    # measured 2026-11-15T11:06Z, census={chat,measure}, embed resident ->
-    #   unlisted=4029568:llama-cuda-qwen3embedding-embed.service:llama-server
-    #   verdict=refuse reason=unlisted-holder
-    # That is a permanent refusal: the embedding lane backs memory search and is always on.
-    #
-    # So the matched set is the census UNION the keep list.  Keep units are excluded from
-    # `tenant_count` -- that number is read at autotune-model.sh:509 to decide whether a
-    # reading is CONTENDED, and a keep lane is by definition not a contender -- but they
-    # must never be reported as unlisted holders.  `unlisted` keeps its exact meaning:
-    # a holder we did not ask for.  `tenants` in the stdout stays the census, unchanged.
-    _listed="$_census ${LLAMA_LANE_KEEP_UNITS:-}"
-    _keeplist=" ${LLAMA_LANE_KEEP_UNITS:-} "
-    while IFS='|' read -r _pid _unit _exe
-    do
-        [[ -n "${_pid:-}" ]] || continue
-        _matched=0
-        for _t in $_listed
-        do
-            if [[ -n "$_unit" && "$_unit" == "$_t" ]] || [[ -n "$_exe" && "$_exe" == "$_t" ]]
-            then
-                _matched=1
-                break
-            fi
-        done
-        (( _matched )) || { _unlisted+="${_pid}:${_unit:-no-unit}:${_exe:-unknown} "; continue; }
-        # Listed.  Count it as a tenant only if it is a CENSUS member, not merely kept.
-        if [[ "$_keeplist" == *" ${_unit:-} "* ]]
-        then
-            continue
-        fi
-        _count=$(( _count + 1 ))
-    done <<< "$_holders"
-    printf 'mode=census\ntenants=%s\ntenant_count=%s\nheld_mib=%s\nheld_cap_mib=%s\n' \
-        "$_census" "$_count" "$_gap" "$_cap"
-    if [[ -n "$_unlisted" ]]
-    then
-        printf 'verdict=refuse\nreason=unlisted-holder\nunlisted=%s\n' "${_unlisted% }"
-        return 1
-    fi
-    if (( _gap > _cap ))
-    then
-        printf 'verdict=refuse\nreason=held-exceeds-census-cap\n'
-        return 1
-    fi
-    printf 'verdict=pass\n'
-    return 0
-}
-
-# _tac_gpu_wait_baseline [timeout_s] [poll_s] — bounded wait for a PASSING verdict.
-#
-# 0 = the baseline cleared; 1 = it did not (an unreadable card fails CLOSED); 2 = the
-# census is misconfigured.  Prints the last verdict on stdout so the caller can log WHY
-# instead of only "the card did not free".
-_tac_gpu_wait_baseline() {
-    local _timeout="${1:-90}" _poll="${2:-2}" _waited=0 _free _total _verdict _rc
-    while :; do
-        # ONE LINE PER CARD, and `head -1` used to pick the FIRST — which is the wrong
-        # card on any box whose contended device is not index 0.  The reading is instead
-        # the most-constrained card: least free headroom, and its OWN total.  On a
-        # one-device box (the ASUS) this is the same number it always was; on the XPS it
-        # means "would a measurement fit anywhere", not "does card 0 have room".
-        #
-        # NOTE what this does NOT see: the Dell's Iris Xe is served through oneAPI and
-        # never appears in an NVML table, so no nvidia-smi reading describes it.  That is
-        # why the Xe lanes are keep-units in that box's conf rather than census tenants —
-        # the gate can only speak about devices the driver reports.
-        # swallow-ok: an unreadable card yields empty, and the verdict refuses on a non-numeric reading
-        _pairs="$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" 2>/dev/null \
-            --query-gpu=memory.free,memory.total --format=csv,noheader,nounits \
-            | tr -d ' ' | tr ',' ' ' | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {print $1, $2}')"
-        _free=""
-        _total=""
-        while read -r _f _t; do
-            [[ -n "$_f" && -n "$_t" ]] || continue
-            if [[ -z "$_free" ]] || (( _f < _free )); then
-                _free="$_f"
-                _total="$_t"
-            fi
-        done <<< "$_pairs"
-        _verdict="$(_tac_vram_baseline_verdict "$_free" "$_total")"
-        _rc=$?
-        case "$_rc" in
-            0)
-                printf '%s\n' "$_verdict"
-                log "gpu-wait: baseline cleared after ${_waited}s"
-                return 0
-                ;;
-            2)
-                printf '%s\n' "$_verdict"
-                log "gpu-wait: the census is MISCONFIGURED — not proceeding"
-                return 2  # 2 = a census with no bound is not a gate
-                ;;
-            *)
-                # 1 (a refusal) is not terminal: the holder may exit, so keep waiting
-                # until the bound.  Every other code is treated the same way, and the
-                # exhaustion below prints the last verdict.
-                ;;
-        esac
-        if (( _waited >= _timeout ))
-        then
-            printf '%s\n' "$_verdict"
-            log "gpu-wait: baseline NOT cleared after ${_waited}s — NOT proceeding"
-            return 1
-        fi
-        sleep "$_poll"
-        _waited=$(( _waited + _poll ))
-    done
+# PURE, so a test drives every answer without running a bench.  Wayne's rule (2026-09-10):
+# after two consecutive failures, stop and fix the cause instead of grinding the remaining
+# cases.  A max of 0 disables the guard, and a non-numeric streak never halts.
+_tac_streak_reached() {
+    local _n="${1:-0}" _max="${2:-2}"
+    [[ "$_n" =~ ^[0-9]+$ ]] || return 1
+    [[ "$_max" =~ ^[0-9]+$ ]] || _max=2
+    (( _max > 0 && _n >= _max ))
 }
 
 # ── The autotune TOMBSTONE — a retired row is not owed, at EVERY entry point ──
@@ -1132,109 +1083,12 @@ _tac_heavy_job_busy() {
     _tac_heavy_job_busy_from "$out"
 }
 
-# _tac_dxg_health_check — inspect dmesg for critical WSL2 dxgkrnl bridge failures.
-#
-# Flags critical errors (-12 ENOMEM, -75 EOVERFLOW, wait_for_completion timeouts).
-# Deliberately ignores -22 (EINVAL), which is common and benign telemetry queries rejected by WDDM.
-#
-# @returns 0 when healthy, 1 when critical kernel GPU errors are present (and prints reason on stdout).
-_tac_dxg_health_check() {
-    local dmesg_bin="${TAC_DMESG_BIN:-dmesg}"
-    command -v "$dmesg_bin" >/dev/null 2>&1 || return 0
-    local errs pat='dxg.*(failed: -(12|75)|wait_for_completion.*timeout)'
-    # swallow-ok: restricted dmesg read permissions read as clean rather than failing the check
-    errs=$("$dmesg_bin" 2>/dev/null | grep -iE "$pat" | tail -5) || errs=""
-    if [[ -n "$errs" ]]; then
-        printf '%s\n' "$errs"
-        return 1
-    fi
-    return 0
-}
-
-# _tac_cuda_cycle_check [budget] — is the WSL2 CUDA context cycle ledger past its budget?
-# @returns 0 when within budget, 1 when spent (and prints reason on stdout).
-#
-# RETAINED AS A READING, NOT A GATE (2026-11-17).  bin/autotune-rows.sh now READS the
-# ledger at the start and arms bin/wsl-restart.sh when it is spent, so the response to a
-# spent ledger is a reboot rather than a refusal from here.  Keeping this copy as a gate
-# meant THREE independent thresholds (this one, scripts/autotune-model.sh and
-# scripts/run-autotune-batch.sh) and a green suite over two of them said nothing about
-# the third — measured: `model autotune 8 9 11` still refused at 63/60 after the other
-# two were changed.  The function and its answer stay, because callers and tests read
-# them; _tac_adapter_health_check no longer treats a spent count as a failure.
-_tac_cuda_cycle_check() {
-    local _boot_id _cycle_file _cycles=0 _budget="${1:-${CUDA_CYCLE_BUDGET:-60}}"
-    # swallow-ok: unreadable boot_id falls back to unknown
-    _boot_id="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-12)"
-    _cycle_file="${CUDA_CYCLE_FILE:-/dev/shm/autotune-cuda-cycles-${_boot_id:-unknown}}"
-    if [[ -f "$_cycle_file" ]]; then
-        # swallow-ok: unreadable cycle file falls back to 0
-        _cycles=$(cat "$_cycle_file" 2>/dev/null || echo 0)
-    fi
-    [[ "$_cycles" =~ ^[0-9]+$ ]] || _cycles=0
-    [[ "$_budget" =~ ^[0-9]+$ ]] || _budget=60
-    if (( _cycles >= _budget )); then
-        printf 'CUDA context-cycle budget reached (%d >= %d) — restart WSL\n' "$_cycles" "$_budget"
-        return 1
-    fi
-    return 0
-}
-
-# _tac_cuda_stall_check [stall_cap] — check if consecutive autotune stalls reached ceiling.
-# @returns 0 when healthy, 1 when stalls reached ceiling (and prints reason on stdout).
-_tac_cuda_stall_check() {
-    local _boot_id _stall_file _stalls=0 _cap="${1:-${CUDA_DEGRADE_CONSECUTIVE_STALLS:-2}}"
-    # swallow-ok: unreadable boot_id falls back to unknown
-    _boot_id="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-12)"
-    _stall_file="${CUDA_STALL_FILE:-/dev/shm/autotune-degrade-stalls-${_boot_id:-unknown}}"
-    if [[ -f "$_stall_file" ]]; then
-        # swallow-ok: unreadable stall file falls back to 0
-        _stalls=$(cat "$_stall_file" 2>/dev/null || echo 0)
-    fi
-    [[ "$_stalls" =~ ^[0-9]+$ ]] || _stalls=0
-    [[ "$_cap" =~ ^[0-9]+$ ]] || _cap=2
-    if (( _cap > 0 && _stalls >= _cap )); then
-        printf '%d consecutive launches stalled (dxgkrnl degradation) — restart WSL\n' "$_stalls"
-        return 1
-    fi
-    return 0
-}
-
-# _tac_adapter_health_check — unified pre-check for WSL2 GPU adapter health.
-# @returns 0 when healthy, 1 when the adapter is degraded (reason on stdout).
-#
-# THE CYCLE COUNT IS NOT PART OF THIS VERDICT (2026-11-17).  It used to refuse here on
-# a spent ledger, which made `model autotune` exit before probing anything even after
-# the batch and the row guard were changed — a third copy of one threshold.  A spent
-# ledger is a boot-budget question with a boot-budget answer, and bin/autotune-rows.sh
-# now arms bin/wsl-restart.sh for it at the START of a run.  What remains HERE is the
-# evidence that the adapter itself is degraded: consecutive launch stalls, and dxgkrnl
-# errors in the kernel log.  The count is still readable via _tac_cuda_cycle_check.
-_tac_adapter_health_check() {
-    local _msg=""
-    # swallow-ok: a spent count prints a note; its rc is the REPORT here, never a refusal
-    _msg=$(_tac_cuda_cycle_check 2>/dev/null) || true
-    if [[ -n "$_msg" ]]; then
-        # NOT a failure: the rc this line explains is 0.  Block form keeps one >&2 in this file.
-        {
-            printf 'note: %s (informational; the ledger is reset by a restart, not a refusal)\n' "$_msg"
-        } >&2
-    fi
-    if ! _msg=$(_tac_cuda_stall_check); then
-        printf '%s\n' "$_msg"
-        return 1
-    fi
-    if ! _msg=$(_tac_dxg_health_check); then
-        printf 'critical dxgkrnl GPU errors in dmesg (-12/-75/wait timeout) — restart WSL\n'
-        return 1
-    fi
-    return 0
-}
-
 # ── Shared clean-room isolation (autotune-rows, bench-rows, model bench) ──────
 _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
 _TAC_CLEANROOM_TENANTS_STOPPED=()
 _TAC_CLEANROOM_RUNNERS_STOPPED=()
+_TAC_CLEANROOM_RUNNERS_HELD=()
+_TAC_CLEANROOM_RUNNERS_BUSY=()
 _TAC_CLEANROOM_FLEET_SWITCHED=0
 _TAC_CLEANROOM_ENTERED=0
 _TAC_CLEANROOM_REPO=""
@@ -1259,85 +1113,6 @@ _tac_cleanroom_warn() {
             printf '%s\n' "$*" >> "$_TAC_CLEANROOM_LOG"
         fi
     } >&2
-}
-
-# _tac_cleanroom_reap_unsupervised — TERM/KILL CUDA llama-server processes with no unit.
-_tac_cleanroom_reap_unsupervised() {
-    local _p _cmd _w8
-    while IFS= read -r _p; do
-        [[ -n "$_p" ]] || continue
-        # swallow-ok: a process that exited mid-scan has no cmdline
-        _cmd="$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null)" || _cmd=""
-        _tac_cleanroom_msg \
-            "clean-room: stopping unsupervised CUDA server pid $_p: ${_cmd:-unknown}"
-        # swallow-ok: a pid that already exited is the outcome wanted
-        kill -TERM "$_p" 2>/dev/null || true
-        _w8=0
-        # swallow-ok: probe loop checking whether the process exited under TERM
-        while kill -0 "$_p" 2>/dev/null && (( _w8 < 15 )); do
-            sleep 1
-            _w8=$(( _w8 + 1 ))
-        done
-        # swallow-ok: checking whether the process survived TERM to escalate to KILL
-        if kill -0 "$_p" 2>/dev/null; then
-            # swallow-ok: the read-back below reports a survivor
-            kill -KILL "$_p" 2>/dev/null || true
-            sleep 1
-        fi
-        # swallow-ok: read-back check verifying whether the process is gone
-        if kill -0 "$_p" 2>/dev/null; then
-            _tac_cleanroom_msg "clean-room: could NOT stop pid $_p - census may refuse"
-        else
-            _tac_cleanroom_msg \
-                "clean-room: stopped pid $_p (no unit to restore - relaunch by hand)"
-        fi
-    done < <(_tac_unsupervised_cuda_pids)
-}
-
-# _tac_cleanroom_drain_card — wait (bounded) for VRAM usage to settle after stops.
-_tac_cleanroom_drain_card() {
-    command -v nvidia-smi >/dev/null 2>&1 || return 0
-    local _cr_prev="" _cr_stable=0 _cr_waited=0 _cr_used=""
-    while (( _cr_waited < 30 )); do
-        _cr_used="$(_tac_gpu_used_mib)"
-        [[ -n "$_cr_used" ]] || break
-        if [[ "$_cr_used" =~ ^[0-9]+$ ]]; then
-            if [[ "$_cr_used" == "$_cr_prev" ]]; then
-                _cr_stable=$(( _cr_stable + 1 ))
-            else
-                _cr_stable=0
-            fi
-            (( _cr_stable >= 2 )) && break
-        fi
-        _cr_prev="$_cr_used"
-        sleep 2
-        _cr_waited=$(( _cr_waited + 2 ))
-    done
-    if (( _cr_stable >= 2 )); then
-        _tac_cleanroom_msg \
-            "clean-room: card drained - ${_cr_used} MiB driver floor after ${_cr_waited}s"
-    elif [[ -n "$_cr_used" ]]; then
-        _tac_cleanroom_msg \
-            "clean-room: WARNING still moving (${_cr_used} MiB) after ${_cr_waited}s"
-    fi
-}
-
-# _tac_cleanroom_switch_fleet [lane] -- point the fleet model away from the lane under test.
-# Sets _TAC_CLEANROOM_FLEET_SWITCHED on success so the restore path knows to switch it back.
-_tac_cleanroom_switch_fleet() {
-    local _lane="${1:-}"
-    local _fleet_script="$_TAC_CLEANROOM_REPO/bin/fleet-model.sh"
-    local _openclaw_cfg="${OPENCLAW_CONFIG:-$HOME/.openclaw/openclaw.json}"
-    [[ -f "$_openclaw_cfg" && -f "$_fleet_script" ]] || return 0
-    local _fleet_out=""
-    if _fleet_out=$(bash "$_fleet_script" sweep 2>&1); then
-        _TAC_CLEANROOM_FLEET_SWITCHED=1
-        [[ -n "$_fleet_out" ]] && _tac_cleanroom_msg "$_fleet_out"
-    else
-        [[ -n "$_fleet_out" ]] && _tac_cleanroom_msg "$_fleet_out"
-        _tac_cleanroom_msg \
-            "=== WARNING: fleet model NOT switched - agents will be denied ${_lane:-lane}"
-    fi
 }
 
 # _tac_cleanroom_stops_allowed -- may this clean-room stop units? (v28)
@@ -1380,155 +1155,30 @@ _tac_cleanroom_stops_allowed() {
     return 1
 }
 
-# _tac_cleanroom_enter [repo_root] [lane_unit] [log_file] [quiet] — isolate GPU and CPU for
-# clean-room measurement.  Switches fleet model off the primary lane, holds watchdogs,
-# stops declared census tenants, holds actions.runner.* CI services, reaps unsupervised
-# CUDA servers, stops the primary lane, and waits for VRAM to drain.
-_tac_cleanroom_enter() {
-    local _default_repo
-    _default_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    _TAC_CLEANROOM_REPO="${1:-${REPO:-$_default_repo}}"
-    local _lane="${2:-${LLAMA_CUDA_LANE_UNIT:-}}"
-    _TAC_CLEANROOM_LOG="${3:-}"
-    local _quiet="${4:-}"
-    if [[ "$_quiet" == "--quiet" || "$_quiet" == "quiet" ]] \
-        || [[ "$_quiet" == "1" || "${TAC_CLEANROOM_QUIET:-0}" == "1" ]]; then
-        _TAC_CLEANROOM_QUIET=1
+# _tac_bin_lib_resolve <fragment> — resolve a companion library fragment next to this file,
+# or via TAC_HARNESS_ORIG_REPO / REPO_ROOT for reaped snapshots and test sandboxes.
+_tac_bin_lib_resolve() {
+    local _frag="$1" _dir
+    _dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "$_dir/$_frag" ]]; then
+        printf '%s\n' "$_dir/$_frag"
+    elif [[ -n "${TAC_HARNESS_ORIG_REPO:-}" && -f "${TAC_HARNESS_ORIG_REPO}/bin/$_frag" ]]; then
+        printf '%s\n' "${TAC_HARNESS_ORIG_REPO}/bin/$_frag"
+    elif [[ -n "${REPO_ROOT:-}" && -f "${REPO_ROOT}/bin/$_frag" ]]; then
+        printf '%s\n' "${REPO_ROOT}/bin/$_frag"
+    elif [[ -n "${REPO:-}" && -f "${REPO}/bin/$_frag" ]]; then
+        printf '%s\n' "${REPO}/bin/$_frag"
     else
-        _TAC_CLEANROOM_QUIET=0
-    fi
-    _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
-    _TAC_CLEANROOM_TENANTS_STOPPED=()
-    _TAC_CLEANROOM_RUNNERS_STOPPED=()
-    _TAC_CLEANROOM_FLEET_SWITCHED=0
-    _TAC_CLEANROOM_ENTERED=1
-
-    _tac_cleanroom_switch_fleet "$_lane"
-
-    # A test must never stop a production unit (measured 2026-11-14, three times).
-    # Predicate and safety argument: _tac_cleanroom_stops_allowed above.
-    local _stops_allowed=0
-    _tac_cleanroom_stops_allowed && _stops_allowed=1
-
-    if (( _stops_allowed == 0 )); then
-        _tac_cleanroom_msg \
-            "=== clean-room: REFUSING to stop real units under TAC_TEST_TMPDIR=${TAC_TEST_TMPDIR}" \
-            "- a test must not take the production tier down; the baseline gate will refuse"
-    elif [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]]; then
-        _tac_cleanroom_msg "=== clean-room: isolating GPU and CPU for measurement"
-        local _w _t _r _runner_units=""
-        for _w in llama-watchdog.timer llama-watchdog-guard.timer llama-watchdog.service; do
-            # swallow-ok: inactive watchdog units have nothing to hold
-            systemctl --user is-active --quiet "$_w" 2>/dev/null || continue
-            # swallow-ok: a failed hold is reported by the else branch below, never hidden
-            if systemctl --user stop "$_w" >/dev/null 2>&1; then
-                _TAC_CLEANROOM_WATCHDOGS_STOPPED+=("$_w")
-                _tac_cleanroom_msg "clean-room: held $_w (would otherwise revive stopped tenants)"
-            else
-                _tac_cleanroom_msg "clean-room: could NOT hold $_w - a tenant may revive mid-run"
-            fi
-        done
-        for _t in ${LLM_AUTOTUNE_CENSUS:-}; do
-            # swallow-ok: inactive tenant units have nothing to stop
-            if systemctl --user is-active --quiet "$_t" 2>/dev/null; then
-                # swallow-ok: a failed stop is reported by the else branch below
-                if systemctl --user stop "$_t" >/dev/null 2>&1; then
-                    _TAC_CLEANROOM_TENANTS_STOPPED+=("$_t")
-                    _tac_cleanroom_msg "clean-room: stopped tenant $_t"
-                else
-                    _tac_cleanroom_msg "clean-room: could NOT stop $_t - readings will be CONTENDED"
-                fi
-            fi
-        done
-        # swallow-ok: systemctl error listing runner units is handled by empty output
-        _runner_units=$(systemctl --user list-unit-files 'actions.runner.*' --no-legend 2>/dev/null \
-            | awk '{print $1}') || _runner_units=""
-        for _r in $_runner_units; do
-            [[ -n "$_r" ]] || continue
-            # swallow-ok: inactive runner units have nothing to hold
-            systemctl --user is-active --quiet "$_r" 2>/dev/null || continue
-            # swallow-ok: a failed hold is reported by the else branch below, never hidden
-            if systemctl --user stop "$_r" >/dev/null 2>&1; then
-                _TAC_CLEANROOM_RUNNERS_STOPPED+=("$_r")
-                _tac_cleanroom_msg "clean-room: held runner $_r (prevents CI contention)"
-            else
-                _tac_cleanroom_msg "clean-room: could NOT hold runner $_r - CI may contend"
-            fi
-        done
-        # The reap is NOT covered by the seam: a stop is restorable and recorded in the
-        # stopped-list, a kill is neither, and no systemctl stub can cover a `kill`.
-        if [[ "${AUTOTUNE_CLEAN_ROOM_REAP_UNSUPERVISED:-1}" == "1" ]]; then
-            if [[ -n "${TAC_TEST_TMPDIR:-}" ]]; then
-                _tac_cleanroom_msg \
-                    "=== clean-room: REFUSING to reap unsupervised pids under TAC_TEST_TMPDIR"
-            else
-                _tac_cleanroom_reap_unsupervised
-            fi
-        fi
-    else
-        _tac_cleanroom_msg \
-            "=== clean-room: DISABLED (AUTOTUNE_CLEAN_ROOM=${AUTOTUNE_CLEAN_ROOM:-})"
-    fi
-
-    # OUTSIDE the AUTOTUNE_CLEAN_ROOM block: =0 skips the revivers and tenants, still reaches
-    # here, and prints "DISABLED" while doing it. Same predicate: a test must not stop a lane.
-    if [[ -n "$_lane" ]] && (( _stops_allowed == 1 )); then
-        # swallow-ok: failure to stop the lane is warned explicitly below
-        if ! systemctl --user stop "$_lane" >/dev/null 2>&1; then
-            _tac_cleanroom_warn "clean-room: could not stop $_lane — baseline below decides"
-        fi
-    fi
-
-    if [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]]; then
-        _tac_cleanroom_drain_card
+        printf '_tac-bin-lib: missing fragment %s\n' "$_frag" >&2
+        return 1
     fi
 }
 
-# _tac_cleanroom_restore — idempotently restore watchdogs, tenants, runners, and fleet model.
-_tac_cleanroom_restore() {
-    (( ${_TAC_CLEANROOM_ENTERED:-0} == 1 )) || return 0
-    _TAC_CLEANROOM_ENTERED=0
-    local _w _t _r
-    for _w in "${_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]:-}"; do
-        [[ -n "$_w" ]] || continue
-        # swallow-ok: a failed release is reported by the else branch below, never hidden
-        if systemctl --user start "$_w" >/dev/null 2>&1; then
-            _tac_cleanroom_msg "clean-room: released watchdog $_w"
-        else
-            _tac_cleanroom_warn "clean-room: FAILED to release $_w - start it by hand"
-        fi
-    done
-    _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
-    for _t in "${_TAC_CLEANROOM_TENANTS_STOPPED[@]:-}"; do
-        [[ -n "$_t" ]] || continue
-        # swallow-ok: a failed restore is reported by the else branch below, never hidden
-        if systemctl --user start "$_t" >/dev/null 2>&1; then
-            _tac_cleanroom_msg "clean-room: restored tenant $_t"
-        else
-            _tac_cleanroom_warn "clean-room: FAILED to restore $_t - start it by hand"
-        fi
-    done
-    _TAC_CLEANROOM_TENANTS_STOPPED=()
-    for _r in "${_TAC_CLEANROOM_RUNNERS_STOPPED[@]:-}"; do
-        [[ -n "$_r" ]] || continue
-        # swallow-ok: a failed release is reported by the else branch below, never hidden
-        if systemctl --user start "$_r" >/dev/null 2>&1; then
-            _tac_cleanroom_msg "clean-room: released runner $_r"
-        else
-            _tac_cleanroom_warn "clean-room: FAILED to release $_r - start it by hand"
-        fi
-    done
-    _TAC_CLEANROOM_RUNNERS_STOPPED=()
-    if (( ${_TAC_CLEANROOM_FLEET_SWITCHED:-0} == 1 )); then
-        _TAC_CLEANROOM_FLEET_SWITCHED=0
-        local _fleet_script="${_TAC_CLEANROOM_REPO:-}/bin/fleet-model.sh"
-        if [[ -f "$_fleet_script" ]]; then
-            if ! bash "$_fleet_script" restore; then
-                _tac_cleanroom_warn \
-                    "clean-room: FAILED to restore fleet model - run bin/fleet-model.sh restore"
-            fi
-        fi
-    fi
-}
+# shellcheck source=_tac-lib-gpu.sh
+source "$(_tac_bin_lib_resolve _tac-lib-gpu.sh)"
+# shellcheck source=_tac-lib-ci.sh
+source "$(_tac_bin_lib_resolve _tac-lib-ci.sh)"
+# shellcheck source=_tac-lib-cleanroom.sh
+source "$(_tac_bin_lib_resolve _tac-lib-cleanroom.sh)"
 
 # end of file

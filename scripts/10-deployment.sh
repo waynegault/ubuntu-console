@@ -2,7 +2,7 @@
 # ─── Module: 10-deployment ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 10
+# Module Version: 11
 #   v10 (2026-10-15): added the doc comment above commit_auto that was missing at v9
 #   (count-ratchet 9.5: a function definition with no comment directly above).
 #   v9 (2026-10-15): commit_auto builds its preview and commit with a temporary index,
@@ -145,8 +145,17 @@ function mkproj() {
         return 1
     fi
 
-    # Verify required tools before creating any files
-    if ! command -v python3 >/dev/null 2>&1
+    # Verify required tools before creating any files.  Probe the SAME interpreter the
+    # rest of the console uses (TAC_PYTHON — the repo .venv when present), not a bare
+    # `python3`: this box's PATH python3 is the system one while every script runs the
+    # venv's, so a version gate on the former can pass on an interpreter nothing runs.
+    local _mkpy="${TAC_PYTHON:-}"
+    if [[ -z "$_mkpy" ]] || ! command -v "$_mkpy" >/dev/null 2>&1
+    then
+        # swallow-ok: a missing python3 here is the test, not an error — the block below decides and reports it
+        _mkpy="$(command -v python3 2>/dev/null || true)"
+    fi
+    if [[ -z "$_mkpy" ]] || ! "$_mkpy" --version >/dev/null 2>&1
     then
         __tac_info "python3" "[NOT FOUND - install before using mkproj]" "$C_Error"
         return 1
@@ -154,7 +163,7 @@ function mkproj() {
 
     # Verify Python version (3.8+ required for modern features)
     local pyver major minor
-    pyver=$(python3 --version 2>&1 | grep -oP 'Python \K[0-9]+\.[0-9]+' || echo "0.0")
+    pyver=$("$_mkpy" --version 2>&1 | grep -oP 'Python \K[0-9]+\.[0-9]+' || echo "0.0")
     IFS='.' read -r major minor <<< "$pyver"
     if (( major < 3 || (major == 3 && minor < 8) ))
     then
@@ -236,14 +245,25 @@ EOF
 
     git init >/dev/null 2>&1
 
-    # Auto-initialize venv
+    # Auto-initialize venv.  uv when available: this box's system python3 ships no pip
+    # and no ensurepip, so `python3 -m venv` produces an environment that cannot install
+    # anything (`No module named pip`).  uv provisions the interpreter itself, so it is
+    # the only path that works here; `python3 -m venv` stays as the fallback for a box
+    # whose python3 does carry pip.
     __tac_info "Python Environment" "[CREATING .venv...]" "$C_Dim"
-    python3 -m venv .venv
+    if command -v uv >/dev/null 2>&1
+    then
+        uv venv .venv >/dev/null 2>&1
+        _mkpip="uv pip install --python .venv/bin/python3"
+    else
+        python3 -m venv .venv
+        _mkpip="pip install"
+    fi
     if [[ -f ".venv/bin/activate" ]]
     then
         source .venv/bin/activate
-        if pip install --upgrade pip --quiet >/dev/null 2>&1 \
-            && pip install -r requirements.txt --quiet >/dev/null 2>&1
+        if $_mkpip --upgrade pip --quiet >/dev/null 2>&1 \
+            && $_mkpip -r requirements.txt --quiet >/dev/null 2>&1
         then
             __tac_info "Python Dependencies" "[INSTALLED]" "$C_Success"
         else
@@ -300,6 +320,7 @@ function commit_deploy() {
     # SECURITY: Scan the FULL staged diff for secrets before committing —
     # truncating first let a secret added beyond the cap commit unscanned.
     local diff_body
+    # swallow-ok: an unstaged/empty index yields no diff; __scan_diff_for_secrets handles the empty body
     diff_body=$(git diff --cached 2>/dev/null)
     if ! __scan_diff_for_secrets "$diff_body"
     then
@@ -389,6 +410,7 @@ function commit_auto() (
     fi
     # Verify the process listening on $LLM_PORT is a local LLM backend.
     local _llm_pid
+    # swallow-ok: a missing listener is a real state; the empty-pid test below is what decides
     _llm_pid=$(ss -tlnp "sport = :$LLM_PORT" 2>/dev/null | grep -oP 'pid=\K[0-9]+')
     if [[ -z "$_llm_pid" ]] || ! __llm_proc_is_server "$_llm_pid"
     then

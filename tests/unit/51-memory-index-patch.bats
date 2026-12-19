@@ -661,4 +661,177 @@ for(const [label,extra] of [["core","index: core\n"],["archive","index: archive\
     [[ "$output" != *"corefilter: applied"* ]]
 }
 
+@test "index patch: a marker on the TEAM builder over a STOCK managed builder reads counterfeit" {
+    # The state 0.29.0 actually shipped, and the one that cost a day (2026-11-28).
+    #
+    # `memoryCoreSplit` and the corefilter marker are DEFINED ONCE, beside whichever builder was
+    # patched first. So "marker present AND memoryCoreSplit defined" is true when only the TEAM
+    # builder is patched, and the hunk read `applied` while `buildManagedAutoMemoryIndex` --
+    # the builder that writes the user index and every project index -- still enumerated every
+    # note. Measured in the live stores: 184 of 320 entries non-core after a reload, and the
+    # project index at 51 of 219. The marker was real; the property was absent from one builder.
+    #
+    # This case pins the state between "nothing applied" and "fully applied", which the existing
+    # forged-marker case cannot reach: there BOTH builders are stock.
+    command -v node >/dev/null || skip "node is required by the patcher's own syntax check"
+    setup_core_chunks
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+
+    # Now revert ONLY the managed builder to its stock 0.29 body, keeping the team builder
+    # patched and every helper in place. This is byte-for-byte the shape that read applied.
+    python3 - "$COREBUILD" <<'EOPY'
+import re, sys, pathlib
+p = pathlib.Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+start = src.index("function buildManagedAutoMemoryIndex(")
+end = src.index('__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex")', start)
+end = src.index(";", end)
+stock = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+p.write_text(src[:start] + stock + src[end + 1:], encoding="utf-8")
+EOPY
+
+    # The half-patched chunk must still parse, and must still carry the marker and the helper --
+    # otherwise the case would be proving something weaker than it claims.
+    node --check "$COREBUILD"
+    grep -q 'LOCAL PATCH 2026-11-09 (qwen-memory-index-corefilter)' "$COREBUILD"
+    grep -q 'function memoryCoreSplit(' "$COREBUILD"
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER" --check
+    [ "$status" -eq 1 ]
+    # The finding, not a pass: a stock builder survives under a real marker.
+    [[ "$output" == *"corefilter: counterfeit"* ]]
+    [[ "$output" != *"corefilter: applied"* ]]
+
+    # And the apply completes the pair rather than refusing (v19's early exit refused here,
+    # so no number of runs could ever finish a chunk in this state).
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"patched  corefilter"* ]]
+    grep -q 'const{core,hidden,fallback}=memoryCoreSplit(docs)' "$COREBUILD"
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$COREDIR" bash "$PATCHER" --check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"corefilter: applied"* ]]
+}
+
+@test "index patch (hostcap): the HOST bundle's cts caps are raised, and a re-run is a no-op" {
+    # `dist/extension.cjs` sits one level ABOVE dist/qwen-cli/chunks, which is where every glob in
+    # the patcher stops -- so before 2026-11-28 nothing here ever selected it, and its own copy of
+    # the writer kept hardcoded caps at n=200 / r=25e3. Measured live: with only the chunk patched,
+    # a store of 290 entries / 43,340 units still emitted a truncation notice.
+    #
+    # The caps are reached by TWO routes and patching one is inert: `vdt`'s defaults AND cts's own
+    # first call `vdt(t,r)`, which passes only `r` and so falls through to those defaults. This case
+    # asserts the call site, which is the half that a defaults-only patch would leave behind.
+    command -v node >/dev/null || skip "node is required by the patcher's own syntax check"
+
+    dir="$BATS_TEST_TMPDIR/hostcap"
+    mkdir -p "$dir/qwen-cli/chunks"
+    # a chunk is present so the patcher's own "nothing to do" exit does not fire first
+    cp "$REPO_ROOT/tests/fixtures/memory-index-scancap-chunk.js" "$dir/qwen-cli/chunks/chunk-scan.js"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-hostcap-extension.cjs" "$dir/extension.cjs"
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir/qwen-cli/chunks" bash "$PATCHER" --check
+    [[ "$output" == *"hostcap: stock"* ]]
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"patched  hostcap"* ]]
+
+    # Assert the CAPPED VALUES, not one route's spelling of them.  v23 raises the splitter's
+    # DEFAULTS, so the renderer's `vdt(t,r)` call site keeps its stock text and falls through to
+    # the raised `n`/`r`; that is the mechanism both live bundles rely on (measured 2026-11-30:
+    # 0.29.1 routes through `b8a(t,r)`, `Hdt(t,r)` and `x_t(t,r)`, one occurrence each).  The
+    # earlier form-assertion `grep -qF 'vdt(t,r,500,256000)'` pinned v22's call-site rewrite,
+    # which v23 deleted -- so it failed on a correct patch.
+    #
+    # The DEFAULT the renderer falls through to:
+    grep -qF 'function vdt(t,e=0,n=500,r=256000)' "$dir/extension.cjs"
+    # The second route's own explicit budget: BOTH caps, not just the byte cap.
+    grep -qF 'vdt(t,r,498,256000-A.length-y.length-krn)' "$dir/extension.cjs"
+    # No stock entry cap left anywhere, in either route's spelling.  A bundle carrying
+    # `vdt(t,r,198,256000-` is the half-patch v23 shipped: the byte budget moved and the entry
+    # limit did not, so that route still writes 198 lines with every marker saying `applied`.
+    ! grep -qF ',198,' "$dir/extension.cjs"
+    # ...and the stock byte cap is gone from the function that produced it.
+    ! grep -qF '25e3' "$dir/extension.cjs"
+    node --check "$dir/extension.cjs"
+
+    # A second run must not patch again -- the bundle is FOREIGN and this script runs after updates.
+    before="$(md5sum "$dir/extension.cjs" | cut -d" " -f1)"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    # The applied state reports through the shared `ok` line, not a per-hunk "already" word.
+    [[ "$output" == *"hostcap: applied"* ]]
+    [ "$(md5sum "$dir/extension.cjs" | cut -d" " -f1)" = "$before" ]
+
+    # A bundle that ALREADY carries the v23 half-patch (byte cap raised, entry cap still 198)
+    # must read counterfeit and be completed, not read `applied` and be left clipping.  This is
+    # the population the defect actually shipped to: both live 0.29.1 copies.
+    dir2="$BATS_TEST_TMPDIR/hostcap-half"
+    mkdir -p "$dir2/qwen-cli/chunks"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-scancap-chunk.js" "$dir2/qwen-cli/chunks/chunk-scan.js"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-hostcap-extension.cjs" "$dir2/extension.cjs"
+    sed -i 's/,198,25e3-/,198,256000-/' "$dir2/extension.cjs"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir2/qwen-cli/chunks" bash "$PATCHER" --check
+    [ "$status" -ne 0 ]
+    # Either verdict is honest -- `stock` when no cap moved at all, `counterfeit` when the byte
+    # cap did and the entry cap did not.  What must never appear is `applied`.
+    [[ "$output" != *"hostcap: applied"* ]]
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir2/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    ! grep -qF ',198,' "$dir2/extension.cjs"
+    grep -qF ',498,256000-' "$dir2/extension.cjs"
+    node --check "$dir2/extension.cjs"
+
+    # THE REPAIR PATH, which is the one that actually runs twice: a bundle whose SPLITTER is
+    # already patched and whose call site is not.  Both anchors have to survive their own
+    # rewrite -- the renderer anchor by accepting (limit: ${500}), the splitter regex by
+    # accepting n=500,r=256000 -- or the second tick refuses `no index splitter found` and the
+    # bundle is stranded half-patched.  Measured 2026-11-30: the self-heal run that repaired
+    # the live 0.29.1 bundles refused all four exactly that way.
+    dir3="$BATS_TEST_TMPDIR/hostcap-repair"
+    mkdir -p "$dir3/qwen-cli/chunks"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-scancap-chunk.js" "$dir3/qwen-cli/chunks/chunk-scan.js"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-hostcap-extension.cjs" "$dir3/extension.cjs"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir3/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    # Now undo ONLY the call site, leaving the splitter defaults patched, and repair it.
+    sed -i 's/,498,256000-/,198,256000-/' "$dir3/extension.cjs"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$dir3/qwen-cli/chunks" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"no index splitter found"* ]]
+    ! grep -qF ',198,' "$dir3/extension.cjs"
+    node --check "$dir3/extension.cjs"
+}
+
 # end of file
+
+@test "index patch: only --check is a mode — --help and an unknown flag apply NOTHING" {
+    # Measured 2026-12-08: `--help` fell through to the apply and rewrote six foreign bundles
+    # (both VS Code copies, Positron's, the Windows one and the npm cache) because the script
+    # recognised exactly one argument. An argument that reads like help must not mutate.
+    before=$(sha256sum "$PATCHED" | cut -d' ' -f1)
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS" bash "$PATCHER" --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"usage: qwen-memory-index-patch.sh"* ]]
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS" bash "$PATCHER" --bogus
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"refusing unknown argument"* ]]
+
+    after=$(sha256sum "$PATCHED" | cut -d' ' -f1)
+    [ "$before" = "$after" ]
+}

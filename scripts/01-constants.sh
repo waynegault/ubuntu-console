@@ -2,7 +2,104 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 59
+# Module Version: 75
+#   v75 (2026-12-18): the registry header gains pack_sha256 (52) — the recorded
+#     SHA-256 of a non-GGUF pack (today a .basalt container, backend=basalt in
+#     col 15), empty for GGUF rows and for a pack whose hash was never taken.
+#     Appended at the end so every existing column keeps its index; a 51-field
+#     row pads at the end in every writer.  The hash is NOT taken on every scan
+#     (33 GiB of I/O): scan records the known pack's known hash, carries a
+#     previous row's hash, or computes one only under `model scan --hash-basalt`.
+#   v74 (2026-12-16): LLM_SERVICE_PORT has NO literal default, because the production lane is a
+#     fact of the BOX (asus 18091, dell 18081) and this line carried the Dell's.  Measured: with
+#     the profile unmatched, `so` reported "Local LLM offline" against 18081 on this box, and that
+#     false offline is what made the CPU-mask flip look like a missing model store.
+#   v73 (2026-12-12): the build-version badge resolves LLAMA_SRC as `${LLAMA_SRC:-$LLAMA_ROOT}`
+#     through a local, never exported.  v72's header said "it defaults to LLAMA_ROOT" but the
+#     code read `$LLAMA_SRC` unguarded, and the intel-xe-cuda profile declares no LLAMA_SRC
+#     (the checkout IS $HOME/llama.cpp there) — so under `set -u` EVERY script that sourced
+#     this module died on `LLAMA_SRC: unbound variable`.  Measured 19:02: the autotune
+#     wrapper refused before its first row, and the whole console shell path was dead.
+#   v72 (2026-12-12): LLAMA_SRC names the CHECKOUT that `llm-build` pulls and compiles,
+#     separately from LLAMA_ROOT (the tree's parent).  It defaults to LLAMA_ROOT, so a box
+#     with the checkout in the tree's parent is unchanged; the arm64 box declares it in its
+#     host profile because its checkout is ~/github-wsl/llama.cpp and its tree
+#     ~/llama.cpp/build-cuda.  The build-version badge reads the same source.
+#   v71 (2026-12-11): HF_HOME/HF_HUB_CACHE default to the model store, not ~/hf_cache,
+#     so a bare hub call still lands inside it; the per-box profile keeps ownership of
+#     the value.  Pairs with the <model>/<QUANT>/ download rule in tools/hf_local.py.
+#   v70 (2026-12-09): the v68 history line loses its own `# Module Version:` marker, so
+#     the module carries ONE anchored header.  The loader sums every anchored match, so
+#     two headers read this module as 137 rather than 69 — a miscount, not formatting —
+#     and tests/unit/11-module-versions.bats refuses the tree for it.
+#   v69 (2026-12-08): under BATS, LLM_SCAN_WRITE_GUARD_SEC is forced to 0 beside the
+#     LLM_STATE_DIR chokepoint — fixture *.gguf files are born with a fresh mtime, so
+#     the host profile's in-flight window would skip the whole fixture store.  A suite
+#     exercising the guard assigns the var after sourcing and still wins.
+#   v68 (2026-12-08): __resolve_vscode_bin prefers the CLI of the editor that launched the
+#     shell.  Positron is a VS Code fork with its own remote CLI named `positron`, but it
+#     reports TERM_PROGRAM=vscode, so the old resolver — a hardcoded
+#     `Microsoft VS Code/bin/code` then `type -P code` — sent `so` and every other editor
+#     alias to VS Code from a Positron window.  Each server injects its own remote-cli
+#     directory into PATH (this box's PATH `code` resolves into .vscode-server/…/remote-cli),
+#     so `type -P positron` identifies a Positron window without hardcoding a build hash that
+#     changes on every update.  The branch runs BEFORE the cache on purpose: the cache holds
+#     one absolute path, so a value written in one editor would redirect the other's edits.
+#   v67 (2026-12-07): the registry header gains engram (51) — the certified engram
+#     (per-layer token-embedding) offload choice: "" = never swept (auto-detect at
+#     launch), "on"/"off" = the sweep's verdict.  Before it, serve and autotune could
+#     only agree by re-running detection, so a row whose certified tps was measured
+#     with -ot per_layer_token_embd=CPU had no way to record that the OFF arm lost —
+#     or won.  Appended at the end so every existing column keeps its index.
+#   v66 (2026-12-04): the registry header gains gguf_ctx (8) — the window the model file
+#     itself declares (<arch>.context_length), placed immediately left of ctx.  Before it,
+#     a row sitting at 32768 because its GGUF declares 32768 was indistinguishable from one
+#     the autotune stopped short of, so "low ctx" could not be read as the model's own limit.
+#     Every field from ctx onward shifts by one (ctx 8 -> 9 … moe_placement 49 -> 50).
+#   v65 (2026-11-25): the registry header gains moe_placement (49) — where a MoE row of
+#     experts lives (empty = GPU-only, cpu-moe, cpu-moe:N, tensor, moe-cache:MiB[,share]).
+#     Before it a host-offloaded row and a GPU-only row were stored identically, so a box
+#     whose policy forbids offload could not tell "measured off-box" from "measured here".
+#     RECORDED ONLY: nothing launches from it on this box, and moe-cache alone never means
+#     experts are in host RAM.  The column is 49 because the header has 48 before it.
+#   v64 (2026-11-24): v63's own documentation did not match its code, and CI caught it.
+#     The v63 entry above says LLAMA_BUILD_DIR "is exported from
+#     `${LLAMA_BUILD_DIR:-$LLAMA_ROOT/build}`", but the file only ever READ it
+#     (`for _llama_tree in "$LLAMA_BUILD_DIR" …`).  On a box whose host profile exports
+#     the variable that is invisible — which is every interactive shell here — and under
+#     `set -u` with it unset it is a hard error: CI run 45437439560 failed two cases in
+#     tests/unit/68-llm-lane-cache-sample.bats with
+#     "line 351: LLAMA_BUILD_DIR: unbound variable" (8 passed, 2 failed; reproduced
+#     locally with `env -u LLAMA_BUILD_DIR`, 10/10 after this change).  The documented
+#     default is now applied and exported, so the declaration and the code agree, and the
+#     `<tree>.prev-*` glob can no longer expand against the CURRENT DIRECTORY when the
+#     variable is empty.
+#   v63 (2026-11-24): the build paths derive from the tree `llm-build` WRITES, not from a
+#     literal probe.  LLAMA_ROOT becomes overridable like every other path here (it was
+#     assigned unconditionally, so an inherited LLAMA_ROOT was discarded on source);
+#     LLAMA_BUILD_DIR is exported from `${LLAMA_BUILD_DIR:-$LLAMA_ROOT/build}` — the same
+#     default 11e applies at its build site; LLAMA_SERVER_BIN prefers that tree; and
+#     LLAMA_XE_SERVER_BIN derives from the profile's LLAMA_OPENCL_DIR.  Then the one window
+#     that made a literal probe wrong: llm-build and bin/llm-rebuild-monthly.sh rename the
+#     tree to <tree>.prev-<commit> for the 40-60 min compile, so a shell started then found
+#     no build-cuda/, fell back to build/ (absent here) and computed "Native llama-server
+#     binary not found" from an otherwise healthy box.  The moved-aside tree IS the serving
+#     build, so it is named instead.  `<tree>.failed-*` is deliberately NOT: that is a tree
+#     that did not build.  The "# Build:" line now names `llm-build`.
+#   v62 (2026-11-23): LLM_DRAFT_ARCHS declares the architectures that are speculative
+#     DRAFT HEADS rather than standalone chat models.  `__model_is_draft_head` matched the
+#     BASENAME only, so NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf (arch
+#     `dflash`, 1.26 GiB) registered as a row and `--all-but-done` would have autotuned it
+#     as a model that can never serve.  The ARCH is the reliable signal; declared once here
+#     for the scan predicate, the sweep's row selection and the autotuner's refusal.
+#   v61 (2026-11-23): under BATS, LLM_STATE_DIR no longer accepts the operator's inherited
+#     value.  ${LLM_STATE_DIR:-…} TAKEs what the shell exports, so a suite that pinned
+#     HOME/LLM_REGISTRY/LLAMA_MODEL_DIR still wrote the live store through the scan backup
+#     (11e follows LLM_STATE_DIR): 28 fixture registries reached ~/models/.llm/backups on
+#     11-20 and 11-22, from tests/integration/02-model-lifecycle.bats.  16 suites source
+#     env.sh, so the fix is here at the derivation, not per suite.
+#   v60 (2026-11-21): normalise __tac_model_store_ready to `function __tac_model_store_ready()`
+#     so the module uses one function declaration style throughout (inspection 8.2.1).
 #   v59 (2026-11-11): one canonical version line; the historical entries below
 #     are changelog only, so the loader sums this file once (inspection 13.4.3).
 #   v58 (2026-11-10): TACTICAL_REPO_ROOT verifies that the directory exists before keeping
@@ -221,8 +318,19 @@ export OC_TMP_LOG="/tmp/openclaw/openclaw.log"
 
 # ---- LLM / llama.cpp ----
 # Upstream: https://github.com/ggml-org/llama.cpp
-# Build:    cmake -B build -DGGML_CUDA=ON && cmake --build build --target llama-server
-export LLAMA_ROOT="$AI_STORAGE_ROOT/llama.cpp"
+# Build:    llm-build            (scripts/11e-llm-model.sh) — checkout, CUDA cmake, tree
+#           The recipe this comment used to carry (`cmake -B build -DGGML_CUDA=ON`) named
+#           a tree no launcher reads on either box; the live path is llm-build, which reads
+#           the arch from the driver, takes LLAMA_BUILD_DIR from the host profile, and
+#           builds llama-server plus llama-tokenize/llama-cli/llama-bench.
+export LLAMA_ROOT="${LLAMA_ROOT:-$AI_STORAGE_ROOT/llama.cpp}"
+# The CHECKOUT to pull and build from.  A box may keep it away from the tree's parent:
+# the arm64 box clones under ~/github-wsl/llama.cpp while its served tree is
+# ~/llama.cpp/build-cuda, with no checkout under ~/llama.cpp at all.  That box declares
+# LLAMA_SRC in its host profile.  It is NOT defaulted here: a value exported at source time
+# freezes the LLAMA_ROOT of that moment, so a caller that points LLAMA_ROOT elsewhere would
+# silently keep building the old checkout.  `llm-build` resolves LLAMA_SRC live, which makes
+# "unset" mean "the same tree as LLAMA_ROOT".
 # LLAMA_DRIVE_ROOT is user-configurable at the top of this file.
 # A HOST PROFILE may name the store's directories directly, because a store is not
 # necessarily <root>/active on every box (measured 2026-10-30: the arm64 box keeps a
@@ -270,7 +378,7 @@ export QUANT_GUIDE
 # __tac_model_store_ready <path> <is_mount 0|1> — is the store usable?
 # Returns only 0 (ready) or 1 (not ready): `mountpoint` exits 32 for "not a
 # mountpoint", and leaking that as a third code makes every arithmetic caller wrong.
-__tac_model_store_ready() {
+function __tac_model_store_ready() {
     local _path="${1:-}" _is_mount="${2:-1}"
     [[ -n "$_path" ]] || return 1
     if [[ "$_is_mount" == "1" ]]
@@ -311,31 +419,79 @@ export LLAMA_DRIVE_SIZE
 # that EXISTS: measured 2026-11-01, build/ held nothing while build-cuda/ served
 # the card, so every consumer without LLAMA_CUDA_SERVER_BIN set — autotune, the
 # spec-dec crossover, cache-ram-probe — pointed at a path with no binary in it.
-_LLAMA_CUDA_TREE="$LLAMA_ROOT/build-cuda"
-[[ -x "$_LLAMA_CUDA_TREE/bin/llama-server" ]] || _LLAMA_CUDA_TREE="$LLAMA_ROOT/build"
-export LLAMA_SERVER_BIN="$_LLAMA_CUDA_TREE/bin/llama-server"
-unset _LLAMA_CUDA_TREE
+#
+# The FIRST candidate is the tree llm-build writes, not a literal: the host profile
+# declares LLAMA_BUILD_DIR (build-cuda/ here, unset => build/ on the x86 box), and a
+# build path that disagrees with the builder is how a 40-60 min rebuild landed in a tree
+# no launcher reads.  Exported under the same default 11e applies at its build site, so
+# a child shell and the builder name the same tree.
+# A profile that declares no build tree leaves this UNSET, and `set -u` then turns every
+# reference below into a hard error — measured 2026-11-24 in CI, where two cases in
+# tests/unit/68-llm-lane-cache-sample.bats died on `line 351: LLAMA_BUILD_DIR: unbound
+# variable`, while every interactive shell on this box had it exported by the profile.
+# The default v63 documents above is applied here so the declaration and the code agree:
+# unset => $LLAMA_ROOT/build, which is also the last literal candidate below.
+LLAMA_BUILD_DIR="${LLAMA_BUILD_DIR:-$LLAMA_ROOT/build}"
+export LLAMA_BUILD_DIR
+_LLAMA_CUDA_TREE=""
+for _llama_tree in "$LLAMA_BUILD_DIR" "$LLAMA_ROOT/build-cuda" "$LLAMA_ROOT/build"; do
+    [[ -x "$_llama_tree/bin/llama-server" ]] && { _LLAMA_CUDA_TREE="$_llama_tree"; break; }
+done
+if [[ -z "$_LLAMA_CUDA_TREE" ]]; then
+    # A glob that matches nothing yields its own pattern, which `-x` then rejects — so
+    # asking "is any .prev tree here?" needs no `ls` and swallows no error.  The list is
+    # sorted, so the highest commit suffix wins: the newest tree that was serving.
+    for _llama_prev in "$LLAMA_BUILD_DIR".prev-* "$LLAMA_ROOT/build-cuda".prev-*; do
+        [[ -x "$_llama_prev/bin/llama-server" ]] && _LLAMA_CUDA_TREE="$_llama_prev"
+    done
+fi
+# No command substitution in this export: a `$(...)` there masks the exit status, and the
+# value is built in a plain variable first so shellcheck's SC2155 stays clear.
+_llama_tree_bin=""
+if [[ -n "$_LLAMA_CUDA_TREE" ]]
+then
+    _llama_tree_bin="$_LLAMA_CUDA_TREE/bin/llama-server"
+else
+    # Nothing built anywhere: name the checkout's default tree anyway, so the consumer's
+    # "binary not found" (11e:1781 refuses a launch on this value) names a tree under
+    # LLAMA_ROOT rather than an empty string.
+    _llama_tree_bin="$LLAMA_ROOT/build/bin/llama-server"
+fi
+export LLAMA_SERVER_BIN="$_llama_tree_bin"
+unset _LLAMA_CUDA_TREE _llama_tree _llama_prev _llama_tree_bin
 # The launcher builds.  This is the single place that answers "which build serves
 # which card": bin/llama-cuda-server, bin/llama-xe-server and bin/llama-cpu-server
 # read these, and their own fallbacks name this file.  CUDA derives from
-# LLAMA_SERVER_BIN so there is one source for it; the Xe tree is a separate
-# OpenCL build and had no constant before.  The CPU tree is CPU-only and is kept
-# OUTSIDE build/ and build-cuda*/ deliberately — bin/llama-gpu-clear.sh reaps GPU
-# servers by executable path, so a CPU tier built there would be killed by the
-# next bench or autotune drain.
+# LLAMA_SERVER_BIN so there is one source for it; the Xe tree derives from the
+# profile's LLAMA_OPENCL_DIR, which is the tree llm-build configures and the launcher
+# resolves (it agreed with the old literal only because both spell build-opencl).
+# The CPU tree is CPU-only and is kept OUTSIDE build/ and build-cuda*/ deliberately —
+# bin/llama-gpu-clear.sh reaps GPU servers by executable path, so a CPU tier built
+# there would be killed by the next bench or autotune drain.  Nothing builds it
+# automatically: docs/llm.md "Building the CPU tier" is the recipe.
 export LLAMA_CUDA_SERVER_BIN="${LLAMA_CUDA_SERVER_BIN:-$LLAMA_SERVER_BIN}"
-export LLAMA_XE_SERVER_BIN="${LLAMA_XE_SERVER_BIN:-$LLAMA_ROOT/build-opencl/bin/llama-server}"
+export LLAMA_XE_SERVER_BIN="${LLAMA_XE_SERVER_BIN:-${LLAMA_OPENCL_DIR:-$LLAMA_ROOT/build-opencl}/bin/llama-server}"
 export LLAMA_CPU_SERVER_BIN="${LLAMA_CPU_SERVER_BIN:-$LLAMA_ROOT/build-cpu/bin/llama-server}"
 export LLAMA_BUILD_VERSION
-if [[ -d "$LLAMA_ROOT" ]]; then
-    LLAMA_BUILD_VERSION=$(git -C "$LLAMA_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+# The badge reads the CHECKOUT, and an unset LLAMA_SRC means "the same tree as
+# LLAMA_ROOT" (the v72 contract, and `llm-build` resolves it the same way).  Reading
+# `$LLAMA_SRC` directly made that contract a crash instead: the intel-xe-cuda profile
+# deliberately declares no LLAMA_SRC because the checkout IS $HOME/llama.cpp here, so
+# under `set -u` every script that sources this module died at line 459 with
+# `LLAMA_SRC: unbound variable` — measured 2026-12-12 19:02, the autotune wrapper
+# refusing before its first row.  The effective path is resolved locally and never
+# exported, so nothing freezes a caller's LLAMA_ROOT.
+_llama_src_eff="${LLAMA_SRC:-$LLAMA_ROOT}"
+if [[ -d "$_llama_src_eff" ]]; then
+    LLAMA_BUILD_VERSION=$(git -C "$_llama_src_eff" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 else
     LLAMA_BUILD_VERSION="unknown"
 fi
+unset _llama_src_eff
 
 # ---- LLM Registry (models.conf) Schema ----
 # Format: pipe-delimited fields, one model per line
-#   #|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|
+#   #|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|
 #   parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
 #
 # Field descriptions:
@@ -346,6 +502,10 @@ fi
 #   quant_cache  - Quantization + cache type-k (e.g., "Q4_K_M/q8_0")
 #   arch         - Model architecture (e.g., qwen2, llama, phi3)
 #   gpu_layers   - Layers to offload to GPU (999=max, 0=CPU-only)
+#   gguf_ctx     - The window the model FILE declares (<arch>.context_length in its GGUF
+#                  header) — the autotune probe's MAX ceiling.  A row whose ctx equals this
+#                  is at the model's own limit; a lower ctx is an autotune result with
+#                  headroom left.  Empty means the header did not yield one.
 #   ctx          - Context window size
 #   threads      - CPU threads for inference
 #   batch        - Batch size
@@ -375,25 +535,63 @@ fi
 # writer drifts the first time a column is added — which is exactly what happened
 # when the remap kept emitting its 32-column copy after the schema reached 39
 # (card e0579318).  The field descriptions below cover the first 20 columns.
-# ctx_policy (45) records the MAX-CTX certification against the observed input profile
-# (bench_avg_prompt_tokens, col 37); profile-missing means col 37 was never measured — it is
+# ctx_policy (46) records the MAX-CTX certification against the observed input profile
+# (bench_avg_prompt_tokens, col 38); profile-missing means col 38 was never measured — it is
 # a missing measurement, not a pass.
 #
-# llama_build (46) and llama_build_prev (47) are the BUILD IDENTITY (card 8d144104, Wayne
-# 2026-11-04 "Bench rows should carry build identity").  Col 46 is the string the MEASURING
+# llama_build (47) and llama_build_prev (48) are the BUILD IDENTITY (card 8d144104, Wayne
+# 2026-11-04 "Bench rows should carry build identity").  Col 47 is the string the MEASURING
 # binary reports (`version: 0.9.0-dev (build 166, commit 3ed7284f2)` -> `0.9.0-dev (build 166,
 # commit 3ed7284f2)`), never a hand-typed number: the recipe pin counts in one scheme and the
-# local build in another, so only the reported string is comparable.  Col 47 holds the build
-# the row was MEASURED under before a re-bench under a DIFFERENT build replaced col 46, so the
+# local build in another, so only the reported string is comparable.  Col 48 holds the build
+# the row was MEASURED under before a re-bench under a DIFFERENT build replaced col 47, so the
 # two measurements stay distinguishable instead of the older one vanishing.
 #
-# gpu_carve (48) is the carve the row was MEASURED under, in MiB, as
+# gpu_carve (49) is the carve the row was MEASURED under, in MiB, as
 # `nvidia-smi --query-gpu=memory.total` reports it — the card's total on THIS boot.  It is
 # written only by the autotune's profile_save and REPLACED with each save rather than kept
 # beside the old value: a re-measurement replaces col 17, so a carve describing the previous
 # measurement would assert a pool the new number was not taken in.  Empty means the row was
 # never measured by an autotune run, not that the carve was zero.
-export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve'
+#
+# moe_placement (50) is where a MoE row's EXPERT weights live, which governs nothing about
+# the dense tensors.  Before it, a row that needed host experts and a row that fits entirely
+# in VRAM were stored identically (`gpu_layers` describes every layer, not the experts), so an
+# offloaded row could not be told from a GPU-only one — and on a box whose policy forbids
+# offload (asus, TAC_HOST_PROFILE_SHARED_MEMORY=1) the two have very different readings.
+#   ""          - GPU-only: no expert placement; every expert is a device tensor.  This is
+#                 also what a row that predates the column reads as, and it is correct there:
+#                 until now the launch path decided placement from pool arithmetic at LAUNCH
+#                 time, never from a stored value.
+#   cpu-moe     - `--cpu-moe` / `-cmoe`: ALL expert weights in host RAM.
+#   cpu-moe:N   - `--n-cpu-moe N` / `-ncmoe N`: experts of the first N layers in host RAM.
+#   tensor      - `-ot` / `--override-tensor`: per-tensor placement, not expressible as N.
+#   moe-cache:MiB[,share]
+#               - the GPU-side cache for host experts (`--moe-cache-mib`, optional
+#                 `--moe-cache-cpu-share`).  RECORDED ONLY: it is inert without one of the
+#                 placements above, because llama.cpp caches a layer only when all of its
+#                 experts are host weights (src/llama-moe-cache.cpp), so the tag alone never
+#                 means experts are in RAM.
+# A value outside those forms is REJECTED by the writer rather than stored as a label, so a
+# consumer can trust any non-empty value it reads.
+#
+# pack_sha256 (52) is the recorded SHA-256 of a non-GGUF pack file (backend=basalt);
+# empty means never taken, not verified.  See v75 above for when it is computed.
+#
+# engram (51) is the autotune's certified verdict on per-layer token-embedding offload
+# (-ot per_layer_token_embd=CPU + --lazy-mode): "" = the sweep never ran and launch
+# auto-detects (11d __llm_engram_detect); "on"/"off" = measured.  "off" suppresses the
+# flags AND the mmap exemption, reproducing the pre-offload argv exactly.
+export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram|pack_sha256'
+# A DRAFT HEAD is a GGUF architecture in its own right, passed beside its target as
+# --spec-draft-model (docs/speculative.md: `--spec-type draft-dflash` / `draft-eagle3`).
+# It is not a standalone chat model, so a registry row or an autotune sweep for one can
+# only fail.  Measured 2026-11-23: NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr
+# .gguf (arch `dflash`, 1.26 GiB) was registered as row 7, because the scan's
+# `__model_is_draft_head` matched the BASENAME (`mtp-*` / `*dflash*`) and this draft's
+# name carries neither.  The ARCH is the reliable signal; one declaration, read by the
+# scan predicate, the sweep's row selection and the autotuner's refusal.
+export LLM_DRAFT_ARCHS="${LLM_DRAFT_ARCHS:-dflash eagle3}"
 # Overridable, like everything else in this file: a test, or a box whose models live
 # somewhere other than the home directory, has to be able to point at its own registry.
 # Measured 2026-10-30: the assignment ignored a pre-set LLM_REGISTRY, so a fixture
@@ -404,7 +602,34 @@ export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|
 # beside the model store.  LLM_REGISTRY and LLM_DEFAULT_FILE derive from it, except
 # where a profile names the registry explicitly — a registry that lists the ACTIVE
 # models may sit beside them rather than in the state dir (asus does exactly that).
-export LLM_STATE_DIR="${LLM_STATE_DIR:-$HOME/.llm}"
+#
+# A BATS run NEVER inherits the operator's state dir (measured 2026-11-23).  The
+# operator's shell exports LLM_STATE_DIR=~/models/.llm, and ${LLM_STATE_DIR:-…}
+# TAKES the inherited value — so a suite that pins HOME, LLM_REGISTRY and
+# LLAMA_MODEL_DIR still wrote the live store, because the scan backup follows
+# LLM_STATE_DIR (scripts/11e-llm-model.sh).  That is how 28 fixture registries
+# ("Curated Name", "Model One") landed in ~/models/.llm/backups on 11-20 and 11-22:
+# tests/integration/02-model-lifecycle.bats pins the other three and not this one.
+# 16 suites source env.sh, so pinning each is the treadmill tools/test-state-sandbox.sh
+# warns about; the chokepoint is HERE, where the value is derived.  Under BATS the
+# state dir is per-run temp, and a suite that genuinely needs a state dir sets it
+# to its own temp path after sourcing, which still wins.
+if [[ -n "${BATS_RUN_TMPDIR:-}" ]]; then
+    export LLM_STATE_DIR="$BATS_RUN_TMPDIR/test-state/.llm"
+    # No mkdir here: every consumer creates its own subdirectory before writing (11e
+    # does for backups), so this file creates nothing and takes no error to suppress.
+else
+    export LLM_STATE_DIR="${LLM_STATE_DIR:-$HOME/.llm}"
+fi
+# The scan's in-flight-download guard is OFF under BATS for the same reason: every
+# fixture *.gguf is born with a fresh mtime, so the host profile's window would skip
+# the whole fixture store (measured 2026-12-08 — 14-registry-identity and
+# 02-model-lifecycle went red the moment the conf declared the knob).  A suite that
+# exercises the guard assigns LLM_SCAN_WRITE_GUARD_SEC after sourcing, which still
+# wins — the same contract as LLM_STATE_DIR above.
+if [[ -n "${BATS_RUN_TMPDIR:-}" ]]; then
+    export LLM_SCAN_WRITE_GUARD_SEC=0
+fi
 export LLM_REGISTRY="${LLM_REGISTRY:-$LLM_STATE_DIR/models.conf}"
 export LLM_DEFAULT_FILE="${LLM_DEFAULT_FILE:-$LLM_STATE_DIR/default_model.conf}"
 export ACTIVE_LLM_FILE="${ACTIVE_LLM_FILE:-/dev/shm/active_llm}"
@@ -467,6 +692,28 @@ function __tac_ppid_is_init() {
 # Uses a timestamp file to implement TTL-based cache expiry.
 function __resolve_vscode_bin() {
     [[ -n "$VSCODE_BIN" ]] && return
+    # THE EDITOR THAT LAUNCHED THIS SHELL COMES FIRST (v68, 2026-12-08).  Positron is a
+    # VS Code fork and reports the same TERM_PROGRAM=vscode, so the program name cannot
+    # tell them apart.  What does: each IDE's server injects its own remote-cli directory
+    # into the terminal's PATH, and the binaries carry different names — VS Code ships
+    # `code`, Positron ships `positron` (measured 2026-12-08: Positron's WSL CLI is
+    # ~/.positron-server/bin/<sha>/bin/remote-cli/positron, and that directory holds no
+    # `code`, while this box's PATH `code` resolves into .vscode-server/.../remote-cli).
+    # So a Positron window resolves `positron`, a VS Code window resolves `code`, and no
+    # build hash has to be kept current — the hash changes on every update.
+    #
+    # THIS RUNS BEFORE THE CACHE, deliberately.  The cache holds ONE absolute path, so a
+    # value written in a VS Code window would send a Positron window's edits to the other
+    # editor for the life of the TTL (and afterwards still, if that path exists).  The
+    # lookup is a PATH search, so returning early costs nothing to cache.
+    local _launcher_cli=""
+    # swallow-ok: `type -P` exiting 1 IS the answer — no `positron` means not a Positron shell
+    _launcher_cli=$(type -P positron 2>/dev/null || echo "")
+    if [[ -n "$_launcher_cli" ]]
+    then
+        VSCODE_BIN="$_launcher_cli"
+        return
+    fi
     local cache_file="$TAC_CACHE_DIR/vscode_path"
     local timestamp_file="$TAC_CACHE_DIR/vscode_path.ts"
     # Check if cache is fresh (within TTL)
@@ -614,7 +861,12 @@ fi
 export COPILOT_CLI_DIR="$HOME/.vscode-server/data/User/globalStorage/github.copilot-chat/copilotCli"
 
 # ---- Hugging Face ----
-export HF_HOME="${HF_HOME:-$HOME/hf_cache}"
+# The cache root defaults to the MODEL STORE, not ~/hf_cache (Wayne, 2026-12-11): a
+# bare `huggingface_hub.snapshot_download()` / `hf download` then lands inside the
+# store even when nothing passed --local-dir.  The per-box profile still owns the
+# value; this is the fallback when no profile fact was applied.
+export HF_HOME="${HF_HOME:-${LLAMA_MODEL_DIR:-$HOME/models/active}}"
+export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME}"
 
 # ---- Network & API ----
 # Overridable like its neighbours: sourcing this file must not discard a caller's
@@ -627,11 +879,15 @@ export LLM_PORT="${LLM_PORT:-8081}"
 # (11e) and the stale-lock reaper (11d) must agree, and a test must be able to
 # sandbox it instead of skipping whenever the operator has a live model session.
 export LLM_MODELSHELL_PID_DIR="${LLM_MODELSHELL_PID_DIR:-/tmp}"
-# The lane `so` treats as the production server (gateway baseUrl target).  Which
-# lane that is belongs to the host: this box's Xe 3B lane on 18081, an empty
-# table on a box with no resident lanes yet.  The generic 18081 remains the
-# fallback so the `so` probe has something to ask about.
-export LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-18081}"
+# The lane `so` treats as the production server (gateway baseUrl target).  WHICH lane that is
+# belongs to the HOST, and every profile declares it — asus-n1n-rtx-spark 18091,
+# intel-xe-cuda 18081.  There is deliberately NO literal default here (2026-12-16, AGENTS.md §1):
+# a shared default naming one box's lane is silently right on that box and wrong on the other.
+# Measured: with the profile unmatched this line left the Dell's 18081 in place on the ASUS, so
+# `so` reported "Local LLM offline" against a port nothing served — and that misdirection is what
+# made the CPU-mask flip look like a missing model store.  Unset is the honest answer; the
+# consumers refuse rather than probe a guessed port (tools/check-box-literals.sh keeps them so).
+export LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"
 # The resident lanes, as unit|port — from the HOST PROFILE.  `model lanes` reads
 # each one's Prometheus counters (SWITCH-CONSOLE-METRICS-001); tests/unit/23-*.bats
 # pins this list and every port against the units' own ExecStart lines, so a lane

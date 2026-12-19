@@ -169,7 +169,7 @@ class GraphRequestHandler(SimpleHTTPRequestHandler):
         raw = self.headers.get("Content-Length")
         try:
             return int(raw or 0)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             logger.debug("ignoring a malformed Content-Length header: %r", raw, exc_info=True)
             return 0
 
@@ -322,7 +322,7 @@ class GraphRequestHandler(SimpleHTTPRequestHandler):
         req_view_mode = query.get("view", self.view_mode)
         try:
             req_semantic = float(query.get("semantic", self.semantic_threshold))
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             req_semantic = self.semantic_threshold
         return req_view_mode, req_semantic
 

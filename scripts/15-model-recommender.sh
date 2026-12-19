@@ -2,7 +2,9 @@
 # ─── Module: 15-model-recommender ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-04): the row read binds gguf_ctx (8) so ctx stays 9 and the tuning
+#     columns it reads keep their positions.
 #   v13 (2026-11-01): the outcomes artefact default is $LLM_STATE_DIR/outcomes/latest.json.
 #   v12 (2026-10-30): the VRAM figure comes from the shared helper, so the
 #   recommender and the scanner size against the SAME ceiling — including the
@@ -142,7 +144,7 @@ function model-recommend() {
     #   +2 for architecture match (qwen/llama for reasoning)
     #   +1 for high TPS (>30) on a CERTIFIED row (v6)
     # Only show models that fit within 80% of VRAM
-    while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram prefill_tps p2_ctx p2_batch p2_ubatch p2_tps p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread _meas_drift meas_state _ctx_policy
+    while IFS='|' read -r num name file size quant_cache arch gpu_layers _gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram prefill_tps p2_ctx p2_batch p2_ubatch p2_tps p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread _meas_drift meas_state _ctx_policy
     do
         # Skip comments and empty lines
         [[ -z "$num" || "$num" == "#"* ]] && continue

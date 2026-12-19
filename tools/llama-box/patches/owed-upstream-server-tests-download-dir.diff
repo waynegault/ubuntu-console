@@ -1,0 +1,30 @@
+Subject: [PATCH] server tests: create the download target directory before wget writes it
+
+download_file() defaulted its target to ./tmp/<name> relative to the pytest cwd and
+handed it straight to wget, which writes a temp file beside the target and renames
+it. Nothing created ./tmp, so any run started from a directory without one died
+with FileNotFoundError -- which is what every test_lora case hit.
+
+Reproduced in a scratch cwd before the change, and the real caller proves it after:
+test_lora reads 5 passed, 1 skipped in place of 5 errors.
+
+OWED UPSTREAM, DELIBERATELY NOT APPLIED.  This diff lived as a local commit in the
+llama.cpp checkout until 2026-12-12, which made that mirror something to push and kept
+a tracked upstream file permanently modified. It is recorded here so it is not lost,
+and it is applied to nothing: the checkout stays equal to upstream.
+Drop this file when the fix lands in ggml-org/llama.cpp.
+
+--- a/tools/server/tests/utils.py
++++ b/tools/server/tests/utils.py
+@@ -944,6 +944,11 @@ def download_file(url: str, output_file_path: str | None = None) -> str:
+     file_name = url.split('/').pop()
+     output_file = f'./tmp/{file_name}' if output_file_path is None else output_file_path
+     if not os.path.exists(output_file):
++        # wget writes a temp file beside the target and renames it, so the directory must exist first;
++        # without this, any run started from a directory with no ./tmp raised FileNotFoundError
++        parent = os.path.dirname(output_file)
++        if parent:
++            os.makedirs(parent, exist_ok=True)
+         print(f"Downloading {url} to {output_file}")
+         wget.download(url, out=output_file)
+         print(f"Done downloading to {output_file}")

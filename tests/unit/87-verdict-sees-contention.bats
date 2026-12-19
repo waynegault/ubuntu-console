@@ -168,4 +168,21 @@ setup() {
         || { echo "a load claim appeared for a load under the bound: $sentence"; return 1; }
 }
 
+@test "the PSI read survives a file with no trailing newline" {
+    # `/proc` cannot be written, so the function takes a path.  The old form,
+    # `$(<file 2>/dev/null)`, substituted EMPTY for every file — the fast path needs the
+    # literal `$(<file)` — so the PSI term always read "no instrument".  What this case
+    # would catch: the value lost to the redirect, and a newline-less body cleared by an
+    # `|| fallback` on read's EOF status.
+    local _f="$BATS_TEST_TMPDIR/psi-normal" _g="$BATS_TEST_TMPDIR/psi-noeol"
+    printf 'some avg10=12.34 avg60=0.00 avg300=0.00 total=1\n' > "$_f"
+    printf 'some avg10=12.34 avg60=0.00 avg300=0.00 total=1' > "$_g"
+    [ "$(__autotune_cpu_pressure_pct "$_f")" = "12.34" ] \
+        || { echo "normal file read '$(__autotune_cpu_pressure_pct "$_f")'"; return 1; }
+    [ "$(__autotune_cpu_pressure_pct "$_g")" = "12.34" ] \
+        || { echo "no-EOL file read '$(__autotune_cpu_pressure_pct "$_g")'"; return 1; }
+    [ -z "$(__autotune_cpu_pressure_pct "$BATS_TEST_TMPDIR/absent")" ] \
+        || { echo "a missing instrument was not empty"; return 1; }
+}
+
 # end of file

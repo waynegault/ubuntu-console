@@ -227,9 +227,13 @@ EOS
 
     bash -c 'exec -a /init sleep 30' &
     SLEEP_PID=$!
+    # Wait for the EXEC to land, not for /proc to become readable: the forked bash's
+    # cmdline is readable immediately as `bash -c exec -a /init …`, so a readability
+    # wait tests the shell, not the identity.  Measured 2026-11-28: the old wait passed
+    # on this box and failed on the loaded ARM64 CI runner (test 164, exit 1).
     local _i
-    for _i in $(seq 1 25); do
-        [[ -r "/proc/$SLEEP_PID/cmdline" ]] && break
+    for _i in $(seq 1 50); do
+        __tac_ppid_is_init "$SLEEP_PID" && break
         sleep 0.1
     done
     run __tac_ppid_is_init "$SLEEP_PID"

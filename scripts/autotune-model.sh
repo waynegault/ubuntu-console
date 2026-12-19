@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 249
+# Module Version: 250
 #   v249 (2026-12-19): an INCOMPLETE split GGUF is refused before launch as
 #     incomplete_download (AUTOTUNE-SHARD-001; PR #3 updated onto current main, suite
 #     renumbered 91 -> 112).  A row names one file of a -NNNNN-of-NNNNN set and llama.cpp

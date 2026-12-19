@@ -121,7 +121,24 @@
 #   [SUPERSEDED 2026-10-10 -- see v54: the ollama half of this paragraph no longer applies.
 #   ollama is retired; its config env-ref row and its auth_map tuple are both gone. The
 #   deepseek half still holds.]
-# Module Version: 72
+# Module Version: 73
+#   v73 (2026-12-08): a `config.patch` the Gateway PERSISTED but could not hot-apply is no
+#     longer reported as a failed write. Measured 15:00 GMT on this box: `oc refresh-keys`
+#     printed "10 config ref write(s) NOT applied" and "0 injected" while all 10 rows were
+#     present in openclaw.json; the CLI had exited non-zero on
+#     "config.patch saved but deferred: Plugin google, xai reload is waiting for retained
+#     work…", i.e. the batch was on disk and only the plugin reload was pending. The old
+#     branch inferred "nothing was written" from the return code, and fed the PRE-write
+#     config into the env line, so the report contradicted the file. The write is now
+#     verified the only way that can settle it — the config is re-read and every path the
+#     patch meant to write is compared to the ref it should hold — and the outcome is one of
+#     three: persisted (deferred reload named, env line describes the post-write config),
+#     partial (landed count + the absent paths), or absent (the v64 failed report, unchanged).
+#     Two smaller corrections in the same pass: `refs_write` is read off the PATCH rather
+#     than the mapping table, so a row skipped for an absent provider block no longer counts
+#     as "this run is writing one"; and the planner now reads the file named by
+#     OPENCLAW_CONFIG_PATH, the same file `openclaw config patch` writes (every other config
+#     reader in this module already honoured it).
 #   v72 (2026-11-19): `__oc_converge_shared_auth_profiles` is now a 14-line CALLER; the
 #     conversion body moved to scripts/oc-converge-shared-auth-profiles.py. Inline it was a
 #     124-line shell function, and §18.3 10.4 counts brace-bounded bodies, so it reddened the
@@ -1261,6 +1278,10 @@ function __oc_apply_secret_refs() {
     # _patch_err keeps the CLI's own words for the report below; the two message variants are
     # rendered by the planner so the caller prints the one the outcome justifies.
     local _patch_err="" _env_msg="" _env_msg_ok="" _env_msg_failed=""
+    # _failed_note names the rows that did not land (rendered by the planner, appended
+    # only when the re-read config says they are really absent). _deferred marks a patch
+    # the Gateway PERSISTED but could not hot-apply.
+    local _failed_note="" _deferred=0
     _patch_info=$("${TAC_PYTHON:-python3}" - <<'PYEOF'
 import json, os, subprocess, sys
 entries = [
@@ -1363,12 +1384,17 @@ def get_path(node, path):
         node = node[p]
     return node
 
+# The SAME file the CLI will write: `openclaw config patch` honours
+# OPENCLAW_CONFIG_PATH, and every other config reader in this module does too
+# (__oc_gateway_resolved_env_names, __oc_converge_shared_auth_profiles). A planner
+# reading a different file would skip or rewrite rows against the wrong base.
+_cfg_path = os.path.expanduser(os.environ.get("OPENCLAW_CONFIG_PATH") or "~/.openclaw/openclaw.json")
 cfg = {}
 try:
-    with open(os.path.expanduser("~/.openclaw/openclaw.json")) as f:
+    with open(_cfg_path) as f:
         cfg = json.load(f)
 except Exception as exc:
-    print(f"[tac] warning: could not read openclaw.json ({exc}); patching from an empty config", file=sys.stderr)
+    print(f"[tac] warning: could not read {_cfg_path} ({exc}); patching from an empty config", file=sys.stderr)
 
 patch, changed, skipped = {}, 0, 0
 # The paths this run means to write, named on a refused patch: the CLI's own message names
@@ -1448,7 +1474,19 @@ _collect(cfg)
 # is the "feedback without persistence" shape: measured 2026-11-01, "24 injected" was
 # printed beside "1 failed", where the honest figure was 23.
 refs_cfg = set(refs_env)
-refs_write = {var for _, var in entries if os.environ.get(var)}
+# The refs THIS RUN writes — read off the patch, not off the table. A table row whose
+# env var is set but whose provider block is absent (or whose path is pinned to a
+# DECLARED auth profile) is skipped and writes nothing; counting it as "this run is
+# writing one" reported a ref that did not exist, the same feedback-without-persistence
+# shape as the failed-patch count v64 fixed (2026-12-08).
+def _collect_write(node, _out):
+    if isinstance(node, dict):
+        if node.get("source") == "env" and isinstance(node.get("id"), str):
+            _out.add(node["id"])
+        for _value in node.values():
+            _collect_write(_value, _out)
+refs_write = set()
+_collect_write(patch, refs_write)
 refs_env |= refs_write
 bridged = set()
 _cache_file = os.path.join(os.environ.get("TAC_CACHE_DIR", "/dev/shm"), "tac_win_api_keys")
@@ -1519,7 +1557,7 @@ if bridged:
     _surface_files = (_surface_names("~/.openclaw/gateway.systemd.env")
                       | _surface_names("~/.config/environment.d/90-openclaw.conf"))
 
-    def _render_env_msg(_refs, _note=""):
+    def _render_env_msg(_refs):
         """One line per OUTCOME, from one place: the caller prints the variant that
         matches what the write actually did. `_refs` is the env-ref set that exists
         afterwards, so a refused patch renders the state it left behind."""
@@ -1533,19 +1571,21 @@ if bridged:
         if _unplaced:
             _out += (" -- ON NO SURFACE (bridged, but named by no config ref and present on neither the unit "
                      "EnvironmentFile, the environment.d drop-in, nor {}): {}".format(_manager_surface, ", ".join(_unplaced)))
-        return _out + _note
+        return _out
 
-    # The write is all-or-nothing, so the failed variant counts only what the config
-    # already resolved and says plainly that the rows this run meant to write did not land.
-    _failed_note = ""
+    # The note about rows that did not land is emitted SEPARATELY from the env line. The
+    # caller appends it only when the effect (a re-read of the config) says they really are
+    # absent: a patch the Gateway PERSISTED but deferred has every row on disk, and printing
+    # "NOT applied" over it was the 2026-12-08 report defect.
+    failed_note = ""
     if changed:
-        _failed_note = " -- {} config ref write(s) NOT applied ({})".format(
+        failed_note = " -- {} config ref write(s) NOT applied ({})".format(
             changed,
             ", ".join(changed_paths[:6]) + ("…(+{})".format(len(changed_paths) - 6) if len(changed_paths) > 6 else ""))
     env_msg_ok = _render_env_msg(refs_env)
-    env_msg_failed = _render_env_msg(refs_cfg, _failed_note)
+    env_msg_failed = _render_env_msg(refs_cfg)
 print(json.dumps({"patch": patch, "changed": changed, "skipped": skipped,
-                  "changed_paths": changed_paths,
+                  "changed_paths": changed_paths, "failed_note": failed_note,
                   "env_msg_ok": env_msg_ok, "env_msg_failed": env_msg_failed}))
 PYEOF
 )
@@ -1561,8 +1601,9 @@ print(_d["changed"])
 print(_d["skipped"])
 print(_d["env_msg_ok"])
 print(_d["env_msg_failed"])
+print(_d["failed_note"])
 ')
-    if (( ${#_plan[@]} != 5 ))
+    if (( ${#_plan[@]} != 6 ))
     then
         # Reported, never written: an empty patch piped to `config patch` fails for a reason
         # that has nothing to do with the config, and would read as one.
@@ -1571,7 +1612,7 @@ print(_d["env_msg_failed"])
         _patch_err="the plan could not be read (see the error above)"
     else
         _patch="${_plan[0]}" _applied="${_plan[1]}" _skipped="${_plan[2]}"
-        _env_msg_ok="${_plan[3]}" _env_msg_failed="${_plan[4]}"
+        _env_msg_ok="${_plan[3]}" _env_msg_failed="${_plan[4]}" _failed_note="${_plan[5]}"
         if (( _applied > 0 ))
         then
             # CAPTURE the CLI, never discard it: it names the ref it refused and why
@@ -1579,13 +1620,98 @@ print(_d["env_msg_failed"])
             # batch is all-or-nothing, so one bad row explains every row that did not land.
             # Measured 2026-11-01: this line read "1 failed" with that sentence thrown away
             # by `>/dev/null 2>&1`, and no record of which ref it was survived anywhere.
+            local _want=$_applied _verify=() _landed=0 _total=0 _missing=""
             if _patch_err=$(printf '%s' "$_patch" | openclaw config patch --stdin 2>&1)
             then
                 _env_msg="$_env_msg_ok"
             else
-                _failed=$_applied
-                _applied=0
-                _env_msg="$_env_msg_failed"
+                # A NON-ZERO EXIT IS NOT PROOF THAT NOTHING WAS WRITTEN. `config.patch`
+                # persists the file first and only then hot-applies it; when the Gateway
+                # cannot take the live reload it answers "<mode> saved but deferred: …",
+                # carries the persisted config in the error's details, and the batch IS on
+                # disk. Measured 2026-12-08 15:00 GMT: 10 refs were reported "NOT applied"
+                # while all 10 were present in openclaw.json and only the plugin reload was
+                # pending. Read the file back and let the EFFECT decide — the return code
+                # cannot (feedback without persistence runs in both directions).
+                mapfile -t _verify < <("${TAC_PYTHON:-python3}" - \
+                    "${OPENCLAW_CONFIG_PATH:-$HOME/.openclaw/openclaw.json}" "$_patch" <<'PYEOF'
+import json, os, re, sys
+
+cfg_path, patch_json = sys.argv[1], sys.argv[2]
+
+
+def load(path):
+    with open(path, encoding="utf-8") as handle:
+        raw = handle.read()
+    try:
+        return json.loads(raw)
+    except ValueError:
+        # openclaw.json is JSON5 (comments + trailing commas allowed)
+        stripped = re.sub(r"^\s*//.*$", "", raw, flags=re.M)
+        return json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped))
+
+
+def leaves(node, prefix=""):
+    """Every env-backed ref in the patch, keyed by its config dot-path."""
+    found = {}
+    if isinstance(node, dict):
+        if (node.get("source") == "env" and isinstance(node.get("id"), str)
+                and isinstance(node.get("provider"), str)):
+            found[prefix] = node
+        for key, value in node.items():
+            found.update(leaves(value, "{}.{}".format(prefix, key) if prefix else key))
+    return found
+
+
+def get(node, path):
+    for part in path.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+want = leaves(json.loads(patch_json))
+try:
+    cfg = load(os.path.expanduser(cfg_path))
+except (OSError, ValueError) as exc:
+    # Unreadable/unparseable: nothing can be SHOWN to have landed, so the caller reports
+    # the write as failed rather than guessing at a success it cannot witness.
+    print(0)
+    print(len(want))
+    print("")
+    print("[tac] could not re-read {} to verify the write ({})".format(cfg_path, exc),
+          file=sys.stderr)
+    raise SystemExit(0)
+missing = [path for path, ref in want.items() if get(cfg, path) != ref]
+print(len(want) - len(missing))
+print(len(want))
+print(",".join(missing))
+PYEOF
+)
+                _landed="${_verify[0]:-0}" _total="${_verify[1]:-0}" _missing="${_verify[2]:-}"
+                if (( _total > 0 && _landed == _total ))
+                then
+                    # PERSISTED; the live reload is what did not happen. The Gateway's own
+                    # sentence says it applies "after the retained plugin work finishes, or
+                    # after a Gateway restart", so this is not a failed write and the env
+                    # line describes the post-write config.
+                    _applied=$_total
+                    _deferred=1
+                    _env_msg="$_env_msg_ok"
+                elif (( _landed > 0 ))
+                then
+                    # Partial (the Gateway says "the outcome may be partial"): count what the
+                    # file actually holds, and name the rows that are absent.
+                    _applied=$_landed
+                    _failed=$(( _total - _landed ))
+                    _env_msg="$_env_msg_failed -- $_landed of $_total config ref write(s) landed"
+                    _env_msg+="; NOT applied: ${_missing:-unknown}"
+                else
+                    _applied=0
+                    _failed=$_want
+                    _env_msg="$_env_msg_failed$_failed_note"
+                fi
             fi
         else
             _env_msg="$_env_msg_ok"
@@ -1595,6 +1721,17 @@ print(_d["env_msg_failed"])
         if [[ -n "$_env_msg" ]]
         then
             __tac_info "Gateway env" "[$_env_msg]" "$C_Dim"
+        fi
+        if (( _deferred == 1 ))
+        then
+            # Not an error: the config file holds every ref. The CLI's own sentence names what
+            # is still pending (a plugin reload over retained work), and the refresh's restart
+            # step is the other half of the remedy the Gateway itself gives. ONE row: the first
+            # line is the whole explanation, and the rest would just repeat UNAVAILABLE.
+            local _deferred_why="${_patch_err%%$'\n'*}"
+            local _deferred_msg="persisted; the Gateway deferred the live reload"
+            _deferred_msg+=" (applies when the retained work finishes or on the next Gateway restart)"
+            __tac_info "SecretRef write" "[$_deferred_msg — $_deferred_why]" "$C_Warning"
         fi
     fi
 

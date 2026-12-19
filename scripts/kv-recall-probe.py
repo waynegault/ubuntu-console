@@ -42,7 +42,6 @@ REF: "The KV Cache Tax: Why Inference Servers Run Out of Memory Before Compute"
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import logging
 import os
@@ -53,12 +52,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tools import llm_client as _llm
+from tools.fsutil import atomic_write_text
+
 logger = logging.getLogger("kv-recall-probe")
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-_llm = importlib.import_module("tools.llm_client")
 
 # Bumping this invalidates nothing, but it IS recorded: a baseline measured by an older
 # probe is not comparable to a newer one, and the version is what makes that visible.
@@ -240,6 +239,13 @@ def run_plan(plan: ProbePlan, base_url: str, code: str, timeout: float) -> list[
 
 
 def recall_by_depth(results: list[DepthResult]) -> list[tuple[float, bool, int | None]]:
+    """Project results to (depth, hit, prompt_tokens) for plotting.
+
+    DELIBERATELY uncalled: this is the hand-verified known-dead control in
+    ``tools/kgraph-deadcode-sample.tsv``.  The certification bar needs at least one
+    true positive, so deleting this removes the control rather than cleaning the tree;
+    replace it with another sampled dead function if it ever has to go.
+    """
     return [(r.depth, r.hit, r.prompt_tokens) for r in results]
 
 
@@ -300,9 +306,8 @@ def record_baseline(path: Path, plan: ProbePlan, results: list[DepthResult]) -> 
     for result in results:
         key = (plan.model, plan.kv_type, f"{result.depth:.2f}")
         existing[key] = _row(plan, result)
-    path.parent.mkdir(parents=True, exist_ok=True)
     body = [BASELINE_HEADER] + [existing[k] for k in sorted(existing)]
-    path.write_text("\n".join(body) + "\n")
+    atomic_write_text(path, "\n".join(body) + "\n")
 
 
 def check_baseline(path: Path, plan: ProbePlan, results: list[DepthResult], tolerance: float) -> list[str]:

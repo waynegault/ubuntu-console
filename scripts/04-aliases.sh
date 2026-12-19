@@ -2,7 +2,13 @@
 # ─── Module: 04-aliases ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 39
+# Module Version: 40
+#   v40 (2026-12-11): `hf download` lands at the store's `<model>/<QUANT>/` convention
+#     (Wayne's rule), derived ONCE by tools/hf_local.py and used by this wrapper,
+#     `model download` and llm-pull.  A target that cannot be named (a bare repo, two
+#     --include globs, mixed quants, a name with no quant token) is REFUSED with the
+#     reason instead of writing the hub-cache layout; an explicit --local-dir is still
+#     honoured untouched.  Gated repos are pointed at `hf auth login`.
 #   v39 (2026-11-11): one canonical version line; the historical entries below
 #     are changelog only, so the loader sums this file once (inspection 13.4.3).
 #   v38 (2026-11-10): removed deprecated fgrep/egrep aliases (use grep -F / grep -E).
@@ -487,14 +493,39 @@ function __hf_warn() {
     printf 'hf: %s\n' "$*" >&2
 }
 
-# __hf_download_flat — route `<repo> --include <glob>` through llm-pull, FLAT.
+# __hf_download_include <repo> <include> <n_includes> <revision> <force> <n_files> <n_other>
+# ONE glob can name one quant; several globs (or positional files beside a glob) cannot
+# be placed into one directory without guessing.  Returns 0 when the download was
+# placed through llm-pull, 1 (having said why) when it is refused.
+function __hf_download_include() {
+    local _repo="$1" _include="$2" _n_includes="$3" _revision="$4" _force="$5"
+    local _n_files="$6" _n_other="$7" _target=""
+    if [[ "$_n_files" -eq 0 && "$_n_other" -eq 0 && "$_n_includes" -eq 1 ]]
+    then
+        if ! _target="$(__hf_target "$_repo" "$_include")"
+        then
+            __hf_warn "refusing this --include download: the target cannot be named (see above)"
+            return 1
+        fi
+        if __hf_download_target "$_repo" "$_include" "$_revision" "$_force" "$_target"
+        then
+            return 0
+        fi
+    fi
+    __hf_warn "refusing: more than one --include cannot name ONE <model>/<QUANT>;"
+    __hf_warn "pass a single --include, or an explicit --local-dir."
+    return 1
+}
+
+# __hf_download_target — route `<repo> --include <glob>` through llm-pull into
+# $LLAMA_MODEL_DIR/<target> (the <model>/<QUANT> tools/hf_local.py derived).
 # Returns 0 when llm-pull took the download, 1 when it could not and said why, so
-# hf() falls back to the CLI instead of dropping the flag silently.
-function __hf_download_flat() {
-    local _repo="$1" _include="$2" _revision="${3:-}" _force="${4:-0}"
+# hf() refuses instead of dropping the flag silently.
+function __hf_download_target() {
+    local _repo="$1" _include="$2" _revision="${3:-}" _force="${4:-0}" _target="${5:-}"
     local _pull=""
-    # "not on PATH" IS the branch: it warns by name below and returns 1 so hf() falls
-    # back to the CLI rather than dropping --include silently.
+    # "not on PATH" IS the branch: it warns by name below and returns 1 so hf() refuses
+    # instead of dropping --include silently.
     # swallow-ok: absence is the handled branch — warned by name, never silently dropped
     if ! _pull="$(command -v llm-pull 2>/dev/null)"
     then
@@ -502,7 +533,7 @@ function __hf_download_flat() {
     fi
     if [[ -z "$_pull" ]]
     then
-        __hf_warn "llm-pull is not on PATH, so this --include download cannot be flattened"
+        __hf_warn "llm-pull is not on PATH, so this --include download cannot be placed"
         return 1
     fi
     local -a _pull_args=("$_repo" "$_include")
@@ -514,21 +545,20 @@ function __hf_download_flat() {
     then
         _pull_args+=(--force)
     fi
-    __hf_warn "routing the --include download through llm-pull, flat into $LLAMA_MODEL_DIR"
-    LLM_MODELS_DIR="$LLAMA_MODEL_DIR" "$_pull" "${_pull_args[@]}"
+    __hf_warn "routing the --include download through llm-pull into $_target"
+    LLM_MODELS_DIR="$LLAMA_MODEL_DIR" LLM_PULL_TARGET="$_target" "$_pull" "${_pull_args[@]}"
 }
 
-# __hf_download_paths — send each repo-relative GGUF path through llm-pull.
-# `--local-dir` recreates the repo's own directory, so `Q2_0/x.gguf` lands NESTED
-# inside the store and `model scan` never sees it; llm-pull stages each file and
-# moves it flat.  Returns 0 when every path was flattened, 1 when one was not.
+# __hf_download_paths — send each repo-relative GGUF path through llm-pull, into
+# $LLAMA_MODEL_DIR/<target>.  `--local-dir` would recreate the repo's own tree; the
+# staged move is what puts the file where the lane expects it.
 function __hf_download_paths() {
-    local _repo="$1" _revision="$2" _force="$3"
-    shift 3
+    local _repo="$1" _revision="$2" _force="$3" _target="$4"
+    shift 4
     local _path
     for _path in "$@"
     do
-        if ! __hf_download_flat "$_repo" "$_path" "$_revision" "$_force"
+        if ! __hf_download_target "$_repo" "$_path" "$_revision" "$_force" "$_target"
         then
             return 1
         fi
@@ -563,23 +593,25 @@ function __hf_file_mode() {
     fi
 }
 
-# hf — the Hugging Face CLI, steered to the FLAT model store.
+# hf — the Hugging Face CLI, steered into <model>/<QUANT>/ in the active model store.
 #
-# `hf download` on its own writes the hub-cache layout under HF_HUB_CACHE: a
-# models--<org>--<repo>/ tree of blobs and symlinked snapshots.  The host profile sets
-# HF_HUB_CACHE to the model store itself (Wayne, 2026-11-02), so that download lands
-# NESTED inside ~/models/active and `model scan`'s non-recursive *.gguf glob never sees
-# it — the weights are on disk and no lane can be pointed at them.  `model download`
-# and `llm-pull` already place files flat; this wrapper makes the CLI do the same, so
-# the entry point stops deciding whether a model becomes visible.
+# A download that names no destination lands in the hub cache under HF_HUB_CACHE: a
+# models--<org>--<repo>/ tree of blobs and symlinked snapshots.  llama.cpp and
+# `model scan` do not want that layout, and Wayne's 2026-12-11 rule is the store's own
+# convention: `$LLAMA_MODEL_DIR/<model>/<QUANT>/` via --local-dir.
 #
-#   hf download <repo> <file.gguf>...    adds --local-dir "$LLAMA_MODEL_DIR"
-#   hf download <repo> <dir>/<file.gguf> routed through llm-pull (a repo path nests)
-#   hf download <repo> --include <glob>  routed through llm-pull (stage, then move flat)
-#   hf download <repo>                   passed through with a warning
+# The model/quant derivation lives ONCE in tools/hf_local.py (strict: it refuses
+# rather than guesses) and is called here, from `model download`, and from llm-pull.
 #
-# Other subcommands, and any call that already names --local-dir (llm-pull's own
-# staged download, or an explicit operator choice), are untouched.
+#   hf download <repo> <file.gguf>...    --local-dir "$LLAMA_MODEL_DIR/<model>/<QUANT>"
+#   hf download <repo> <dir>/<file.gguf> routed through llm-pull into the same target
+#   hf download <repo> --include <glob>  routed through llm-pull (ONE glob, stage + move)
+#   hf download <repo>                   REFUSED: a whole repo can hold several quants
+#   gated/private repos: run `hf auth login` once before the download.
+#
+# Other subcommands, non-GGUF names, non-model repo types, and any call that already
+# names --local-dir (llm-pull's own staged download, or an explicit operator choice)
+# are untouched.
 function hf() {
     if [[ "${1:-}" != "download" ]]
     then
@@ -588,7 +620,7 @@ function hf() {
     fi
 
     local -a _args=("${@:2}")
-    local _repo="" _include="" _revision="" _repo_type="model"
+    local _repo="" _include="" _revision="" _repo_type="model" _target=""
     local _explicit_local_dir=0 _force=0 _i=0 _n_includes=0
     local -a _files=() _other_flags=()
 
@@ -637,15 +669,8 @@ function hf() {
 
     if [[ -n "$_include" ]]
     then
-        if [[ ${#_files[@]} -eq 0 && ${#_other_flags[@]} -eq 0 && $_n_includes -eq 1 ]]
-        then
-            if __hf_download_flat "$_repo" "$_include" "$_revision" "$_force"
-            then
-                return
-            fi
-        fi
-        __hf_warn "this --include download falls back to hf's nested layout"
-        command hf download "${_args[@]}"
+        __hf_download_include "$_repo" "$_include" "$_n_includes" "$_revision" "$_force" \
+            "${#_files[@]}" "${#_other_flags[@]}"
         return
     fi
 
@@ -653,28 +678,51 @@ function hf() {
     then
         local _mode
         _mode="$(__hf_file_mode "${_files[@]}")"
-        if [[ "$_mode" == "path" ]]
+        if [[ -z "$_mode" ]]
         then
-            if __hf_download_paths "$_repo" "$_revision" "$_force" "${_files[@]}"
-            then
-                return
-            fi
-            __hf_warn "this path download keeps hf's nested layout"
+            # A non-GGUF name (config.json, a README) is not a model: leave it to hf.
             command hf download "${_args[@]}"
             return
         fi
-        if [[ "$_mode" == "flat" ]]
+        if ! _target="$(__hf_target "$_repo" "" "${_files[@]}")"
         then
-            __hf_warn "downloading flat into $LLAMA_MODEL_DIR (--local-dir)"
-            command hf download "${_args[@]}" --local-dir "$LLAMA_MODEL_DIR"
-            return
+            __hf_warn "refusing: this download cannot be placed under <model>/<QUANT> (see above)"
+            return 1
         fi
+        if [[ "$_mode" == "path" ]]
+        then
+            if __hf_download_paths "$_repo" "$_revision" "$_force" "$_target" "${_files[@]}"
+            then
+                return
+            fi
+            __hf_warn "refusing: a repo-relative download could not be moved into $_target"
+            return 1
+        fi
+        if ! mkdir -p "$LLAMA_MODEL_DIR/$_target"
+        then
+            __hf_warn "cannot create $LLAMA_MODEL_DIR/$_target"
+            return 1
+        fi
+        __hf_warn "downloading into $LLAMA_MODEL_DIR/$_target (--local-dir)"
+        command hf download "${_args[@]}" --local-dir "$LLAMA_MODEL_DIR/$_target"
+        return
     fi
 
-    __hf_warn "this download lands NESTED under ${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}"
-    __hf_warn "and \"model scan\" will not see it. Use llm-pull <repo> <glob> (subdirs,"
-    __hf_warn "sharded sets) or model download <repo>:<file>.gguf (a file at the repo root)."
-    command hf download "${_args[@]}"
+    __hf_warn "refusing: a bare repo download can hold several quants, so <model>/<QUANT> cannot be named."
+    __hf_warn "name the GGUF files (all shards), or pass ONE --include, or an explicit --local-dir."
+    __hf_warn "gated/private repos: run 'hf auth login' once before downloading."
+    return 1
+}
+
+# __hf_target <repo> [<include>] [<name>...] — <model>/<QUANT>, or a named refusal.
+# Delegates to the ONE adapter in 11e, which calls tools/hf_local.py.
+function __hf_target() {
+    if ! declare -F __tac_hf_target >/dev/null 2>&1
+    then
+        __hf_warn "the model module is not loaded, so <model>/<QUANT> cannot be derived"
+        return 1
+    fi
+    __tac_hf_target "$@"
 }
 
 # ---- System Maintenance ----

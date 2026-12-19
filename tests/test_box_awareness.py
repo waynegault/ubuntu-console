@@ -24,6 +24,7 @@ from tools.box import (
     compute_effective_vram_mb,
     detect_hardware_profile,
     get_hardware_profile,
+    list_profiles,
 )
 from tools.box.cli import main
 
@@ -35,19 +36,19 @@ def test_hardware_profiles_registry_contains_target_boxes() -> None:
     assert ASUS_RTX_SPARK_PROFILE.total_memory_mb == 131072
     assert ASUS_RTX_SPARK_PROFILE.serving.gpu_layers == 999
     assert ASUS_RTX_SPARK_PROFILE.serving.parallel_slots == 4
-    assert ASUS_RTX_SPARK_PROFILE.serving.primary_port == 18087
+    assert ASUS_RTX_SPARK_PROFILE.serving.primary_port == 18091
+    assert ASUS_RTX_SPARK_PROFILE.autotune_max_probe_ctx == 1048576
     assert DELL_XPS_PROFILE.memory_arch == MemoryArchitecture.DISCRETE
     assert DELL_XPS_PROFILE.total_memory_mb == 4096
     assert DELL_XPS_PROFILE.serving.gpu_layers == 24
     assert DELL_XPS_PROFILE.serving.thread_cap == 6
     assert DELL_XPS_PROFILE.serving.primary_port == 18081
+    assert DELL_XPS_PROFILE.autotune_max_probe_ctx == 65536
 
 
 def test_hardware_profile_is_frozen_and_validates_strictly() -> None:
     with pytest.raises(ValidationError):
-        # The ignore below is the point of this case: the assignment is illegal at
-        # run time (frozen model), and it must be attempted to prove that it is.
-        ASUS_RTX_SPARK_PROFILE.id = "mutated"  # type: ignore[misc]
+        setattr(ASUS_RTX_SPARK_PROFILE, "id", "mutated")
 
     with pytest.raises(ValidationError):
         PortAllocation(
@@ -127,6 +128,11 @@ def test_detect_hardware_profile_respects_overrides_and_cpu_markers(
 
     monkeypatch.setenv("TAC_HOST_CPU_OVERRIDE", "12th Gen Intel(R) Core(TM) i9-12900HK")
     assert detect_hardware_profile().id == "intel-xe-cuda"
+    from tools.box.profiles import resolve_profile
+
+    monkeypatch.delenv("TAC_HOST_PROFILE", raising=False)
+    monkeypatch.setenv("TAC_HOST_PROFILE_FILE", "/nonexistent/profile")
+    assert resolve_profile().id == "intel-xe-cuda"
 
 
 def test_compute_effective_vram_mb_for_unified_and_discrete(
@@ -145,7 +151,7 @@ def test_cli_export_query_and_detect(capsys: pytest.CaptureFixture[str]) -> None
     assert main(["--profile", "asus-n1n-rtx-spark", "export-env"]) == 0
     out = capsys.readouterr().out
     assert 'export TAC_HOST_PROFILE_ID="asus-n1n-rtx-spark"' in out
-    assert 'export LLM_SERVICE_PORT="18087"' in out
+    assert 'export LLM_SERVICE_PORT="18091"' in out
 
     assert main(["--profile", "intel-xe-cuda", "query", "serving.primary_port"]) == 0
     assert capsys.readouterr().out.strip() == "18081"
@@ -208,6 +214,9 @@ SHARED_FACTS: dict[str, Callable[[HardwareProfile], object]] = {
     "TAC_HOST_PRIMARY_LANE": lambda p: p.lanes[0].unit_name,
     "LLM_AUTOTUNE_CENSUS": lambda p: p.autotune_census,
     "LLM_AUTOTUNE_CENSUS_MAX_MIB": lambda p: p.autotune_census_max_mib,
+    "LLAMA_MAX_PROBE_CTX": lambda p: p.autotune_max_probe_ctx,
+    "LLAMA_CTX_WINDOW": lambda p: p.serving.context_window,
+    "LLAMA_MAX_CTX_SIZE": lambda p: p.serving.max_context_window,
 }
 
 # Facts a conf deliberately does not declare.  The XPS derives its store from
@@ -253,3 +262,17 @@ def test_lane_sets_match_between_conf_and_python(profile_id: str) -> None:
     from_conf = sorted((line.split("|")[0], int(line.split("|")[1])) for line in raw.splitlines() if "|" in line)
     from_python = sorted((lane.unit_name, lane.port) for lane in profile.lanes)
     assert from_conf == from_python, f"{profile_id}: conf={from_conf} profiles.py={from_python}"
+
+
+def test_quant_policy_helpers_agree_with_the_rating() -> None:
+    """Detects: a helper that inverts or ignores its own rating rules."""
+    policy = ASUS_RTX_SPARK_PROFILE.quant_policy
+    assert policy.is_recommended("Q8_0")
+    assert not policy.is_discouraged("Q8_0")
+    assert policy.is_discouraged("Q3_K_S")
+    assert not policy.is_recommended("Q3_K_S")
+
+
+def test_list_profiles_returns_both_declared_boxes() -> None:
+    """Detects: a profile added to the conf layer but not to the registry."""
+    assert {profile.profile_id for profile in list_profiles()} == set(PROFILES)

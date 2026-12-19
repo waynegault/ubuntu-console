@@ -190,12 +190,27 @@ def _is_interactive_runner() -> bool:
 def heavy_job_wait_s() -> int:
     """How long this session queues for the heavy-job lock.
 
-    An hour for every runner: that is the 2026-11-04 ruling — a panel run WAITS behind a
-    heavy job instead of competing with it, and giving up is `bin/heavy-job`'s own
-    ``--timeout`` contract, not the default here.  `TAC_HEAVY_JOB_WAIT_S` overrides it for
-    a caller that would rather fail fast than queue.
+    An HOUR for a terminal or CI run: Wayne's 2026-11-04 ruling — such a run waits behind
+    a heavy job instead of competing with it, and giving up is `bin/heavy-job`'s own
+    ``--timeout`` contract, not the default here.
+
+    A VS Code PANEL run gets a short leash instead (Wayne, 2026-12-07, reversing the panel
+    half of that ruling).  The panel streams nothing while a collection-time wait runs, so
+    an hour-long queue is indistinguishable from a hung run — measured 2026-12-07 on this
+    box, where a live `model bench` held the lock and every BATS selection in the Testing
+    panel sat silent.  It still never competes with the job; it now SAYS so within two
+    minutes, naming the holder, which is what makes the reason actionable instead of
+    invisible.
+
+    `TAC_HEAVY_JOB_WAIT_S` overrides both bounds; `TAC_HEAVY_JOB_WAIT_S_PANEL` tunes the
+    panel bound alone.
     """
-    return int(os.environ.get("TAC_HEAVY_JOB_WAIT_S", "3600"))
+    override = os.environ.get("TAC_HEAVY_JOB_WAIT_S")
+    if override:
+        return int(override)
+    if _is_interactive_runner():
+        return int(os.environ.get("TAC_HEAVY_JOB_WAIT_S_PANEL", "120"))
+    return 3600
 
 
 def acquire_heavy_job_lock(
@@ -235,7 +250,7 @@ def acquire_heavy_job_lock(
         # box to this session rather than to the previous holder.
         started = datetime.now().astimezone().isoformat(timespec="seconds")
         os.ftruncate(fd, 0)
-        os.write(fd, f"pid={os.getpid()} started={started} cmd={owner}\n".encode())
+        os.write(fd, f"class=batch pid={os.getpid()} started={started} cmd={owner}\n".encode())
         return fd
 
 
@@ -264,7 +279,10 @@ def ensure_heavy_job_session(
     global _HEAVY_JOB_FD
     if _HEAVY_JOB_FD is not None:
         return
-    if collect_only or os.environ.get("HEAVY_JOB_HELD"):
+    # Class-aware: measure/batch (legacy "1" = measure) already hold the main
+    # lock this session needs; a serve ancestor does not, so fall through and
+    # take main beside it — the pair then reads as measure below.
+    if collect_only or os.environ.get("HEAVY_JOB_HELD") in ("measure", "batch", "1"):
         return
     if not any(_is_bats_item(item) for item in items):
         return
@@ -286,11 +304,39 @@ def ensure_heavy_job_session(
     try:
         _HEAVY_JOB_FD = acquire_heavy_job_lock(lock_path, wait_s, owner, announce=_announce)
     except HeavyJobBusy as exc:
-        pytest.exit(
-            f"heavy-job: {exc}\nheavy-job: refusing to start a saturating run beside it — see `bin/heavy-job --status`",
-            returncode=3,
+        # A BUSY BOX NARROWS THE SELECTION; IT DOES NOT CANCEL IT (measured 2026-12-13).
+        # This used to `pytest.exit(..., returncode=3)` for the WHOLE session, so a VS Code
+        # selection that carried one BATS-bridge case plus ten pure-Python cases ran NOTHING
+        # while a live sweep held the lock — the panel showed "0 test(s), exit 3" and the ten
+        # cases that never touch the card were lost with the one that needed it.  The lock
+        # exists to keep a measurement uncontended, and only BATS items saturate: so those are
+        # skipped BY NAME with the holder quoted, and the rest run.
+        #
+        # An all-BATS selection keeps the old refusal, because then nothing could run and a
+        # silent zero would read as a pass.  Returncode 3 still means NOT-RUN.
+        bats_items = [i for i in items if _is_bats_item(i)]
+        other_items = [i for i in items if not _is_bats_item(i)]
+        if not other_items:
+            pytest.exit(
+                f"heavy-job: {exc}\n"
+                "heavy-job: refusing to start a saturating run beside it — see `bin/heavy-job --status`.\n"
+                f"heavy-job: this run gave up after {wait_s}s; TAC_HEAVY_JOB_WAIT_S=<seconds> raises the bound.",
+                returncode=3,
+            )
+        for _item in bats_items:
+            _item.add_marker(pytest.mark.skip(reason=f"heavy-job: the box is held by {exc}"))
+        print(
+            f"heavy-job: {len(bats_items)} BATS case(s) skipped — the box is held;"
+            f" ran the {len(other_items)} that need no GPU."
+            f" Holder: {_holder_text(lock_path) or 'unnamed'}",
+            file=sys.stderr,
+            flush=True,
         )
-    os.environ["HEAVY_JOB_HELD"] = "1"
+        return
+    # Inside serve, taking main completes the pair: both locks held = measure.
+    os.environ["HEAVY_JOB_HELD"] = (
+        "measure" if os.environ.get("HEAVY_JOB_HELD") == "serve" else "batch"
+    )  # saturating, not measuring: serving runs beside a plain batch
     config.add_cleanup(_release_heavy_job_session)
 
 
@@ -300,6 +346,80 @@ def _release_heavy_job_session() -> None:
     if _HEAVY_JOB_FD is not None:
         release_heavy_job_lock(_HEAVY_JOB_FD)
         _HEAVY_JOB_FD = None
+
+
+def _bridge_names() -> set[str] | None:
+    """Every test name the BATS bridge defines, hand-written and generated alike.
+
+    The module namespace IS that set: one function per generated id is installed into
+    ``globals()`` beside the bridge's own cases.  Reading it here, rather than
+    re-implementing the sanitiser and the digest, is what stops the two drifting.
+    None means "cannot tell", and the caller then leaves the selection alone: a stale id
+    must not become a dropped id on a guess.
+    """
+    try:
+        import test_bats_bridge as bridge
+    except ImportError as exc:
+        # Stated, not swallowed: an unimportable bridge is collection's failure to report,
+        # and dropping ids on a guess would hide it.  The selection is left alone.
+        print(
+            f"[pytest] cannot import the BATS bridge ({exc}) - leaving the selection unfiltered",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return set(vars(bridge))
+
+
+def _stale_bridge_ids(args: list[str]) -> list[str]:
+    """The args that name a bridged test the bridge no longer defines.
+
+    Scope is deliberately narrow.  Only ``test_bats_bridge.py::<name>`` args are
+    considered, because those are the ids an editor CACHES; a missing id for any other
+    module is a real mistake and must still stop the run.
+    """
+    candidates = [arg for arg in args if _names_bridge(arg)]
+    if not candidates:
+        return []
+    live = _bridge_names()
+    if live is None:
+        return []
+    return [arg for arg in candidates if arg.partition("::")[2] not in live]
+
+
+def _names_bridge(arg: str) -> bool:
+    """True for ``<...>/test_bats_bridge.py::<name>``, whatever form the path takes."""
+    return "::" in arg and Path(arg.partition("::")[0]).name == "test_bats_bridge.py"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Drop a bridged node id that no longer exists, instead of aborting the whole run.
+
+    Measured 2026-12-10: the VS Code Testing panel asked for 104 saved ids, and one of
+    them — ``..._exclusive_with_no_census_the_byte_bound_is_unchanged`` — no longer
+    existed because that BATS case was RENAMED ("exclusive: a shared-memory box keeps
+    the byte bound") in the same commit that changed its behaviour.  The bridge's ids are
+    stem + case name, so a rename moves the id, and pytest answered the stale one with
+    "ERROR: not found" and **exit 4 before running any of the other 103**.  The same
+    class is recorded in the bridge's own docstring (2026-09-15, a truncated id VS Code
+    still held): an editor's cache is not a test failure, and it must not stand in for
+    the run.
+
+    The drop is SAID, never silent: each stale id is printed by name, so a case that
+    really did vanish is visible rather than quietly losing coverage.
+    """
+    args = list(config.args)
+    stale = _stale_bridge_ids(args)
+    if not stale:
+        return
+    drop = set(stale)
+    config.args = [arg for arg in args if arg not in drop]
+    for arg in stale:
+        print(
+            f"[pytest] dropped a stale bridged node id (that BATS case was renamed or removed): {arg}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
@@ -341,14 +461,14 @@ def pytest_collection_modifyitems(session: pytest.Session, config: pytest.Config
     ``args=['tests', 'nas/butler/openclaw/salus-it500/tests']`` (measured), which is why
     the coverage is asked as "are the collector dirs exactly those".
     """
-    config._tac_collected = {item.nodeid for item in items}  # type: ignore[attr-defined]
+    setattr(config, "_tac_collected", {item.nodeid for item in items})
     inipath = config.inipath
     dirs = getattr(session, "_initialpaths", ())
     if inipath is None:
-        config._tac_whole_tree = False  # type: ignore[attr-defined]
+        setattr(config, "_tac_whole_tree", False)
         return
     testpaths = {str(inipath.parent / path) for path in config.getini("testpaths")}
-    config._tac_whole_tree = bool(dirs) and {str(d) for d in dirs} == testpaths  # type: ignore[attr-defined]
+    setattr(config, "_tac_whole_tree", bool(dirs) and {str(d) for d in dirs} == testpaths)
 
 
 def _prune_vanished_nodeids(session: pytest.Session) -> None:
@@ -511,7 +631,7 @@ def _load_durations() -> dict[str, list[float]]:
         import json
 
         return json.loads(path.read_text(encoding="utf-8"))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return {}
 
 

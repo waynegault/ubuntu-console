@@ -1,6 +1,25 @@
 # docs/inspection.md §18.3 count ratchet — see tools/count-ratchet.sh
 # id<TAB>count.  A count may FALL freely; raising one is a deliberate act.
 #
+# 2026-12-11: 8.1.8 280 -> 291, 4.2.4 21 -> 24, 9.5 115 -> 119, 9.7 74 -> 85, 10.4 40 -> 43 and 10.7 264 -> 265 — CORPUS GROWTH from the 2026-12-10
+# library split (0dd7ef3b: _tac-lib-{gpu,ci,cleanroom}.sh + scripts/11g-llm-bench.sh), not
+# drift from this change: the commit that normalised the duplicate module headers only
+# DELETED nine comment lines, and the corpus measured 291/24 before it and after it.  The
+# eleven long lines live in the extracted modules and the three case blocks without a `*)`
+# arm arrived with the same extraction.  Measured with the counter, not `--update`, and
+# deliberately raised here so a single-row change does not have to rewrite another lane's
+# freshly extracted code.
+#
+# 2026-12-10: 10.7 263 -> 264 — CORPUS GROWTH, not drift.  bin/llama-lane-retry.sh is a
+# new tool writing to stderr on four paths (no declared lane, a deferred heavy job, the
+# arbiter's refusal, a failed start); its five hand-written redirects were routed through
+# one warn() helper at the source, so the +1 is that helper's OWN definition line — the
+# irreducible site this counter's header documents (the bin/git-commit and bin/llm-pull
+# precedents).  Measured with the counter after the change, not `--update`: its first cut
+# read +3 (4.2.4 +1 from a one-arm `case`, 9.7 +3 with no comments on the refusal codes,
+# 10.7 +2); the case became an `if` (nothing to default), every non-0/1 code carries a
+# reason, and 10.7 is the helper's own line.
+#
 # 2026-11-12 (latest): 10.7 252 -> 253 — CORPUS GROWTH, not drift.  bin/git-commit is a
 # new shell tool (the wrapper that owns git's -F/-- ordering).  Every refusal goes through
 # one warn() helper, so the +1 is that helper's OWN definition line — the irreducible site
@@ -272,13 +291,29 @@
 # Its absolute-path `case` states why it has no `*)` arm.  The rises are NOT drift: the
 # two files this change also edited FELL (tools/run-tests.sh 9.7 2 -> 1, 10.7 3 -> 2;
 # tools/test-state-sandbox.sh's own 9.7 4 -> 0, 10.7 3 -> 1).  Hand-edited, not --update.
-4.2.4	21
-4.2.6	9
+# 2026-12-13: 8.1.8 291 -> 284 — tightened after scripts/autotune-model.sh v213
+# migrated pure decision math, failure regexes, and HTTP/SSE probes to tools/autotune/.
+# Hand-edited, not --update.
+# 2026-12-13 (v2): 9.5 119 -> 118 — documented add_orphan() in tools/clean-orphans.sh v7.
+# Hand-edited, not --update.
+# 2026-12-13 (v3): 8.1.8 284 -> 279, 9.5 118 -> 117 — tightened after scripts/autotune-model.sh
+# v215 wrapped long smi/warmup lines and documented _cuda_stall_reset(). Hand-edited, not --update.
+# 2026-12-17: 8.1.8 279 -> 280 — CORPUS GROWTH from a PEER lane's two commits (aeba9f49 and
+# 7f299637, author Finn), not drift from this change-set: the re-baseline commit touches no
+# shell code.  scripts/02-error-handling.sh gained a 148-char `sed -e 's|(net…` line and
+# tests/unit/49-error-handling-redaction.bats a 124-char `run bash -c "…` line; the counter rose
+# by exactly one across those two, and the gate refused every push stacked on top until this
+# row moved.  Hand-edited, not --update.
+# 2026-12-19: 9.5 119 -> 118 and 10.7 272 -> 268 TIGHTENED to the tree after the
+# heavy-job lock-classes merge (abc882b3) — both counters FELL in that merge, and a
+# baseline above the tree is a raised floor. Hand-edited rows, measured by the counter.
+4.2.4	25
+4.2.6	8
 4.3.6	31
 6.7	106
-8.1.8	286
-9.5	115
-9.7	82
-10.4	40
-10.7	259
+8.1.8	281
+9.5	118
+9.7	87
+10.4	43
+10.7	268
 10.8	0

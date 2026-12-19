@@ -51,6 +51,9 @@ scripts/build/
 scripts/dist/
 scripts/*.egg-info/
 scripts/*.egg
+# Root packaging output: the kgraph distribution is built from the root pyproject.toml,
+# so a wheel build leaves build/ beside it (measured 2026-12-13, 1.1 MB of copied tools/).
+/build/
 
 # CMake / llama.cpp build output (built locally via llm-build, never tracked)
 CMakeCache.txt
@@ -101,9 +104,6 @@ benchmark*.html
 *_sanitized.json
 GRAPH_REPORT*.md
 .graphignore_*audit*.md
-
-# graphify knowledge-graph output (generated; rebuilt by `graphify update .`)
-graphify-out/
 
 # Runtime lock files — flock targets, never source.  bin/heavy-job's default lock
 # lives outside the repo (/tmp/heavy-job.lock), but a HEAVY_JOB_LOCK, a bench lock

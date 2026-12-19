@@ -42,14 +42,25 @@ _GROUP_STOP_GRACE_S = 5.0
 # suites exist or what bounds them.  tests/_bats_suites.py parses it and rejects a
 # malformed row, a suite whose glob matches nothing, and a file matched by two rows.
 #
-# per_test_timeout_s   bounds ONE case.  It is the process timeout for a filtered
-#                      run and BATS_TEST_TIMEOUT for a whole-file run, so a hung
-#                      case is still reported as that case failing and the rest of
-#                      the file still produces results.
+# per_test_timeout_s   bounds ONE case.  It is passed to BATS as BATS_TEST_TIMEOUT, so a
+#                      hung case is reported as that case failing and the rest of the file
+#                      still produces results.  A FILTERED run's OS-process budget is this
+#                      value plus _FILTERED_PROCESS_OVERHEAD_S, so the wrapper's own fixed
+#                      cost (bats startup, setup_file) is never charged to the case.
 # whole_file_timeout_s bounds a whole-file run of every case in the suite, so it is
 #                      a different quantity from the per-test figure and must not be
 #                      compared with it.
 #
+# FILTERED PROCESS HEADROOM.  A filtered run's OS-process budget is the case's own
+# per_test_timeout_s PLUS this, because the process must also pay bats startup and the
+# file's setup_file before the case begins.  Measured 2026-11-18: with the process budget
+# equal to the case budget, the escaped-quote case (120s) failed at 120s on a busy box and
+# passed in 15.9s alone, and two e2e cases (300s) timed out behind a CI suite and a panel
+# session, then passed in one 725.71s run that had queued ~12 minutes first.  120s covers
+# the ~8.8s-per-spawn fixed cost with a wide margin while keeping a genuinely hung case
+# bounded; BATS_TEST_TIMEOUT still bounds the CASE itself, unchanged.
+_FILTERED_PROCESS_OVERHEAD_S = 120
+
 # The suite's marker is resolved by NAME from that same row, which is what makes the
 # table's marker column load-bearing: pytest.ini registers every name it can hold, so
 # a typo is the --strict-markers collection error that names it rather than a silent
@@ -78,6 +89,57 @@ def _decode_bash_double_quoted(name: str) -> str:
     return _BASH_DQ_ESCAPE.sub(lambda m: "" if m.group(1) == "\n" else m.group(1), name)
 
 
+# A heredoc body is DATA, not code: an `@test "name" {` line INSIDE one is fixture text written into
+# a sandbox file, and scanning it fabricates a case that never runs. Measured 2026-12-12:
+# tests/unit/108-stub-seams.bats writes `@test "example" {` into $SANDBOX/tests/a.bats four times, and
+# the extractor reported four cases all named "example" - the generated ids collided and collection
+# aborted for the whole suite ("duplicate generated test id ..._example").
+# A HEREDOC, NOT A HERESTRING (2026-12-12).  The pattern used to read `<<-?`, which also
+# matches the `<<<` of `__model_archive 4 <<< "y"` — measured in
+# tests/unit/14-registry-identity.bats, where that herestring opened a "heredoc" tagged `y`
+# that never closed, blanking nine @test declarations (parsed 33 against bats' 42).  A
+# herestring is not a heredoc: its operand is a line of shell, not a body.
+_HEREDOC_OPEN = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+# WHERE THE OPENER ENDS (2026-12-12).  A `<<` is a heredoc only when its tag is the last
+# thing on the line, or is followed by a command separator or a redirection.  Measured over
+# every suite: 518 of 518 real openers end their line and two are backgrounded (` &`).  The
+# bare pattern also matched two NON-openers, one of which blanked real cases:
+#   * `(( x << n ))` — a bitshift, whose operand `n` opened a phantom heredoc that never
+#     closed and hid every @test below it (the shape of the 14-registry-identity defect,
+#     one level deeper);
+#   * `awk "/<<'PS1'/{f=1;next} ..."` in tests/unit/60-wsl-restart.bats — a quoted awk
+#     program whose text parsed as an opener tagged PS1.
+# `)` is deliberately NOT allowed after the tag: it is arithmetic, never a heredoc, because
+# a command substitution's own `)` sits on the line AFTER the terminator.
+_HEREDOC_TAIL = re.compile(r"[ \t]*(?:[|&;<>].*)?$")
+
+
+def _strip_heredocs(text: str) -> str:
+    """Return *text* with every heredoc body blanked out, preserving the line count."""
+    out: list[str] = []
+    tag: str | None = None
+    for line in text.splitlines():
+        if tag is not None:
+            if line.strip() == tag:
+                tag = None
+            out.append("")
+            continue
+        out.append(line)
+        # A SHELL COMMENT IS NOT A HEREDOC OPENER (2026-12-12).  Measured in this suite:
+        # tests/unit/08-autotune-workload.bats:1936 documents the probe as "between
+        # `parsed=$(...<< 'PYEOF'` and its PYEOF", so the opener inside that comment was
+        # taken as real, no closing line ever appeared, and every @test from 1992 to EOF
+        # was blanked — parsed 74 against bats' 81.  The oracle below caught it, which is
+        # what it is for; this line is what stops it recurring.
+        if line.lstrip().startswith("#"):
+            continue
+        m = _HEREDOC_OPEN.search(line)
+        if m and _HEREDOC_TAIL.match(line[m.end() :]):
+            tag = m.group(2)
+    return "\n".join(out)
+
+
 def _parse_bats_tests(bats_file: Path, *, raw: bool = False) -> list[str]:
     """Extract individual @test names from a .bats file.
 
@@ -104,7 +166,7 @@ def _parse_bats_tests(bats_file: Path, *, raw: bool = False) -> list[str]:
     added the digest moved with it and VS Code went on asking for the old id — the names
     here are otherwise identical, so no editor should see the difference.
     """
-    text = bats_file.read_text(encoding="utf-8")
+    text = _strip_heredocs(bats_file.read_text(encoding="utf-8"))
     names: list[str] = []
     for m in re.finditer(r'^[ \t]*@test[ \t]+(["\'])(.*?)\1[ \t]*\{', text, re.MULTILINE):
         name = m.group(2)
@@ -112,17 +174,6 @@ def _parse_bats_tests(bats_file: Path, *, raw: bool = False) -> list[str]:
             name = _decode_bash_double_quoted(name)
         names.append(name)
     return names
-
-
-def _timeout_tail(exc: subprocess.TimeoutExpired) -> tuple[list[str], list[str]]:
-    stdout_tail: list[str] = []
-    stderr_tail: list[str] = []
-    for attr, dst in [("output", stdout_tail), ("stderr", stderr_tail)]:
-        raw = getattr(exc, attr, None)
-        if raw is not None:
-            out: str = raw.decode() if isinstance(raw, bytes) else raw
-            dst.extend(out.splitlines()[-40:])
-    return stdout_tail, stderr_tail
 
 
 def _read_temp_files(tf_out, tf_err) -> tuple[str, str]:
@@ -149,18 +200,18 @@ def _kill_process_group(pid: int) -> None:
     """
     try:
         pgid = os.getpgid(pid)
-    except ProcessLookupError, OSError:
+    except (ProcessLookupError, OSError):
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pgid, sig)
-        except ProcessLookupError, OSError:
+        except (ProcessLookupError, OSError):
             return
         deadline = time.monotonic() + _GROUP_STOP_GRACE_S
         while time.monotonic() < deadline:
             try:
                 os.killpg(pgid, 0)
-            except ProcessLookupError, OSError:
+            except (ProcessLookupError, OSError):
                 return
             time.sleep(0.25)
 
@@ -193,12 +244,16 @@ def _run_bats(
     if filter_pattern is not None:
         cmd += ["--filter", filter_pattern]
 
-    timeout_bin = "/usr/bin/timeout" if os.path.exists("/usr/bin/timeout") else None
-    if timeout_bin is None and os.path.exists("/bin/timeout"):
-        timeout_bin = "/bin/timeout"
-    if timeout_bin is not None:
-        cmd = [timeout_bin, "-k", "5", str(timeout_s + 15)] + cmd
-
+    # ONE BOUND, AND IT IS THE PYTHON ONE (2026-12-12).  This used to wrap the command in
+    # `timeout -k 5 (timeout_s + 15)` while waiting only `timeout_s`, so the wrapper could
+    # never expire: its SIGTERM and its `-k 5` escalation were dead code, and the
+    # `returncode == 124` translation could only fire for a suite that exited 124 itself —
+    # which it would then have misreported as a timeout.  The escalation that DOES work is
+    # _kill_process_group: SIGTERM to the whole session, up to the grace period, then
+    # SIGKILL, which is the same graceful-then-hard sequence the wrapper was there to give
+    # bats (it gets its grace period to run the EXIT trap and clean up its run directory).
+    # With no wrapper, 124 can only mean bats or a case exited 124, so it is reported as
+    # that process's own status — never rewritten as a timeout.
     with (
         tempfile.NamedTemporaryFile(mode="w+", suffix=".bats-stdout", delete=False) as tf_out,
         tempfile.NamedTemporaryFile(mode="w+", suffix=".bats-stderr", delete=False) as tf_err,
@@ -230,10 +285,7 @@ def _run_bats(
                 except OSError:
                     pass
 
-    returncode = proc.returncode
-    if returncode == 124:
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s, output=stdout_data, stderr=stderr_data)
-    return subprocess.CompletedProcess(cmd, returncode, stdout_data, stderr_data)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout_data, stderr_data)
 
 
 # TAP line shapes bats 1.11.1 emits under `--timing`, taken from real output:
@@ -394,7 +446,19 @@ def _run_and_cache_bats(
     # Retry once before giving up so these flakes don't fail the build.
     for _attempt in range(2):
         try:
-            result = _run_bats(bats_file, per_test_timeout_s, filter_pattern=filter_)
+            # The PROCESS budget, not the case budget (measured 2026-11-18).  It was
+            # `per_test_timeout_s`, so the OS timeout equalled the case's own allowance and
+            # anything spent before the case began was charged to it.  Measured: the
+            # escaped-quote case has a 120s budget and failed at 120s while the box was
+            # busy, then passed in 15.9s alone; and two e2e cases with 300s budgets timed
+            # out while a CI suite and a panel session held heavy-job, then passed in one
+            # 725.71s run that had itself queued ~12 minutes.  `_run_bats` adds bats
+            # startup plus the file's setup_file on top of the case, and a filtered launch
+            # from the panel pays that every time, so the process needs its own headroom.
+            # BATS_TEST_TIMEOUT still bounds the CASE exactly as before — this only stops
+            # the wrapper's fixed cost from being charged against the case.
+            _process_timeout_s = per_test_timeout_s + _FILTERED_PROCESS_OVERHEAD_S
+            result = _run_bats(bats_file, _process_timeout_s, filter_pattern=filter_)
         except subprocess.TimeoutExpired:
             # Only the requested case is blamed: the other cases in the file were
             # never asked for, and recording them as failed would turn one hung
@@ -608,6 +672,26 @@ def test_bridge_generates_one_distinct_test_per_bats_case() -> None:
     )
 
 
+def test_resolve_bats_skips_broken_wrapper_missing_libexec(tmp_path, monkeypatch) -> None:
+    """A half-installed ~/.local/bin/bats wrapper whose ../libexec/bats-core/bats is missing must be rejected."""
+    broken_bin = tmp_path / "bin"
+    broken_bin.mkdir(parents=True)
+    wrapper = broken_bin / "bats"
+    wrapper.write_text(
+        '#!/usr/bin/env bash\nexec "$BATS_ROOT/libexec/bats-core/bats" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    assert _bats_suites._is_usable_bats(wrapper) is False
+
+    libexec = tmp_path / "libexec" / "bats-core"
+    libexec.mkdir(parents=True)
+    real_core = libexec / "bats"
+    real_core.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    real_core.chmod(0o755)
+    assert _bats_suites._is_usable_bats(wrapper) is True
+
+
 def test_bridge_parse_matches_bats_count() -> None:
     """The parser's case count must equal `bats --count` for every suite.
 
@@ -737,6 +821,34 @@ def test_a_bridged_cases_duration_is_judged_by_its_tap_time_not_the_files_run(mo
     assert conftest._record_duration(noisy, 0.009) is None
 
 
+def test_a_nonzero_suite_exit_is_returned_not_raised_as_a_timeout(tmp_path: Path, monkeypatch) -> None:
+    """Only OUR bound makes a timeout; a suite's own 124 is its status.
+
+    `_run_bats` used to wrap the command in `timeout -k 5 (timeout_s + 15)` and wait only
+    `timeout_s`, so the wrapper never fired and `returncode == 124` could only come from
+    bats itself — which was then rewritten as a TimeoutExpired and reported as a hung file.
+    The bound is now the Python wait alone, so a 124 is returned with whatever TAP the run
+    produced.  A stub runner is used because a real suite cannot be made to exit 124
+    honestly: bats converts a case's own `exit 124` into a normal failure report.
+
+    Fails on the wrapped code, where this raises TimeoutExpired for a run that finished.
+    """
+    stub = tmp_path / "bats"
+    stub.write_text(
+        "#!/usr/bin/env bash\nprintf '1..1\\nok 1 a case in 1ms\\n'\nexit 124\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    probe = tmp_path / "probe.bats"
+    probe.write_text('@test "a case" {\n    true\n}\n', encoding="utf-8")
+
+    monkeypatch.setattr("test_bats_bridge.BATS_EXECUTABLE", str(stub))
+    result = _run_bats(probe, 60)
+
+    assert result.returncode == 124
+    assert "ok 1 a case" in result.stdout
+
+
 def test_bridge_parse_decodes_a_quoted_name_the_way_bats_reports_it(tmp_path) -> None:
     """An escaped quote in a name must still match bats' own TAP line.
 
@@ -783,19 +895,24 @@ def test_filtered_run_matches_a_case_whose_name_carries_an_escaped_quote() -> No
         pytest.skip("bats executable not found")
     bats_file = REPO_ROOT / "tests" / "unit" / "32-report-rows-safety.bats"
     pairs = [
-        (name, raw)
-        for stem, name, raw, _marker, _per_s, _file_s in _INDIVIDUAL_TESTS
+        (name, raw, per_s, file_s)
+        for stem, name, raw, _marker, per_s, file_s in _INDIVIDUAL_TESTS
         if stem == bats_file.stem and "\\" in raw
     ]
     assert pairs, "expected the quoted case to be in the generated table"
-    decoded, raw = pairs[0]
+    decoded, raw, per_test_timeout_s, file_timeout_s = pairs[0]
     assert decoded != raw
 
     _bats_results_cache.pop(bats_file.stem, None)
+    # The budgets come from the SUITE TABLE, never a literal (measured 2026-11-18).  This
+    # call passed `120, 600` while tests/bats-suites.tsv declares `300 900` for
+    # `tests/unit/*.bats`, so the case ran under a budget stricter than the one the repo
+    # gives it and the panel failed at 120s on a busy box while the same case passes in
+    # ~12s alone.  A hardcoded bound here also drifts silently if the table moves.
     results = _run_and_cache_bats(
         bats_file,
-        120,
-        600,
+        per_test_timeout_s,
+        file_timeout_s,
         test_name=decoded,
         run_whole_file=False,
         filter_name=raw,
@@ -839,7 +956,7 @@ def test_kill_process_group_reaps_a_child_that_outlives_the_leader(
     finally:
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError, OSError:
+        except (ProcessLookupError, OSError):
             pass
         proc.wait(timeout=10)
 
@@ -876,3 +993,205 @@ def test_bats_executable_is_resolved_by_absolute_path() -> None:
         pytest.skip("bats executable not found")
     assert os.path.isabs(BATS_EXECUTABLE)
     assert os.access(BATS_EXECUTABLE, os.X_OK)
+
+
+def test_filtered_run_gives_the_process_more_budget_than_the_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A filtered run's OS timeout must EXCEED the case's own allowance.
+
+    Catches: the process budget being the case budget, which charges the wrapper's fixed
+    cost (bats startup plus the file's setup_file) against the case.  Measured 2026-11-18:
+    the escaped-quote case carries a 120s budget and failed at exactly 120s on a busy box
+    while passing in 15.9s alone, and two e2e cases with 300s budgets timed out behind a
+    CI suite and a panel session — then passed in a single 725.71s run that had itself
+    queued roughly twelve minutes before the first case started.
+
+    The expected relationship comes from the wrapper's own contract, not from the code
+    under test: BATS_TEST_TIMEOUT is what bounds the CASE, so the process must be given
+    strictly more or the two are the same quantity by construction.
+    """
+    bats_file = REPO_ROOT / "tests" / "unit" / "32-report-rows-safety.bats"
+    seen: list[int] = []
+    decoded = _parse_bats_tests(bats_file)[0]
+
+    def _recording_run_bats(file: Path, timeout_s: int, **_: object) -> subprocess.CompletedProcess[str]:
+        seen.append(timeout_s)
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=f"1..1\nok 1 {decoded} in 1ms\n", stderr="")
+
+    monkeypatch.setattr("test_bats_bridge._run_bats", _recording_run_bats)
+    monkeypatch.setattr("test_bats_bridge.BATS_EXECUTABLE", "/bin/true")
+    _bats_results_cache.pop(bats_file.stem, None)
+    # A literal budget on purpose: this case asserts the RELATIONSHIP between the two
+    # numbers, and a fixed input is what makes the arithmetic checkable.  The run it
+    # describes is stubbed, so no suite is actually bounded by it.
+    _run_and_cache_bats(bats_file, 120, 600, test_name=decoded, run_whole_file=False, filter_name=decoded)
+
+    assert seen, "the filtered path never called _run_bats"
+    assert seen[0] > 120, f"the process budget {seen[0]}s does not exceed the case budget 120s"
+
+
+class _ConfigureStub:
+    """The one attribute ``pytest_configure`` touches: the raw positional args.
+
+    A declared attribute, not a ``type("_Config", (), {"args": ...})`` throwaway: an
+    ad-hoc class carries no annotation, so a type checker cannot see ``.args`` and the
+    tests read as errors in the editor even though they pass.  ``config.args`` is a plain
+    list pytest hands over before collection, which is all the hook needs.
+    """
+
+    def __init__(self, args: list[str]) -> None:
+        self.args = args
+
+
+def test_a_renamed_bridged_id_is_dropped_and_NAMED_not_fatal() -> None:
+    """An editor's cached id for a renamed case must not cost the whole run.
+
+    Measured 2026-12-10: the VS Code Testing panel asked for 104 saved ids and one of them
+    no longer existed, because that BATS case was RENAMED ("exclusive: a shared-memory box
+    keeps the byte bound").  pytest answered the stale id with "ERROR: not found" and
+    exit 4 **before running any of the other 103** — the panel showed "0 test(s)".
+
+    What this case would catch: a configure hook that drops too much (the live id and the
+    other modules' ids must survive), one that drops silently (the stale id must be NAMED,
+    or a genuinely vanished case loses its coverage with no trace), and one that only
+    looks right on the ids that happen to exist today — the stale id here is DERIVED from
+    a live one, so it cannot go stale itself.
+    """
+    conftest = _tests_conftest()
+    generated = sorted(_generated_tests())
+    assert generated, "expected the bridge to generate at least one case"
+    live = generated[0]
+    stale = f"{live}_renamed"
+    other = "tests/test_some_other_module.py::test_something"
+    config = _ConfigureStub([f"tests/test_bats_bridge.py::{stale}", f"tests/test_bats_bridge.py::{live}", other])
+
+    conftest.pytest_configure(config)
+
+    assert config.args == [f"tests/test_bats_bridge.py::{live}", other], config.args
+
+
+def test_a_dropped_bridged_id_is_printed_and_an_unreadable_bridge_drops_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The drop is SAID; and when the bridge cannot be read, nothing is dropped.
+
+    Two halves of one contract.  The stale id must be visible in the run's own output
+    (otherwise a case that really disappeared is lost without a trace), and an
+    unanswerable question must fall back to pytest's normal behaviour rather than
+    guessing which ids are dead.
+    """
+    conftest = _tests_conftest()
+    generated = sorted(_generated_tests())
+    assert generated, "expected the bridge to generate at least one case"
+    stale = f"{generated[0]}_renamed"
+
+    config = _ConfigureStub([f"tests/test_bats_bridge.py::{stale}"])
+    conftest.pytest_configure(config)
+    assert config.args == [], config.args
+    assert stale in capsys.readouterr().err, "a dropped id must be named in the output"
+
+    monkeypatch.setattr(conftest, "_bridge_names", lambda: None)
+    untouched = _ConfigureStub([f"tests/test_bats_bridge.py::{stale}"])
+    conftest.pytest_configure(untouched)
+    assert untouched.args == [f"tests/test_bats_bridge.py::{stale}"], untouched.args
+
+
+def test_an_at_test_inside_a_heredoc_is_not_a_case(tmp_path: Path) -> None:
+    """A heredoc body is fixture DATA: an `@test` line inside one must not become a pytest case.
+
+    Measured 2026-12-12: tests/unit/108-stub-seams.bats writes `@test "example" {` into a sandbox file
+    four times, and scanning those bodies produced four cases all named "example" — the generated ids
+    collided and collection aborted for the whole suite. This fails if the extractor ever reads
+    heredoc bodies again.
+    """
+    bats = tmp_path / "fixture.bats"
+    bats.write_text(
+        "#!/usr/bin/env bats\n"
+        "\n"
+        '@test "a real case" {\n'
+        "    cat > \"$BATS_TEST_TMPDIR/x\" <<'EOS'\n"
+        '@test "fixture only" {\n'
+        "    run true\n"
+        "}\n"
+        "EOS\n"
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "another real case" {\n'
+        "    run true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert _parse_bats_tests(bats) == ["a real case", "another real case"]
+
+
+def test_a_shift_or_a_quoted_awk_program_is_not_a_heredoc(tmp_path: Path) -> None:
+    """A `<<` inside arithmetic, or inside a quoted string, carries no heredoc body.
+
+    Measured 2026-12-12 over every suite: 518 real openers end their line and two are
+    backgrounded (` &`), while the bare pattern also matched `(( x << n ))` and the quoted
+    awk program `"/<<'PS1'/{f=1;...}"` in tests/unit/60-wsl-restart.bats.  A phantom opener
+    never closes, so every @test below it vanishes from the generated suite: the count
+    oracle reports it, but only after those cases are already gone.
+
+    Fails if a shift, or a `<<` inside a quoted string, is read as an opener again — and
+    fails the other way too, since the fixture's last case is behind a REAL opener whose
+    body must still be blanked.
+    """
+    bats = tmp_path / "fixture.bats"
+    bats.write_text(
+        "#!/usr/bin/env bats\n"
+        "\n"
+        '@test "after a shift" {\n'
+        "    local x=1 n=3\n"
+        "    (( x = x << n ))\n"
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "after a quoted awk program" {\n'
+        "    awk \"/<<'PS1'/{f=1;next} /^PS1$/{f=0} f\" /dev/null\n"
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "after a real opener" {\n'
+        "    cat <<'EOS'\n"
+        "body\n"
+        "EOS\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert _parse_bats_tests(bats) == ["after a shift", "after a quoted awk program", "after a real opener"]
+
+
+def test_neither_a_commented_opener_nor_a_herestring_hides_real_cases(tmp_path: Path) -> None:
+    """Two ways a NON-heredoc opened a phantom heredoc and blanked real declarations.
+
+    Measured 2026-12-12, both caught by test_bridge_parse_matches_bats_count and by nothing
+    else, so the parser's own cases must pin them:
+
+    * tests/unit/08-autotune-workload.bats:1936 documents a probe as "between
+      `parsed=$(...<< 'PYEOF'` and its PYEOF" — the opener inside that COMMENT was taken as
+      real, never closed, and seven @test declarations below it vanished (74 vs bats' 81).
+    * tests/unit/14-registry-identity.bats prints `__model_archive 4 <<< "y"` — a HERESTRING,
+      whose `<<<` the old `<<-?` pattern matched, tagging a heredoc `y` that never closed and
+      blanking nine declarations (33 vs 42).
+
+    Fails if the stripper reads a comment as an opener, or a herestring as a heredoc.
+    """
+    bats = tmp_path / "fixture.bats"
+    bats.write_text(
+        "#!/usr/bin/env bats\n"
+        "\n"
+        "# the probe runs between `parsed=$(...<< 'PYEOF'` and its PYEOF\n"
+        '@test "after a commented opener" {\n'
+        '    __model_archive 4 <<< "y"\n'
+        "    run true\n"
+        "}\n"
+        "\n"
+        '@test "after a herestring" {\n'
+        "    run true\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert _parse_bats_tests(bats) == ["after a commented opener", "after a herestring"]

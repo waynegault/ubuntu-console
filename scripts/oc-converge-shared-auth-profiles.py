@@ -60,6 +60,10 @@ def env_value(name, cache_path):
 
 
 def main(argv):
+    if "-h" in argv[1:] or "--help" in argv[1:]:
+        # `__doc__` is typed `str | None` even for a module that plainly has one.
+        print((__doc__ or "").strip())
+        return 0
     if len(argv) != 5:
         sys.stderr.write("usage: %s <config.json> <state-db> <gateway-state> <cache-file>\n" % argv[0])
         return 2
@@ -75,7 +79,7 @@ def main(argv):
     try:
         with open(cfg_path, encoding="utf-8") as fh:
             cfg = json.load(fh)
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
         print("error: cannot read %s (%s: %s)" % (cfg_path, type(exc).__name__, exc))
         return 0
 

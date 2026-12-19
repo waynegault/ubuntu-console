@@ -18,44 +18,59 @@
 # went 49 -> 44 when five state-swallows were given a log); a NEW file, or a RISE, is a
 # deliberate act that has to be re-baselined on purpose.
 #
+# Re-measured 2026-11-28: 781 unclassified site(s) across 40 file(s), and the
+# scripts/09c-oc-core.sh row (8) is REMOVED — that file now has zero unclassified
+# swallows, so its baseline entry had gone STALE.  The population is what
+# `tools/check-contracts.sh swallows --print-baseline` prints; re-run it after any
+# classification pass instead of hand-editing a row.
+#
+# 2026-12-03: scripts/13-init.sh went 8 -> 7 — v26 (3918b788) removed one unclassified
+# swallow when the loopback0 check moved to `lo`.  The row is LOWERED to the measured
+# population; the remaining seven stay unclassified, none reclassified.
+#
+# 2026-12-10: scripts/11e-llm-model.sh went 71 -> 70 — v187 classified one previously
+# unclassified swallow in the eval block; the row is LOWERED to the measured population.
+# 2026-12-10: scripts/11e-llm-model.sh went 70 -> 45 — v196 extracted the benchmark
+# engine into scripts/11g-llm-bench.sh (with 0 unclassified swallows) and classified
+# remaining eval-path sites.
+#
 unclassified	scripts/01-constants.sh	7
-unclassified	scripts/02-error-handling.sh	28
 unclassified	scripts/04-aliases.sh	8
 unclassified	scripts/05-ui-engine.sh	2
 unclassified	scripts/06-hooks.sh	4
 unclassified	scripts/07-telemetry.sh	21
-unclassified	scripts/09a-oc-gateway.sh	37
+# 2026-12-13: scripts/09a-oc-gateway.sh went 36 -> 0 (v44) and bin/llama-watchdog.sh went
+# 37 -> 0 (v35); both rows removed.
+#
 unclassified	scripts/09b-gog.sh	3
-unclassified	scripts/09c-oc-core.sh	8
 unclassified	scripts/09d-oc-agents.sh	83
-unclassified	scripts/09e-oc-health.sh	27
 unclassified	scripts/09f-oc-misc.sh	15
-unclassified	scripts/10-deployment.sh	2
 unclassified	scripts/11a-llm-registry.sh	6
 unclassified	scripts/11c-llm-server.sh	12
-unclassified	scripts/11d-llm-gpu.sh	85
-unclassified	scripts/11e-llm-model.sh	71
 unclassified	scripts/11f-llm-runtime.sh	20
 unclassified	scripts/12-dashboard-help.sh	13
-unclassified	scripts/13-init.sh	8
+unclassified	scripts/13-init.sh	7
 unclassified	scripts/14-wsl-extras.sh	9
 unclassified	scripts/_startup-env.sh	3
-unclassified	scripts/autotune-model.sh	155
+# 2026-12-13 (Batch 2): scripts/autotune-model.sh (123 -> 0, v215) classified; row removed.
+# 2026-12-13 (Batch 1): scripts/02-error-handling.sh (28 -> 0, v12), scripts/09e-oc-health.sh
+# (25 -> 0, v39), scripts/11d-llm-gpu.sh (85 -> 0, v68), scripts/11e-llm-model.sh (44 -> 0, v204),
+# and tools/run-tests.sh (8 -> 0, v12) classified; all 5 rows removed (190 sites cleared).
+# 2026-12-13: scripts/autotune-model.sh went 130 -> 123 (v214 migrated preflight & task-quality
+# probes + classified _bench_spawn swallows); tools/clean-orphans.sh went 40 -> 0 (v7 removed
+# row); stale scripts/11e-llm-model.sh (45 -> 44) and tools/lint.sh (12 -> 11) tightened.
+#
 unclassified	scripts/load-vault-env.sh	9
 unclassified	bin/bench-timeout-runner.sh	9
 unclassified	bin/gpu-busy.sh	17
-unclassified	bin/gpu-watch-selfcheck.sh	1
 unclassified	bin/interview-benchmark.sh	1
 unclassified	bin/llama-gpu-clear.sh	8
-unclassified	bin/llama-watchdog.sh	37
 unclassified	bin/tac_hostmetrics.sh	9
 unclassified	tools/check-module-versions.sh	8
 unclassified	tools/check-repo-boundaries.sh	1
-unclassified	tools/clean-orphans.sh	40
 unclassified	tools/import-windows-env.sh	1
 unclassified	tools/install-shellcheck.sh	1
 unclassified	tools/lint.sh	11
 unclassified	tools/mirror-vault.sh	2
-unclassified	tools/run-tests.sh	8
 unclassified	tools/hooks/post-commit	1
 unclassified	tools/hooks/post-merge	1

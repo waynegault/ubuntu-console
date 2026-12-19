@@ -14,6 +14,44 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 39
+#   v39 (2026-12-16): the whole-tree gate also runs tools/check-box-literals.sh, so AGENTS.md §1
+#     ("no single-box literal in shared code") is enforced rather than only written down.  On its
+#     first run it caught the Dell's 18081 in bin/gpu-passthrough-check.sh's impact message.
+# Module Version: 38
+#   v38 (2026-12-12): the census stage reads the TOOL's status instead of a pipeline's last
+#     element (`| tail -1` masks the verdict — the trap that let a red pass elsewhere), and
+#     its swallows are classified at their site.
+#   v37 (2026-12-12): the Stub Seam Census joins the whole-tree run — a seam a test exports
+#     must have a reader, which is the class that made STUB_CI_WORKERS inert and left the
+#     v49 hold case green over a stub the entry refused in front of.
+#   v36 (2026-12-12): the Artefact Hygiene gate joins both runs — whole-tree and --staged —
+#     including the path where NO shell file is staged, which used to exit 0 early and
+#     would have skipped a commit that only touches README/JSON.  It mirrors the CI gates
+#     that a 100644 header-less bin/ script failed four times (2026-12-12).
+#   v35 (2026-12-03): the Continuation-Comment Guard joins the --staged chain as well, by
+#     invoking tools/check-continuation-comments.sh — the fixed tool — rather than a helper.  A commit-time omission would let the defect it
+#     exists for (`timeout` with no command) pass bash -n and shellcheck on the very commit
+#     that adds a probe — the shape that produced 31 errors in one autotune log.
+#   v34 (2026-12-03): the Continuation-Comment Guard joins the whole-repo chain.  A comment
+#   placed between a statement's backslash-continued lines is joined INTO the logical line,
+#   so the statement loses everything after the `#` and the next line runs as a NEW command
+#   — measured 2026-12-03 in scripts/autotune-model.sh, where `timeout -k 2 10 \` + a
+#   `# swallow-ok` comment gave timeout NO command (31 errors in one autotune log) and the
+#   clocks read ran unbounded.  `bash -n` and shellcheck both accept the shape.  The guard
+#   is tools/check-continuation-comments.sh; a file named on the command line must exist
+#   (exit 2), so a mistyped path cannot read as a clean pass.
+#   v33 (2026-11-22): the CI Verdict Gate hands the repo root to its child on PYTHONPATH.
+#   check_ci_status.py imports `tools.fsutil`, and a script-path run puts only the
+#   SCRIPT's directory on sys.path, so the import resolved locally only through
+#   `.venv/.../ubuntu_console.pth` — an artifact nothing in this repo writes.  CI has no
+#   such file, so the gate died with `ModuleNotFoundError: No module named 'tools'` and
+#   failed the two jobs that run this lint (measured 2026-11-22, run 45049591270:
+#   "Lint & Static Analysis" and "Fast Test Suite").  The root is PREFIXED, not
+#   appended, so the pushed tree's own `tools` wins over anything ambient; a linked
+#   worktree therefore imports the worktree, which is the tree the gates are judging.
+#   (The same two jobs also failed on the previous tip 5649ed15 — job list measured, but
+#   that run's logs are gone, so its cause is unattributed and is not claimed here.)
 # Module Version: 32
 #   v32 (2026-11-14): a DIRECTORY is never a shell file.  `bin/*` expands to every
 #   member, including a `__pycache__/` that importing a bin tool leaves behind, so
@@ -502,6 +540,14 @@ then
     if [[ -z "$staged" ]]
     then
         echo "  (no staged shell files)"
+        # A commit can stage ONLY non-shell files (a README, a JSON fixture) and still need
+        # the artefact-hygiene gate, which owns files this selection does not carry — and an
+        # `exit 0` here would skip it.  The gate that must always see a commit is run before
+        # leaving (2026-12-12).
+        if ! "$REPO_ROOT/tools/check-staged-artefacts.sh" --staged "$REPO_ROOT"; then
+            echo "  FAIL  artefact hygiene"
+            exit 1
+        fi
         exit 0
     fi
     if ! command -v shellcheck >/dev/null 2>&1
@@ -536,6 +582,30 @@ then
             rc=1
         fi
     done <<< "$staged"
+    # The continuation-comment guard judges the STAGED set too: the defect it exists for
+    # (`timeout` with no command) passed both bash -n and shellcheck, so a commit-time gate
+    # has to include it or the class returns on the next hand-written probe.  It is invoked
+    # as the TOOL, not an inlined helper: this mode also runs from a COPY of this script in a
+    # sandbox repo, where anything defined below the mode block does not exist yet (measured:
+    # `command not found` failing a clean tree).  Absolute paths, same reason.
+    _staged_cc=()
+    while IFS= read -r _f
+    do
+        [[ -n "$_f" ]] && _staged_cc+=("$REPO_ROOT/$_f")
+    done <<< "$staged"
+    # The tool ships WITH its tree: a copy of this script without it means the guard cannot
+    # run, and a guard that cannot run is reported as missing, never as a pass.
+    if [[ ! -x "$REPO_ROOT/tools/check-continuation-comments.sh" ]]
+    then
+        echo "  FAIL  continuation-comment guard (staged) — the tool is missing from $REPO_ROOT/tools"
+        rc=1
+    elif "$REPO_ROOT/tools/check-continuation-comments.sh" "${_staged_cc[@]}"
+    then
+        echo "  PASS  continuation-comment guard (staged)"
+    else
+        echo "  FAIL  continuation-comment guard (staged)"
+        rc=1
+    fi
     if (( _staged_graph == 1 ))
     then
         _tac_lint_graph || rc=1
@@ -799,6 +869,83 @@ else
 fi
 
 echo ""
+echo "=== Box-Specificity Guard ==="
+# AGENTS.md §1 says no single-box literal in shared code.  Nothing enforced it outside tools/box's
+# own unit tests until 2026-12-16, when seven shared lines were found carrying the Dell's 18081 as
+# LLM_SERVICE_PORT's fallback: with the profile unmatched on this box, `so` reported "Local LLM
+# offline" against a port nothing serves.  The gate derives its forbidden set from
+# config/hosts.d, so a new profile extends it with no edit here.
+if "$REPO_ROOT/tools/check-box-literals.sh"
+then
+    echo "  PASS  box-specificity guard"
+else
+    echo "  FAIL  box-specificity guard"
+    rc=1
+fi
+
+echo ""
+echo "=== Staged/Committed Artefact Hygiene ==="
+# THREE GATES pre-commit lacked (2026-12-12).  bin/qwen-session-nudge.sh shipped at mode
+# 100644 without an AI INSTRUCTION, a Module Version, or the end-of-file sentinel; the
+# pre-commit path accepted it and four CI gates then failed on every tip carrying it.  This
+# runs the same rules at commit time AND here, so the class is caught before a push.
+# Whole-tree in this script, staged-only through the pre-commit hook (same split as every
+# other gate here: a shared working tree must not fail your commit for a peer's unstaged work).
+if [[ "${1:-}" == "--staged" ]]
+then
+    _artefact_mode="--staged"
+else
+    _artefact_mode="--tree"
+fi
+if "$REPO_ROOT/tools/check-staged-artefacts.sh" "$_artefact_mode" "$REPO_ROOT"
+then
+    echo "  PASS  artefact hygiene"
+else
+    echo "  FAIL  artefact hygiene"
+    rc=1
+fi
+unset _artefact_mode
+
+echo ""
+echo "=== Stub Seam Census ==="
+# WHOLE-TREE ONLY: it reads every test file and the production tree, so it cannot be scoped
+# to a commit (a peer's unstaged test would change the answer).  It reports a seam a test
+# EXPORTS that nothing reads — the shape that made STUB_CI_WORKERS inert for a day
+# (2026-12-11) and left suite 88 green over a stub its own refusal pre-empted.
+if [[ "${1:-}" == "--staged" ]]
+then
+    echo "  SKIP  staged run — the census reads the whole tests/ tree; CI enforces it"
+else
+    # The tool's OWN status decides, never a pipeline's last element: `| tail -1` masks it
+    # (the same trap that let a red pass in this repo before), so its output is captured and
+    # only the summary line is echoed.
+    if _seam_out=$("$REPO_ROOT/tools/check-stub-seams.sh" "$REPO_ROOT"); then
+        printf '%s\n' "$_seam_out" | tail -1
+        echo "  PASS  stub seam census"
+    else
+        # swallow-ok: an informational echo; the failure is already named two lines down
+        printf '%s\n' "$_seam_out" | grep -E 'FINDING|WARN' || true
+        echo "  FAIL  stub seam census — run tools/check-stub-seams.sh . for the table"
+        rc=1
+    fi
+    unset _seam_out
+fi
+
+echo ""
+echo "=== Continuation-Comment Guard ==="
+# A comment between a statement's backslash-continued lines is JOINED to the statement:
+# the words after the `#` vanish and the next line runs as a new command, so a `timeout`
+# received no command and ran unbounded (measured 2026-12-03 — see the tool's header).
+# Both parsers accept it, so it needs its own gate.
+if "$REPO_ROOT/tools/check-continuation-comments.sh"
+then
+    echo "  PASS  continuation-comment guard"
+else
+    echo "  FAIL  continuation-comment guard"
+    rc=1
+fi
+
+echo ""
 echo "=== Contract Drift Guard ==="
 # Whole-repo only, like the boundary guard above and the ratchet below: the check
 # reads the WORKING TREE, and this repo's tree is shared with other agent
@@ -879,7 +1026,15 @@ else
         _ci_status_args=(--fail --cache-ttl 0)
         echo "  NOTE  CI_STATUS_ALLOW_UNKNOWN=1 — an UNKNOWN verdict will not fail this run"
     fi
-    if "$_ci_status_py" "$REPO_ROOT/scripts/check_ci_status.py" "${_ci_status_args[@]}"
+    # PYTHONPATH carries the repo root for the child.  A script-path run puts only the
+    # SCRIPT's directory (`scripts/`) on sys.path, so `from tools.fsutil import …` in
+    # check_ci_status.py resolves here only when something else supplies the root.  On
+    # this box that something is `.venv/.../ubuntu_console.pth`, which nothing in the
+    # repo writes; CI has no such file, so the gate died with ModuleNotFoundError: No
+    # module named 'tools' and every push went red on the two jobs that run this lint
+    # (measured 2026-11-22: runs 45049591270 and 44927624945).
+    if PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+        "$_ci_status_py" "$REPO_ROOT/scripts/check_ci_status.py" "${_ci_status_args[@]}"
     then
         echo "  PASS  CI verdict gate"
     else

@@ -14,8 +14,8 @@ A user unit runs under the user manager instead — and since 2026-10-17 it is s
 **Why a timer and not `WantedBy=default.target` (2026-10-17).** The service is a
 `Type=oneshot` with `TimeoutStartSec=21600`, and a boot-time oneshot keeps the
 `default.target` transaction open until it finishes. On 2026-10-17 that starved every
-unit ordered `After=default.target`: `graphify-mcp-reload.timer` fired and its start job
-sat `waiting` for over an hour (the investigator graph was served stale), and
+unit ordered `After=default.target`: the graph-index reload timer fired and its start job
+sat `waiting` for over an hour (its graph was served stale), and
 `stray-root-entry-net.service` never started at all. "Once per boot" is now the timer's
 job; the boot no longer waits for a six-hour campaign.
 

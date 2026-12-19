@@ -57,7 +57,9 @@ EOS
     mkdir -p "$SANDBOX/bin"
     cat > "$SANDBOX/bin/pgrep" <<'EOS'
 #!/usr/bin/env bash
-printf '%s\n' "${STUB_CI_WORKERS:-0}"
+_c="${STUB_CI_WORKERS:-0}"
+printf '%s\n' "$_c"
+(( _c > 0 )) || exit 1
 exit 0
 EOS
     chmod +x "$SANDBOX/bin/pgrep"
@@ -108,22 +110,54 @@ run_wrapper() {
     # The wrapper writes its run log under $LLM_STATE_DIR/autotune-logs, so without
     # this pin every arm left a rows-999 log in the LIVE store (286 measured
     # 2026-11-19).  Same class as the tenancy seam documented above.
+    #
+    # INVESTIGATOR_GPU_LOCK is the FOREIGN-OWNER seam (2026-12-03): the wrapper now
+    # refuses before the clean-room when another agent's run holds that lock, and an
+    # unset path resolves to the production one — so the HEALTHY control judged the box
+    # and printed PRE-FLIGHT while its own assertion was right.
     "$@" env PATH="$SANDBOX/bin:$PATH" \
         HEAVY_JOB_HELD=1 \
+        TAC_BENCH_HERMETIC=1 \
         LLM_STATE_DIR="$SANDBOX/.llm" \
         TAC_STATE_DIR="$SANDBOX/tac-state" \
         RESTART_CALLS="$CALLS" \
         TAC_RESUME_RESTART_TOOL="$RECORDER" \
         CUDA_CYCLE_FILE="$ledger_file" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$SANDBOX/suspend" \
+        INVESTIGATOR_GPU_LOCK="$SANDBOX/nonexistent-gpu.lock" \
         AUTOTUNE_RESTART_DELAY=3 \
         bash "$REPO_ROOT/bin/autotune-rows.sh" --force-live-fleet 999 2>&1
+}
+
+# run_scope <ledger> <registry> — drive the wrapper with a DERIVED scope (--all-but-done)
+# against a fixture registry.  A spent ledger stops the run at the pre-flight, AFTER the row
+# list has been printed, so what the scope SELECTED is observable without launching a row.
+# LLM_REGISTRY is exported because 01-constants derives it as ${LLM_REGISTRY:-…}.
+run_scope() {
+    local ledger="$1" reg="$2"
+    local ledger_file="$SANDBOX/ledger"
+    printf '%s\n' "$ledger" > "$ledger_file"
+    env PATH="$SANDBOX/bin:$PATH" \
+        HEAVY_JOB_HELD=1 \
+        TAC_BENCH_HERMETIC=1 \
+        LLM_STATE_DIR="$SANDBOX/.llm" \
+        TAC_STATE_DIR="$SANDBOX/tac-state" \
+        LLM_REGISTRY="$reg" \
+        RESTART_CALLS="$CALLS" \
+        TAC_RESUME_RESTART_TOOL="$RECORDER" \
+        CUDA_CYCLE_FILE="$ledger_file" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$SANDBOX/suspend" \
+        INVESTIGATOR_GPU_LOCK="$SANDBOX/nonexistent-gpu.lock" \
+        AUTOTUNE_RESTART_DELAY=3 \
+        bash "$REPO_ROOT/bin/autotune-rows.sh" --force-live-fleet --all-but-done 2>&1
 }
 
 @test "ledger: a spent count ARMS the restart instead of only refusing" {
     # The measured fault: three runs refused and armed nothing, so the box stayed on a
     # boot that could not measure.  The arm is the whole point.
-    run run_wrapper 63
+    # STUB_CI_WORKERS=0 declares the idle answer: without it this case asked the machine,
+    # and on the runner its own job made the wrapper DEFER the arm (run 48887091342).
+    run run_wrapper 63 env STUB_CI_WORKERS=0
     [ -e "$CALLS" ]
     grep -q -- '--restart' "$CALLS" \
         || { echo "a spent ledger must ARM the restart; calls: $(cat "$CALLS")"; return 1; }
@@ -226,4 +260,55 @@ EOS
     [[ "$output" == *"reached-the-stop"* ]]
     grep -q ' stop ' "$SYSTEMCTL_LOG" \
         || { echo "the ALLOW arm did not reach the stop - the guard refuses everything"; return 1; }
+}
+
+@test "scope: --all-but-done does not offer a draft head for a sweep" {
+    # Measured 2026-11-23: row 7 of the live registry is
+    # NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf — a 1.26 GiB `dflash` DRAFT
+    # — and `--all-but-done` selected it as a chat model, because the scope skipped only
+    # `embedding`.  A draft is passed beside its target as --spec-draft-model, so a sweep for
+    # it can only fail.  Its basename carries neither `mtp-` nor `dflash`, so the ARCH is the
+    # only signal; LLM_DRAFT_ARCHS is where it is declared.
+    local reg="$SANDBOX/models.conf"
+    cat > "$reg" <<'EOF'
+1|Chat Model|chat.gguf|10G|Q4_K_M/q8_0/q8_0|qwen35|999|8192|6|1024|256|1|256|native|auto|on|0|no|no|no||||||||||||||||||1.1|256|||||||||
+2|Draft Head|draft-LiLiCorr.gguf|1.3G|unknown/q8_0/q8_0|dflash|999|262144|10|1024|256|1|1024|llama_server|auto|on|0|no|no|no||||||||||||||||||1.1|256|||||||||
+EOF
+    run run_scope 63 "$reg"
+    # The list is printed before the pre-flight refuses, so the selection is observable.
+    [[ "$output" == *"=== autotune 1 row(s): chat.gguf"* ]] \
+        || { echo "expected only the chat row; output:"; printf '%s\n' "$output"; return 1; }
+    [[ "$output" != *"draft-LiLiCorr.gguf"* ]] \
+        || { echo "the draft head was offered for a sweep"; return 1; }
+}
+
+@test "ledger: an INTERACTIVE terminal still arms a spent ledger (v33)" {
+    # Measured 2026-12-12: `model autotune 3 … 18` was launched by hand in a terminal and left
+    # unattended. It spent its 60 cycles on row 6 at 05:23, printed
+    #   "=== restart NOT armed: interactive terminal"
+    # wrote a 13-row resume plan, and the box sat idle all night with rows 6-18 undone. v32 had
+    # deliberately defaulted AUTOTUNE_AUTO_RESTART=0 when stdin and stdout were TTYs, to protect a
+    # watcher - but a TTY cannot know whether anyone is still sitting at it, and the wrapper
+    # already offers a 10 s cancel popup as the human stop.
+    #
+    # script(1) gives the wrapper a REAL tty, which is the condition the old default keyed on.
+    # It must go through run_wrapper's seams: the first version called the wrapper directly, so it
+    # had no HEAVY_JOB_HELD and queued on the box-wide GPU lock until the suite timed out.
+    command -v script >/dev/null || skip "script(1) not available"
+    export -f run_wrapper 2>/dev/null || true
+    local ledger_file="$SANDBOX/ledger"
+    printf '63\n' > "$ledger_file"
+    run script -qec "env STUB_CI_WORKERS=0 PATH='$SANDBOX/bin:$PATH' HEAVY_JOB_HELD=1 \
+        TAC_BENCH_HERMETIC=1 LLM_STATE_DIR='$SANDBOX/.llm' TAC_STATE_DIR='$SANDBOX/tac-state' \
+        RESTART_CALLS='$CALLS' TAC_RESUME_RESTART_TOOL='$RECORDER' CUDA_CYCLE_FILE='$ledger_file' \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE='$SANDBOX/suspend' \
+        INVESTIGATOR_GPU_LOCK='$SANDBOX/nonexistent-gpu.lock' AUTOTUNE_RESTART_DELAY=3 \
+        bash '$REPO_ROOT/bin/autotune-rows.sh' --force-live-fleet 999 < /dev/null" /dev/null
+    [[ "$output" != *"interactive terminal"* ]] \
+        || { echo "a spent ledger must not stand down on a TTY"; return 1; }
+    # If the wrapper never reached the ledger, $CALLS is empty and a bare grep would "pass" by
+    # absence - so require the recorder to exist before judging the arm.
+    [ -e "$CALLS" ] || { echo "the wrapper never armed anything under a TTY (no recorder)"; return 1; }
+    grep -q -- '--restart' "$CALLS" \
+        || { echo "an interactive spent ledger must ARM; calls: $(cat "$CALLS")"; return 1; }
 }

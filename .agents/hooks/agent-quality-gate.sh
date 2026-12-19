@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-11-28): end-of-file sentinel added, so the repo's hygiene convention
+#     covers this hook like every other shipped shell file.
 #   v1 (2026-11-11): Antigravity PostToolUse hook to verify module version headers.
 set -euo pipefail
 
@@ -22,3 +24,5 @@ cat >/dev/null 2>&1 || true
 
 # Always output valid JSON to stdout as expected by PostToolUse contract
 echo "{}"
+
+# end of file

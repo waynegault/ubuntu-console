@@ -9,7 +9,9 @@
 # SC2015 and SC1091 were listed but fire nowhere in this file and have been dropped.
 # --- Module: 09e-oc-health ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 37
+# Module Version: 39
+#   v39 (2026-12-13): classify all 25 swallow sites and flatten multiline cache-refresh
+#     continuations into explicit conditional branches.
 #   v37 (2026-11-11): one canonical version line; the historical entries below
 #     are changelog only, so the loader sums this file once (inspection 13.4.3).
 #   v36 (2026-11-01): `oc ms` (ocms) now LISTS the configured model providers and their
@@ -621,16 +623,19 @@ function oc-health() {
     fi
     # Use direct curl to /health endpoint (doesn't require auth)
     local health_out
+    # swallow-ok: curl failure or non-2xx status leaves health_out empty and reports no_response
     health_out=$(curl -sf --max-time 3 "http://127.0.0.1:${OC_PORT}/health" 2>/dev/null)
     if [[ -n "$health_out" ]]
     then
         local ok_val
+        # swallow-ok: non-JSON health body leaves ok_val empty and falls back to status check
         ok_val=$(jq -r '.ok // false' <<< "$health_out" 2>/dev/null)
         if [[ "$ok_val" == "true" ]]
         then
             health_status="ok"
         else
             local status_val
+            # swallow-ok: non-JSON health body yields empty status_val and maps to unknown
             status_val=$(jq -r '.status // "unknown"' <<< "$health_out" 2>/dev/null)
             [[ -z "$status_val" || "$status_val" == "null" ]] && status_val="unknown"
             health_status="$status_val"
@@ -820,6 +825,7 @@ function oc-usage() {
     local now mtime
     now=$(date +%s)
     if [[ -f "$session_cache" ]]; then
+        # swallow-ok: unreadable stat forces mtime 0 so cache refresh runs
         mtime=$(stat -c %Y "$session_cache" 2>/dev/null || echo 0)
     else
         mtime=0
@@ -830,10 +836,19 @@ function oc-usage() {
             # A failed fetch or move is reported and the partial .tmp removed, never
             # silently ignored: the reader below falls back to a visible
             # "[No session data available]" row while the cache stays empty.
-            if ! ( openclaw sessions --all-agents --json > "${session_cache}.tmp" 2>/dev/null \
-                   || openclaw sessions --json > "${session_cache}.tmp" 2>/dev/null ) \
-               || ! mv "${session_cache}.tmp" "$session_cache" 2>/dev/null
-            then
+            local _cache_ok=1
+            # swallow-ok: openclaw versions without --all-agents fall back to --json below
+            if ! openclaw sessions --all-agents --json > "${session_cache}.tmp" 2>/dev/null; then
+                # swallow-ok: fetch error is recorded via _cache_ok=0 and reported by __oc_note
+                if ! openclaw sessions --json > "${session_cache}.tmp" 2>/dev/null; then
+                    _cache_ok=0
+                fi
+            fi
+            # swallow-ok: cache move error is recorded via _cache_ok=0 and reported by __oc_note
+            if (( _cache_ok )) && ! mv "${session_cache}.tmp" "$session_cache" 2>/dev/null; then
+                _cache_ok=0
+            fi
+            if (( ! _cache_ok )); then
                 rm -f "${session_cache}.tmp"
                 __oc_note "[oc-usage] session cache refresh failed — using the previous cache"
             fi
@@ -845,11 +860,13 @@ function oc-usage() {
     if [[ -f "$session_cache" ]]; then
         sessions_json=$(cat "$session_cache")
     elif [[ "$__TAC_OPENCLAW_OK" == "1" ]]; then
-        if ! sessions_json=$(openclaw sessions --all-agents --json 2>/dev/null \
-                || openclaw sessions --json 2>/dev/null)
-        then
-            sessions_json=""
-            __oc_note "[oc-usage] both session fetches failed — reporting no session data"
+        # swallow-ok: openclaw versions without --all-agents fall back to --json below
+        if ! sessions_json=$(openclaw sessions --all-agents --json 2>/dev/null); then
+            # swallow-ok: fetch error is reported explicitly via __oc_note and empty payload
+            if ! sessions_json=$(openclaw sessions --json 2>/dev/null); then
+                sessions_json=""
+                __oc_note "[oc-usage] both session fetches failed — reporting no session data"
+            fi
         fi
     fi
 
@@ -859,8 +876,7 @@ function oc-usage() {
     fi
 
     # Aggregate token stats from all sessions
-    local stats
-    stats=$(printf '%s' "$sessions_json" | jq -r '
+    local _usage_jq='
         # Normalize input: handle array, object with .sessions, or object with .items
         (if type=="array" then .
          elif (.sessions?) then .sessions
@@ -877,7 +893,10 @@ function oc-usage() {
           }
         | "Input: \(.total_input)\nOutput: \(.total_output)\nTotal: \(.total_tokens)\n"
         + "Context: \(.total_context)\nSessions: \(.session_count)\nCost: $\(.total_cost)"
-    ' 2>/dev/null)
+    '
+    local stats
+    # swallow-ok: malformed session JSON leaves stats empty and prints No token data warning
+    stats=$(printf '%s' "$sessions_json" | jq -r "$_usage_jq" 2>/dev/null)
 
     if [[ -z "$stats" ]]; then
         __tac_info "Usage" "[No token data found in sessions]" "$C_Warning"
@@ -907,6 +926,7 @@ function oc-local-llm() {
     # Read the active model's name and GGUF filename from the registry
     local model_name="local" model_file=""
     local _entry=""
+    # swallow-ok: failure to read active registry entry is surfaced via __oc_note and falls back
     if ! _entry=$(__llm_active_entry 2>/dev/null)
     then
         _entry=""
@@ -938,8 +958,10 @@ function oc-local-llm() {
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
             }]
         }')
+    # swallow-ok: openclaw config set noise suppressed; gateway restart and port probe verify outcome
     openclaw config set models.providers.local-llama "$provider_json" 2>/dev/null
 
+    # swallow-ok: restart stderr suppressed before explicit /health port probe check below
     openclaw gateway restart 2>/dev/null
     # Verify the gateway actually came back up after reconfiguration
     sleep 2
@@ -1159,6 +1181,7 @@ function oc-trust-sync() {
         __tac_info "oc-llm-sync.sh" "[NOT FOUND]" "$C_Error"
         return 1
     fi
+    # swallow-ok: source existence was verified above; hash stderr suppressed for clean pipe
     sha256sum "$src" 2>/dev/null | cut -d' ' -f1 > "$OC_ROOT/oc-llm-sync.sha256"
     __tac_info "Trusted Hash" "[UPDATED]" "$C_Success"
 }
@@ -1183,9 +1206,11 @@ function oc-diag() {
     printf '%s\n' "${C_Highlight}[2/5] Gateway Status${C_Reset}"
     # Check both /health and /api/health endpoints
     local gw_healthy=0
+    # swallow-ok: curl probe failure falls through to /api/health fallback and NOT reachable message
     if curl -sf --max-time 3 "http://127.0.0.1:${OC_PORT:-18789}/health" -o /dev/null 2>/dev/null
     then
         gw_healthy=1
+    # swallow-ok: curl probe failure leaves gw_healthy=0 so NOT reachable warning is printed
     elif curl -sf --max-time 3 "http://127.0.0.1:${OC_PORT:-18789}/api/health" -o /dev/null 2>/dev/null
     then
         gw_healthy=1
@@ -1196,10 +1221,12 @@ function oc-diag() {
         printf '%s\n' "  ${C_Success}● Gateway reachable on port ${OC_PORT:-18789}${C_Reset}"
         # Show quick health status
         local hresp
+        # swallow-ok: optional health body detail check may fail cleanly when /api/health responded
         hresp=$(curl -sf --max-time 2 "http://127.0.0.1:${OC_PORT:-18789}/health" 2>/dev/null)
         if [[ -n "$hresp" ]]
         then
             local hstatus
+            # swallow-ok: non-JSON health response defaults status text to unknown
             hstatus=$(jq -r '.status // .ok // "unknown"' <<< "$hresp" 2>/dev/null)
             [[ "$hstatus" == "true" ]] && hstatus="ok"
             printf '  %s\n' "${C_Info}  Status: ${hstatus^^}${C_Reset}"
@@ -1310,6 +1337,7 @@ function oc-doctor-local() {
     [[ -f "$OC_ROOT/openclaw.json" ]] && oc_config=1
 
     local active_entry=""
+    # swallow-ok: registry read failure is explicitly reported via __oc_note below
     if ! active_entry=$(__llm_active_entry 2>/dev/null)
     then
         active_entry=""
@@ -1329,6 +1357,7 @@ function oc-doctor-local() {
         # failure (1, or any unrecognised code) takes the failure branch; a stall is named
         # with the action it needs, and its report is still rendered below.
         local _oc_health_json="" _oc_health_rc=0
+        # swallow-ok: exit code is captured into _oc_health_rc and branched explicitly below
         _oc_health_json=$(oc-health --json 2>/dev/null) || _oc_health_rc=$?
         if (( _oc_health_rc == 5 ))
         then
@@ -1352,9 +1381,10 @@ function oc-doctor-local() {
         # no longer matches, so a live gateway fell through to "unknown" and counted as an
         # issue (measured 2026-09-30: oc-health --json reports gateway_health=ok,
         # "gateway health: live"). Accept both names.
-        if ! api_health_status=$(jq -r '((.checks[]? | select(.name == "gateway_health"
-                or .name == "API Health") | .status) // .health_status) // empty' \
-                <<< "$_oc_health_json" 2>/dev/null)
+        local _hc_jq='((.checks[]? | select(.name == "gateway_health"'
+        _hc_jq+=' or .name == "API Health") | .status) // .health_status) // empty'
+        # swallow-ok: JSON parse failure is surfaced explicitly via __oc_note below
+        if ! api_health_status=$(jq -r "$_hc_jq" <<< "$_oc_health_json" 2>/dev/null)
         then
             api_health_status=""
             __oc_note "[oc-doctor-local] could not parse the health JSON — gateway health reads unknown" \
@@ -1379,6 +1409,7 @@ function oc-doctor-local() {
         # the SCRATCH port — is not configured at all, so the old check could never pass
         # (measured 2026-09-30). Ask whether SOME provider points at the production port
         # rather than requiring one fixed id.
+        # swallow-ok: config read failure is surfaced explicitly via __oc_note below
         if ! provider_json=$(openclaw config get models.providers 2>/dev/null)
         then
             provider_json=""
@@ -1500,31 +1531,38 @@ function oc-failover() {
                 __tac_info "Failover" "[No cloud API key found — set OPENAI_API_KEY or ANTHROPIC_API_KEY]" "$C_Error"
                 return 1
             fi
-            # Verify the fallback model list is configured before enabling
+            # Fallback is a PER-AGENT list in this OpenClaw schema: the chain lives at
+            # agents.defaults.model.fallbacks and an empty list IS "disabled". There is
+            # no top-level `llm.fallback.*` (that path is unknown to the schema, so the
+            # old reads returned "Unknown config path" and the old writes were no-ops).
             local fb_models
-            fb_models=$(openclaw config get llm.fallback.models 2>/dev/null)
+            # swallow-ok: missing fallbacks key returns empty and triggers explicit warning below
+            fb_models=$(openclaw config get agents.defaults.model.fallbacks 2>/dev/null)
             if [[ -z "$fb_models" || "$fb_models" == "null" ]]
             then
-                __tac_info "Failover" "[No fallback models configured — set llm.fallback.models first]" "$C_Warning"
+                __tac_info "Failover" "[No fallback models configured — set agents.defaults.model.fallbacks first]" "$C_Warning"
+                return 1
             fi
-            openclaw config set llm.fallback.enabled true 2>/dev/null
-            __tac_info "Failover" "[Cloud fallback ENABLED]" "$C_Success"
+            __tac_info "Failover" "[Cloud fallback ENABLED — chain is live]" "$C_Success"
+            __tac_info "Chain" "$fb_models" "$C_Dim"
             ;;
         off)
-            openclaw config set llm.fallback.enabled false 2>/dev/null
-            __tac_info "Failover" "[Cloud fallback DISABLED]" "$C_Warning"
+            # Disabling means EMPTYING the chain: the schema has no boolean switch.
+            # swallow-ok: best-effort clearing of openclaw fallback chain array
+            openclaw config set agents.defaults.model.fallbacks '[]' 2>/dev/null
+            __tac_info "Failover" "[Cloud fallback DISABLED — chain cleared]" "$C_Warning"
             ;;
         status)
-            local val
-            val=$(openclaw config get llm.fallback.enabled 2>/dev/null || echo "unknown")
-            __tac_info "Failover" "[llm.fallback.enabled = $val]" "$C_Info"
             # Show the actual fallback chain so the user knows what will activate
             local chain
-            chain=$(openclaw config get llm.fallback.models 2>/dev/null)
-            if [[ -n "$chain" && "$chain" != "null" ]]
+            # swallow-ok: missing fallbacks config key reports DISABLED status below
+            chain=$(openclaw config get agents.defaults.model.fallbacks 2>/dev/null)
+            if [[ -n "$chain" && "$chain" != "null" && "$chain" != "[]" ]]
             then
+                __tac_info "Failover" "[ENABLED]" "$C_Success"
                 __tac_info "Chain" "$chain" "$C_Dim"
             else
+                __tac_info "Failover" "[DISABLED]" "$C_Warning"
                 __tac_info "Chain" "[No fallback models configured]" "$C_Warning"
             fi
             ;;

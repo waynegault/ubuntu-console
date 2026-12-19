@@ -2,7 +2,10 @@
 # ─── Module: 02-error-handling ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 11
+# Module Version: 14
+#   v14 (2026-12-17): MISSING-TOOL derives its token from the REDACTED command.
+#   v13 (2026-12-17): mask a `net use` password — the one credential shape with no flag.
+#   v12 (2026-12-13): classify all ERR-trap logging/dedup swallows so trap never recurses.
 # ==============================================================================
 # 2. ERROR HANDLING
 # ==============================================================================
@@ -34,6 +37,7 @@
 # __tac_last_err intentionally global — traps cannot use `local`.
 
 # Ensure error log directory exists BEFORE setting trap (prevents errors on first use)
+# swallow-ok: best-effort log dir setup before ERR trap is armed
 mkdir -p "$(dirname "$ErrorLogPath")" 2>/dev/null
 
 function __tac_redact_command() {
@@ -50,6 +54,21 @@ function __tac_redact_command() {
 
     # Mask redis-style password arg (redis-cli -a secret).
     _cmd=$(printf '%s' "$_cmd" | sed -E 's/([[:space:]]-a[[:space:]]+)[^[:space:]]+/\1<redacted>/g')
+
+    # Mask a `net use` password. This is the one credential shape with NO flag: the
+    # password is a bare positional argument between the share and `/user:`.
+    # `net use W: \\host\share <password> /user:<user> /persistent:yes` is what
+    # workspace/Jarvis/scripts/nas-windows-drive-map.py:352,375 emits, and the ERR trap
+    # wrote two live NAS passwords into bash-errors.log at exactly this shape (found
+    # 2026-12-17; the copy in ~/.bash_history:2014,2016 is the same form).
+    #
+    # Anchored on the `/user:` that must FOLLOW the value, so the credential-free forms
+    # — `net use W: \\host\share /persistent:yes`, `net use W: /delete /y`, bare
+    # `net use`, and an already-`<redacted>` value — are left alone. Pinned by
+    # tests/unit/49-error-handling-redaction.bats.
+    _cmd=$(printf '%s' "$_cmd" | sed -E \
+        -e 's|(net[[:space:]]+use[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+)[^[:space:]]+([[:space:]]+/user:)|\1<redacted>\2|g')
+
     printf '%s' "$_cmd"
 }
 
@@ -133,20 +152,25 @@ function __tac_emit_shell_hint() {
 
     [[ -z "$_hint_key" ]] && return
 
+    # swallow-ok: hint file may be absent or unreadable during ERR trap handling
     if [[ -f "$_hint_file" ]] && grep -qx "$_hint_key" "$_hint_file" 2>/dev/null
     then
         return
     fi
 
+    # swallow-ok: best-effort hint marker persistence inside ERR handler must not trigger trap
     printf '%s\n' "$_hint_key" >> "$_hint_file" 2>/dev/null || true
     case "$_hint_key" in
         powershell)
+            # swallow-ok: best-effort hint append to error log inside ERR trap
             echo "$(date +"%Y-%m-%d %H:%M:%S") [HINT] PowerShell syntax detected in bash. Run via: pwsh -NoProfile -Command '<command>'" >> "$ErrorLogPath" 2>/dev/null
             ;;
         cmd)
+            # swallow-ok: best-effort hint append to error log inside ERR trap
             echo "$(date +"%Y-%m-%d %H:%M:%S") [HINT] Windows cmd syntax detected in bash. Run via: cmd.exe /C \"<command>\"" >> "$ErrorLogPath" 2>/dev/null
             ;;
         wsl)
+            # swallow-ok: best-effort hint append to error log inside ERR trap
             echo "$(date +"%Y-%m-%d %H:%M:%S") [HINT] 'wsl' command was run inside WSL. Use native Linux command or run from Windows terminal." >> "$ErrorLogPath" 2>/dev/null
             ;;
         *) ;;
@@ -173,17 +197,22 @@ function __tac_log_dedup_gate() {
 
     if [[ "$_signature" == "$_last_sig" ]] && (( _now - _last_ts >= 0 && _now - _last_ts < _window ))
     then
+        # swallow-ok: dedup counter write in /dev/shm is best-effort inside ERR trap
         printf '%s' $(( _supp + 1 )) > "$_supp_file" 2>/dev/null || true
         return 1
     fi
 
     if (( _supp > 0 ))
     then
+        # swallow-ok: best-effort dedup summary append to error log inside ERR trap
         echo "$(date +"%Y-%m-%d %H:%M:%S") [INFO] Suppressed ${_supp} duplicate error entrie(s) for previous signature." >> "$ErrorLogPath" 2>/dev/null
     fi
 
+    # swallow-ok: dedup signature write in /dev/shm is best-effort inside ERR trap
     printf '%s' "$_signature" > "$_sig_file" 2>/dev/null || true
+    # swallow-ok: dedup timestamp write in /dev/shm is best-effort inside ERR trap
     printf '%s' "$_now" > "$_ts_file" 2>/dev/null || true
+    # swallow-ok: dedup counter reset in /dev/shm is best-effort inside ERR trap
     printf '%s' 0 > "$_supp_file" 2>/dev/null || true
     return 0
 }
@@ -212,6 +241,7 @@ function __tac_ssh_circuit_breaker_allows_log() {
     local _start=0 _count=0 _mute_until=0
     if [[ -f "$_state_file" ]]
     then
+        # swallow-ok: stale or unreadable ssh state file falls back to zero-initialised locals
         IFS=' ' read -r _start _count _mute_until < "$_state_file" 2>/dev/null || true
     fi
 
@@ -231,11 +261,14 @@ function __tac_ssh_circuit_breaker_allows_log() {
     if (( _count >= _trip_after ))
     then
         _mute_until=$(( _now + _mute_for ))
+        # swallow-ok: ssh circuit state write in /dev/shm is best-effort inside ERR trap
         printf '%s %s %s\n' "$_start" "$_count" "$_mute_until" > "$_state_file" 2>/dev/null || true
+        # swallow-ok: best-effort circuit-trip note append to error log inside ERR trap
         echo "$(date +"%Y-%m-%d %H:%M:%S") [SSH-CIRCUIT] Repeated ssh failures detected; suppressing duplicate ssh EXIT 255 logs for ${_mute_for}s." >> "$ErrorLogPath" 2>/dev/null
         return 1
     fi
 
+    # swallow-ok: ssh circuit state write in /dev/shm is best-effort inside ERR trap
     printf '%s %s %s\n' "$_start" "$_count" 0 > "$_state_file" 2>/dev/null || true
     return 0
 }
@@ -319,19 +352,40 @@ function __tac_err_handler() {
     if (( __tac_last_err == 127 ))
     then
         local _missing
-        _missing="${_raw_cmd%% *}"
+        # Derived from the REDACTED command, not `_raw_cmd`: this value is written to the log on
+        # the [MISSING-TOOL] line below, so reading the raw form made this a second writer that
+        # the mask never reached. Measured 2026-12-17 (Sarah): `SSHPASS=hunter2 nosuchcmd --flag`
+        # at rc 127 would log `Command not found: SSHPASS=hunter2` verbatim while the [EXIT 127]
+        # line right after it was correctly masked -- a mask that is correct and not wired to
+        # every writer.
+        #
+        # Leading `VAR=value` tokens are skipped rather than reported: the tool that is missing is
+        # `nosuchcmd`, not `SSHPASS=<redacted>`. That also removes the old bug where
+        # `FOO=1 mycmd` reported `Command not found: FOO=1`.
+        _missing="${_cmd%% *}"
+        while [[ "$_missing" == *=* ]] && [[ "$_missing" != */* ]]
+        do
+            local _rest="${_cmd#* }"
+            [[ "$_rest" == "$_cmd" ]] && break
+            _cmd="$_rest"
+            _missing="${_cmd%% *}"
+        done
         if [[ -n "$_missing" ]] && [[ "$_missing" != *"/"* ]] && ! command -v "$_missing" >/dev/null 2>&1
         then
             local _miss_file="/dev/shm/tac_missing_cmd_once"
+            # swallow-ok: missing-command cache file may not exist or be readable inside ERR trap
             if [[ ! -f "$_miss_file" ]] || ! grep -qx "$_missing" "$_miss_file" 2>/dev/null
             then
+                # swallow-ok: best-effort missing-command cache update inside ERR trap
                 printf '%s\n' "$_missing" >> "$_miss_file" 2>/dev/null || true
+                # swallow-ok: best-effort missing-tool note append to error log inside ERR trap
                 echo "$(date +"%Y-%m-%d %H:%M:%S") [MISSING-TOOL] Command not found: ${_missing}. Preflight with: command -v ${_missing}" >> "$ErrorLogPath" 2>/dev/null
             fi
         fi
         __tac_emit_shell_hint "$_raw_cmd"
     fi
 
+    # swallow-ok: best-effort final ERR log append must never recurse or abort shell
     echo "$(date +"%Y-%m-%d %H:%M:%S") [${_label}] ${_cmd}" >> "$ErrorLogPath" 2>/dev/null
 }
 set -E

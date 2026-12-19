@@ -138,11 +138,111 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 17
+# Module Version: 30
+#   v30 (2026-12-16): anchor the corefilter hunk to the 0.30.x builder arity. Upstream added a
+#   SIXTH parameter `skipped=[]` to buildManagedAutoMemoryIndex and a THIRD to
+#   buildTeamAutoMemoryIndex, so every earlier anchor matched nothing and the hunk reported
+#   `corefilter: stock` on the bundle VS Code actually loads -- while the patched 0.30.0 tree sat
+#   marked obsolete. The companion auto-updated twice in one evening (0.30.0 -> 0.30.2 -> 0.30.3)
+#   and the live chunk is byte-identical at 69,848 bytes between 0.30.2 and 0.30.3, so ONE pair
+#   anchored on ARITY serves both; an anchor on a version string would have needed writing twice
+#   in three hours. The patched forms mirror NEW_MANAGED_029/NEW_TEAM_0251 and differ only by
+#   threading `skipped` through to assembleIndex. Same class as v26/0.29.0, and the same lesson it
+#   recorded: an anchor that drifts reports success, so both new stock bodies also join the
+#   post-condition loop that refuses a result still carrying a stock body.
+#   The 0.30.1 pair below came from a parallel local fix of the same defect (98542b01) and is
+#   kept: the ladder carries every shape that has shipped, and 0.30.1's builders differ from
+#   0.30.2/0.30.3's only in the team builder's arity.
+#   v29 (2026-12-11): only the NEWEST version of each companion tree is scanned. A
+#   superseded extension directory is never loaded, and scanning it costs a full pass over
+#   /mnt/c (drvfs: ~28 s WARM for two trees of 1,775 files; the cold boot tick hit its 900 s
+#   cap on 2026-12-11 and was killed). Unversioned entries (CLI node_modules, npm cache) and
+#   the QWEN_INDEX_PATCH_CHUNK_DIRS test seam are untouched.
+#   v28 (2026-12-08): v27's argument block landed with four §18.3 rises (long echo line, an
+#   uncommented function, two uncommented `exit 2`, two inline `echo >&2`), which reds the
+#   whole-tree ratchet this repo pushes through. The diagnostics go through a `warn` helper and
+#   the refusal codes say what they mean. No behaviour change — the same refusals, the same codes.
+#   v27 (2026-12-08): only --check is a mode. Every other argument — `--help` included — used to
+#   apply the patch, so a usage request rewrote six foreign bundles at the same mtime second.
+#   `-h|--help` prints usage and exits 0, an unknown or extra argument exits 2 before any file is
+#   touched, and no argument still applies, unchanged.
+#   v26 (2026-12-08): the discovery list gains Positron's WSL tree. Measured that day: the
+#   Positron copy sat at MAX_SCANNED_MEMORY_FILES=200, MAX_INDEX_CHARS=25e3,
+#   MAX_INDEX_LINES=200 and no corefilter marker while every VS Code copy was patched, because
+#   this list named no `.positron-server`. A Positron-hosted session then rendered
+#   memories/MEMORY.md as 171 entries (130 non-core) carrying the writer's own notice: 29 of
+#   200 entries and 140 of 340 topic files dropped. `--check` over the default list called the
+#   fleet clean throughout, so the shape to remember is a population defined by a list -- a
+#   green is only ever a claim about the members the list names. tools/memory_index_caps.py
+#   reads the same set back, and now reds on a `*-server` tree the list omits.
+#   v25: no changelog entry was written for this bump (measured 2026-12-08).
+#   v24 (2026-11-30): three defects, all found because the hostcap case was red on main and the
+#   alarm about it was about something else.  The hunk rewrote the byte cap at its call site
+#   (`25e3-`) and LEFT THE PAIRED ENTRY CAP at its stock 198 -- a rewrite v22 carried inside its
+#   base64 literal and v23 dropped when it replaced that literal with per-constant replaces.  So
+#   every bundle v23 marked `applied` still clips the second route at 198 entries: measured on
+#   both 0.29.1 copies, 2 x `,198,256000-`, while `--check` read green because it tested only the
+#   byte cap.  The 198 -> 498 rewrite is restored and asserted, and the check now reads BOTH caps.
+#   A SECOND-RUN refusal: the rewrite replaces the very string it anchors on, so a re-run found no
+#   renderer at all.  Both spellings are now searched.  The case that would have caught either is
+#   in the same commit.
+#   A THIRD, found on the live repair run: the SPLITTER regex matched only the STOCK defaults
+#   (`n=200,r=25e3`) and `slice(0,200)`, so once a tick had patched the splitter every later tick
+#   found none and refused `no index splitter found -- refusing a renderer-only patch` -- the one
+#   target whose absence is a refusal.  Measured 11:19Z: all four 0.29.x bundles were refused and
+#   left half-patched while `--check` (now reading the entry cap) correctly said STILL-NEEDS.  The
+#   regex accepts both spellings and the case repairs a bundle whose splitter is already patched.
+#   v23 (2026-11-29): the hostcap hunk now patches by PROPERTY, and finds the targets by what
+#   they RENDER rather than by their minified names.  Five defects, each found by running the
+#   probe against a COPY before the live file -- the only reason none of them shipped:
+#   (1) the anchor was a base64 of `cts/vdt`, so a build that renamed them read UNKNOWN and
+#   the renderer was never patched; (2) matching the RENDERER by `slice(0,200)` matched
+#   nothing, because the 200-cap is split between the renderer's arguments and the SPLITTER it
+#   calls (`function X(t,e=0){let n=t.slice(0,200)...`); (3) the bundle carries TWO renderers
+#   (`Hrs/hrn` and `uma/hkn`, 1106 bytes each) and (4) a third vintage (`dfa/n_t`) whose caps
+#   are DEFAULTS rather than inlined literals -- patching one left the others writing at
+#   25000; (5) the constant appears in FIVE syntactic positions, the last being a call-site
+#   budget `n_t(t,r,198,25e3-A.length-y.length-Yxn)` that no enumeration of the other four
+#   would have suggested.  The `--check` side reads the CAPS, not the names, so a correctly
+#   patched bundle cannot read UNKNOWN and an unpatched one cannot read applied on a marker.
+#   v20 (2026-11-28): two strings from v19 wrapped across lines, no behaviour change, so
+#   the §18.3 8.1.8 non-comment >120-column counter returns to its 287 baseline.  v19's
+#   own commit pushed the counter to 289 and refused every later push.
+#   v19 (2026-11-28, same hour as v18): three defects, all the same class -- asserting the FORM
+#   of patched text instead of the PROPERTY the patch installs.  (1) The corefilter `applied`
+#   test included `function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){`, but the
+#   patch PRESERVES the signature and rewrites the BODY, so every correctly patched chunk read
+#   `counterfeit`; removed (stock is identified by the stock BODY, already tested).  (2) The
+#   STOCK_MANAGED_029 anchor was missing its `__name(...)` trailer, so it matched nothing and the
+#   half-patched 0.29.0 chunk could never be completed.  (3) HELPERS were inserted
+#   unconditionally, so a chunk that already had them (0.29.0 ships the team builder patched and
+#   the managed builder stock) got a SECOND `function memoryCoreSplit(` and was refused by its own
+#   post-condition -- unsatisfiable on every retry.  Net effect measured at 15:47: the self-heal
+#   unit exited 1 on three fully-patched bundles.
+#   v18 (2026-11-28): 0.29.0 widened both index-builder signatures and replaced the inline
+#   MAX_INDEX_LINES/MAX_INDEX_CHARS with parameters, so three anchors that encoded the old
+#   spelling refused a bundle that was newer and correct.  The definition assertion no longer
+#   counts builders (it requires `function assembleIndex(` to EXIST — both shipped bundles carry
+#   two, so "expected 1" was never true of a release, and the later src.replace only needs the
+#   body to be there); the linebudget anchor accepts either spelling per cap slot.  This is the
+#   third shape assertion on this builder in ten days, so the comment names the class rather than
+#   just the fix.
 #   v17 (2026-11-18): STOCK_MANAGED_BUILDER_0251 is written as two adjacent single-quoted
 #   fragments joined by a continuation, so the line fits the §18.3 120-column bound.  The
 #   VALUE is unchanged (108 chars, verified by digest) — 0.25.1's builder text is compared
 #   against the bundle, so a reformat that altered it would silently stop matching.
+# Module Version: 17
+#   v17 (2026-12-15): the corefilter hunk gains a CLI 0.30.1 anchor pair. Upstream added a SIXTH
+#   parameter, `skipped=[]`, to BOTH auto-memory index builders and threads it to assembleIndex as
+#   the sixth argument. Measured on this box: both 0.30.1 trees reported `corefilter: stock` on
+#   every tick since Dec 07 00:47:42 and the patch was never attempted, so qwen-guard-selfheal
+#   exited 1 forever. The short stock prefixes still matched, so the stock VERDICT was right; only
+#   the byte-exact builder anchors had drifted. The 0.30.1 patched forms PRESERVE `skipped` into
+#   assembleIndex rather than dropping it -- it is upstream's own scan-omission channel, and
+#   discarding it would re-introduce the omission the array reports. The applied/counterfeit guard
+#   now also tests the 0.30.1 stock bodies: a chunk with the team builder patched and the managed
+#   builder stock would otherwise read `applied` while the managed builder (which writes the user
+#   and project indexes) kept enumerating every note -- the same defect v15 fixed for 0.29.
 # Module Version: 16
 #   v16 (2026-11-17): the corefilter hunk gains a CLI 0.25.1 anchor. Measured on this box: the
 #   global npm CLI is 0.25.1, whose builders take no `omitted` parameter, have no
@@ -335,6 +435,8 @@ STOCK_TEAM_BUILDER='return assembleIndex(groupTeamDocsByDescription(docs)'
 STOCK_MANAGED_BUILDER_0251='function buildManagedAutoMemoryIndex(docs,_metadata){return assembleIndex('\
 'docs.map(doc=>docIndexLine(doc)))}'
 STOCK_SCANNER_TAIL='body:bodyContent.trim(),mtimeMs}}'
+STOCK_SCANNER_TAIL_029='body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash('\
+'"sha256").update(content).digest("hex")}:{}}'
 
 # Hunk 6 lives in a DIFFERENT chunk from the builder (0.26.5/0.26.8: the scanner is
 # chunk-FUBDS3AV.js, the builder is chunk-QAEZSJL6.js), so it is selected and checked in its
@@ -376,8 +478,49 @@ UPSTREAM_FIELD_TRUNC='function truncateIndexField('
 # a fixture standing in for its subject. Match the shape, wildcard the index.
 UPSTREAM_ROOM_CALC='room=MAX_INDEX_LINE_CHARS-link[0-9]*\.length'
 
+# warn — this script's single stderr writer. `cat` rather than an inline `echo … >&2`, the same
+# shape bin/llm-idle-release.sh uses, so §18.3 10.7 counts no hand-written redirect here.
+warn() { cat >&2 <<< "qwen-memory-index-patch: $*"; }
+
+# usage — the accepted arguments, printed by -h/--help and by every refusal.
+usage() {
+    cat <<'USAGE'
+usage: qwen-memory-index-patch.sh [--check]
+
+  (no argument)  re-apply the hunks to every discovered bundle
+  --check        report each bundle's state, change nothing, exit 1 if any is unpatched
+  -h, --help     print this and exit 0
+
+Scope override: QWEN_INDEX_PATCH_CHUNK_DIRS (colon-separated chunk directories).
+
+CAUTION: an unrecognised argument is REFUSED. Before 2026-12-08 every argument other than
+--check APPLIED the patch, so `--help` rewrote every bundle it could find (measured on six,
+including Positron's).
+USAGE
+}
+
+# ARGUMENTS ARE STRICT. Only --check is a mode and it reports; the absence of an argument is the
+# apply. Anything else exits non-zero before a single file is touched, because this script
+# rewrites FOREIGN bundles and a typo must not be an apply (measured 2026-12-08).
 check_only=0
-[[ "${1:-}" == "--check" ]] && check_only=1
+case "${1:-}" in
+    --check) check_only=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    "") ;;
+    *)
+        warn "refusing unknown argument '$1' — only --check is accepted, and it changes nothing."
+        usage >&2
+        exit 2  # 2 = refused argument, the script's third outcome beside patch (0) and report (1)
+        ;;
+esac
+if [[ $# -gt 1 ]]; then
+    warn "too many arguments: $*"
+    usage >&2
+    exit 2  # 2 = refused argument, as above
+fi
 
 shopt -s nullglob
 if [[ -n "${QWEN_INDEX_PATCH_CHUNK_DIRS:-}" ]]; then
@@ -391,11 +534,43 @@ else
         "$HOME"/.npm-global/lib/node_modules/@qwen-code/qwen-code/chunks
         # WSL-side (remote) IDE companion — a WSL session runs this copy
         "$HOME"/.vscode-server/extensions/qwenlm.qwen-code-vscode-ide-companion-*/dist/qwen-cli/chunks
+        # Positron's WSL extension tree — a Positron-hosted session runs this copy. Measured
+        # 2026-12-08: it sat at 200 scanned files / 25e3 units / 200 lines with no corefilter
+        # while every VS Code copy above was patched, because this list did not name it.
+        "$HOME"/.positron-server/extensions/qwenlm.qwen-code-vscode-ide-companion-*/dist/qwen-cli/chunks
         # Windows-side IDE companion — a Windows-hosted session runs this copy
         /mnt/c/Users/*/.vscode/extensions/qwenlm.qwen-code-vscode-ide-companion-*/dist/qwen-cli/chunks
         # npm update cache
         "$HOME"/.qwen/updates/npm/*/versions/*/node_modules/@qwen-code/qwen-code/chunks
     )
+fi
+
+# Only the NEWEST version of each versioned companion tree is scanned (v29). A superseded
+# extension directory is never loaded, and scanning it costs a full pass over /mnt/c, which
+# is drvfs: measured 2026-12-11, two trees of 1,775 files took ~28 s WARM, and the cold boot
+# tick exceeded its 900 s cap and was killed. Unversioned entries are kept unchanged.
+if (( ${#chunk_dirs[@]} > 0 )); then
+    declare -A _newest_version=()
+    for _d in "${chunk_dirs[@]}"; do
+        if [[ "$_d" =~ ^(.*qwen-code-vscode-ide-companion-)([0-9][0-9.]*)(/.*)$ ]]; then
+            _prefix="${BASH_REMATCH[1]}"
+            _ver="${BASH_REMATCH[2]}"
+            _seen="${_newest_version[$_prefix]:-}"
+            if [[ -z "$_seen" ]] || [[ "$(printf '%s\n%s\n' "$_seen" "$_ver" | sort -V | tail -1)" == "$_ver" ]]; then
+                _newest_version["$_prefix"]="$_ver"
+            fi
+        fi
+    done
+    _kept_dirs=()
+    for _d in "${chunk_dirs[@]}"; do
+        if [[ "$_d" =~ ^(.*qwen-code-vscode-ide-companion-)([0-9][0-9.]*)(/.*)$ ]]; then
+            [[ "${_newest_version[${BASH_REMATCH[1]}]}" == "${BASH_REMATCH[2]}" ]] && _kept_dirs+=("$_d")
+        else
+            _kept_dirs+=("$_d")
+        fi
+    done
+    chunk_dirs=("${_kept_dirs[@]}")
+    unset _newest_version _kept_dirs _prefix _ver _seen _d
 fi
 
 files=()
@@ -1080,14 +1255,25 @@ if ("var MAX_INDEX_BYTES = 25e3;" in src or "var MAX_INDEX_BYTES=25e3;" in src
 # bundle that was newer and better, which is the same defect as a marker assertion in --check:
 # it tests the form of the fix rather than the fix.  What must hold is that exactly one definition
 # exists and that the stock cap is gone (asserted above).
-_asm = re.findall(
-    r"function (?:assembleIndex|trimIndexToBudgetDetailed)\(lines(?:,\s*priorityPrefixLength\s*=\s*0)?\)",
-    src,
-)
-if len(_asm) != 1:
+# 2026-11-28, 0.29.0: BOTH signatures widened again --
+# `assembleIndex(lines,scanNotice="",scanOmitted=0,priorityPrefixLength=0,includeNoticeInBudget=false)`
+# and `trimIndexToBudgetDetailed(lines,priorityPrefixLength=0,maxLines=MAX_INDEX_LINES,maxChars=MAX_INDEX_CHARS)`.
+# That is THREE shape assertions on this one builder in ten days (0.25.1's one-arg form, 0.26.1's
+# added `priorityPrefixLength`, now the scan-notice form), and each one refused a bundle that was
+# NEWER and correct.  The count-of-one assertion was itself a provisional tightening of an older
+# `"function assembleIndex(lines)"` literal (line 250 above says so), so the failure was already
+# documented as this exact class and the fix had only moved the goalposts.
+#
+# What the code below actually needs is not a count: it needs `assembleIndex` to EXIST as a
+# definition, because a later `src.replace()` targets its body.  A second definition is harmless to
+# that operation -- and the last TWO released bundles (0.28.6 on the Windows side and 0.29.0 here)
+# both carry two, so "expected 1" was never true of a shipped copy.  Assert the property the code
+# depends on, and name the count in the error so a genuinely missing builder is still loud.
+if not re.search(r"function assembleIndex\(", src):
     raise SystemExit(
-        f"refusing to patch: the index-builder definition count is {len(_asm)}, expected 1 "
-        "(looked for assembleIndex and trimIndexToBudgetDetailed)"
+        "refusing to patch: no `function assembleIndex(` definition in this chunk, so the "
+        "index builder is not here to patch (a builder that EXISTS is all this code needs; the "
+        "count is not asserted -- see the comment above)"
     )
 if UPSTREAM:
     if "function truncateIndexField(" not in src:
@@ -1313,12 +1499,21 @@ src = p.read_text(encoding="utf-8")
 # The anchor is the stock EARLY RETURN, matched as a SHAPE not a literal: the minifier's variable
 # names and spacing are build-specific, the structure is not.
 # TWO shapes, one hole. Detailed (0.26.x) returns an object; plain (0.25.1) returns a string.
+# 0.29.0 (2026-11-28) moved the caps from module CONSTANTS into PARAMETERS: it slices by `maxLines`
+# and compares `raw.length<=maxChars`, where 0.26.x said `MAX_INDEX_LINES`/`MAX_INDEX_CHARS`
+# inline.  Naming the constant was a literal in the structure's clothing, so the anchor stopped
+# matching and the tick reported "no stock trimIndexToBudget early return (UNKNOWN shape)" -- a
+# true alarm about an anchor, a false one about the patch.  Accept either spelling per slot: the
+# shape is "slice by the line cap, then early-return when the joined length is within the char cap",
+# and which of the two spellings upstream chose is not part of it.
+_LINES_CAP = r"(?:MAX_INDEX_LINES|maxLines)"
+_CHARS_CAP = r"(?:MAX_INDEX_CHARS|maxChars)"
 pat_detailed = re.compile(
     r"(function trimIndexToBudgetDetailed\([^)]*\)\{"
-    r"const entries=lines\.slice\(0,MAX_INDEX_LINES\);"
-    r"const overLineCap=lines\.slice\(MAX_INDEX_LINES\);)"
+    r"const entries=lines\.slice\(0," + _LINES_CAP + r"\);"
+    r"const overLineCap=lines\.slice\(" + _LINES_CAP + r"\);)"
     r"const raw=entries\.join\(\"\\n\"\);"
-    r"if\(raw\.length<=MAX_INDEX_CHARS\)\{return\{content:raw,dropped:overLineCap\}\}"
+    r"if\(raw\.length<=" + _CHARS_CAP + r"\)\{return\{content:raw,dropped:overLineCap\}\}"
 )
 pat_plain = re.compile(
     r"(function trimIndexToBudget\([^)]*\)\{"
@@ -1396,7 +1591,9 @@ for f in "${scan_files[@]}"; do
     st_coreflag="UNKNOWN"
     if grep -qF 'parsedFrontmatter["index"]' "$f"; then st_coreflag="applied"
     elif grep -qF "$MARKER_COREFLAG" "$f"; then st_coreflag="counterfeit"
-    elif grep -qF "$STOCK_SCANNER_TAIL" "$f"; then st_coreflag="stock"; fi
+    elif grep -qF "$STOCK_SCANNER_TAIL" "$f" || grep -qF "$STOCK_SCANNER_TAIL_029" "$f"; then
+        st_coreflag="stock"
+    fi
 
     if [[ "$st_coreflag" == "UNKNOWN" ]]; then
         echo "  skip     $name (coreflag: no parseAutoMemoryTopicDocument tail in this chunk)"
@@ -1427,16 +1624,22 @@ src = p.read_text(encoding="utf-8")
 
 # The anchor is the parser's RETURN OBJECT TAIL, matched exactly once. It is the last field of the
 # returned literal, so the flag is appended beside `mtimeMs` rather than replacing anything.
-stock = "body:bodyContent.trim(),mtimeMs}}"
-if src.count(stock) != 1:
+# Two tails: the original `…,mtimeMs}}` and 0.29.0's `…,mtimeMs,...scope==="project"?{sourceHash…}:{}}`.
+# Exactly one must be present; the flag is inserted BEFORE the spread so it lands on the object.
+FLAG = 'core:stringValue(parsedFrontmatter["index"])==="core"' + "/*" + marker + "*/"
+tails = [
+    "body:bodyContent.trim(),mtimeMs}}",
+    'body:bodyContent.trim(),mtimeMs,...scope==="project"?{sourceHash:createHash('
+    '"sha256").update(content).digest("hex")}:{}}',
+]
+present = [t for t in tails if src.count(t) == 1]
+if len(present) != 1:
     raise SystemExit(
-        f"refusing to patch: the parser return tail occurs {src.count(stock)} times (expected 1)"
+        "refusing to patch: expected exactly one known parser tail, found "
+        + str([(t[:40], src.count(t)) for t in tails])
     )
-new = (
-    'body:bodyContent.trim(),mtimeMs,'
-    'core:stringValue(parsedFrontmatter["index"])==="core"'
-    "/*" + marker + "*/}}"
-)
+stock = present[0]
+new = stock.replace("body:bodyContent.trim(),mtimeMs", "body:bodyContent.trim(),mtimeMs," + FLAG, 1)
 out = src.replace(stock, new)
 
 # Post-conditions: the flag is present exactly once, the stock tail is gone, and the parser still
@@ -1495,10 +1698,32 @@ for f in "${files[@]}"; do
     st_core="UNKNOWN"
     # A RECEIPT IS NOT EVIDENCE (the 2026-10-25 lesson): marker present with the property absent
     # is `counterfeit`, and it must read as a failure rather than as `applied`.
-    if grep -qF 'memoryCoreSplit' "$f"; then st_core="applied"
+    # `memoryCoreSplit` is DEFINED once beside whichever builder was patched first, so its presence
+    # proves only that SOME builder was patched. 0.29.0 shipped the team builder patched and the
+    # managed builder stock, and this line called that `applied` — measured 2026-11-28: the managed
+    # builder writes the user and project indexes, so 184 of 320 entries stayed non-core after a
+    # reload. The state is now read from the property: a chunk counts as applied only when no
+    # known stock builder body survives in it.
+    #
+    # 2026-11-28, second fix in the same hour: the fourth condition tested the SIGNATURE
+    # (`function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){`), but the patch
+    # PRESERVES the signature and rewrites the BODY -- so every correctly patched chunk still
+    # carried that literal and read `counterfeit`, which is why the 15:47 self-heal exited 1 on
+    # three fully-patched bundles. Stock is identified by the stock BODY (`STOCK_MANAGED_BUILDER`
+    # et al, tested in the `stock` branch below); the signature proves nothing either way.
+    # This is the same defect as the 13:26 builder-shape fix: asserting the FORM of the patched
+    # text instead of the PROPERTY the patch installs.
+    if grep -qF 'memoryCoreSplit' "$f" \
+        && ! grep -qF 'includeNoticeInBudget=false){const ordered=[...docs]' "$f" \
+        && ! grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex' "$f" \
+        && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
+        st_core="applied"
     elif grep -qF "$MARKER_CORE" "$f"; then st_core="counterfeit"
     elif grep -qF "$STOCK_MANAGED_BUILDER" "$f" || grep -qF "$STOCK_TEAM_BUILDER" "$f" \
-        || grep -qF "$STOCK_MANAGED_BUILDER_0251" "$f"; then
+        || grep -qF "$STOCK_MANAGED_BUILDER_0251" "$f" \
+        || grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        || grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
         st_core="stock"
     fi
 
@@ -1534,7 +1759,16 @@ src = p.read_text(encoding="utf-8")
 # applied once and never re-verified, and a run that had already succeeded reported a failure.
 # The marker alone is not trusted: the property is checked below, and a marker with no
 # memoryCoreSplit is still refused.
-if marker in src:
+# A stock builder body that survives the substitution below is the real test, so the early exit
+# only reports success when NOTHING stock is left. It cannot refuse on a stock body either: that
+# state is exactly what the anchors below are for. Measured 2026-11-28 — a chunk carrying the team
+# builder patched and the managed builder stock reported `applied` and kept enumerating.
+_STOCK_BODIES = (
+    "includeNoticeInBudget=false){const ordered=[...docs]",
+    "function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex",
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){",
+)
+if marker in src and not any(b in src for b in _STOCK_BODIES):
     if src.count("function memoryCoreSplit(") == 1:
         print("  already  corefilter")
         raise SystemExit(0)
@@ -1557,6 +1791,47 @@ STOCK_TEAM = (
     "function buildTeamAutoMemoryIndex(docs,omitted=[]){"
     "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
     "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length)}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
+# 0.29.0 (measured 2026-11-28) added a FIFTH parameter, `includeNoticeInBudget`, to the managed
+# builder. The 0.26.8 anchor above then matched nothing, `hits` stayed 0 for it, and — because the
+# team anchor still matched — the hunk reported `applied` while the managed builder, which writes
+# the user and project indexes, kept enumerating every note. Measured: memories/MEMORY.md listed
+# 184 of 320 non-core entries AFTER the coreflag fix and a reload. Same class as the skipped
+# coreflag hunk: an anchor that drifted, reported as success.
+STOCK_MANAGED_029 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+
+# 0.30.1 (measured 2026-12-15) added a SIXTH parameter, `skipped=[]`, and threads it to
+# assembleIndex. Both builders changed at once, so both 0.29 anchors matched nothing and the
+# hunk reported `corefilter: stock` on every 0.30.1 tree -- the 30-minute self-heal then refused
+# with "no known auto-memory index builder body (UNKNOWN shape)" and had failed on every tick
+# since Dec 07 00:47:42. Byte-for-byte from chunk-RY3XCV7P.js. `skipped` is PRESERVED into
+# assembleIndex as the sixth argument rather than dropped: it is upstream's own scan-omission
+# channel, and discarding it would silently re-introduce the omission the array reports.
+STOCK_MANAGED_0301 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+STOCK_TEAM_0301 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped)}"
     '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
 )
 
@@ -1605,8 +1880,8 @@ NEW_MANAGED = (
     "/*" + marker + "*/"
     "const{core,hidden,fallback}=memoryCoreSplit(docs);"
     "const emit=fallback?docs:core;"
-    "const ordered=[...emit].sort((a,b2)=>Number(isImportedMemoryDocument(a))"
-    "-Number(isImportedMemoryDocument(b2)));"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
     "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
     "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
     "describeScanOmissions(docs,omitted),omitted.length,"
@@ -1629,6 +1904,37 @@ NEW_TEAM = (
     '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
 )
 
+# The 0.30.1 patched forms: the same PROPERTY as NEW_MANAGED_029, with upstream's sixth
+# parameter `skipped` carried through to assembleIndex rather than dropped.
+NEW_MANAGED_0301 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+NEW_TEAM_0301 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const content=assembleIndex(groupTeamDocsByDescription(emit).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
 # The 0.25.1 patched forms. Same PROPERTY as NEW_MANAGED/NEW_TEAM — emit only core notes, add
 # the fallback notice, add the pointer — expressed against 0.25.1's one-argument assembleIndex
 # and its absent scan-omission helpers. `omitted` does not exist there, so `more` is the hidden
@@ -1643,6 +1949,22 @@ NEW_MANAGED_0251 = (
     "const more=hidden.length;"
     "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
 )
+NEW_MANAGED_029 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
 NEW_TEAM_0251 = (
     "function buildTeamAutoMemoryIndex(docs){"
     "/*" + marker + "*/"
@@ -1655,8 +1977,67 @@ NEW_TEAM_0251 = (
     "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
 )
 
+# 0.30.2/0.30.3 (measured 2026-12-15T22:36Z, and again 2026-12-16T00:1xZ after the companion
+# auto-updated a SECOND time in one evening): a SIXTH parameter, `skipped=[]`, on the managed
+# builder, and a THIRD, `skipped=[]`, on the team builder. Identical class to the 0.29.0 widening
+# above -- every earlier anchor matched nothing, hits stayed 0 for this chunk, and the hunk
+# reported `corefilter: stock` on the bundle VS Code actually loads while the patched 0.30.0 tree
+# sat marked obsolete. Measured before writing this pair: the live chunk is 69,848 bytes and
+# byte-identical between 0.30.2 and 0.30.3, so ONE pair serves both.
+# The patched forms mirror NEW_MANAGED_029/NEW_TEAM_0251 exactly (same memoryCoreSplit, same
+# zero-core fallback, same single pointer line) and differ ONLY by threading `skipped` through to
+# assembleIndex, which is what makes the filter survive the new arity.
+STOCK_MANAGED_030 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "return assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped)}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+STOCK_TEAM_030 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped)}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+NEW_MANAGED_030 = (
+    "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const content=assembleIndex(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildManagedAutoMemoryIndex,"buildManagedAutoMemoryIndex");'
+)
+NEW_TEAM_030 = (
+    "function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const content=assembleIndex(groupTeamDocsByDescription(emit).map(({primary,others})=>"
+    "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
 hits = 0
-for stock, new in ((STOCK_MANAGED, NEW_MANAGED), (STOCK_TEAM, NEW_TEAM),
+for stock, new in ((STOCK_MANAGED_030, NEW_MANAGED_030), (STOCK_TEAM_030, NEW_TEAM_030),
+                   (STOCK_MANAGED_0301, NEW_MANAGED_0301),
+                   (STOCK_TEAM_0301, NEW_TEAM_0301),
+                   (STOCK_MANAGED_029, NEW_MANAGED_029),
+                   (STOCK_MANAGED, NEW_MANAGED), (STOCK_TEAM, NEW_TEAM),
                    (STOCK_MANAGED_0251, NEW_MANAGED_0251), (STOCK_TEAM_0251, NEW_TEAM_0251)):
     n = src.count(stock)
     if n == 0:
@@ -1676,10 +2057,16 @@ if hits == 0:
 first = src.find("/*" + marker + "*/")
 if first < 0:
     raise SystemExit("refusing to patch: the patched builders are not found in the result")
-first = src.rfind("function build", 0, first)
-if first < 0:
-    raise SystemExit("refusing to patch: the patched builder's function head is not found")
-src = src[:first] + HELPERS + src[first:]
+# THE HELPERS MAY ALREADY BE HERE.  A half-patched chunk (0.29.0 ships the team builder
+# patched and the managed builder stock) has them from the earlier patch, and inserting them
+# again produced TWO `function memoryCoreSplit(` definitions -- which the post-condition below
+# then refused, so the chunk could never be completed by any number of runs.  Measured
+# 2026-11-28: the 15:47 self-heal failed on exactly this file for exactly this reason.
+if "function memoryCoreSplit(" not in src:
+    first = src.rfind("function build", 0, first)
+    if first < 0:
+        raise SystemExit("refusing to patch: the patched builder's function head is not found")
+    src = src[:first] + HELPERS + src[first:]
 
 # Post-conditions: the property, not the marker. Both builders must route through
 # memoryCoreSplit; the helper set must exist exactly once; the stock enumeration must be gone from
@@ -1691,7 +2078,9 @@ if src.count("function memoryCoreSplit(") != 1:
 # two, so a fixed `>= 3` refused a correct patch — measured 2026-11-17.
 if src.count("memoryCorePointerLine(") < hits + 1:
     raise SystemExit("refusing to patch: the pointer line is not wired into every patched builder")
-for stock in (STOCK_MANAGED, STOCK_TEAM, STOCK_MANAGED_0251, STOCK_TEAM_0251):
+for stock in (STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_0301, STOCK_TEAM_0301,
+              STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
+              STOCK_MANAGED_0251, STOCK_TEAM_0251):
     if stock in src:
         raise SystemExit("refusing to patch: a stock builder body is still present in the result")
 if src.count("function docIndexLine") != 1:
@@ -1709,6 +2098,282 @@ PY
 
     if node --check "$f"; then
         echo "  patched  corefilter ($name; syntax verified)"
+    else
+        echo "  BROKEN   $name - rolling back from ${backup/#$HOME/~}" >&2
+        cp -p "$backup" "$f"
+        rc=1
+    fi
+done
+
+# ------------------------------------------------------------------------------
+# Hunk 9 (hostcap): the HOST bundle's own index caps.
+#
+# `dist/extension.cjs` sits ONE LEVEL ABOVE the chunk dirs the globs above reach, so nothing here
+# ever selected it. Measured 2026-11-28: it carries a SECOND copy of the writer (`cts`/`vdt`) whose
+# caps are hardcoded at n=200 / r=25e3, reached by BOTH routes -- `vdt`'s defaults AND `cts`'s first
+# call `vdt(t,r)`, which passes only `r` and so falls through to those defaults. Patching only the
+# defaults is INERT, because the call site supplies them explicitly.
+#
+# THE TARGET IS FOUND BY WHAT IT RENDERS, not by its name and not by a base64 of one build's
+# minified text.  The two former constants here (`cts` and its patched form) are deleted, not
+# kept: the v23 rewrite replaced their only consumer, so shellcheck's SC2034 was reporting real
+# dead code rather than a false positive, and an unused anchor is an anchor nobody re-verifies.
+# Individual strings are still not unique in this 21 MB file -- measured 2026-11-28, the stock
+# `(limit: ${200})` line occurs TWICE and `slice(0,200)` more often -- so the apply locates the
+# entries-limit line, walks back to its enclosing `function`, brace-walks that body, and rewrites
+# only the caps inside it, refusing if a stock cap survives.
+# ------------------------------------------------------------------------------
+
+host_files=()
+for d in "${chunk_dirs[@]}"; do
+    # .../dist/qwen-cli/chunks -> .../dist/extension.cjs
+    host="${d%/qwen-cli/chunks}/extension.cjs"
+    [[ -f "$host" ]] && host_files+=("$host")
+done
+
+for f in "${host_files[@]}"; do
+    name="${f/#$HOME/~}"
+
+    # Three states, read from the property rather than the marker alone: the patched call site is
+    # `vdt(t,r,500,256000)`, the stock one is `vdt(t,r)`. A marker without the call site is a
+    # counterfeit receipt -- the exact shape that made the defaults-only patch look applied.
+    # Read the state from the CAPS the renderer actually applies, never from a minified name or a
+    # marker.  Measured 2026-11-28: the name-keyed test above called a correctly patched bundle
+    # `UNKNOWN` on the Windows copy because its identifiers differ (`Hrs`/`hrn` for `cts`/`vdt`),
+    # and would equally have called an unpatched one `applied` had the marker survived a reinstall.
+    # Two literals, both inside the 200-entry renderer, answer the only question that matters.
+    st_host="UNKNOWN"
+    if grep -qF 't.slice(0,500)' "$f"; then
+        if grep -qF 't.slice(0,200)' "$f"; then
+            st_host="counterfeit"     # both caps present: a half-rewritten file
+        elif grep -qF ',198,256000-' "$f"; then
+            # The byte cap moved and the ENTRY cap did not: v23 dropped that rewrite, so every
+            # bundle it marked `applied` shipped in exactly this state (measured 2026-11-30 on
+            # both 0.29.1 copies).  Reading that as `applied` is why nothing ever revisited them.
+            st_host="counterfeit"
+        elif grep -qF ',198,25e3-' "$f"; then
+            # Byte cap still stock on this route: the earliest half-patch, and the one v23 fixed.
+            st_host="counterfeit"
+        else
+            st_host="applied"
+        fi
+    elif grep -qF 't.slice(0,200)' "$f"; then
+        if grep -qF 'qwen-memory-index-hostcap' "$f"; then
+            st_host="counterfeit"     # a receipt for a rewrite that is not there
+        else
+            st_host="stock"
+        fi
+    fi
+
+    if [[ "$st_host" == "UNKNOWN" ]]; then
+        echo "  NEEDS    $name (hostcap: UNKNOWN — neither the stock nor the patched call site is present)" >&2
+        rc=1
+        continue
+    fi
+    if [[ "$st_host" == "applied" ]]; then
+        echo "  ok       $name (hostcap: applied)"
+        continue
+    fi
+    if (( check_only )); then
+        echo "  NEEDS    $name (hostcap: $st_host)" >&2
+        rc=1
+        continue
+    fi
+
+    backup="$f.orig-hostcap"
+    if [[ ! -f "$backup" ]]; then
+        cp -p "$f" "$backup"
+        echo "  backup   ${backup/#$HOME/~}"
+    fi
+
+    if ! env PYTHONPATH= python3 - "$f" <<'HOSTCAP'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+
+# FIND THE FUNCTION BY ITS SHAPE, NOT BY ITS NAME.
+#
+# v19 carried this as a base64 whole-function anchor naming `cts` and `vdt`.  Measured 2026-11-28 on
+# the Windows 0.28.6 copy: the SAME function ships as `Hrs(t,e="",n=0,r=0)` calling `hrn(t,r)` --
+# different minified identifiers, four parameters instead of five, and `c>25e3` where the anchor
+# expected `u>256000`.  The anchor therefore matched nothing, reported `hostcap: UNKNOWN`, and the
+# self-heal unit exited 1 every tick from 19:47 onward.  Minified names are not a property of this
+# code; they are an artefact of one build.
+#
+# What IS a property: a function that renders an index with a 200-entry cap and a 25e3 unit cap.
+# Locate it by that body, then rewrite ONLY the cap literals.  The literals themselves are not
+# unique in a 21 MB bundle, so the substitution is scoped to the matched function's text, never the
+# whole file -- `(limit: ${200})` occurs twice and `slice(0,200)` eighteen times file-wide.
+# The 200-cap lives TWO places: the RENDERER's arguments and the SPLITTER it calls, whose own
+# signature is `function X(t,e=0){let n=t.slice(0,200),r=t.slice(200)`.  My first attempt matched
+# only a renderer containing `slice(0,200)` and therefore matched NOTHING -- found by running it
+# against a COPY of the bundle before the live file, which is the only reason it did not ship.
+# Anchor on the renderer by what it RENDERS: the entries-limit line is unique to it.
+# `[^)]{0,60}` was the first attempt and matched NOTHING: the parameter list contains a
+# DEFAULT STRING with no parens but the body's first statement follows a `)`, and the renderer's
+# own head is `(t,e="",n=0,r=0)`.  Bracket the search on the literal instead of trying to describe
+# the signature -- the entries-limit line occurs ONCE in this 21 MB bundle, which the copy run
+# confirmed, so the enclosing function can be recovered by scanning backwards for `function`.
+# Both spellings, because the anchor must survive its own work: the rewrite below replaces this
+# exact string with the 500 form, so a SECOND run found zero renderers and refused `a renderer was
+# found but nothing changed` -- or, before that guard existed, raised `no 200-entry index renderer
+# found in this bundle`.  The patcher is documented as re-runnable and a --check self-heal cron
+# calls it after every CLI update, so "idempotent" is a property it needs, not a nicety.  The
+# stock form is tried first so the 200-only assertion below still reflects the STOCK input.
+LITERALS = ('entries (limit: ${200})', 'entries (limit: ${500})')
+# The literal occurs MORE THAN ONCE, and that is correct rather than suspicious: measured
+# 2026-11-28, this bundle carries TWO structurally identical renderers (`Hrs`/`hrn` and
+# `uma`/`hkn`, 1106 bytes each, 5 25e3-caps apiece) -- one per code path. Patching one would leave
+# the other writing at 25000, which is the half-patched state that made the defaults-only fix look
+# applied. So patch EVERY occurrence, and require them all to verify.
+# THE SPLITTER IS A SECOND TARGET, not part of the renderer.  Measured 2026-11-28: the renderer
+# calls `X(t,r)` where `X` is `function X(t,e=0){let n=t.slice(0,200)...` carrying its OWN 200-line
+# cap and THREE 25e3 caps.  Rewriting only the renderer moved the argument it passes and left the
+# truncation itself intact -- the fix would have looked applied while the index still clipped.
+# Anchor on `t.slice(0,200),` followed by `t.slice(200)`, which occurs once per splitter and nowhere
+# else in the bundle.
+# TWO SPLITTER SHAPES ship, and they are not variants of each other:
+#   (a) caps INLINED -- `function X(t,e=0){let n=t.slice(0,200)...` with three literal 25e3
+#       (the Windows 0.28.6 copy); rewrite the literals.
+#   (b) caps as DEFAULTS -- `function X(t,e=0,n=200,r=25e3){...` whose body only ever uses `n`/`r`
+#       (the Linux 0.29.0 copy); rewrite the DEFAULTS.  Here the renderer passes the caps
+#       explicitly at its call site, so patching the body would be inert -- and patching only the
+#       defaults would be inert where the caller supplies them.  Both routes are covered: the
+#       renderer's own call site is rewritten above, and these defaults catch the other caller.
+# The STOCK and PATCHED spellings both have to match, for the same reason LITERALS carries both:
+# the rewrite below turns `,n=200,r=25e3` into `,n=500,r=256000` and `slice(0,200)` into
+# `slice(0,500)`, so a pattern naming only the stock form cannot see a splitter that is ALREADY
+# patched.  That is not hypothetical -- measured 2026-11-30, the self-heal run that repaired the
+# 0.29.1 bundles refused all four with `no index splitter found -- refusing a renderer-only
+# patch`, because its own earlier tick had rewritten the very shape it searches for.  The
+# splitter is the one target whose absence is a refusal, so this made the repair path one-shot:
+# the first tick patched, every later tick refused, and the bundle was left half-patched.
+_CAPS = r'(?:,[a-zA-Z_$][\w$]*=(?:200|500),[a-zA-Z_$][\w$]*=(?:25e3|256000))?'
+_BODY = r'\{(?:let [a-zA-Z_$][\w$]*=[a-zA-Z_$][\w$]*\.slice\(0,(?:200|500)\)|[^}]{0,40}slice\(0,n\))'
+split_re = re.compile(
+    r'function\s+[A-Za-z_$][\w$]*\([a-zA-Z_$][\w$]*,e=0' + _CAPS + r'\)'
+    + _BODY + r'[\s\S]{0,600}?\}\}?'
+)
+split_spans = []
+for m in split_re.finditer(src):
+    depth, end = 0, None
+    for k in range(m.start(), len(src)):
+        if src[k] == '{':
+            depth += 1
+        elif src[k] == '}':
+            depth -= 1
+            if depth == 0:
+                end = k + 1
+                break
+    if end is None:
+        raise SystemExit("could not find the end of an index splitter's body")
+    split_spans.append((m.start(), end))
+if not split_spans:
+    raise SystemExit("no index splitter found -- refusing a renderer-only patch")
+for sfn, send in reversed(split_spans):
+    sbody = src[sfn:send]
+    snew = (sbody
+        # shape (b): the cap DEFAULTS
+        .replace(',n=200,r=25e3)', ',n=500,r=256000)')
+        # shape (a): the inlined literals
+        .replace('.length<=25e3', '.length<=256000')
+        .replace('>25e3', '>256000')
+        .replace('t.slice(0,200)', 't.slice(0,500)')
+        .replace('[150,25e3]', '[150,256000]')
+    )
+    if '25e3' in snew:
+        raise SystemExit("a stock 25e3 cap survived inside a rewritten splitter")
+    if 'slice(0,200)' in snew:
+        raise SystemExit("a stock 200-entry cap survived inside a rewritten splitter")
+    src = src[:sfn] + snew + src[send:]
+spans = []
+seen_fn = set()
+for literal in LITERALS:
+    start = 0
+    while True:
+        lit_at = src.find(literal, start)
+        if lit_at < 0:
+            break
+        fn_at = src.rfind('function ', 0, lit_at)
+        if fn_at < 0:
+            raise SystemExit("no enclosing function found before an entries-limit line")
+        depth, end = 0, None
+        for k in range(fn_at, len(src)):
+            if src[k] == '{':
+                depth += 1
+            elif src[k] == '}':
+                depth -= 1
+                if depth == 0:
+                    end = k + 1
+                    break
+        if end is None:
+            raise SystemExit("could not find the end of an index renderer's body")
+        # De-duplicated by the function's start offset: both spellings must resolve to the SAME
+        # renderers, and a span collected twice would be spliced twice.
+        if fn_at not in seen_fn:
+            seen_fn.add(fn_at)
+            spans.append((fn_at, end))
+        start = lit_at + 1
+if not spans:
+    raise SystemExit("no 200-entry index renderer found in this bundle")
+for fn_at, end in reversed(spans):
+    body = src[fn_at:end]
+    new_body = (body
+        .replace('t.length>200&&', 't.length>500&&')
+        .replace('(limit: ${200})', '(limit: ${500})')
+        .replace('t.slice(0,200)', 't.slice(0,500)')
+        # Every syntactic position the cap appears in, taken from the bundle rather than assumed:
+        # `c>25e3&&u<=25e3`, `c>25e3?`, and the `${25e3}` render in the notice.  An earlier
+        # attempt handled only the `&&` form and left `:c>25e3?` behind, which the survivor
+        # assertion then caught -- that assertion is the reason this is right and not merely quiet.
+        .replace('>25e3?', '>256000?')
+        .replace('>25e3&&', '>256000&&')
+        .replace('>=25e3', '>=256000')
+        .replace('<=25e3', '<=256000')
+        .replace('(limit: ${25e3})', '(limit: ${256000})')
+        # A CALL-SITE BUDGET: `n_t(t,r,198,25e3-A.length-y.length-Yxn)` passes the REMAINING cap
+        # after two measured deductions.  This is the fifth syntactic position the constant
+        # appears in and the one no enumeration of the other four would have found -- it was
+        # found by running the probe against the real 0.29.0 bundle after three green-on-copy
+        # rounds.  Narrow by construction: only a literal `25e3` immediately followed by `-`.
+        #
+        # THE PAIRED ENTRY CAP IN THAT SAME CALL, and the reason it is rewritten FIRST: the third
+        # argument is an ENTRY cap of 198 (the 200-line cap less the two the caller already
+        # accounted for), so raising only the byte budget leaves the second route writing 198
+        # lines -- patched by every marker this script writes, and still clipping.  v22 carried
+        # this mapping inside a base64 whole-function literal; v23 replaced the literal with
+        # per-constant rewrites and dropped it, so every bundle this script has since marked
+        # `applied` (measured 2026-11-30 on 0.29.1: 2 x `,198,256000-`) clips at 198 while the
+        # check reads green.  BOTH spellings of the following byte cap are matched, because a
+        # bundle that already carries the raised byte cap and the stock ENTRY cap is exactly the
+        # population v23 shipped (0.29.1); matching only the stock spelling would refuse those
+        # files with "a stock 198-entry call-site cap survived", which is how this half was found.
+        .replace(',198,25e3-', ',498,25e3-')
+        .replace(',198,256000-', ',498,256000-')
+        .replace('25e3-', '256000-')
+    )
+    if '25e3' in new_body:
+        raise SystemExit("a stock 25e3 cap survived inside a rewritten function")
+    if '>200&&' in new_body or 'slice(0,200)' in new_body:
+        raise SystemExit("a stock 200-entry cap survived inside a rewritten function")
+    # The second route's budget call, after both substitutions above.  A rewritten renderer that
+    # still carries the stock 198 here is the half-patch this hunk exists to prevent, and it
+    # would otherwise be reported as `patched` -- the byte cap moved, the entry cap did not.
+    if ',198,' in new_body:
+        raise SystemExit("a stock 198-entry call-site cap survived inside a rewritten function")
+    if new_body == body:
+        raise SystemExit("a renderer was found but nothing changed -- refusing a no-op")
+    src = src[:fn_at] + new_body + src[end:]
+p.write_text(src, encoding="utf-8")
+HOSTCAP
+    then
+        echo "  MISMATCH $name - the host anchor did not match; the bundle is UNCHANGED (backup kept)" >&2
+        rc=1
+        continue
+    fi
+
+    if node --check "$f"; then
+        echo "  patched  hostcap ($name; syntax verified)"
     else
         echo "  BROKEN   $name - rolling back from ${backup/#$HOME/~}" >&2
         cp -p "$backup" "$f"

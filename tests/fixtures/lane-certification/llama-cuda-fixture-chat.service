@@ -1,0 +1,5 @@
+[Unit]
+Description=fixture lane for the certification gate
+
+[Service]
+ExecStart=/x/llama-server -m /srv/models/active/fixture-q4_k_m.gguf --n-gpu-layers 24 --ctx-size 4096 --batch-size 512 --ubatch-size 256 --threads 6 --parallel 1

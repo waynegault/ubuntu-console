@@ -29,6 +29,13 @@ setup() {
     # Override AFTER sourcing — 01-constants.sh sets the model registry path.
     export LLM_REGISTRY="$TAC_TEST_TMPDIR/models.conf"
     export LLAMA_MODEL_DIR="$TAC_TEST_TMPDIR/models"
+    # `model scan` backs the registry up under $LLM_STATE_DIR/backups, and 01-constants
+    # derives that from an INHERITED export, so pinning HOME and the registry was not
+    # enough: this suite's "Curated Name"/"Newly-Added" fixtures reached
+    # ~/models/.llm/backups on 11-20 and 11-22 (measured 2026-11-23).  The constants file
+    # now refuses an inherited state dir under BATS; this pin means the suite also holds
+    # when it is sourced by something that does not go through 01-constants.
+    export LLM_STATE_DIR="$TAC_TEST_TMPDIR/state"
     # Hermetic box-wide heavy-job lock: a case must never queue behind (or hold off) a
     # real heavy job — see tests/unit/38-heavy-job.bats for why this is a test's own file.
     export HEAVY_JOB_LOCK="$TAC_TEST_TMPDIR/heavy-job.lock"
@@ -53,21 +60,45 @@ setup() {
     local fn_src
     fn_src=$(declare -f __model_list 2>/dev/null)
 
-    [[ "$fn_src" == *"RATING"* ]]
     [[ "$fn_src" == *"__llm_quant_rating"* ]]
     [[ "$fn_src" == *'"quant_rating"'* ]]
 
-    # v64: the registry's provenance columns (40-44) must reach the TABLE.  Until v64 it printed
-    # ATUNE - `autotuned`, `yes` for every row - so a CERTIFIED row and an INDICATIVE one were
-    # indistinguishable (measured 2026-10-16: grounded-ai indicative, law-chat certified, and both
-    # printed `ATUNE yes`).  Remove either column, or let either read-list stop at the old column
-    # 26, and this case fails.
-    [[ "$fn_src" == *'"STATE"'* ]]
-    [[ "$fn_src" == *'"DRIFT"'* ]]
+    # v64: the registry's provenance columns (40-44) must reach the consumer.  v165 slimmed
+    # the table for terminal width, then v172 folded the drift into the verdict itself
+    # ("indicative (drift 59.2%)") because a bare DRIFT column left the reader to infer
+    # both what had disagreed and what it cost.  The contract is now: every read-list
+    # still binds meas_state/meas_drift (cols 44-45), the human table renders a verdict
+    # from them, and --json/--plain/`model info N` carry them.  Let a read-list stop at
+    # the old column 26, or let the verdict stop reading meas_state, and this fails.
+    [[ "$fn_src" == *"_verdict_disp"* ]]
     [[ "$fn_src" == *"meas_state"* ]]
     [[ "$fn_src" == *"meas_drift"* ]]
     [[ "$fn_src" == *'"meas_state"'* ]]
     echo "$fn_src" | grep -q '_p2_prefill _spec_type'
+}
+
+@test "integration: the serve path resolves a row's sampler from its file column" {
+    # Catches: `model use` launching with llama.cpp's defaults while the row advertises
+    # 1.1/256.  The lookup keyed on a basename but __llm_registry_field matches the
+    # `file` column exactly, and every live file carries sub-directories — so no row
+    # matched and no flag was emitted (measured 2026-12-08, autotune-model.sh v191 in
+    # the other half of the pair).
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|repeat_penalty|repeat_last_n
+1|Nested|sub/dir/nested.gguf|1.1|256
+2|Plain|plain.gguf||
+EOF
+    run __model_launch_sampler_flags sub/dir/nested.gguf
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"--repeat-penalty"* ]] && [[ "$output" == *"1.1"* ]]
+    [[ "$output" == *"--repeat-last-n"* ]] && [[ "$output" == *"256"* ]]
+    run __model_launch_sampler_flags plain.gguf
+    [[ -z "$output" ]]
+    # ...and the builder hands it the row's file column, not a basename.
+    local fn_src
+    fn_src=$(declare -f __model_use_build_command 2>/dev/null)
+    [[ "$fn_src" == *'(__model_launch_sampler_flags "$file")'* ]]
+    [[ "$fn_src" != *'_model_file="${model_path##*/}"'* ]]
 }
 
 @test "integration: model has scan subcommand" {
@@ -220,6 +251,33 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
     fn_src=$(declare -f __model_bench 2>/dev/null)
 
     [[ "$fn_src" == *"LLM_AUTOTUNE_RESTORE_PREV=0"* ]]
+}
+
+@test "integration: __model_bench halts the queue on consecutive autotune failures" {
+    # WIRING, not behaviour: the decision itself is tested against the pure predicate in
+    # tests/unit/23 (`_tac_streak_reached`).  What this pins is that the bench's failure
+    # path counts a consecutive failure, honours the bound, breaks the queue and returns
+    # NON-ZERO — the shape that was missing on 2026-12-10, when rows 2-18 of an 18-row
+    # bench each re-failed the same VRAM-baseline refusal for 15 minutes because a
+    # refusal is rc 1 and only rc 3 halted.
+    local fn_src
+    fn_src=$(declare -f __model_bench 2>/dev/null)
+
+    # Single-quoted patterns: `$(( ))` inside a double-quoted pattern is ARITHMETIC
+    # EXPANSION, so the first cut asserted the literal "=1" and failed.
+    [[ "$fn_src" == *'_bench_fail_streak=$(( _bench_fail_streak + 1 ))'* ]]
+    [[ "$fn_src" == *'_tac_streak_reached "$_bench_fail_streak" "$_bench_max_streak"'* ]]
+    [[ "$fn_src" == *"LLM_BENCH_MAX_CONSECUTIVE_FAILURES"* ]]
+    [[ "$fn_src" == *"_bench_halted=1"* ]]
+    # The condition was SPLIT when the bench moved to scripts/11g-llm-bench.sh (v1): the
+    # clamp arm returns 1 and the halt arm returns its own rc, in two branches.  Both must
+    # still be present — a halt that fell through to the save rc would return 0, which is
+    # the success-message-without-a-write shape this case exists for.
+    [[ "$fn_src" == *"if (( _bench_clamped ))"* ]]
+    [[ "$fn_src" == *'return "${_bench_halt_rc:-1}"'* ]]
+    # The success path must clear the streak, or a console bench of 18 rows halts at the
+    # second failure no matter how many rows in between were measured.
+    [[ "$fn_src" == *"_bench_fail_streak=0"* ]]
 }
 
 @test "integration: __model_bench cleanup captures original exit status" {
@@ -496,14 +554,14 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
     [[ "$status" -eq 0 ]]
     # A model with NO previous row takes the fleet default (1.1/256).  Catches the
     # defect this case exists for: a new row written with both columns blank.
-    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $38"|"$39}' "$LLM_REGISTRY")" = "1.1|256" ]
+    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $39"|"$40}' "$LLM_REGISTRY")" = "1.1|256" ]
 
     # Control: the operator (or the autotune) sets a different sampler, then a rescan must
     # keep it.  Catches a seeding that overwrites an existing row's own policy.
     sed -i 's/|1\.1|256|/|1.3|64|/' "$LLM_REGISTRY"
     run __model_scan
     [[ "$status" -eq 0 ]]
-    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $38"|"$39}' "$LLM_REGISTRY")" = "1.3|64" ]
+    [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f {print $39"|"$40}' "$LLM_REGISTRY")" = "1.3|64" ]
     # ... and the rescan did not duplicate the row.
     [ "$(awk -F'|' -v f='Newly-Added.Q4_K_M.gguf' '$3==f' "$LLM_REGISTRY" | wc -l)" -eq 1 ]
 }
@@ -570,16 +628,20 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
 _mk_row() {
     local -a f=()
     f[0]="$1"; f[1]="$2"; f[2]="$3"; f[3]="$4"
-    f[4]='Q4_K_M'; f[5]='phi3'; f[6]='999'; f[7]='8192'; f[8]='6'; f[9]='512'
-    f[10]='128'; f[11]='1'; f[12]='256'; f[13]='native'; f[14]='auto'; f[15]='on'
-    f[16]="$5"; f[17]='yes'; f[18]='no'; f[19]='no'
-    f[20]='100.0'; f[21]='8192'; f[22]='512'; f[23]='128'; f[24]="$5"; f[25]='100.0'
-    f[26]='ngram'; f[27]=''; f[28]='4'; f[29]=''; f[30]=''; f[31]='0'
-    f[32]="$6"; f[33]='1000'; f[34]='8192'; f[35]='4'; f[36]='700'
-    f[37]='1.1'; f[38]='256'; f[39]='1.0'; f[40]='3'; f[41]='0.1'; f[42]='0.0'
-    f[43]="$7"; f[44]=''
-    # 46-47: build identity.  Empty here — this fixture is about ranking, not provenance.
-    f[45]=''; f[46]=''
+    f[4]='Q4_K_M'; f[5]='phi3'; f[6]='999'; f[7]=''
+    # 8 = gguf_ctx (blank here); 9 = ctx onward, one place right of the pre-v9 layout.
+    f[8]='8192'; f[9]='6'; f[10]='512'
+    f[11]='128'; f[12]='1'; f[13]='256'; f[14]='native'; f[15]='auto'; f[16]='on'
+    f[17]="$5"; f[18]='yes'; f[19]='no'; f[20]='no'
+    f[21]='100.0'; f[22]='8192'; f[23]='512'; f[24]='128'; f[25]="$5"; f[26]='100.0'
+    f[27]='ngram'; f[28]=''; f[29]='4'; f[30]=''; f[31]=''; f[32]='0'
+    f[33]="$6"; f[34]='1000'; f[35]='8192'; f[36]='4'; f[37]='700'
+    f[38]='1.1'; f[39]='256'; f[40]='1.0'; f[41]='3'; f[42]='0.1'; f[43]='0.0'
+    f[44]="$7"; f[45]=''
+    # 47-48: build identity.  Empty here — this fixture is about ranking, not provenance.
+    f[46]=''; f[47]=''
+    # 49-50: gpu_carve, moe_placement — unread by the ranking path.
+    f[48]=''; f[49]=''
     local IFS='|'
     printf '%s\n' "${f[*]}"
 }
@@ -588,15 +650,9 @@ _mk_row() {
     local reg="$LLM_REGISTRY"
     {
         # The header row is the schema itself: every column the CODE's header names, read
-        # positionally by model-recommend.  Split so the line stays under the 120-character
-        # house rule.  The build columns (8d144104) are here too — a fixture that stopped at
-        # ctx_policy disagreed with --columns, and the two must describe ONE schema.
-        echo "#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|\
-fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|\
-p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|\
-spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|\
-bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|\
-meas_spread|meas_drift|meas_state|ctx_policy|llama_build|llama_build_prev"
+        # positionally by model-recommend.  Taken from the ONE declaration, so this fixture
+        # cannot describe a schema the code does not (card e0579318).
+        printf '%s\n' "$LLM_REGISTRY_HEADER"
         _mk_row 1 "Qwen Coder Small" "coder.gguf" "2.0G" "50.0" "chat" "certified"
         _mk_row 2 "Plain Model" "plain.gguf" "2.0G" "12.0" "agentic" "certified"
         _mk_row 3 "Indicative Model" "ind.gguf" "2.0G" "25.0" "agentic" "indicative"

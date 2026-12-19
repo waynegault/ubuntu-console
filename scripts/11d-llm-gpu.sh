@@ -1,7 +1,77 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 57
+# Module Version: 70
+#   v69 (2026-12-18): __gguf_metadata drops NUL/control bytes when building
+#     key/value strings in awk.  sprintf("%c", 0) emitted a literal NUL into
+#     command substitution, so every scan of Wayne's store printed repeated
+#     "bash: warning: command substitution: ignored null byte in input"
+#     (measured 2026-12-18, PR #16 hardware validation).  A name/key byte
+#     below 32 is never meaningful metadata text.
+#   v68 (2026-12-13): classify all 85 remaining swallow sites in scripts/11d-llm-gpu.sh
+#     and unwrap multiline pipeline continuations so continuation comments stay absent.
+#   v67 (2026-12-12): __llm_restore_stopped_lanes reads its record through a guarded local
+#     array.  A shell that reached the function without this file's file-scope
+#     __LLM_LANES_STOPPED expanded `${#__LLM_LANES_STOPPED[@]}` as an unbound variable
+#     under `set -u` and the autotune engine's EXIT trap died there — before the result
+#     file and the clean-room restore — so a row that had measured a figure was filed
+#     "failed (exit 3)".  Measured 2026-12-12 14:23 (row 3), log's last line
+#     `environment: line 1: __LLM_LANES_STOPPED: unbound variable`.
+#   v66 (2026-12-08): __spec_launch_flags accepts the row's five spec columns as
+#     POSITIONAL arguments, with LLM_SPEC_* still outranking them (an operator override
+#     must beat the row) and the old dynamic-scope row_spec_* fallback kept for
+#     cache-ram-probe.sh.  `model use` handed them through caller-locals that shellcheck
+#     reported unused — correctly, since nothing in the builder's own body read them —
+#     so the handoff was invisible and one refactor away from SPEC-DEC-004 breaking
+#     again.  The call site now passes them, which also silences the five SC2034s at
+#     the source instead of suppressing them.
+#   v65 (2026-12-07): __llm_engram_detect's shard probe counts matches (grep -c)
+#     instead of grep -q: -q exits on first match, SIGPIPEs head, and pipefail
+#     (autotune-model.sh's set -uo pipefail) reported rc=141 — a false "no
+#     engram" that silently dropped -ot/--lazy-mode from every probe argv.
+#   v64 (2026-12-07): __llm_engram_detect / __llm_engram_flags — Qwen4-family GGUFs
+#     carry a ~20B-param per-layer token-embedding (engram) table, usually in the
+#     LAST shard of a split file.  Unsloth's recipe keeps it out of GPU buffers
+#     (-ot per_layer_token_embd=CPU) and lets --lazy-mode page it from the file
+#     instead of holding it resident.  Detection probes tensor-name strings in a
+#     bounded header read of EVERY shard (the table is not always in shard 1);
+#     flags emit only when LLM_ENGRAM_OFFLOAD is not disabled.  The shard probe
+#     counts matches (grep -c) rather than grep -q: -q SIGPIPEs head on a match
+#     and pipefail turns that into a false negative (measured: autotune's
+#     set -uo pipefail reported rc=141 where a plain shell reported 0).
+#   v63 (2026-11-28): v61's history entry no longer carries a second
+#     `# Module Version:` line; one canonical marker per module (inspection 13.4.3).
+#   v62 (2026-11-27): ORDER in __llm_stand_down_cuda_lanes is now selftest, then the
+#     foreign-owner probe, then the TAC_TEST_TMPDIR guard.  v61 put the sandbox guard before
+#     the probe, which made "a foreign owner's card is never evicted" UNREACHABLE — that case
+#     runs under TAC_TEST_TMPDIR, so it was routed to the test branch before the lock was
+#     ever read, and a guard protecting another run's card went untested.  The probe is
+#     safety-neutral (it only decides whether to REFUSE), so it may run in a sandbox; what
+#     must stay ahead of one is the stand-down itself.  The case that needs the test branch
+#     now pins the probe instead of depending on live lock state.
+#   v61 (2026-11-27): __llm_stand_down_cuda_lanes checks the SELFTEST / TAC_TEST_TMPDIR guard
+#     BEFORE the foreign-owner probe.  With a GPU lock held on the box the probe answered
+#     first and returned, so a test run was told "card owned by another run" instead of
+#     naming the test environment, and its case failed on a box whose only difference was
+#     a live lock.  A test must not depend on which branch live state reaches first; the
+#     reaper already ordered the guard first and this aligns the two.
+#   v60 (2026-11-23): guard kill/stand-down paths with TAC_TEST_TMPDIR and spare .service
+#     cgroups in __llm_kill_cuda_llama_servers; honour shared-memory GPU-only draft placement in
+#     __spec_launch_flags; parse hybrid SSM/attention head_count_kv arrays in __gguf_metadata;
+#     add NVFP4/MXFP4 to __quant_label; broaden MoE detection via __llm_arch_is_moe.
+#   v59 (2026-11-22): gpu-status speaks the two facts gpu-check learned in v56.
+#     It printed "VRAM 5495 / 8192 (2684 free)" on a SHARED-MEMORY host, where that
+#     total is a CARVE of one pool and not the model budget, so the row read as a
+#     nearly full card beside an 88 GiB budget; it now routes through __gpu_check_pool
+#     like gpu-check.  It also printed "Power 19.80 W / [N/A]", and any unsupported
+#     sensor as if it were a reading: nvidia-smi answers an unimplemented field with
+#     the literal [N/A] and rc 0 (measured on the RTX Spark for power.limit,
+#     fan.speed, clocks.mem and enforced.power.limit), so a new "Sensors" line names
+#     the absent set once, from one query, instead of leaving a blank to be inferred.
+#     clocks_throttle_reasons.active does answer here (0x400), which is why autotune's
+#     0x20 gate is live on this box.
+#   v58 (2026-11-21): normalise warn to `function warn()` so the module uses one function
+#     declaration style throughout (inspection 8.2.1).
 #   v57 (2026-11-18): __spec_launch_flags honours in-file `draft-mtp` rows where
 #     `spec_draft_model` is empty (drafting from the model's own `nextn` head), in
 #     addition to sidecar `mtp-*.gguf` draft files.
@@ -197,6 +267,7 @@ function __tac_cleanup_stale_locks() {
     # so comparing it to a raw LLM_KEEPER_DIR that has a trailing slash or is a
     # symlinked path would never match, and the keeper guards below would
     # silently reap nothing. Normalise the comparison target once.
+    # swallow-ok: realpath failure falls back cleanly to raw LLM_KEEPER_DIR
     _c_keeper_dir=$(realpath -m -- "${LLM_KEEPER_DIR:-/tmp}" 2>/dev/null || printf '%s' "${LLM_KEEPER_DIR:-/tmp}")
 
     # Track currently live model-shell wrappers so we do not kill keepers that
@@ -206,7 +277,9 @@ function __tac_cleanup_stale_locks() {
                     "${LLM_MODELSHELL_PID_DIR:-/tmp}"/llm-modelshell.pid
     do
         [[ -f "$_c_ms_kf" ]] || continue
+        # swallow-ok: vanishing/unreadable pid file skips this iteration cleanly
         _c_ms_pid=$(cat "$_c_ms_kf" 2>/dev/null || true)
+        # swallow-ok: dead or vanished pid indicates inactive model-shell wrapper
         if [[ "$_c_ms_pid" =~ ^[0-9]+$ ]] && kill -0 "$_c_ms_pid" 2>/dev/null
         then
             _c_live_model_shells+=("$_c_ms_pid")
@@ -245,7 +318,9 @@ function __tac_cleanup_stale_locks() {
         # a bare redirection into a command-less one (SC2188), and the
         # failure path is wanted. The rest of this module already reads this
         # way.
+        # swallow-ok: vanished or unreadable lock file leaves _c_pid empty treated as stale
         _c_pid=$(cat "$_c_lock" 2>/dev/null || true)
+        # swallow-ok: non-zero kill -0 means lock holder exited and lock file can be removed
         if [[ -z "$_c_pid" ]] || ! kill -0 "$_c_pid" 2>/dev/null
         then
             rm -f "$_c_lock"
@@ -257,7 +332,9 @@ function __tac_cleanup_stale_locks() {
     local _c_bench_active=0
     if [[ -f "$_c_pid_file" ]]
     then
+        # swallow-ok: vanished or unreadable pid file leaves _c_pid empty treated as stale
         _c_pid=$(cat "$_c_pid_file" 2>/dev/null || true)
+        # swallow-ok: non-zero kill -0 means bench owner exited and pid file is stale
         if [[ -z "$_c_pid" ]] || ! kill -0 "$_c_pid" 2>/dev/null
         then
             rm -f "$_c_pid_file"
@@ -273,7 +350,9 @@ function __tac_cleanup_stale_locks() {
     if [[ -f "$_c_bench_lock" ]]
     then
         local _c_lock_owner
+        # swallow-ok: vanished or unreadable lock owner file defaults to inactive bench
         _c_lock_owner=$(cat "$_c_bench_lock" 2>/dev/null || true)
+        # swallow-ok: dead lock owner pid leaves _c_bench_active=0 cleanly
         if [[ "$_c_lock_owner" =~ ^[0-9]+$ ]] && kill -0 "$_c_lock_owner" 2>/dev/null
         then
             _c_bench_active=1
@@ -296,13 +375,16 @@ function __tac_cleanup_stale_locks() {
         [[ "$_c_sp" == "$_c_my_pid" ]] && continue
         # Only kill true orphans: a live keeper/server has a live model-shell
         # parent, so it belongs to an active model run in some other shell.
+        # swallow-ok: exited process yields empty _c_ppid checked by parent guard
         _c_ppid=$(ps -o ppid= -p "$_c_sp" 2>/dev/null | tr -d '[:space:]')
         if [[ -n "$_c_ppid" && "$_c_ppid" != "1" ]] \
            && [[ " ${_c_live_model_shells[*]:-} " == *" $_c_ppid "* ]]
         then
             continue
         fi
+        # swallow-ok: orphan may exit concurrently between /proc scan and kill
         kill -TERM "$_c_sp" 2>/dev/null || true
+    # swallow-ok: /proc fd walk ignores vanished processes safely
     done < <(find /proc/[0-9]*/fd -lname '*llm-stdin*' 2>/dev/null || true)
 
     # orphaned bench timeout wrappers (left behind after interrupted runs)
@@ -310,15 +392,20 @@ function __tac_cleanup_stale_locks() {
     local _c_bp _c_bppid _c_bcmd
     if (( _c_bench_active == 0 ))
     then
+        # swallow-ok: empty pgrep result is normal when no orphan timeout wrappers exist
         for _c_bp in $(pgrep -af '__BENCH_MODE=1' 2>/dev/null | awk '{print $1}' || true)
         do
             [[ "$_c_bp" =~ ^[0-9]+$ ]] || continue
+            # swallow-ok: vanished process yields empty _c_bppid safely ignored by check
             _c_bppid=$(ps -o ppid= -p "$_c_bp" 2>/dev/null | tr -d '[:space:]')
+            # swallow-ok: vanished process yields empty _c_bcmd skipped by pattern check
             _c_bcmd=$(ps -o args= -p "$_c_bp" 2>/dev/null || true)
             if [[ "$_c_bcmd" == *"__BENCH_MODE=1"* ]] && [[ "$_c_bppid" != "$$" ]]
             then
+                # swallow-ok: orphan wrapper may exit before TERM arrives
                 kill -TERM "$_c_bp" 2>/dev/null || true
                 sleep 1
+                # swallow-ok: orphan wrapper may exit during grace period before KILL
                 kill -KILL "$_c_bp" 2>/dev/null || true
             fi
         done
@@ -335,12 +422,16 @@ function __tac_cleanup_stale_locks() {
     do
         [[ -f "$_c_kf" ]] || continue
         local _c_remove_kf=1
+        # swallow-ok: vanished keeper pid file leaves _c_pid empty and triggers removal
         _c_pid=$(cat "$_c_kf" 2>/dev/null || true)
+        # swallow-ok: dead keeper pid leaves _c_remove_kf=1 cleanly
         if [[ "$_c_pid" =~ ^[0-9]+$ ]] && kill -0 "$_c_pid" 2>/dev/null
         then
             # Identity guard against PID reuse: only a keeper has this cwd.
+            # swallow-ok: vanished /proc/PID/cwd reads empty and fails cwd identity check
             if [[ "$(readlink "/proc/$_c_pid/cwd" 2>/dev/null || true)" == "$_c_keeper_dir" ]]
             then
+                # swallow-ok: exited keeper yields empty _c_ppid and fails parent check
                 _c_ppid=$(ps -o ppid= -p "$_c_pid" 2>/dev/null | tr -d '[:space:]')
                 if [[ -n "$_c_ppid" && "$_c_ppid" != "1" ]] \
                    && [[ " ${_c_live_model_shells[*]:-} " == *" $_c_ppid "* ]]
@@ -349,6 +440,7 @@ function __tac_cleanup_stale_locks() {
                     # model-stop flows still have the right target.
                     _c_remove_kf=0
                 else
+                    # swallow-ok: orphan keeper may exit concurrently before TERM
                     kill -TERM "$_c_pid" 2>/dev/null || true
                 fi
             fi
@@ -370,10 +462,13 @@ function __tac_cleanup_stale_locks() {
         _c_cmd=${_c_line#* }
         [[ "$_c_sp" =~ ^[0-9]+$ ]] || continue
         [[ "$_c_cmd" == *"sleep 3600"* ]] || continue
+        # swallow-ok: vanished /proc/PID/cwd mismatches _c_keeper_dir and skips iteration
         [[ "$(readlink "/proc/$_c_sp/cwd" 2>/dev/null || true)" == "$_c_keeper_dir" ]] || continue
+        # swallow-ok: exited sleep helper yields empty _c_ppid treated as unowned
         _c_ppid=$(ps -o ppid= -p "$_c_sp" 2>/dev/null | tr -d '[:space:]')
         if [[ -n "$_c_ppid" && "$_c_ppid" != "1" ]]
         then
+            # swallow-ok: exited parent yields empty _c_owner handled below
             _c_owner=$(ps -o ppid= -p "$_c_ppid" 2>/dev/null | tr -d '[:space:]')
         else
             _c_owner=""
@@ -381,8 +476,10 @@ function __tac_cleanup_stale_locks() {
         if [[ -z "$_c_owner" ]] || [[ "$_c_owner" == "1" ]] \
            || ! [[ " ${_c_live_model_shells[*]:-} " == *" $_c_owner "* ]]
         then
+            # swallow-ok: orphan sleep helper may exit concurrently before TERM
             kill -TERM "$_c_sp" 2>/dev/null || true
         fi
+    # swallow-ok: no matching sleep 3600 processes produces empty stream cleanly
     done < <(pgrep -af 'sleep 3600' 2>/dev/null || true)
 
     return 0
@@ -421,6 +518,58 @@ function __gpu_stale_context_verdict() {
 }
 
 # ---------------------------------------------------------------------------
+# __gpu_python_cuda_pids — candidate python CUDA holders, one pid per line.
+#
+# nvidia-smi's compute-app list is precise and wins whenever it answers.  On
+# WSL2 unified memory it can return EMPTY while a context is resident (the
+# same measured blind spot __llm_cuda_server_pids documents), so an empty
+# list falls back to /proc — but a python process is only a candidate with
+# CUDA EVIDENCE: libcuda mapped, or an open /dev/dxg or /dev/nvidia* fd.
+# Name alone would make every old unowned python a kill candidate, which is
+# the ownership-blind sweep the verdict above exists to prevent.
+# LLM_GPU_PROC_ROOT is the test seam.
+# ---------------------------------------------------------------------------
+function __gpu_python_cuda_pids() {
+    local _proc="${LLM_GPU_PROC_ROOT:-/proc}" _pid _d _comm _fd _target
+    local -a _listed=()
+    # swallow-ok: missing nvidia-smi leaves _listed empty, selecting the /proc fallback
+    while read -r _pid
+    do
+        [[ "$_pid" =~ ^[0-9]+$ ]] && _listed+=("$_pid")
+    done < <(nvidia-smi --query-compute-apps=pid --format=csv,noheader \
+        2>/dev/null || true)  # swallow-ok: empty selects /proc fallback
+    if (( ${#_listed[@]} > 0 ))
+    then
+        printf '%s\n' "${_listed[@]}"
+        return 0
+    fi
+    for _d in "$_proc"/[0-9]*
+    do
+        [[ -d "$_d" ]] || continue
+        # swallow-ok: a process that exited mid-scan has no comm and is not a candidate
+        _comm=$(cat "$_d/comm" 2>/dev/null || true)
+        [[ "$_comm" == python* ]] || continue
+        # swallow-ok: unreadable maps (exited, or another user's) is no CUDA evidence
+        if grep -q 'libcuda\.so' "$_d/maps" 2>/dev/null  # swallow-ok: unreadable maps is no evidence
+        then
+            printf '%s\n' "${_d##*/}"
+            continue
+        fi
+        for _fd in "$_d"/fd/*
+        do
+            # swallow-ok: an fd closed mid-scan has no target and proves nothing
+            _target=$(readlink "$_fd" 2>/dev/null || true)
+            case "$_target" in
+                /dev/dxg|/dev/nvidia*)
+                    printf '%s\n' "${_d##*/}"
+                    break ;;
+                *) ;;
+            esac
+        done
+    done
+}
+
+# ---------------------------------------------------------------------------
 # __gpu_clear_stale_processes — Kill stale Python/CUDA processes holding VRAM.
 # Bench/autotune call __model_stop which only kills llama-server. Python
 # processes holding CUDA contexts are not cleared, silently consuming VRAM.
@@ -449,6 +598,7 @@ function __gpu_clear_stale_processes() {
     while IFS= read -r _gpu_pid; do
         [[ "$_gpu_pid" =~ ^[0-9]+$ ]] || continue
         [[ "$_keep_pids" == *" $_gpu_pid "* ]] && continue
+        # swallow-ok: exited process yields empty _gpu_comm and skips iteration
         _gpu_comm=$(ps -o comm= -p "$_gpu_pid" 2>/dev/null | tr -d '[:space:]')
         [[ -z "$_gpu_comm" ]] && continue
         # swallow-ok: a process that exited since the compute-apps read has no cgroup; the empty unit reads as unowned
@@ -457,19 +607,23 @@ function __gpu_clear_stale_processes() {
         _gpu_age=$(ps -o etimes= -p "$_gpu_pid" 2>/dev/null | tr -d '[:space:]')
         if __gpu_stale_context_verdict "$_gpu_comm" "$_gpu_unit" "$_gpu_age"
         then
+            # swallow-ok: stale GPU process may exit concurrently before TERM
             kill -TERM "$_gpu_pid" 2>/dev/null || true
             # Graceful wait (WSL2 dxgkrnl): SIGKILL orphans the process's CUDA
             # handles; poll up to 15s for a clean exit before escalating.
             _stale_wait=0
+            # swallow-ok: non-zero kill -0 indicates process exited cleanly
             while kill -0 "$_gpu_pid" 2>/dev/null && (( _stale_wait < 15 )); do
                 sleep 1; _stale_wait=$((_stale_wait + 1))
             done
+            # swallow-ok: non-zero kill -0 confirms process already exited
             if kill -0 "$_gpu_pid" 2>/dev/null; then
+                # swallow-ok: process may exit between probe and KILL
                 kill -KILL "$_gpu_pid" 2>/dev/null || true
             fi
             count=$((count + 1))
         fi
-    done < <(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null || true)
+    done < <(__gpu_python_cuda_pids)
     if (( count > 0 )); then
         __tac_info "VRAM" "killed ${count} stale GPU process(es)" "$C_Warning"
     fi
@@ -505,6 +659,7 @@ function __llm_gpu_lock_holder() {
     local _lock_path
     _lock_path=$(__llm_gpu_lock_path)
     [[ -r "$_lock_path" ]] || return 0
+    # swallow-ok: unreadable or raced lock file returns empty holder safely
     tr -dc '0-9' < "$_lock_path" 2>/dev/null || true
 }
 
@@ -513,6 +668,7 @@ function __llm_gpu_foreign_owner() {
     local _lock_path
     _lock_path=$(__llm_gpu_lock_path)
     [[ -e "$_lock_path" ]] || return 1
+    # swallow-ok: failed non-blocking flock probe is the signal that lock is held
     if flock -n "$_lock_path" -c true 2>/dev/null
     then
         return 1   # we took it, so nobody else holds it
@@ -680,6 +836,11 @@ function __llm_kill_cuda_llama_servers() {
     then
         warn "[llm-kill] selftest — not touching live CUDA servers"
         return 0
+    elif [[ -n "${TAC_TEST_TMPDIR:-}" && "${TAC_ALLOW_TEST_STANDDOWN:-0}" != "1" ]]
+    then
+        declare -F warn >/dev/null 2>&1 \
+            && warn "[llm-kill] test environment — not touching live CUDA servers"
+        return 0
     fi
 
     # Never evict another agent's in-flight run.  When the investigator holds
@@ -698,6 +859,7 @@ function __llm_kill_cuda_llama_servers() {
     while IFS='|' read -r _unit _port
     do
         [[ -n "$_unit" ]] || continue
+        # swallow-ok: absent or unloaded unit yields empty _svc_pid and is skipped
         _svc_pid=$(systemctl --user show -p MainPID --value "$_unit" 2>/dev/null | tr -d ' \n' || true)
         if [[ "$_svc_pid" =~ ^[0-9]+$ ]] && (( _svc_pid > 0 ))
         then
@@ -709,6 +871,7 @@ function __llm_kill_cuda_llama_servers() {
     # /proc/PID/exe when it lists nothing (WSL2 dxgkrnl — measured 2026-11-05).  A box
     # with NO nvidia-smi still kills nothing: no attribution beats a name sweep, which
     # would reintroduce the Xe collateral this helper exists to prevent.
+    # swallow-ok: absent nvidia-smi leaves _smi empty and aborts cleanup safely below
     _smi=$(command -v nvidia-smi 2>/dev/null || true)
     if [[ -z "$_smi" ]]
     then
@@ -725,6 +888,7 @@ function __llm_kill_cuda_llama_servers() {
         # "llama", so ANY comm substring match evicts the Xe fleet this helper
         # exists to leave alone.  The executable distinguishes the builds
         # instead: the CUDA trees vs build-opencl.
+        # swallow-ok: exited process yields empty _exe and skips case match
         _exe=$(readlink -f "/proc/$_pid/exe" 2>/dev/null || echo "")
         case "$_exe" in
             */llama.cpp/build-opencl*/bin/llama-server|*/build-cpu*/bin/llama-server)
@@ -744,6 +908,12 @@ function __llm_kill_cuda_llama_servers() {
     for _pid in "${_cuda_pids[@]}"
     do
         _skip=0
+        # Unit-first sparing: never SIGTERM/SIGKILL a PID inside a llama-*.service cgroup.
+        # swallow-ok: a pid that exited before cgroup check is harmlessly handled by the loop
+        if grep -qE '/llama-[^/]+\.service' "/proc/$_pid/cgroup" 2>/dev/null
+        then
+            _skip=1
+        fi
         for _p in "${_protected[@]:-}"
         do
             [[ "$_pid" == "$_p" ]] && { _skip=1; break; }
@@ -754,6 +924,7 @@ function __llm_kill_cuda_llama_servers() {
     if [[ ${#_kill_pids[@]} -gt 0 ]]
     then
         echo "[llm-kill] killing CUDA llama-server PIDs: ${_kill_pids[*]}" >&2
+        # swallow-ok: target CUDA PIDs may exit concurrently before SIGTERM
         kill -TERM "${_kill_pids[@]}" 2>/dev/null || true
         # Graceful wait (WSL2 dxgkrnl): SIGKILL orphans the servers' CUDA
         # handles; poll up to 15s for a clean exit before escalating.
@@ -761,6 +932,7 @@ function __llm_kill_cuda_llama_servers() {
         while (( _llm_wait < 15 )); do
             _alive=0
             for _pid in "${_kill_pids[@]}"; do
+                # swallow-ok: non-zero kill -0 indicates process exited
                 if kill -0 "$_pid" 2>/dev/null; then _alive=1; break; fi
             done
             (( _alive == 0 )) && break
@@ -768,8 +940,10 @@ function __llm_kill_cuda_llama_servers() {
         done
         for _pid in "${_kill_pids[@]}"
         do
+            # swallow-ok: non-zero kill -0 confirms process already exited
             if kill -0 "$_pid" 2>/dev/null
             then
+                # swallow-ok: process may exit between probe and KILL
                 kill -KILL "$_pid" 2>/dev/null || true
             fi
         done
@@ -844,7 +1018,7 @@ function __llm_vram_holder_report() {
 # warn — one stderr channel for this file's operator messages. §18.3 10.7 counts a
 # hand-written `>&2` per site; a helper keeps new lines off that count and gives the
 # messages one shape.
-warn() { printf '%s\n' "$*" >&2; }
+function warn() { printf '%s\n' "$*" >&2; }
 
 # The lanes THIS run stood down, so __llm_restore_stopped_lanes can put them back.  Declared
 # here rather than inside the function: both the recorder and the restorer are file-scope.
@@ -854,17 +1028,35 @@ __LLM_LANES_STOPPED=()
 # the thing that decides whether the card is clear, and it fails closed.
 # ---------------------------------------------------------------------------
 function __llm_stand_down_cuda_lanes() {
+    # A SELFTEST or a TEST ENVIRONMENT must not touch live state — the rule v37 gave the
+    # reaper, for the same reason: the /proc fallback below makes the live lanes VISIBLE,
+    # and standing one down to satisfy a canned run is how v103 stopped the production
+    # lane twice.  This check comes BEFORE the foreign-owner probe on purpose (measured
+    # 2026-11-27): with a GPU lock held on the box, `__llm_gpu_foreign_owner` answered
+    # first and returned, so the refusal never named the test environment and the case
+    # failed on a box whose only difference was a live lock.  A test must not depend on
+    # which branch live state happens to reach first — the reaper already ordered it this
+    # way, and this aligns the two.
+    if [[ "${AUTOTUNE_SELFTEST:-0}" == "1" ]]
+    then
+        warn "[lanes] selftest — not standing any lane down"
+        return 0
+    fi
+    # The foreign-owner probe is SAFETY-NEUTRAL — it only decides whether to refuse — so it
+    # is reachable inside a test sandbox.  Ordering it after the test-environment guard made
+    # "a foreign owner's card is never evicted" unreachable (measured 2026-11-27: the case
+    # runs under TAC_TEST_TMPDIR and was routed to the test branch before the lock was ever
+    # read, so a guard protecting another run's card went untested).  What must stay ahead
+    # of a sandbox is the STAND-DOWN ITSELF, which is the next branch.
     if __llm_gpu_foreign_owner
     then
         warn "[lanes] card owned by another run (pid $(__llm_gpu_lock_holder)) — leaving the lanes alone"
         return 0
     fi
-    # A SELFTEST must not touch live state — the rule v37 gave the reaper, for the same
-    # reason: the /proc fallback below makes the live lanes VISIBLE, and standing one
-    # down to satisfy a canned run is how v103 stopped the production lane twice.
-    if [[ "${AUTOTUNE_SELFTEST:-0}" == "1" ]]
+    if [[ -n "${TAC_TEST_TMPDIR:-}" && "${TAC_ALLOW_TEST_STANDDOWN:-0}" != "1" ]]
     then
-        warn "[lanes] selftest — not standing any lane down"
+        declare -F warn >/dev/null 2>&1 \
+            && warn "[lanes] test environment — not standing any lane down"
         return 0
     fi
     local _unit _port _pid _waited _smi _mib _keep _cpid
@@ -970,8 +1162,24 @@ function __llm_stand_down_cuda_lanes() {
 # stop left behind when a request was in flight and the server outran its stop budget.
 function __llm_restore_stopped_lanes() {
     local _unit
-    (( ${#__LLM_LANES_STOPPED[@]} > 0 )) || return 0
-    for _unit in "${__LLM_LANES_STOPPED[@]}"
+    # THE RECORD DOES NOT ALWAYS TRAVEL WITH THE FUNCTION (v67, 2026-12-12).  This body runs
+    # from the autotune engine's EXIT trap, and a shell that reached the function without
+    # this file's file-scope array expanded `${#__LLM_LANES_STOPPED[@]}` as an unbound
+    # variable under `set -u` — which killed the trap before the result file, the clean-room
+    # restore and the temp cleanup were written, and the batch filed the row "failed
+    # (exit 3)".  Measured 2026-12-12 14:23, autotune-20261212-142321-rows-3_to_3.log's last
+    # line: `environment: line 1: __LLM_LANES_STOPPED: unbound variable`.
+    #
+    # A shell with no record stood nothing down and has nothing of its own to put back — the
+    # same answer the declared-and-empty case below already gives — so the record is copied
+    # through a local array rather than read in place.  That is not a silent fallback: an
+    # absent record and an empty one are one fact, and every start site logs its own line.
+    local -a _stopped=()
+    if declare -p __LLM_LANES_STOPPED >/dev/null 2>&1; then
+        _stopped=("${__LLM_LANES_STOPPED[@]}")
+    fi
+    (( ${#_stopped[@]} > 0 )) || return 0
+    for _unit in "${_stopped[@]}"
     do
         # swallow-ok: reset-failed exits non-zero for a unit that is not failed, which is the good case
         systemctl --user reset-failed "$_unit" >/dev/null 2>&1 || true
@@ -1056,10 +1264,9 @@ function wake() {
             ;;
     esac
 
-    local gpu_stat
-    gpu_stat=$("$smi_cmd" \
-        --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu \
-        --format=csv,noheader,nounits 2>/dev/null)
+    local gpu_stat _smi_q="utilization.gpu,memory.used,memory.total,temperature.gpu"
+    # swallow-ok: nvidia-smi query failure leaves gpu_stat empty and omits metrics
+    gpu_stat=$("$smi_cmd" --query-gpu="$_smi_q" --format=csv,noheader,nounits 2>/dev/null)
     if [[ -n "$gpu_stat" ]]
     then
         local g_util g_used g_total g_temp
@@ -1093,6 +1300,41 @@ function wake() {
 }
 
 # ---------------------------------------------------------------------------
+# __gpu_sensor_support <smi> — which of this module's GPU sensors the DRIVER answers.
+# nvidia-smi answers an unimplemented field with the literal "[N/A]" and rc 0, so on a
+# WSL/WDDM-bridged card an unsupported metric is indistinguishable from a zero unless
+# the absence is named (measured 2026-11-22 on the RTX Spark: power.limit, fan.speed,
+# clocks.mem and enforced.power.limit all answer [N/A], while
+# clocks_throttle_reasons.active answers 0x400).  Sets one comma-joined global,
+# _GPU_SENSORS_NA, from ONE query, and returns non-zero when the query itself failed,
+# which is a different fact from "the driver exposes nothing".
+# ---------------------------------------------------------------------------
+function __gpu_sensor_support() {
+    local smi="$1" query raw i=0 field value
+    local -a fields=(
+        temperature.gpu utilization.gpu utilization.memory power.draw power.limit
+        clocks.gr clocks.sm clocks.mem pstate fan.speed clocks.max.sm
+        clocks_throttle_reasons.active
+    )
+    _GPU_SENSORS_NA=""
+    query=$(IFS=,; printf '%s' "${fields[*]}")
+    # swallow-ok: the return status is the failure report — gpu-status prints no Sensors line rather than claim a set it could not read
+    raw=$("$smi" --query-gpu="$query" --format=csv,noheader,nounits 2>/dev/null) || return 1
+    local -a values
+    IFS=',' read -r -a values <<< "$raw"
+    for field in "${fields[@]}"
+    do
+        value="${values[i]:-}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        [[ -z "$value" || "$value" == *"[N/A]"* ]] \
+            && _GPU_SENSORS_NA="${_GPU_SENSORS_NA:+${_GPU_SENSORS_NA}, }${field}"
+        i=$((i + 1))
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # gpu-status — Detailed NVIDIA GPU status (replaces standalone oc-gpu-status).
 # Shows utilisation, VRAM, temperature, power draw, persistence mode.
 # ---------------------------------------------------------------------------
@@ -1105,6 +1347,8 @@ function gpu-status() {
 
     __tac_header "GPU STATUS" "open"
 
+    local _status_q="name,utilization.gpu,memory.used,memory.total,memory.free,"
+    _status_q+="temperature.gpu,power.draw,power.limit"
     while IFS=, read -r gname gutil gmused gmtotal gmfree gtemp gpwr gplim
     do
         gutil="${gutil// /}"; gmused="${gmused// /}"; gmtotal="${gmtotal// /}"
@@ -1120,14 +1364,39 @@ function gpu-status() {
 
         __tac_info "GPU" "${gname}" "$C_Highlight"
         __tac_info "Util" "${color}${gutil}${C_Reset}" "$color"
-        __tac_info "VRAM" "${gmused} / ${gmtotal} (${gmfree} free)" "$C_Text"
+        # The driver answers "5350 MiB"; __gpu_check_pool supplies the unit itself, so
+        # the suffix is stripped here or the line reads "5350MiB MiB" (measured).
+        local mem_used="${gmused%MiB}" mem_total="${gmtotal%MiB}" mem_free="${gmfree%MiB}"
+        if [[ "$mem_used" =~ ^[0-9]+$ && "$mem_total" =~ ^[0-9]+$ ]]
+        then
+            __gpu_check_pool "$mem_used" "$mem_total" "$mem_free"
+        else
+            __tac_info "Memory" "not exposed by this driver (${gmused} / ${gmtotal})" "$C_Dim"
+        fi
         __tac_info "Temp" "${gtemp} C" "$C_Text"
-        __tac_info "Power" "${gpwr} / ${gplim}" "$C_Text"
-    done < <("$smi" \
-        --query-gpu=name,utilization.gpu,memory.used,memory.total,memory.free,temperature.gpu,power.draw,power.limit \
-        --format=csv,noheader 2>/dev/null)
+        # [N/A] is this driver answering "not implemented", not a reading: name the
+        # absence instead of printing the sentinel beside a real number.
+        local power
+        if [[ "$gpwr" == *"[N/A]"* || -z "$gpwr" ]]
+        then
+            power="n/a (driver exposes no power reading)"
+        elif [[ "$gplim" == *"[N/A]"* || -z "$gplim" ]]
+        then
+            power="${gpwr} draw (no enforced limit exposed)"
+        else
+            power="${gpwr} / ${gplim}"
+        fi
+        __tac_info "Power" "$power" "$C_Text"
+    # swallow-ok: nvidia-smi status query failure yields empty stream cleanly
+    done < <("$smi" --query-gpu="$_status_q" --format=csv,noheader 2>/dev/null)
+
+    if __gpu_sensor_support "$smi" && [[ -n "$_GPU_SENSORS_NA" ]]
+    then
+        __tac_info "Sensors" "not exposed by this driver: ${_GPU_SENSORS_NA}" "$C_Dim"
+    fi
 
     local pm
+    # swallow-ok: unsupported persistence_mode query defaults to OFF warning below
     pm=$("$smi" --query-gpu=persistence_mode --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
     if [[ "$pm" == "Enabled" ]]
     then
@@ -1139,21 +1408,23 @@ function gpu-status() {
 }
 
 # ---------------------------------------------------------------------------
-# __gpu_check_pool <used MiB> <total MiB> — the memory lines for gpu-check.
-# On a SHARED-MEMORY host the card's total is a CARVE of the system's memory, so the
-# card's own figure is not the pool a model is sized against: a single "VRAM used/total"
-# line reads as "the card is full" when it is one of several lanes' budgets, and it
-# contradicted `_llm_gpu_status`, which already separates GPU Buffer from Model Memory on
-# the same box (measured 2026-11-17: gpu-check said 7665/8192 while the model pool was
-# 88 GiB).  A discrete card keeps the single VRAM line, which is accurate there.
+# __gpu_check_pool <used MiB> <total MiB> [free MiB] — the memory lines for gpu-check
+# and gpu-status.  On a SHARED-MEMORY host the card's total is a CARVE of the system's
+# memory, so the card's own figure is not the pool a model is sized against: a single
+# "VRAM used/total" line reads as "the card is full" when it is one of several lanes'
+# budgets, and it contradicted `_llm_gpu_status`, which already separates GPU Buffer from
+# Model Memory on the same box (measured 2026-11-17: gpu-check said 7665/8192 while the
+# model pool was 88 GiB).  A discrete card keeps the single VRAM line, which is accurate
+# there.  The optional free figure is appended when the caller read one.
 function __gpu_check_pool() {
-    local used="$1" total="$2"
+    local used="$1" total="$2" free="${3:-}" suffix=""
+    [[ "$free" =~ ^[0-9]+$ ]] && suffix=" (${free} MiB free)"
     if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" != "1" ]]
     then
-        __tac_info "VRAM" "${used} MiB / ${total} MiB" "$C_Text"
+        __tac_info "VRAM" "${used} MiB / ${total} MiB${suffix}" "$C_Text"
         return 0
     fi
-    __tac_info "GPU Buffer" "${used} MiB / ${total} MiB carved" "$C_Text"
+    __tac_info "GPU Buffer" "${used} MiB / ${total} MiB carved${suffix}" "$C_Text"
     local _mt _ma _reserve _budget _avail
     _reserve="${LLAMA_FIT_KEEP_RESERVE_MB:-12288}"
     [[ "$_reserve" =~ ^[0-9]+$ ]] || _reserve=12288
@@ -1205,6 +1476,7 @@ function __gpu_check_lanes() {
 # ---------------------------------------------------------------------------
 function gpu-check() {
     local smi
+    # swallow-ok: missing nvidia-smi leaves smi empty and triggers NOT FOUND diagnostic
     smi=$(__resolve_smi 2>/dev/null) || true
 
     __tac_header "CUDA / GPU CHECK" "open"
@@ -1220,6 +1492,7 @@ function gpu-check() {
 
     # 2. CUDA device visible?
     local gpu_name
+    # swallow-ok: failed device name query leaves gpu_name empty and triggers NONE DETECTED
     gpu_name=$("$smi" --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
     if [[ -z "$gpu_name" ]]
     then
@@ -1234,6 +1507,7 @@ function gpu-check() {
     # same split _llm_gpu_status makes above; two surfaces disagreeing about one box was
     # the defect (v56).
     local vram
+    # swallow-ok: failed VRAM query leaves vram empty and skips pool display
     vram=$("$smi" --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)
     if [[ -n "$vram" ]]
     then
@@ -1246,11 +1520,11 @@ function gpu-check() {
     # 4. llama-server CUDA offload (check the runtime log)
     if __llm_server_running && [[ -f "$LLM_LOG_FILE" ]]
     then
-        local offload_line
-        offload_line=$(grep -i \
-            'offload.*layers to GPU\|offloading.*layers to GPU' \
-            "$LLM_LOG_FILE" 2>/dev/null | tail -1)
+        local offload_line _offload_pat='offload.*layers to GPU\|offloading.*layers to GPU'
+        # swallow-ok: missing offload line leaves offload_line empty and warns below
+        offload_line=$(grep -i "$_offload_pat" "$LLM_LOG_FILE" 2>/dev/null | tail -1)
         local cuda_line
+        # swallow-ok: missing CUDA init line leaves cuda_line empty and reports error below
         cuda_line=$(grep -i 'ggml_cuda.*found.*CUDA' "$LLM_LOG_FILE" 2>/dev/null | tail -1)
 
         if [[ -n "$cuda_line" ]]
@@ -1299,6 +1573,7 @@ function gpu-check() {
 function __gguf_metadata() {
     local fpath="$1" fname
     fname=$(basename "$fpath" .gguf)
+    # swallow-ok: unreadable GGUF file produces empty stream cleanly
     dd if="$fpath" bs=262144 count=1 2>/dev/null | od -A n -t u1 -v | \
     awk -v fname="$fname" '
     #-------------------------------------------------------------------
@@ -1314,27 +1589,22 @@ function __gguf_metadata() {
     function u32(p) {
         return b[p] + b[p+1]*256 + b[p+2]*65536 + b[p+3]*16777216
     }
-
     # Phase 1: Load all bytes into array b[0..n-1].
     { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
-
     END {
         # --- Validate GGUF magic bytes ---
         if (n < 24 || b[0] != 71 || b[1] != 71 || b[2] != 85 || b[3] != 70) {
             print fname "|unknown|0|4096|0"
             exit
         }
-
         # --- Read metadata KV count (u64, but only lower 32 bits matter) ---
         nkv = u32(16)
-
         # Sanity check: no valid GGUF has more than 10000 metadata keys.
         # Corrupted/truncated files could have garbage nkv causing out-of-bounds reads.
         if (nkv > 10000 || nkv < 0) {
             print fname "|unknown|0|4096|0"
             exit
         }
-
         # --- Defaults (overwritten if keys are found) ---
         name   = fname
         arch   = "unknown"
@@ -1347,20 +1617,17 @@ function __gguf_metadata() {
         kvh    = 0
         kdim   = 0
         found  = 0
-
         # --- Walk KV pairs ---
         # Offset starts after the 24-byte header (magic + version + counts).
         off = 24
         for (kv = 0; kv < nkv && off < n - 8; kv++) {
-
             # -- Read key: length (u64, lower 32) then UTF-8 bytes --
             klen = u32(off); off += 8
             if (klen < 0 || klen > 1000 || off + klen > n) break
             key = ""
             for (i = 0; i < klen; i++)
-                key = key sprintf("%c", b[off + i])
+                if (b[off + i] >= 32) key = key sprintf("%c", b[off + i])
             off += klen
-
             # -- Read value type (u32) --
             if (off + 4 > n) break
             vt = u32(off); off += 4
@@ -1372,7 +1639,7 @@ function __gguf_metadata() {
                 if (off + vlen > n) break
                 val = ""
                 for (i = 0; i < vlen; i++)
-                    val = val sprintf("%c", b[off + i])
+                    if (b[off + i] >= 32) val = val sprintf("%c", b[off + i])
                 off += vlen
                 if (key == "general.architecture") { arch = val; found++ }
                 if (key == "general.name")         { name = val; found++ }
@@ -1421,31 +1688,32 @@ function __gguf_metadata() {
                 # GGUF seen on this box, and a per-layer divergence only moves the
                 # estimate, never a correctness decision.
                 if (al > 0 && (at == 4 || at == 5 || at == 10 || at == 11)) {
-                    if (key ~ /\.attention\.head_count_kv$/) kvh  = u32(off)
-                    if (key ~ /\.attention\.key_length$/)    kdim = u32(off)
+                    ew = (at == 10 || at == 11) ? 8 : 4
+                    if (key ~ /\.attention\.head_count_kv$/) {
+                        sk = 0; nz = 0
+                        for (a = 0; a < al && (off + (a + 1) * ew) <= n; a++) {
+                            ev = u32(off + a * ew); if (ev > 0) { sk += ev; nz++ }
+                        }
+                        if (sk > 0) { kvh = (nz == al) ? u32(off) : int((sk + al - 1) / al); if (kvh < 1) kvh = 1 }
+                    }
+                    if (key ~ /\.attention\.key_length$/) {
+                        for (a = 0; a < al && (off + (a + 1) * ew) <= n; a++) {
+                            ev = u32(off + a * ew); if (ev > 0) { kdim = ev; break }
+                        }
+                    }
                 }
-                # Skip array contents based on element type
                 if      (at == 0 || at == 1 || at == 7)          off += al
                 else if (at == 2 || at == 3)                     off += al * 2
                 else if (at == 4 || at == 5 || at == 6)          off += al * 4
                 else if (at == 10 || at == 11 || at == 12)       off += al * 8
                 else if (at == 8) {
-                    # Array of strings: each has u64 len + bytes
-                    for (a = 0; a < al && off < n; a++) {
-                        sl = u32(off)
-                        off += 8 + sl
-                    }
+                    for (a = 0; a < al && off < n; a++) { sl = u32(off); off += 8 + sl }
                 }
                 else break  # unknown element type - bail
             }
             else break  # unknown value type - bail
-
-            # Early exit once all 5 target keys are found AND the KV geometry was seen —
-            # the geometry can appear after any of them, and a model whose header omits
-            # it simply walks the remaining keys (bounded by nkv).
             if (found >= 5 && kvh > 0 && kdim > 0) break
         }
-
         print name "|" arch "|" blocks "|" ctx "|" ftype "|" kvh "|" kdim
     }'
 }
@@ -1554,6 +1822,31 @@ function __tac_vram_total_bytes() {
 # the hybrid path when the model doesn't fit in VRAM.
 # Args: file_size_bytes total_layers [arch]
 # Returns: 999 (max offload), total_layers (MoE), or 0 (CPU-only)
+
+# __llm_arch_is_moe <arch> [model_path] — return 0 when model/arch is MoE.
+# Covers both arch names containing "moe" and MoE archs without "moe" in the name
+# (gpt-oss, flint, inkling2, deepseek2, mixtral) or _exps. tensors in the GGUF.
+function __llm_arch_is_moe() {
+    local _arch="${1:-}" _path="${2:-}"
+    case "${_arch,,}" in
+        *moe*|gpt-oss|flint|inkling2|deepseek2|mixtral) return 0 ;;
+        *) ;;
+    esac
+    if [[ -n "$_path" && -r "$_path" ]]
+    then
+        local _probe
+        _probe="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gguf_metadata_add.py"
+        if [[ -f "$_probe" && -n "${TAC_PYTHON:-}" ]]
+        then
+            # swallow-ok: an unreadable or non-GGUF stub falls back to the arch verdict above
+            "$TAC_PYTHON" "$_probe" --src "$_path" --has-tensor-prefix _exps. >/dev/null 2>&1 \
+                && return 0
+        fi
+    fi
+    return 1
+}
+
+# __calc_gpu_layers — pick GPU layers based on model size, VRAM, and arch.
 function __calc_gpu_layers() {
     local _mem_total
     # swallow-ok: /proc/meminfo may be absent in a minimal test environment; empty falls back to usable_vram
@@ -1574,9 +1867,19 @@ function __gpu_layers_fit() {
     local usable_vram=$(( ${_vram_total:-0} * VRAM_USABLE_PCT / 100 ))
 
     # MoE: the layer count is returned WITHOUT a VRAM comparison (the caller decides
-    # placement — see __model_use_fit_preflight in 11e, which adds --cpu-moe when the
-    # weights do not fit the card).  It is not a claim that experts are on the CPU.
-    if [[ "${_arch,,}" == *moe* ]]
+    # placement — see __model_use_fit_preflight in 11e).  It is not a claim that experts
+    # are on the CPU.
+    local _is_moe=0
+    if declare -F __llm_arch_is_moe >/dev/null 2>&1
+    then
+        __llm_arch_is_moe "$_arch" && _is_moe=1
+    else
+        case "${_arch,,}" in
+            *moe*|gpt-oss|flint|inkling2|deepseek2|mixtral) _is_moe=1 ;;
+            *) ;;
+        esac
+    fi
+    if (( _is_moe == 1 ))
     then
         echo "${_total_layers:-0}"
         return
@@ -1628,7 +1931,7 @@ function __calc_ctx_size() {
     local _vram_total
     _vram_total="$(__tac_vram_total_bytes)"
     # MoE models use a stable conservative context regardless of size.
-    if [[ "${_arch,,}" == *moe* ]]
+    if __llm_arch_is_moe "$_arch"
     then
         echo "$MOE_DEFAULT_CTX"
         return
@@ -1648,6 +1951,7 @@ function __calc_ctx_size() {
     local _model_mb=$(( _file_bytes / 1048576 ))
     local _vram_free_mb
     if command -v nvidia-smi &>/dev/null; then
+        # swallow-ok: nvidia-smi failure or unsupported memory.free falls back to weight subtraction
         _vram_free_mb=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     fi
     [[ "$_vram_free_mb" =~ ^[0-9]+$ ]] || _vram_free_mb=""
@@ -1726,11 +2030,12 @@ function __bench_resolve_files() {
     fi
 
     local latest_files=()
+    local -a _find_cmd=(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f)
     while IFS= read -r bench_file
     do
         latest_files+=("$bench_file")
-    done < <(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f \
-        -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -2 | cut -d' ' -f2-)
+    # swallow-ok: missing/empty bench TSV dir yields empty list and returns 1 below
+    done < <("${_find_cmd[@]}" -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -2 | cut -d' ' -f2-)
 
     if (( ${#latest_files[@]} < 2 ))
     then
@@ -1746,8 +2051,9 @@ function __bench_resolve_files() {
 # Returns 1 if no bench TSV exists.
 # ---------------------------------------------------------------------------
 function __bench_latest_file() {
-    find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f \
-        -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -1 | cut -d' ' -f2-
+    local -a _find_cmd=(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f)
+    # swallow-ok: missing/empty bench TSV dir yields empty output cleanly
+    "${_find_cmd[@]}" -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -1 | cut -d' ' -f2-
 }
 
 # ---------------------------------------------------------------------------
@@ -1801,8 +2107,9 @@ function __spec_decode_stats() {
     local _log="${1:-}"
     [[ -f "$_log" ]] || { echo "0|0|0|0|no"; return 1; }
     local _line
-    _line=$(grep -oE 'draft acceptance = [0-9.]+ \( *[0-9]+ accepted / *[0-9]+ generated\), mean len = *[0-9.]+' \
-        "$_log" 2>/dev/null | tail -1)
+    local _spec_re='draft acceptance = [0-9.]+ \( *[0-9]+ accepted / *[0-9]+ generated\), mean len = *[0-9.]+'
+    # swallow-ok: missing/unreadable log leaves _line empty and returns 1 below
+    _line=$(grep -oE "$_spec_re" "$_log" 2>/dev/null | tail -1)
     [[ -n "$_line" ]] || { echo "0|0|0|0|no"; return 1; }
 
     local _clean
@@ -1832,8 +2139,10 @@ function __spec_block_size() {
         local _act_file _act_row _reg_n_max
         # The pointer holds the model FILE name (the row's identity); resolving it by
         # number would read a DIFFERENT model's spec block after any rescan.
+        # swallow-ok: absent/unreadable ACTIVE_LLM_FILE falls back to default 16
         _act_file=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null || true)
         if [[ -n "$_act_file" ]]; then
+            # swallow-ok: unregistered active model file falls back to default 16
             _act_row=$(__llm_registry_entry_by_file "$_act_file" 2>/dev/null || true)
             _reg_n_max=$(cut -d'|' -f29 <<< "$_act_row")
             [[ "$_reg_n_max" =~ ^[0-9]+$ ]] && [[ $_reg_n_max -gt 0 ]] && { echo "$_reg_n_max"; return 0; }
@@ -1847,10 +2156,15 @@ function __spec_block_size() {
 # llama.cpp @1692f9e50 names — the removed --draft-model / --speculative-ngram
 # crash llama-server at launch, common/arg.cpp:825).
 #
-# Resolution priority: LLM_SPEC_* env overrides > registry row_spec_* fields
-# (dynamic scope) > defaults.  Reads: LLM_SPEC_DRAFT_ENABLED, LLM_SPEC_TYPE,
-# LLM_SPEC_DRAFT_MODEL, LLM_SPEC_DRAFT_N_MAX, LLM_SPEC_DRAFT_NGL,
-# LLM_SPEC_DRAFT_DEVICE, LLM_SPECULATIVE_NGRAM and the row_spec_* variables.
+# Resolution priority: positional arguments (the registry row, passed explicitly by
+# `model use`) > LLM_SPEC_* env overrides > registry row_spec_* fields (dynamic
+# scope, kept for cache-ram-probe.sh which sets them around the call) > defaults.
+# Pass the row's five columns positionally: a `local row_spec_*` handed to a callee
+# only through dynamic scope is invisible to shellcheck and to the next reader, which
+# is how SPEC-DEC-004 stayed broken for a day (v105 in 11e).
+# Reads: LLM_SPEC_DRAFT_ENABLED, LLM_SPEC_TYPE, LLM_SPEC_DRAFT_MODEL,
+# LLM_SPEC_DRAFT_N_MAX, LLM_SPEC_DRAFT_NGL, LLM_SPEC_DRAFT_DEVICE,
+# LLM_SPECULATIVE_NGRAM and the row_spec_* variables.
 #
 # 4 GB VRAM rule: a draft model must NEVER steal VRAM from the target, so the
 # default draft placement is CPU-only (--spec-draft-device none) unless the
@@ -1873,8 +2187,8 @@ function __spec_launch_flags() {
         0|false|FALSE|no|NO|off|OFF) return 0 ;;
     esac
 
-    local _type="${LLM_SPEC_TYPE:-${row_spec_type:-}}"
-    local _draft="${LLM_SPEC_DRAFT_MODEL:-${row_spec_draft_model:-}}"
+    local _type="${LLM_SPEC_TYPE:-${1:-${row_spec_type:-}}}"
+    local _draft="${LLM_SPEC_DRAFT_MODEL:-${2:-${row_spec_draft_model:-}}}"
     # A registry row names its file RELATIVE to the model store — that is the convention
     # the row's own `file` column follows, and every consumer joins it to
     # $LLAMA_MODEL_DIR.  The draft column was passed through verbatim, so the server (whose
@@ -1885,15 +2199,21 @@ function __spec_launch_flags() {
     then
         _draft="$LLAMA_MODEL_DIR/$_draft"
     fi
-    local _n_max="${LLM_SPEC_DRAFT_N_MAX:-${row_spec_n_max:-0}}"
+    local _n_max="${LLM_SPEC_DRAFT_N_MAX:-${3:-${row_spec_n_max:-0}}}"
     [[ "$_n_max" =~ ^[0-9]+$ ]] || _n_max=0
-    local _ngl="${LLM_SPEC_DRAFT_NGL:-${row_spec_ngl:-0}}"
+    local _ngl="${LLM_SPEC_DRAFT_NGL:-${4:-${row_spec_ngl:-0}}}"
     [[ "$_ngl" =~ ^[0-9]+$ ]] || _ngl=0
-    local _device="${LLM_SPEC_DRAFT_DEVICE:-${row_spec_device:-}}"
+    local _device="${LLM_SPEC_DRAFT_DEVICE:-${5:-${row_spec_device:-}}}"
     local _ngram="${LLM_SPECULATIVE_NGRAM:-0}"
     [[ "$_ngram" =~ ^[0-9]+$ ]] || _ngram=0
 
-    [[ -n "$_draft" || "$_type" == "ngram" || "$_type" == "draft-mtp" || $_ngram -gt 0 ]] || return 0
+    [[ -n "$_draft" || "$_type" == "ngram" || "$_type" == "draft-mtp" \
+        || "$_type" == "draft-dflash" || $_ngram -gt 0 ]] || return 0
+    if [[ "$_type" == "draft-dflash" && -z "$_draft" ]]
+    then
+        warn "spec-decode: draft-dflash requires spec_draft_model — ignoring"
+        return 0
+    fi
 
     if [[ -n "$_draft" ]]
     then
@@ -1904,8 +2224,12 @@ function __spec_launch_flags() {
         elif (( _ngl > 0 ))
         then
             printf '%s\n' "--spec-draft-ngl" "$_ngl"
+        elif [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]
+        then
+            # GPU-only hard rule on shared-memory host: keep draft off CPU.
+            printf '%s\n' "--spec-draft-ngl" "999"
         else
-            # CPU-only draft: never steal VRAM from the target on 4 GB.
+            # CPU-only draft: never steal VRAM from the target on 4 GB discrete card.
             printf '%s\n' "--spec-draft-device" "none"
         fi
     fi
@@ -1950,6 +2274,73 @@ function __spec_launch_flags() {
     esac
 }
 
+# __llm_engram_detect <model_path> — 0 when the model carries a per-layer token
+# embedding (engram) table.  Qwen4 stores ~20B n-gram params in the LAST shard of
+# a split GGUF, so every sibling shard is probed: tensor names live in each
+# file's header, and a bounded head-read finds them without touching weight
+# data.  The match is the tensor-name string, not the arch — a re-quant or a
+# different arch can carry the same table.
+function __llm_engram_detect() {
+    local _model_path="${1:-}"
+    [[ -n "$_model_path" && -f "$_model_path" ]] || return 1
+    local _dir _base _stem _total _i _f _shard
+    local -a _shards=()
+    _dir="$(dirname "$_model_path")"
+    _base="$(basename "$_model_path")"
+    if [[ "$_base" =~ ^(.*)-[0-9]{5}-of-([0-9]{5})\.gguf$ ]]
+    then
+        _stem="${BASH_REMATCH[1]}"
+        _total="${BASH_REMATCH[2]}"
+        for (( _i=1; _i<=_total; _i++ ))
+        do
+            printf -v _f '%s/%s-%05d-of-%s.gguf' "$_dir" "$_stem" "$_i" "$_total"
+            [[ -f "$_f" ]] && _shards+=("$_f")
+        done
+    else
+        _shards=("$_model_path")
+    fi
+    (( ${#_shards[@]} > 0 )) || return 1
+    for _shard in "${_shards[@]}"
+    do
+        local _hits=0
+        # grep -c, not grep -q: -q exits on the first match and SIGPIPEs head,
+        # which pipefail (autotune-model.sh sets -uo pipefail) reports as 141 —
+        # a false "no match" that silently disabled the whole feature there.
+        # An unreadable shard reads as 0 hits; "no shard matched" launches the
+        # ordinary argv — the safe direction.
+        # swallow-ok: unreadable shard = 0 hits = no match = ordinary argv
+        _hits=$(head -c 67108864 "$_shard" 2>/dev/null | grep -c -F "per_layer_token_embd")
+        if (( _hits > 0 ))
+        then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# __llm_engram_flags <model_path> <lazy_ok> — emit the engram offload argv, one
+# argument per line (the caller mapfiles; patterns may contain spaces).  Empty
+# when the model has no per-layer embedding table or LLM_ENGRAM_OFFLOAD disables
+# it.  <lazy_ok> != 1 suppresses --lazy-mode: it requires mmap, so a lane that
+# resolved to --load-mode none keeps -ot (CPU placement still applies) but
+# cannot honour lazy paging.
+function __llm_engram_flags() {
+    local _model_path="${1:-}" _lazy_ok="${2:-0}"
+    case "${LLM_ENGRAM_OFFLOAD:-auto}" in
+        0|false|FALSE|no|NO|off|OFF) return 0 ;;
+        # auto (and any unrecognised value): detect-and-apply.
+        *) ;;
+    esac
+    __llm_engram_detect "$_model_path" || return 0
+    local _tensor="${LLM_ENGRAM_TENSOR:-per_layer_token_embd}"
+    local _buffer="${LLM_ENGRAM_BUFFER:-CPU}"
+    printf '%s\n' "-ot" "${_tensor}=${_buffer}"
+    if [[ "$_lazy_ok" == "1" ]]
+    then
+        printf '%s\n' "--lazy-mode" "on"
+    fi
+}
+
 # __calc_threads — CPU threads based on how much spills to CPU.
 # Uses nproc to detect available threads, then scales:
 #   CPU-only  → 80% (all layers on CPU, maximise parallelism)
@@ -1961,6 +2352,7 @@ function __spec_launch_flags() {
 function __calc_threads() {
     local _gpu_layers=$1 _total_layers=$2
     local ncpu pct
+    # swallow-ok: missing nproc binary falls back safely to 16 threads
     ncpu=$(nproc 2>/dev/null || echo 16)
 
     if (( _gpu_layers <= 0 ))
@@ -1992,15 +2384,16 @@ function __quant_label() {
         17) label="Q5_K_M";; 18) label="Q6_K";;  19) label="IQ2_XXS";;
         20) label="IQ2_XS";; 21) label="IQ3_XXS";; 26) label="IQ3_M";;
         28) label="Q4_0_4_4";; 29) label="Q4_0_4_8";; 30) label="Q4_0_8_8";;
+        38) label="MXFP4";; 39) label="NVFP4";;
         *) ;;
     esac
     # Regex matches GGUF quantization naming patterns:
     #   IQ variants (IQ2_XXS, IQ3_M, etc.), standard K-quants (Q4_K_S, Q5_K_M),
-    #   base quants (Q4_0, Q8_0), split formats (Q4_0_4_4), and float types (F16, BF16).
+    #   base quants (Q4_0, Q8_0), split formats (Q4_0_4_4), FP4 (NVFP4/MXFP4), and floats.
     if [[ -z "$label" || "$ftype" == "0" ]] && [[ -n "$fname" ]]
     then
         local quant_pat='(IQ[0-9]_[A-Z]+|Q[0-9]+_K_[SML]'
-        quant_pat+='|Q[0-9]+_K|Q[0-9]+_[0-9]+|Q[0-9]+|F16|F32|BF16)'
+        quant_pat+='|Q[0-9]+_K|Q[0-9]+_[0-9]+|Q[0-9]+|NVFP4|MXFP4|F16|F32|BF16)'
         local extracted
         extracted=$(echo "$fname" \
             | grep -oiE "$quant_pat" | head -1 \

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-16): the impact line names no port.  It said "The Xe lane (:18081) is unaffected",
+#     and 18081 is the Dell's lane — on the ASUS this message pointed at a lane that box does not
+#     have (AGENTS.md §1; caught by tools/check-box-literals.sh on its first run).
 #   v4 (2026-11-17): the sibling probe is resolved through a SYMLINK.  `_here` was
 #     `cd "$(dirname "${BASH_SOURCE[0]}")" && pwd`, which for the installed
 #     ~/.local/bin/gpu-passthrough-check.sh names ~/.local/bin — so the sibling
@@ -267,7 +270,7 @@ libthrust-dev and nvidia-cuda-dev."
 in the last ${WINDOW_MIN} min; loader order ${ORDER} and names the passthrough \
 library first, so library resolution is not the explanation."
                 printf '%s\n' "Impact: any run falling back to the CUDA lane returns ZERO tokens (shows up as \
-'heartbeat failed: agent-runner-failure'). The Xe lane (:18081) is unaffected \
+'heartbeat failed: agent-runner-failure'). Every lane outside the CUDA card is unaffected \
 and still serving."
                 printf '%s\n' "Fix (host-side, needs a human): run 'wsl --shutdown' then restart WSL, or \
 update the Windows GPU driver / run 'wsl --update'. NOTE: 'wsl --shutdown' \

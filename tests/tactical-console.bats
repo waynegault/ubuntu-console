@@ -1,4 +1,15 @@
 #!/usr/bin/env bats
+# Module Version: 3
+#   v3 (2026-12-11): the library split copies its new modules too.  _build_test_profile
+#     staged only bin/_tac-bin-lib.sh into the fixture, so a sandboxed shell sourcing it
+#     found none of the files it now sources (_tac-lib-gpu.sh, _tac-lib-ci.sh,
+#     _tac-lib-cleanroom.sh) and every case that exercises a helper failed on
+#     "No such file or directory".  Bumped here because the refactor that needed the line
+#     did not bump this module.
+# Module Version: 2
+#   v2 (2026-12-04): the autotune fixture reads follow gguf_ctx (8) — ctx 9, tps 18,
+#     prefill 22, p2_ctx 23, p2_tps 26, p2_prefill 27 — so a save lands on the field the
+#     reader names.
 # ==============================================================================
 # tactical-console.bats — Unit tests for tactical-console.bashrc
 # ==============================================================================
@@ -13,7 +24,7 @@
 # shellcheck disable=SC2034  # this file's version header is read by people and by
 #                             # git history, never by the file itself — SC2034 is the
 #                             # one diagnostic that cannot describe a header.
-VERSION="1.7"
+VERSION="1.11"
 
 # ==============================================================================
 # SETUP — Source the profile once for all tests
@@ -84,6 +95,24 @@ EOF
     # Build patched profile files ONCE.  The actual source happens per-test
     # in setup() because aliases don't survive BATS's per-test subshell fork.
     _build_test_profile
+}
+
+# __require_population <label> <path...> — fail when a case's population is empty.
+#
+# A glob that matches nothing stays LITERAL, so `[[ -f "$f" ]] || continue` turns a case into
+# zero assertions and a pass. Measured 2026-11-23 in the sibling fast suite: a copy run outside
+# its repo reported 18 cases green, each a loop that never iterated or a ceiling that read 0.
+# setup_file here already refuses a tree-less copy; this covers the shape it cannot see — a
+# directory renamed or emptied while the tree is otherwise present.
+__require_population() {
+    local label="$1"
+    shift
+    local p
+    for p in "$@"; do
+        [[ -e "$p" ]] && return 0
+    done
+    echo "no population for '$label': none of $* exists" >&3
+    return 1
 }
 
 teardown_file() {
@@ -163,6 +192,7 @@ _build_test_profile() {
     # stays unset, reddening the constants cases.
     mkdir -p "$TAC_TEST_TMPDIR/bin"
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$TAC_TEST_TMPDIR/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$TAC_TEST_TMPDIR/bin/"
     # Replace 13-init with a minimal stub — skip expensive runtime
     # side-effects (pwsh.exe bridge, loopback, sha256, completions)
     # that are irrelevant to unit tests.
@@ -171,7 +201,7 @@ _build_test_profile() {
 # Module Version: 1
 mkdir -p "$OC_ROOT" "$OC_LOGS" "$OC_BACKUPS" "$LLAMA_DRIVE_ROOT/.llm" 2>/dev/null || true
 __TAC_BG_PIDS=()
-function __tac_exit_cleanup() {
+__tac_exit_cleanup() {
     local pid; for pid in "${__TAC_BG_PIDS[@]}"; do kill "$pid" 2>/dev/null; done
 }
 STUB
@@ -408,6 +438,7 @@ EOF
 }
 
 @test "bash -n: all bin/*.sh scripts parse without syntax errors" {
+    __require_population "bin scripts" "$REPO_ROOT"/bin/*.sh
     for f in "$REPO_ROOT"/bin/*.sh; do
         [[ -f "$f" ]] || continue
         run bash -n "$f"
@@ -416,6 +447,7 @@ EOF
 }
 
 @test "bash -n: all scripts/*.sh parse without syntax errors" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$REPO_ROOT"/scripts/*.sh; do
         [[ -f "$f" ]] || continue
         run bash -n "$f"
@@ -495,6 +527,7 @@ EOF
 }
 
 @test "bash -n: all tools/*.sh scripts parse without syntax errors" {
+    __require_population "tools scripts" "$REPO_ROOT"/tools/*.sh
     for f in "$REPO_ROOT"/tools/*.sh; do
         [[ -f "$f" ]] || continue
         run bash -n "$f"
@@ -891,6 +924,101 @@ EOF
     [[ "$stripped" == *"RTX 3050 Ti: 35%/64°C"* ]]
 }
 
+@test "metrics: a shared-memory box labels the GPU row's memory as carved" {
+    # Measured 2026-11-22: nvidia-smi's memory.total on this box is 8192 MiB, a
+    # per-boot CARVE of a 102401 MiB pool.  The row printed "5495 / 8192 Mb" with no
+    # qualifier, which reads as a nearly full card beside an 88 GiB model budget.
+    echo "42|6|31" > "$TAC_CACHE_DIR/tac_hostmetrics"
+    echo "RTX Spark N1X,69,22,5495,8192" > "$TAC_CACHE_DIR/tac_gpu"
+    echo "Idle" > "$TAC_CACHE_DIR/tac_gpu_engines"
+    export TAC_HOST_CUDA=1
+    export TAC_HOST_GPU_LABEL="RTX Spark N1X"
+    export TAC_HOST_PROFILE_SHARED_MEMORY=1
+    run tactical_dashboard
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"5495 / 8192 Mb carved"* ]]
+}
+
+@test "metrics: a discrete card's GPU row keeps the plain Mb figure" {
+    # The other side of the condition: on a discrete card memory.total IS the card's
+    # own memory, so the qualifier would be wrong there.
+    echo "42|6|31" > "$TAC_CACHE_DIR/tac_hostmetrics"
+    echo "RTX 3050 Ti Laptop GPU,64,35,3497,4096" > "$TAC_CACHE_DIR/tac_gpu"
+    echo "Idle" > "$TAC_CACHE_DIR/tac_gpu_engines"
+    export TAC_HOST_CUDA=1
+    export TAC_HOST_GPU_LABEL="RTX 3050 Ti"
+    export TAC_HOST_PROFILE_SHARED_MEMORY=0
+    run tactical_dashboard
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"3497 / 4096 Mb"* ]]
+    [[ "$output" != *"carved"* ]]
+}
+
+@test "llm-manager: gpu-status labels a shared-memory carve and names unsupported sensors" {
+    # The stub is the driver's own answer, measured 2026-11-22 on the RTX Spark:
+    # memory.total 8192 MiB (a carve), and the literal [N/A] at rc 0 for power.limit,
+    # fan.speed and clocks.mem.  The command printed "VRAM 5495 / 8192 (2684 free)"
+    # and "Power 19.80 W / [N/A]", both of which read as readings.
+    local stub_dir="$TAC_TEST_TMPDIR/gpu-status-stub"
+    mkdir -p "$stub_dir"
+    cat > "$stub_dir/nvidia-smi" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *persistence_mode*) printf 'Enabled\n' ;;
+    *name,utilization.gpu*)
+        printf 'RTX Spark N1X,22,5495 MiB,8192 MiB,2684 MiB,69.20,19.80 W,[N/A]\n' ;;
+    *clocks_throttle_reasons.active*)
+        printf '69.20, 22, 0, 19.80 W, [N/A], 2411, 2411, [N/A], P0, [N/A], 3003, 0x400\n' ;;
+    *) exit 2 ;;
+esac
+EOF
+    chmod +x "$stub_dir/nvidia-smi"
+
+    export WSL_NVIDIA_SMI="$stub_dir/nvidia-smi"
+    export TAC_HOST_PROFILE_SHARED_MEMORY=1
+    export LLAMA_FIT_KEEP_RESERVE_MB=12288
+
+    run gpu-status
+    [ "$status" -eq 0 ]
+    local stripped
+    __strip_ansi "$output" stripped
+    [[ "$stripped" == *"5495 MiB / 8192 MiB carved (2684 MiB free)"* ]]
+    [[ "$stripped" == *"Model Memory"* ]]
+    [[ "$stripped" == *"19.80W draw (no enforced limit exposed)"* ]]
+    [[ "$stripped" == *"not exposed by this driver: power.limit, clocks.mem, fan.speed"* ]]
+    [[ "$stripped" != *"[N/A]"* ]]
+}
+
+@test "llm-manager: gpu-status keeps the plain VRAM line on a discrete card" {
+    local stub_dir="$TAC_TEST_TMPDIR/gpu-status-stub"
+    mkdir -p "$stub_dir"
+    cat > "$stub_dir/nvidia-smi" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *persistence_mode*) printf 'Enabled\n' ;;
+    *name,utilization.gpu*)
+        printf 'RTX 3050 Ti Laptop GPU,35,3497 MiB,4096 MiB,599 MiB,64,31.20 W,60.00 W\n' ;;
+    *clocks_throttle_reasons.active*)
+        printf '64, 35, 0, 31.20 W, 60.00 W, 1500, 1500, 6001, P2, 40, 2100, 0x0\n' ;;
+    *) exit 2 ;;
+esac
+EOF
+    chmod +x "$stub_dir/nvidia-smi"
+
+    export WSL_NVIDIA_SMI="$stub_dir/nvidia-smi"
+    export TAC_HOST_PROFILE_SHARED_MEMORY=0
+
+    run gpu-status
+    [ "$status" -eq 0 ]
+    local stripped
+    __strip_ansi "$output" stripped
+    [[ "$stripped" == *"3497 MiB / 4096 MiB (599 MiB free)"* ]]
+    [[ "$stripped" == *"31.20W / 60.00W"* ]]
+    [[ "$stripped" != *"Model Memory"* ]]
+    [[ "$stripped" != *"carved"* ]]
+    [[ "$stripped" != *"not exposed by this driver"* ]]
+}
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 8. PURE CALCULATION FUNCTIONS (llama.cpp)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1272,6 +1400,7 @@ EOF
 }
 
 @test "cross-script: all scripts have VERSION variable or Module Version comment" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$REPO_ROOT"/bin/*.sh "$REPO_ROOT"/scripts/*.sh; do
         [[ -f "$f" ]] || continue
         grep -qE 'VERSION=|^# Module Version:' "$f"
@@ -1279,6 +1408,7 @@ EOF
 }
 
 @test "cross-script: all scripts have AI INSTRUCTION comment" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$REPO_ROOT"/bin/*.sh "$REPO_ROOT"/scripts/*.sh; do
         [[ -f "$f" ]] || continue
         grep -q 'AI INSTRUCTION' "$f"
@@ -1290,6 +1420,7 @@ EOF
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "hygiene: all scripts end with # end of file marker" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/*.sh \
              "$REPO_ROOT"/bin/*.sh \
@@ -1303,7 +1434,26 @@ EOF
     done
 }
 
+@test "hygiene: extensionless bin/ shell entry points end with # end of file marker" {
+    # The 2026-11-11 audit found five shipped shell files outside every hygiene
+    # glob: `bin/*.sh` cannot see an entry point with no extension, so
+    # bin/heavy-job, bin/llm-pull and bin/markdownlint went unmarked.  A Python
+    # entry point is not a shell file and is skipped by the shebang test itself.
+    local f first last
+    for f in "$REPO_ROOT"/bin/*; do
+        [[ -f "$f" ]] || continue
+        first=$(head -1 "$f")
+        case "$first" in
+            '#!'*bash*|'#!'*'/sh') ;;
+            *) continue ;;
+        esac
+        last=$(grep -v '^[[:space:]]*$' "$f" | tail -1)
+        echo "$last" | grep -qi 'end of file'
+    done
+}
+
 @test "hygiene: tools/*.sh scripts end with # end of file marker" {
+    __require_population "tools scripts" "$REPO_ROOT"/tools/*.sh
     for f in "$REPO_ROOT"/tools/*.sh "$REPO_ROOT"/tools/qwen-hooks/*.sh; do
         [[ -f "$f" ]] || continue
         local last
@@ -1313,6 +1463,7 @@ EOF
 }
 
 @test "hygiene: no carriage returns in any script" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/bin/*.sh \
@@ -1326,6 +1477,7 @@ EOF
 }
 
 @test "hygiene: no trailing whitespace in core scripts" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/bin/*.sh \
@@ -1338,6 +1490,7 @@ EOF
 }
 
 @test "hygiene: no tabs in core scripts" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/bin/*.sh \
@@ -1350,6 +1503,7 @@ EOF
 }
 
 @test "hygiene: no lines exceed 200 characters in core scripts" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     # Advisory check: reports long lines but deliberately does NOT fail the
     # suite. UI formatting lines (box-drawing, tabular output) and complex jq
     # pipelines are display-oriented and intentionally exceed the limit.
@@ -1368,6 +1522,7 @@ EOF
 }
 
 @test "hygiene: no UTF-8 BOM in any script" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/bin/*.sh \
@@ -1381,6 +1536,7 @@ EOF
 }
 
 @test "hygiene: each module has # shellcheck shell=bash at line 1" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh "$REPO_ROOT"/scripts/[0-9][0-9][a-z]-*.sh; do
         [[ -f "$f" ]] || continue
         # Utility scripts (16+) are standalone executables with shebangs; skip
@@ -1394,6 +1550,7 @@ EOF
 }
 
 @test "hygiene: all modules have a Module Version comment" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     local missing=0
     local f
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh "$REPO_ROOT"/scripts/[0-9][0-9][a-z]-*.sh; do
@@ -1407,6 +1564,7 @@ EOF
 }
 
 @test "hygiene: module versions follow # Module Version: N pattern" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh; do
         [[ -f "$f" ]] || continue
         grep -qP '^# Module Version: \d+' "$f"
@@ -1801,8 +1959,19 @@ EOF
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "model: model scan fails gracefully when no model directory" {
-    # scan looks for LLAMA_MODEL_DIR which may not exist in test env
+    # scan looks for LLAMA_MODEL_DIR which may not exist in test env.  Pin it: the live store
+    # DOES hold a .git (the store is a git-tracked model tree), so an inherited LLAMA_MODEL_DIR
+    # made the scan borrow that repo's creds and exit 0 (measured 2026-12-10), and the case
+    # then described a directory it had never emptied.  HOME goes with it, or the scan walks
+    # the real ~/.llm and finds the registry there instead.
+    local _nomodels="$BATS_TEST_TMPDIR/no-models"
+    # `model` is a shell FUNCTION: neither `env … model` nor `bash -c … model` can reach it
+    # (env execs a binary; a child bash does not inherit the function).  So the case pins the
+    # three variables in THIS shell and restores them afterwards.
+    local _saved_model_dir="${LLAMA_MODEL_DIR-}" _saved_registry="${LLM_REGISTRY-}" _saved_home="${HOME-}"
+    export LLAMA_MODEL_DIR="$_nomodels" LLM_REGISTRY="$_nomodels/models.conf" HOME="$BATS_TEST_TMPDIR/fake-home"
     run model scan
+    export LLAMA_MODEL_DIR="$_saved_model_dir" LLM_REGISTRY="$_saved_registry" HOME="$_saved_home"
     # Expected to fail with exit 1 when no models found
     [[ "$status" -eq 1 ]]
 }
@@ -2279,7 +2448,12 @@ EOF
     chmod +x "$fakebin/git"
 
     pushd "$TAC_TEST_TMPDIR" >/dev/null
-    PATH="$fakebin:$PATH"
+    # PATH WITHOUT uv's directory (~/.local/bin): mkproj prefers uv when it is present, and
+    # this box has it (measured 2026-12-07), so the uv path ran instead of the fake
+    # python3/pip this case is written around and never failed — the case was proving a
+    # branch it had excluded by accident.  The pip path is what the fake python3 and the
+    # exit-1 pip describe, so uv must be off the PATH here.
+    PATH="$fakebin:/usr/local/bin:/usr/bin:/bin"
     run mkproj "broken_proj"
     popd >/dev/null
 
@@ -2530,6 +2704,7 @@ EOF
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "cross-script: all @exports in modules are actually defined as functions or variables" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     local missing=0
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh; do
         [[ -f "$f" ]] || continue
@@ -2557,6 +2732,7 @@ EOF
 }
 
 @test "cross-script: module numbering — every module has a section header" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh; do
         [[ -f "$f" ]] || continue
         # Every module must have at least one '# ===' or '# ---' banner line
@@ -2584,6 +2760,7 @@ EOF
 }
 
 @test "bin: all oc-* wrappers use tac-exec" {
+    __require_population "oc-* wrappers" "$REPO_ROOT"/bin/oc-*
     for f in "$REPO_ROOT"/bin/oc-*; do
         [[ -f "$f" ]] || continue
         grep -q 'tac-exec' "$f"
@@ -2805,6 +2982,7 @@ EOF
 }
 
 @test "bin: all oc-* wrappers resolve tac-exec relative to the wrapper path" {
+    __require_population "oc-* wrappers" "$REPO_ROOT"/bin/oc-*
     local f
     for f in "$REPO_ROOT"/bin/oc-*; do
         [[ -f "$f" ]] || continue
@@ -2930,6 +3108,7 @@ EOF
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "hygiene: no TODO or FIXME in core modules (or explicitly tracked)" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     local count=0
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh; do
         [[ -f "$f" ]] || continue
@@ -2942,6 +3121,7 @@ EOF
 }
 
 @test "hygiene: no shell scripts use echo -e outside comments" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     local violations=0
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh; do
         [[ -f "$f" ]] || continue
@@ -3348,7 +3528,7 @@ STUB
     echo "test.gguf" > "$ACTIVE_LLM_FILE"
     __save_model_ctx 1 16384
     local saved_ctx
-    saved_ctx=$(awk -F'|' '$1==1 {print $8}' "$LLM_REGISTRY")
+    saved_ctx=$(awk -F'|' '$1==1 {print $9}' "$LLM_REGISTRY")
     # Should be exactly 16384 — no floor clamping to 24000
     [[ "$saved_ctx" == "16384" ]]
 }
@@ -3363,7 +3543,7 @@ STUB
     echo "tiny.gguf" > "$ACTIVE_LLM_FILE"
     __save_model_ctx 2 2048
     local saved_ctx
-    saved_ctx=$(awk -F'|' '$1==2 {print $8}' "$LLM_REGISTRY")
+    saved_ctx=$(awk -F'|' '$1==2 {print $9}' "$LLM_REGISTRY")
     [[ "$saved_ctx" == "2048" ]]
 }
 
@@ -3379,7 +3559,7 @@ STUB
     local row
     row=$(awk -F'|' '$1==3' "$LLM_REGISTRY")
     local ctx batch ubatch parallel fit tps autotuned
-    IFS='|' read -r _ _ _ _ _ _ _ ctx _ batch ubatch parallel fit _ _ _ tps autotuned _ _ <<< "$row"
+    IFS='|' read -r _ _ _ _ _ _ _ _ ctx _ batch ubatch parallel fit _ _ _ tps autotuned _ _ <<< "$row"
     [[ "$ctx" == "16384" ]]
     [[ "$batch" == "2048" ]]
     [[ "$ubatch" == "512" ]]
@@ -3412,14 +3592,14 @@ STUB
     : > "$old_registry"
     printf '%s\n' \
         '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' \
-        '1|Scan Model|scan.gguf|1.0G|Q4_K_M/q8_0|llama|24|8192|6|1024|256|1|256|llama_server|auto|on|12.5|no|no|no' \
+        '1|Scan Model|scan.gguf|1.0G|Q4_K_M/q8_0|llama|24||8192|6|1024|256|1|256|llama_server|auto|on|12.5|no|no|no' \
         > "$new_registry"
 
     __llm_autotune_profiles_remap_by_registry "$old_registry" "$new_registry"
 
     local line_count row
     line_count=$(wc -l < "$new_registry")
-    row=$(awk -F'|' '$1==1 {print $3"|"$8"|"$17}' "$new_registry")
+    row=$(awk -F'|' '$1==1 {print $3"|"$9"|"$18}' "$new_registry")
     [[ "$line_count" -eq 2 ]]
     [[ "$row" == 'scan.gguf|8192|12.5' ]]
 }
@@ -3428,7 +3608,7 @@ STUB
     local llm_root="$TAC_TEST_TMPDIR/autotune-done-check"
     mkdir -p "$llm_root/.llm"
     printf '%s\n' '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' \
-        '5|Done Model|done.gguf|1.0G|Q4_K_M/q8_0|llama|24|16384|6|1024|256|1|256|native|auto|on|55.1|yes|no|no' > "$llm_root/.llm/models.conf"
+        '5|Done Model|done.gguf|1.0G|Q4_K_M/q8_0|llama|24||16384|6|1024|256|1|256|native|auto|on|55.1|yes|no|no' > "$llm_root/.llm/models.conf"
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     __llm_autotune_done_for_model 5
 }
@@ -3437,7 +3617,7 @@ STUB
     local llm_root="$TAC_TEST_TMPDIR/autotune-not-done"
     mkdir -p "$llm_root/.llm"
     printf '%s\n' '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' \
-        '6|Pending Model|pend.gguf|1.0G|Q4_K_M/q8_0|llama|24|4096|6|1024|256|1|256|native|auto|on|0|no|no|no' > "$llm_root/.llm/models.conf"
+        '6|Pending Model|pend.gguf|1.0G|Q4_K_M/q8_0|llama|24||4096|6|1024|256|1|256|native|auto|on|0|no|no|no' > "$llm_root/.llm/models.conf"
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     run __llm_autotune_done_for_model 6
     [ "$status" -ne 0 ]
@@ -3481,7 +3661,7 @@ STUB
     # ORDERED SUBSTRING, not a tail: 8d144104 appended the build columns after ctx_policy.
     [[ "$header" == *"|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy"* ]]
     local kv gpu ctx tps autotuned prefill p2ctx p2tps p2pf
-    IFS='|' read -r _ _ _ _ kv _ gpu ctx _ batch ubatch _ _ _ _ _ tps autotuned _ _ prefill p2ctx _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$row"
+    IFS='|' read -r _ _ _ _ kv _ gpu _ ctx _ batch ubatch _ _ _ _ _ tps autotuned _ _ prefill p2ctx _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$row"
     [[ "$kv" == "Q4_K_M/q4_0/q4_0" ]]
     [[ "$gpu" == "999" ]]
     [[ "$ctx" == "16384" ]]
@@ -3507,7 +3687,7 @@ STUB
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     __llm_autotune_profile_save 8 "native" 8192 1024 256 1 256 30.0
     local kv gpu prefill
-    IFS='|' read -r _ _ _ _ kv _ gpu _ _ _ _ _ _ _ _ _ _ _ _ _ prefill _ _ _ _ _ <<< "$(awk -F'|' '$1==8' "$LLM_REGISTRY")"
+    IFS='|' read -r _ _ _ _ kv _ gpu _ _ _ _ _ _ _ _ _ _ _ _ _ _ prefill _ _ _ _ _ <<< "$(awk -F'|' '$1==8' "$LLM_REGISTRY")"
     [[ "$kv" == "Q4_K_M/q8_0" ]]      # kv quant untouched
     [[ "$gpu" == "16" ]]              # gpu_layers untouched
     [[ -z "$prefill" ]]               # prefill empty (not provided)
@@ -3521,7 +3701,7 @@ STUB
     LLM_REGISTRY="$llm_root/.llm/models.conf"
     __llm_autotune_profile_save 9 "native" 16384 1024 256 1 256 22.556 "" 143.09630118625265 32768 1024 256 44.10 0
     local tps prefill p2tps p2pf
-    IFS='|' read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ tps _ _ _ prefill _ _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$(awk -F'|' '$1==9' "$LLM_REGISTRY")"
+    IFS='|' read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ tps _ _ _ prefill _ _ _ p2tps p2pf _ _ _ _ _ _ _ _ _ _ _ <<< "$(awk -F'|' '$1==9' "$LLM_REGISTRY")"
     [[ "$tps" == "22.56" ]]
     [[ "$prefill" == "143.1" ]]
     [[ "$p2tps" == "44.1" ]]
@@ -3532,8 +3712,14 @@ STUB
     local src
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
     [[ "$src" == *"gen_fill_payload"* ]]
-    [[ "$src" == *"predicted_per_second"* ]]
-    [[ "$src" == *"prompt_per_second"* ]]
+    # The timings parse moved into the typed package (v213, 2026-12-13); the script delegates
+    # it, so the two keys are asserted where the code that reads them lives.  Read from the
+    # MODULE, not the script: this case stayed red on the runner for a day because it pinned
+    # the old location (measured 2026-12-13, integration case [G1]).
+    local probe
+    probe=$(< "$REPO_ROOT/tools/autotune/http_probe.py")
+    [[ "$probe" == *"predicted_per_second"* ]]
+    [[ "$probe" == *"prompt_per_second"* ]]
     [[ "$src" == *"Phase 4: filled-cache TPS floor recovery"* ]]
     [[ "$src" == *"LLM_MIN_TPS"* ]]
 }

@@ -44,11 +44,11 @@ MOD
     # Module 5's stand-in: the banner, without a screen clear.
     cat > "$FAKE_REPO/scripts/05-ui-engine.sh" <<'MOD'
 # Module Version: 1
-function clear_tactical() {
+clear_tactical() {
     printf '%s\n' "CLEAR"
     __show_header
 }
-function __show_header() {
+__show_header() {
     printf '%s\n' "HEADER"
 }
 MOD
@@ -230,12 +230,13 @@ _line_of() {
     [[ "$output" == *"startup log: $log (0 bytes)"* ]]
 }
 
-@test "preexec blank line: the guard starts armed, so startup sourcing stays silent" {
-    # 06-hooks installs a DEBUG trap that prints a blank line before each real
-    # command.  It is installed part-way through the module loop, so if its guard
-    # started at 0, the next module-sourcing command would emit a blank line into
-    # the startup hold file — and replaying that after the banner put a SECOND
-    # blank line between the header and the first prompt.
+@test "preexec: the guard records a command without printing a blank line" {
+    # 06-hooks installs a DEBUG trap that records "a command ran" for the exit badge.
+    # It must NOT print (v15, 2026-12-08): it used to `echo` a blank line as breathing
+    # room, but PS1 already begins with \n, so a command with no output (source,
+    # export, cd) left TWO blank lines between its prompt line and the next prompt.
+    # This case pins both halves: the guard arms, and no newline is emitted — a
+    # regression to `echo` would put a blank line between the two markers again.
     #
     # Run in a child shell so the real trap cannot interfere with BATS's own
     # traps.  PS1 is set so 06-hooks installs the trap at all; HISTFILE is
@@ -250,12 +251,148 @@ _line_of() {
     ' _ "$REPO_ROOT/scripts/06-hooks.sh"
     [ "$status" -eq 0 ]
 
-    # No leading blank line before the marker: the guard was already armed.
+    # Armed at install time, so the startup sourcing that follows stays silent.
     [ "${lines[0]}" = "STARTUP_GUARD=1" ]
-    # After the first prompt resets the guard, the preexec blank line returns
-    # for the next real command — a double newline between the two markers.
+    # Reset by the first prompt, then the next command records the guard again — and
+    # emits nothing, so the two markers are adjacent lines.
     # (BATS collapses empty lines out of `lines`, so assert on raw $output.)
-    [[ "$output" == $'STARTUP_GUARD=1\n\nAFTER_RESET' ]]
+    [[ "$output" == $'STARTUP_GUARD=1\nAFTER_RESET' ]]
+}
+
+# __drive_prompt — run <feed> through an interactive bash that sources the real
+# 06-hooks under a pty, and echo the terminal transcript.
+# The badge is built by PROMPT_COMMAND and the DEBUG trap, so neither exists in
+# a non-interactive shell: a pty (script(1)) is the only way to observe it.
+__drive_prompt() {
+    local feed="$1"
+    local rc="$BATS_TEST_TMPDIR/prompt-badge.rc"
+    cat > "$rc" <<EOF
+PS1='TACPROMPT\$ '
+export HISTCONTROL=ignoreboth
+export HISTFILE="$BATS_TEST_TMPDIR/prompt-badge.hist"
+fail_twice() { return 1; }
+source "$REPO_ROOT/scripts/06-hooks.sh"
+EOF
+    script -qec "bash --rcfile '$rc' -i" /dev/null < "$feed"
+}
+
+@test "prompt badge: a REPEATED failing command still shows the cross" {
+    # The badge must not read ✓ for a failure. 06-hooks used the history number
+    # alone to tell "no command ran" from "a command ran", and HISTCONTROL=
+    # ignoreboth (01-constants) suppresses a duplicate: the number did not move,
+    # so the badge was cleared to ✓. Measured 2026-12-01 — `oc purge` refused
+    # with rc=1 twice in a row and the second prompt said ✓.
+    local feed="$BATS_TEST_TMPDIR/dup.feed"
+    cat > "$feed" <<'FEED'
+fail_twice
+fail_twice
+printf 'BADGE=%s\n' "$([[ "$PS1" == *"$CROSS_MARK"* ]] && echo CROSS || echo CHECK)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"BADGE=CROSS"* ]]
+}
+
+@test "prompt badge: a failing subshell still shows the cross" {
+    # `( … )` forks before the DEBUG trap runs, so the trap's guard stays clear
+    # for it. The history number is the signal that survives there; without it
+    # this failure would read ✓ while the bad command really ran.
+    local feed="$BATS_TEST_TMPDIR/subshell.feed"
+    cat > "$feed" <<'FEED'
+( exit 1 )
+printf 'BADGE=%s\n' "$([[ "$PS1" == *"$CROSS_MARK"* ]] && echo CROSS || echo CHECK)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"BADGE=CROSS"* ]]
+}
+
+@test "prompt badge: an empty Enter clears the cross" {
+    # The other direction: Enter with no command must not keep ✗ on screen.
+    # If "a command ran" is over-detected, the stale cross follows every prompt.
+    local feed="$BATS_TEST_TMPDIR/empty.feed"
+    cat > "$feed" <<'FEED'
+fail_twice
+
+printf 'BADGE=%s\n' "$([[ "$PS1" == *"$CROSS_MARK"* ]] && echo CROSS || echo CHECK)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"BADGE=CHECK"* ]]
+}
+
+# ── the (.venv) badge: the tree, when no venv is active (06-hooks v16) ────────
+# The badge used to require $VIRTUAL_ENV, which only VS Code's python-envs extension set.
+# Its echo-free mode edits the shell rc and failed EACCES against the read-only ~/.bashrc,
+# so activation is off and a repo carrying a .venv showed nothing.  Wayne, 2026-12-08: keep
+# the badge in a repo with a venv.  These three cases pin both halves of the rule:
+# derived from the TREE when nothing is active, and still overridden by an ACTIVE venv.
+# Assertions read the badge via a printed sentinel, because the typed command itself
+# contains the literal "(.venv)" and would satisfy a naive substring test.
+
+@test "prompt badge: a repo that ships a .venv shows it from a subdirectory" {
+    local proj="$BATS_TEST_TMPDIR/proj" feed="$BATS_TEST_TMPDIR/venv-badge.feed"
+    mkdir -p "$proj/.venv/bin" "$proj/src/deep"
+    printf '#!/bin/sh\nexit 0\n' > "$proj/.venv/bin/python"
+    chmod +x "$proj/.venv/bin/python"
+    # From a SUBDIRECTORY, so the upward walk is what is being tested.
+    cat > "$feed" <<FEED
+cd "$proj/src/deep"
+printf 'VENVBADGE=%s\n' "\$([[ "\$PS1" == *"(.venv)"* ]] && echo BADGE || echo NONE)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VENVBADGE=BADGE"* ]] \
+        || { printf '%s\n' "$output" | tail -5; return 1; }
+}
+
+@test "prompt badge: a tree without a .venv shows no venv badge (the control)" {
+    # The tree must be a path with no ancestor .venv, and $BATS_TEST_TMPDIR is NOT one on this
+    # box: __tac_project_venv_label walks up to 8 ancestors, and ~/.venv exists, so a tree under
+    # ~/.cache/bats-test-runner found it on the fourth hop and the control read BADGE (measured
+    # 2026-12-10, reproducible in a clean worktree).  /tmp is not an ancestor of anything we
+    # create, so this root sees no .venv above it.
+    local plain="/tmp/tac-venv-control-$$/plain" feed="$BATS_TEST_TMPDIR/no-venv.feed"
+    rm -rf "/tmp/tac-venv-control-$$"
+    mkdir -p "$plain/deep"
+    cat > "$feed" <<FEED
+cd "$plain/deep"
+printf 'VENVBADGE=%s\n' "\$([[ "\$PS1" == *"(.venv)"* ]] && echo BADGE || echo NONE)"
+FEED
+
+    run __drive_prompt "$feed"
+    rm -rf "/tmp/tac-venv-control-$$"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VENVBADGE=NONE"* ]] \
+        || { printf '%s\n' "$output" | tail -5; return 1; }
+}
+
+@test "prompt badge: an ACTIVE venv still wins over the tree's .venv" {
+    local proj="$BATS_TEST_TMPDIR/proj2" feed="$BATS_TEST_TMPDIR/active-venv.feed"
+    mkdir -p "$proj/.venv/bin" "$BATS_TEST_TMPDIR/other-venv/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$proj/.venv/bin/python"
+    chmod +x "$proj/.venv/bin/python"
+    export VIRTUAL_ENV="$BATS_TEST_TMPDIR/other-venv"
+    # The label must be the ACTIVE venv's, not the tree's.
+    cat > "$feed" <<FEED
+cd "$proj"
+printf 'VENVBADGE=%s\n' "\$([[ "\$PS1" == *"(other-venv)"* ]] && echo ACTIVE || echo WRONG)"
+FEED
+
+    run __drive_prompt "$feed"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VENVBADGE=ACTIVE"* ]] \
+        || { printf '%s\n' "$output" | tail -5; return 1; }
 }
 
 # end of file

@@ -28,6 +28,36 @@
 #   tac_host_profile_apply
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 23
+#   v23 (2026-12-15): TAC_HOST_PROFILE_CPU accepts an `A|B` list, and matching tries each.
+#   A single-name pin is not stable on a box whose SoC is masked as one core name or the
+#   other.  Measured: a WSL restart moved this box's reported part from 0xd85 (lscpu
+#   "Cortex-X925") to 0xd87 ("Cortex-A725", all 20 vCPUs), the X925-only pin matched
+#   nothing, and the box silently fell back to generic defaults — LLM_REGISTRY resolved
+#   to a non-existent ~/.llm/models.conf, `so` reported "no models available", and the
+#   gateway's default-model lookup failed.  asus-n1n-rtx-spark now names both.
+# Module Version: 22
+#   v22 (2026-12-08): TAC_SWEEP_PRIMARY joins the cleared and exported set.  The hosted lane a
+#   sweep moves the fleet to is a per-box fact (this box's openclaw config declares the provider
+#   `cheaperinference-deepseek-flash`, the Dell's does not), so a repo default alone makes every
+#   sweep on one box fail with "Unknown model provider" while warning that agents will be denied
+#   a lane they already are not using.  Measured 2026-12-08 in the autotune-20261208-174402 log.
+# Module Version: 21
+#   v21 (2026-11-30): LLAMA_CTX_WINDOW and LLAMA_MAX_CTX_SIZE join the cleared and exported
+#   profile-owned set, so context_window / max_context_window reach tools/box/profiles.py
+#   and the scan/autotune first-guess from each box's own conf (131072/262144 on
+#   asus-n1n-rtx-spark, 20480/65536 on intel-xe-cuda).
+# Module Version: 20
+#   v20 (2026-11-25): LLAMA_MAX_PROBE_CTX joins the cleared and exported profile-owned set
+#   so each box's autotune context probe ceiling (262144 on asus-n1n-rtx-spark, 65536 on
+#   intel-xe-cuda) reaches child autotune shells without leaking across profile switches.
+# Module Version: 19
+#   v19 (2026-11-24): LLAMA_BUILD_DIR joins the CLEARED set.  v12 exported it but never
+#   cleared it, so a parent shell's tree won the profile's `:=` and this file cleared the
+#   very knobs it documents as profile facts.  The tree is the path that goes MISSING on
+#   purpose: llm-build (and the monthly rebuild) rename build-cuda/ to
+#   build-cuda.prev-<commit> for the 40-60 min compile, so a child shell started in that
+#   window inherited a tree that was not there and could serve a build nobody is maintaining.
 # Module Version: 18
 #   v18 (2026-11-18): the OpenCL (Xe) build lane joins the cleared+exported set —
 #   LLAMA_OPENCL_ENABLE / _DIR / _ADRENO / _TARGET.  llm-build now builds that tree after
@@ -288,16 +318,31 @@ tac_host_profile_match() {
     # runner may not be able to see (measured 2026-11-04: cuda=0 on the arm64 runner, so
     # no profile matched and install.sh refused).  A profile without this key keeps the
     # arch/CUDA/render match unchanged.
-    local _pcpu _cpu_lc _pcpu_lc
+    local _pcpu _cpu_lc _pcpu_lc _alt _hit=0
     if _pcpu="$(tac_host_profile_meta "$_file" TAC_HOST_PROFILE_CPU)"
     then
         [[ "$_parch" == "$_arch" ]] || return 1
         _cpu_lc="$(tac_host_cpu | tr '[:upper:]' '[:lower:]')"
-        _pcpu_lc="$(printf '%s' "$_pcpu" | tr '[:upper:]' '[:lower:]')"
         # An unreadable CPU refuses rather than falling back to the device facts: a
         # wrong profile silently applies another box's lanes and tuning.
         [[ -n "$_cpu_lc" ]] || return 1
-        [[ "$_cpu_lc" == *"$_pcpu_lc"* ]] || return 1
+        # `A|B` names the core names this box's SoC may be masked as, ANY of which
+        # identifies it.  A single-name pin is not stable here: the GB10 superchip
+        # holds 10x Cortex-X925 + 10x Cortex-A725, and the hypervisor masks all 20
+        # vCPUs as one of them — measured 2026-12-15, when a WSL restart moved the
+        # reported part from 0xd85 (X925) to 0xd87 (A725) and the X925-only pin made
+        # the whole box fall back to generic defaults (no model store, no lane).
+        while IFS= read -r _alt
+        do
+            _alt="$(printf '%s' "$_alt" | tr '[:upper:]' '[:lower:]')"
+            [[ -n "$_alt" ]] || continue
+            if [[ "$_cpu_lc" == *"$_alt"* ]]
+            then
+                _hit=1
+                break
+            fi
+        done < <(printf '%s\n' "$_pcpu" | tr '|' '\n')
+        (( _hit == 1 )) || return 1
         return 0
     fi
     _pcuda="$(tac_host_profile_meta "$_file" TAC_HOST_PROFILE_CUDA)" || _pcuda="any"
@@ -498,14 +543,17 @@ tac_host_profile_apply() {
     unset LLAMA_LANE_SPECS LLAMA_LANE_KEEP_UNITS LLAMA_CUDA_LANE_UNIT LLAMA_CUDA_LANE_PORT \
           TAC_HOST_GPU_COUNT TAC_HOST_CUDA_GPU_INDEX \
           LLAMA_OPENCL_ENABLE LLAMA_OPENCL_DIR LLAMA_OPENCL_ADRENO LLAMA_OPENCL_TARGET \
-          LLAMA_GPU_FREE_THRESHOLD_MIB \
+          LLAMA_GPU_FREE_THRESHOLD_MIB LLAMA_MAX_PROBE_CTX \
+          LLAMA_CTX_WINDOW LLAMA_MAX_CTX_SIZE \
           LLM_AUTOTUNE_BASELINE_GAP_MAX LLM_AUTOTUNE_CENSUS LLM_AUTOTUNE_CENSUS_MAX_MIB \
-          LLAMA_THREAD_CAP LLAMA_CUDA_SERVER_BIN LLM_SERVICE_PORT TAC_HOST_PRIMARY_LANE \
+          LLAMA_THREAD_CAP LLAMA_BUILD_DIR LLAMA_CUDA_SERVER_BIN LLM_SERVICE_PORT \
+          TAC_HOST_PRIMARY_LANE \
           VRAM_TOTAL_BYTES_FALLBACK TAC_HOST_GPU_LABEL TAC_HOST_IGPU_LABEL \
           TAC_HOST_PROFILE_XE TAC_HOST_PROFILE_DESCRIPTION \
           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT \
           LLAMA_MODEL_DIR LLAMA_ARCHIVE_DIR \
           HF_HOME HF_HUB_CACHE \
+          TAC_SWEEP_PRIMARY \
           LLAMA_QUANT_GUIDE_REL QUANT_GUIDE
     # LLM_REGISTRY / LLM_DEFAULT_FILE / LLM_STATE_DIR are deliberately NOT cleared here
     # (v15): they are PATHS, not machine facts, and the confs declare them with `:=`.
@@ -575,7 +623,8 @@ tac_host_profile_apply() {
            LLAMA_CUDA_LANE_PORT \
            TAC_HOST_GPU_COUNT TAC_HOST_CUDA_GPU_INDEX \
            LLAMA_OPENCL_ENABLE LLAMA_OPENCL_DIR LLAMA_OPENCL_ADRENO LLAMA_OPENCL_TARGET \
-           LLAMA_GPU_FREE_THRESHOLD_MIB LLM_AUTOTUNE_BASELINE_GAP_MAX \
+           LLAMA_GPU_FREE_THRESHOLD_MIB LLAMA_MAX_PROBE_CTX \
+           LLAMA_CTX_WINDOW LLAMA_MAX_CTX_SIZE LLM_AUTOTUNE_BASELINE_GAP_MAX \
            LLM_AUTOTUNE_CENSUS LLM_AUTOTUNE_CENSUS_MAX_MIB LLAMA_THREAD_CAP \
            LLAMA_CUDA_SERVER_BIN LLM_SERVICE_PORT \
            LLAMA_MODEL_DIR LLAMA_ARCHIVE_DIR \
@@ -583,7 +632,7 @@ tac_host_profile_apply() {
            LLM_REGISTRY LLM_STATE_DIR \
            HF_HOME HF_HUB_CACHE \
            TAC_HOST_PRIMARY_LANE VRAM_TOTAL_BYTES_FALLBACK TAC_HOST_GPU_LABEL \
-           TAC_HOST_BASELINE_MODEL \
+           TAC_HOST_BASELINE_MODEL TAC_SWEEP_PRIMARY \
            TAC_HOST_IGPU_LABEL TAC_HOST_PROFILE_XE TAC_HOST_PROFILE_DESCRIPTION \
            TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT
     # The quant guide is a PATH, and `""` is meaningful (this host has no guide),

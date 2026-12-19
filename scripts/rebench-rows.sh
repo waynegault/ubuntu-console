@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-04): the derived row list reads autotuned at 19 (gguf_ctx 8 was inserted
+#     left of ctx).
 #   v2 (2026-11-18): when --rows is not passed and LLM_REGISTRY points to an existing
-#   registry with certified rows ($18 == "yes"), derive the default row list dynamically
+#   registry with certified rows ($19 == "yes"), derive the default row list dynamically
 #   from the registry rather than using the hardcoded Dell XPS row numbers (26,10,14,24,25).
 #   v1 (2026-10-12): created at Wayne's instruction ("write the re-bench as a tracked
 #   script with fail-fast").  The re-bench had been driven from a hand-rolled wrapper
@@ -150,7 +152,7 @@ parse_rows() {
     ROW_LIST=()
     if [[ -z "$OPT_ROWS" ]]; then
         if [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]]; then
-            _derived="$(awk -F'|' '$1 ~ /^[0-9]+$/ && $18 == "yes" {print $1}' "$LLM_REGISTRY" | paste -sd, -)"
+            _derived="$(awk -F'|' '$1 ~ /^[0-9]+$/ && $19 == "yes" {print $1}' "$LLM_REGISTRY" | paste -sd, -)"
         fi
         OPT_ROWS="${_derived:-$ROWS_DEFAULT}"
     fi

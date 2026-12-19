@@ -7,6 +7,14 @@ setup() {
     export TAC_CACHE_DIR="$TAC_TEST_TMPDIR/cache"
     mkdir -p "$TAC_CACHE_DIR"
 
+    # The purge's self-agent guard (v54) REFUSES an UNSET OC_PURGE_SELF_AGENT: the run
+    # cannot then tell whether it would reset its own driver.  Empty is the declared
+    # "no driver lane" value for a human at a terminal or a detached unit, which is what
+    # this suite is, so it pins the variable rather than inheriting whatever the
+    # environment holds — the same rule as pinning a keep-list in a census case.  The
+    # guard's own cases (hal / empty / unset) live in 09c-purge-scope.bats.
+    export OC_PURGE_SELF_AGENT=""
+
     # Source scripts FIRST so 01-constants.sh sets LLM_REGISTRY to the
     # real path, THEN override with a test-local path so no code writes
     # to the real ~/.llm/models.conf during tests.
@@ -649,6 +657,46 @@ __so_test_prelude() {
     [[ "$output" == *"STARTED but not serving"* ]]
 }
 
+@test "so: the tailscale cycle reports a refused sudo instead of cycling silently" {
+    # Measured 2026-12-03 on the mirrored box: `sudo -n tailscale serve off` fails with
+    # no credential cached, and the old `>/dev/null 2>&1` discarded that line while the
+    # restore was skipped by `sudo -n … && __tac_info` short-circuiting.  Catches: a
+    # cycle that claims CYCLING over a claim it never turned off.
+    _ts_state="$TAC_TEST_TMPDIR/serve.json"
+    tailscale() {
+        case "$1 $2" in
+            "serve status") printf '{"Web":{"n.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%s"}}}}}\n' "$OC_PORT" ;;
+            "serve off")    touch "$TAC_TEST_TMPDIR/off_attempted"; echo "sudo: a password is required" >&2; return 1 ;;
+        esac
+    }
+    sudo() {
+        [[ "${1:-}" == "-n" ]] && shift
+        "$@"
+    }
+
+    __so_cycle_tailscale_serve 18789
+
+    [ -e "$TAC_TEST_TMPDIR/off_attempted" ] || { echo "the claim was found but off was never attempted"; return 1; }
+    [ "$_ts_serve_active" -eq 1 ] || { echo "the json claim was not read as active"; return 1; }
+    [ "$_ts_serve_denied" -eq 1 ] || { echo "a refused sudo must set _ts_serve_denied"; return 1; }
+}
+
+@test "so: the tailscale cycle reads the claim from --json, never the text form" {
+    # Measured 2026-12-03: `tailscale serve status` printed "No serve config" while
+    # --json showed the live :443 handler.  Catches: trusting the text form and
+    # reporting "no claim to cycle" over a live one.
+    tailscale() {
+        case "$1 $2" in
+            "serve status") echo "No serve config" ;;
+        esac
+    }
+
+    __so_cycle_tailscale_serve 18789
+
+    [ "$_ts_serve_active" -eq 0 ] || { echo "the text form is not evidence of a claim"; return 1; }
+    [ "$_ts_serve_denied" -eq 0 ] || { echo "nothing was attempted, so nothing was denied"; return 1; }
+}
+
 @test "so: a health probe that TIMES OUT is not reported as unhealthy, and names no restart" {
     # A budget that expires says "too slow to answer", NOT "unhealthy": measured
     # 2026-09-30, `openclaw gateway health` takes 3.0-4.6 s against a HEALTHY gateway
@@ -725,7 +773,8 @@ __so_test_prelude() {
     do
         sqlite3 "$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite" \
             "create table session_transcript_archives(archive_name text);" \
-            "create table session_transcript_cold_archives(archive_name text);"
+            "create table session_transcript_cold_archives(archive_name text);" \
+            "create table session_windows(session_key text);"
     done
     __oc_safe_gateway_shutdown() { : > "$TAC_TEST_TMPDIR/stopped"; }
     # A PATH stub, not a shell function: the command calls it as `timeout 60 openclaw`,
@@ -751,6 +800,13 @@ MOCK
     chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
     export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
 
+    # The memory gate runs before any reset.  These fixtures have no workspace-$agent dir
+    # (they are synthetic `alpha`/`beta`), and v50's gate refuses an agent it cannot verify --
+    # correctly.  Stub the two phases so this case tests the ORPHAN PRUNE it is about, not
+    # the memory gate (which 09c-purge-scope.bats covers arm by arm).
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+
     # 1. --dry-run names both directories and the keys it would delete, deletes NEITHER,
     #    and never stops the gateway: the old code stopped it before deciding it was a
     #    dry run, a side effect the name denies.
@@ -773,7 +829,9 @@ MOCK
     [[ "$output" == *"[2 orphan session file(s) pruned]"* ]]
     [[ "$output" == *"[1 session key(s) deleted]"* ]]
     [[ "$output" == *"[1 main session(s) KEPT"* ]]
-    [[ "$output" == *"[store reset, 2 orphan(s) pruned]"* ]]
+    # The banner continues with its clauses (WhatsApp, memory, resets), so the count is
+    # pinned as the opening clause rather than requiring the closing bracket.
+    [[ "$output" == *"[store reset, 2 orphan(s) pruned"* ]]
     # The CLI refuses to delete a main, and one refused key fails the whole batch, so a
     # main must never be SENT: scratch goes, main stays, and the argv proves both.
     grep -qF 'agent:alpha:scratch' "$TAC_TEST_TMPDIR/delete-argv"
@@ -815,6 +873,9 @@ MOCK
     chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
     export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
 
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+
     run oc-purge
 
     [ "$status" -eq 0 ]
@@ -846,7 +907,7 @@ MOCK
     run oc-purge
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"FAILED to delete store rows"* ]]
+    [[ "$output" == *"delete batch was REFUSED"* ]]
 }
 
 @test "oc purge: cron sessions are KEPT and the configured main is RESET, not deleted" {
@@ -901,6 +962,12 @@ MOCK
     chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
     export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
 
+    # The reset is gated on a proven memory flush (v45/v50).  This case is about WHICH session
+    # is deleted and which is reset -- not about the gate -- so the flush reports "applied,
+    # nothing to do" (2), which is a pass, and promote is a no-op.
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+
     run oc-purge
 
     [ "$status" -eq 0 ]
@@ -916,7 +983,7 @@ MOCK
         || { echo "sessions.reset needs the param named 'key'"; return 1; }
     ! grep -qF 'sessionKey' "$TAC_TEST_TMPDIR/rpc-argv" \
         || { echo "sessions.reset rejects 'sessionKey'"; return 1; }
-    [[ "$output" == *"[1 cron session(s) KEPT"* ]]
+    [[ "$output" == *"[1 cron JOB session(s) KEPT"* ]]
     [[ "$output" == *"[agent:hal:main reset"* ]]
 }
 
@@ -1122,6 +1189,60 @@ __so_healthy_prelude() {
     [[ "$output" != *"Daemon guard patch"* ]]
 }
 
+@test "so: the primary lane is not repeated as a second lane row" {
+    # Measured 2026-12-14 on the ProArt box: `so` printed "Local LLM … llama-cuda-qwen4-35b-
+    # a3b-chat" and then a "Llama lane … the same unit" row.  One service, two rows, which
+    # reads as two chat lanes while only the embed lane is a second one.
+    #
+    # Driven through __so_ensure_llm_running, not `so`: so's all-green path returns before
+    # this block and has no lane list, which is why a `run so` version of this case passed
+    # vacuously with zero lane rows.
+    export TAC_HOST_PRIMARY_LANE="llama-cuda-qwen4-35b-a3b-chat.service"
+    export LLM_SERVICE_PORT=18091
+    # PIN THE LANE TABLE TO THIS FIXTURE'S OWN LANES (measured 2026-12-15).  __llm_lane_rows
+    # filters every active llama-*.service against LLAMA_LANE_SPECS, and that table is
+    # EXPORTED BY THE BOX PROFILE — so on the XPS this case inherited the intel-xe-cuda
+    # table (llama32-3b, embeddinggemma, minicpm5), neither stub is in it, and both rows
+    # were filtered out: the case failed here while passing on the ProArt it was written
+    # for.  The subject is the two-row reply, not which box's lanes are served, so the
+    # table is pinned to the units stubbed below.  85-model-use-sweep-ownership pins it
+    # for the same reason.
+    export LLAMA_LANE_SPECS="llama-cuda-qwen4-35b-a3b-chat.service|18091
+llama-cuda-qwen3embedding-embed.service|18080"
+    __test_port() { return 0; }
+    # The real enumerator on stubbed systemd: model, role and port come from each unit's
+    # Description (as the lane authors write it), so a fixture with a hand-written row would
+    # exercise none of that path.
+    systemctl() {
+        case "$*" in
+            *list-units*) printf '%s\n' \
+                "llama-cuda-qwen4-35b-a3b-chat.service" \
+                "llama-cuda-qwen3embedding-embed.service" ;;
+            *SubState*) printf 'running\n' ;;
+            *"Description --value llama-cuda-qwen4-35b-a3b-chat.service"*)
+                printf 'llama.cpp server — CUDA tier, Qwen4-35B-A3B, chat (port 18091)\n' ;;
+            *"Description --value llama-cuda-qwen3embedding-embed.service"*)
+                printf 'llama.cpp server — CUDA tier, harrier-oss-v1-0.6b, embeddings (port 18080)\n' ;;
+            *) return 0 ;;
+        esac
+    }
+
+    run __so_ensure_llm_running
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Local LLM"* ]]
+    # ONE line, naming both lanes in words and counting them — Wayne's shape: "2 running —
+    # … Qwen4-35B-A3B chat [CUDA] (:18091), harrier-oss-v1-0.6b embeddings [CUDA] (:18080)".
+    # The device tag is 81f44da7's criterion ("update Llama lanes to say which gpu or cpu is
+    # used"): it sits between the role and the port, never in place of it.
+    [[ "$output" == *"Llama lanes"*"2 running"* ]]
+    [[ "$output" == *"Qwen4-35B-A3B chat [CUDA] (:18091)"* ]]
+    [[ "$output" == *"harrier-oss-v1-0.6b embeddings [CUDA] (:18080)"* ]]
+    local lane_lines
+    lane_lines=$(printf '%s\n' "$output" | awk '/Llama lanes/ {n++} END {print n+0}')
+    [ "$lane_lines" -eq 1 ]
+}
+
 @test "so: a start refused by the state-DB guard is named at once, not spun out" {
     # Measured 2026-10-18 (20:52-22:13 BST): openclaw.sqlite was sealed in offline
     # maintenance by an interrupted drain, and seven starts were refused over 31
@@ -1204,7 +1325,8 @@ MOCK
     [ "$status" -eq 0 ]
     [ ! -e "$TAC_TEST_TMPDIR/stopped" ] || { echo "a serving gateway must never be stopped"; return 1; }
     [ ! -e "$TAC_TEST_TMPDIR/started" ] || { echo "a serving gateway must never be restarted"; return 1; }
-    [[ "$output" == *"[store reset, 0 orphan(s) pruned]"* ]]
+    # See above: the banner carries further clauses after the pruned count.
+    [[ "$output" == *"[store reset, 0 orphan(s) pruned"* ]]
 }
 
 @test "oc purge: a gateway that is not serving is STARTED, never stopped" {
@@ -1333,6 +1455,12 @@ MOCK
     chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
     export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
 
+    # Same reason as the cron case: `alpha`/`beta` have no workspace to distil, and the gate
+    # refuses an agent it cannot verify.  Stub the two memory phases so this case measures the
+    # SCOPE of the reset loop (every main, never cron), which is what it exists for.
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+
     run oc-purge
 
     [ "$status" -eq 0 ]
@@ -1341,6 +1469,145 @@ MOCK
     ! grep -qF 'agent:alpha:cron:job1' "$TAC_TEST_TMPDIR/rpc-argv" \
         || { echo "cron must never be reset"; return 1; }
     [[ "$output" == *"2 main(s) reset"* ]] || { echo "summary must count both"; return 1; }
+}
+
+@test "oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration" {
+    # Measured 2026-12-01 on this box: a tool shell of an agent turn exports QWEN_CODE_AGENT_ID
+    # (and QWEN_CODE_SESSION_ID), so `oc purge` run from it can name its own driver and does not
+    # need `OC_PURGE_SELF_AGENT=` typed -- the refusal it printed named no lane to type.  Read
+    # from the RESET ARGV: a pass means the loop never reset the driver, not that it said so.
+    export __TAC_OPENCLAW_OK=1
+    export OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET OC_PURGE_SELF_AGENT
+    export QWEN_CODE_AGENT_ID=alpha QWEN_CODE_SESSION_ID=s-1
+    mkdir -p "$OC_AGENTS/alpha/agent" "$OC_AGENTS/alpha/sessions" \
+        "$OC_AGENTS/beta/agent" "$OC_AGENTS/beta/sessions"
+    for _agent in alpha beta
+    do
+        sqlite3 "$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite" \
+            "create table session_windows(session_key text);" \
+            "create table session_nodes(session_key text, current_session_id text, entry_json text);" \
+            "create table session_transcript_archives(archive_name text);" \
+            "create table session_transcript_cold_archives(archive_name text);" \
+            "insert into session_windows values('agent:$_agent:main');" \
+            "insert into session_nodes values('agent:$_agent:main','sid-1','{\"sessionId\":\"sid-1\"}');"
+    done
+    mkdir -p "$TAC_TEST_TMPDIR/bin"
+    cat > "$TAC_TEST_TMPDIR/bin/openclaw" <<'MOCK'
+#!/usr/bin/env bash
+case "$1 ${2:-}" in
+    "sessions --all-agents") printf '%s\n' '{"sessions":[{"key":"agent:alpha:main"},{"key":"agent:beta:main"}]}' ;;
+    "gateway call") printf '%s\n' "$*" >> "$TAC_TEST_TMPDIR/rpc-argv"; printf '%s\n' '{"ok":true}' ;;
+esac
+MOCK
+    chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
+    export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
+    __oc_purge_memory_flush() { return 2; }
+    __oc_purge_memory_promote_all() { return 0; }
+
+    run oc-purge
+
+    [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+    grep -qF 'agent:beta:main' "$TAC_TEST_TMPDIR/rpc-argv" || { echo "the other lane was not reset"; return 1; }
+    ! grep -qF 'agent:alpha:main' "$TAC_TEST_TMPDIR/rpc-argv" \
+        || { echo "the shell's own lane was reset - the guard read no hint"; return 1; }
+    [[ "$output" == *"agent:alpha:main KEPT - this run's own driver"* ]]
+    [[ "$output" == *"the driving lane's own main KEPT"* ]]
+}
+
+@test "oc purge: a server's lane export is NOT trusted as this shell's driver" {
+    # The other side of the same boundary.  `qwen serve` hands QWEN_CODE_AGENT_ID to every exec
+    # it spawns, so a teammate's shell carries the COORDINATOR's id with no session of its own;
+    # trusting it would SKIP that lane as "this run's driver" and sweep the rest silently.
+    # Dropped, the run has no hint at all, so the guard REFUSES before any destructive phase --
+    # fail-safe, and it names the lane-less declaration as the way through, which is honest for
+    # a shell that is not inside a `qwen serve` session.  Asserted on the RESET helper: a
+    # borrowed id must never reach it (either direction: skip or sweep).
+    export __TAC_OPENCLAW_OK=1
+    export OC_AGENTS="$TAC_TEST_TMPDIR/agents"
+    unset OC_PURGE_RESET_MAIN OC_PURGE_ALLOW_SELF_RESET OC_PURGE_SELF_AGENT QWEN_CODE_SESSION_ID
+    export QWEN_CODE_AGENT_ID=alpha
+    mkdir -p "$OC_AGENTS/alpha/agent" "$OC_AGENTS/alpha/sessions" \
+        "$OC_AGENTS/beta/agent" "$OC_AGENTS/beta/sessions"
+    for _agent in alpha beta
+    do
+        sqlite3 "$OC_AGENTS/$_agent/agent/openclaw-agent.sqlite" \
+            "create table session_windows(session_key text);" \
+            "insert into session_windows values('agent:$_agent:main');"
+    done
+    mkdir -p "$TAC_TEST_TMPDIR/bin"
+    cat > "$TAC_TEST_TMPDIR/bin/openclaw" <<'MOCK'
+#!/usr/bin/env bash
+case "$1 ${2:-}" in
+    "sessions --all-agents") printf '%s\n' '{"sessions":[{"key":"agent:alpha:main"},{"key":"agent:beta:main"}]}' ;;
+    "gateway call") printf '%s\n' '{"ok":true}' ;;
+esac
+MOCK
+    chmod +x "$TAC_TEST_TMPDIR/bin/openclaw"
+    export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
+    __oc_purge_memory_flush() { return 0; }
+    __oc_purge_memory_promote_all() { return 0; }
+    __oc_purge_reset_main() { printf '%s\n' "$1" >> "$TAC_TEST_TMPDIR/reset-argv"; return 0; }
+    # The boundary is dispatch-side, so this case drives `oc purge` and not `oc-purge`: the
+    # library sourcing above on its own would bypass the one line that drops a server-wide id.
+    __oc_purge_offline_window() { bash -c "$*"; }
+
+    run oc purge
+
+    [[ "$output" == *"REFUSED (rc 1) - the driving lane is undetermined"* ]] \
+        || { printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"nothing was deleted and no session was flushed"* ]] \
+        || { printf '%s\n' "$output"; return 1; }
+    [ ! -e "$TAC_TEST_TMPDIR/reset-argv" ] \
+        || { echo "a server-wide export reached a destructive phase"; return 1; }
+    ! grep -q 'KEPT - this run' <<< "$output"
+}
+
+# ── __resolve_vscode_bin: which editor's CLI does `so` open? (01-constants v68) ──
+# `so` opens a file in the editor, and the binary it uses is resolved once per shell.
+# Positron is a VS Code fork that reports the same TERM_PROGRAM=vscode, and its remote CLI
+# is named `positron` rather than `code` (measured 2026-12-08: that directory holds no
+# `code`).  A resolver that only knows `code` sends a Positron window's edits to VS Code —
+# the wrong editor, silently, with no error to notice.
+#
+# Both directions are pinned: a Positron window must resolve `positron`, and a window
+# without it must keep resolving `code`.  The control is what stops the fix from becoming
+# "prefer positron if it exists anywhere on the box", which would break VS Code.
+
+# _stub_cli <dir> <name> — an executable stand-in for a remote CLI; echoes its path.
+_stub_cli() {
+    mkdir -p "$1"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$1/$2"
+    chmod +x "$1/$2"
+    printf '%s' "$1/$2"
+}
+
+@test "vscode-bin: a Positron window resolves Positron's CLI, not VS Code's" {
+    local positron_cli code_cli
+    positron_cli=$(_stub_cli "$TAC_TEST_TMPDIR/positron-rc" positron)
+    code_cli=$(_stub_cli "$TAC_TEST_TMPDIR/vscode-rc" code)
+    # Both are on PATH, as each is inside its own window; which one wins is the question.
+    PATH="$TAC_TEST_TMPDIR/positron-rc:$TAC_TEST_TMPDIR/vscode-rc:$PATH"
+    export PATH TAC_SKIP_PWSH=1
+    VSCODE_BIN=""
+
+    __resolve_vscode_bin
+    [ "$VSCODE_BIN" = "$positron_cli" ] \
+        || { echo "expected the Positron CLI ($positron_cli), got '${VSCODE_BIN}'"; return 1; }
+    [ "$VSCODE_BIN" != "$code_cli" ]
+}
+
+@test "vscode-bin: a VS Code window still resolves code (the control)" {
+    local code_cli
+    code_cli=$(_stub_cli "$TAC_TEST_TMPDIR/vscode-only" code)
+    # No `positron` anywhere on PATH: the Positron branch must not fire.
+    PATH="$TAC_TEST_TMPDIR/vscode-only:$PATH"
+    export PATH TAC_SKIP_PWSH=1
+    VSCODE_BIN=""
+
+    __resolve_vscode_bin
+    [ "$VSCODE_BIN" = "$code_cli" ] \
+        || { echo "expected VS Code's CLI ($code_cli), got '${VSCODE_BIN}'"; return 1; }
 }
 
 # end of file

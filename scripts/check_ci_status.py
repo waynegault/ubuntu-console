@@ -55,19 +55,17 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from tools.fsutil import atomic_write_text
+
 logger = logging.getLogger("check_ci_status")
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-try:
-    from tools.fsutil import atomic_write_text
-except ModuleNotFoundError:
-    sys.path.append(str(REPO_DIR))
-    from tools.fsutil import atomic_write_text
 #: The baseline lives with the other baselines (tools/*-baseline.*); only the
 #: checker is Python, and Python sources live under scripts/ (pyproject.toml).
 BASELINE_FILE = REPO_DIR / "tools" / "ci-status-baseline.txt"
@@ -462,37 +460,80 @@ class CiStatusUnknown(RuntimeError):
 #: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin).  A bare "gh" then
 #: resolved nothing: every verdict degraded to UNKNOWN and tools/lint.sh printed PASS
 #: while reading nothing at all.  Being unable to ask is not evidence of green.
-GH_FALLBACKS = ("/home/linuxbrew/.linuxbrew/bin/gh", "/home/wayne/.local/bin/gh")
+GH_FALLBACKS = (
+    "/home/linuxbrew/.linuxbrew/bin/gh",
+    "/home/wayne/.local/bin/gh",
+    # The CI runner service's PATH carries the repo shim but NOT ~/.npm-global/bin
+    # (measured 2026-12-11: /home/wayne/.local/bin:…uv/python/current/bin:/usr/local/bin:
+    # /usr/bin:/bin), so the shim found no real CLI and the gate read UNKNOWN — a strict
+    # FAIL on both lint jobs.  This is the real gh on this box; absent elsewhere it is
+    # simply skipped by _real_cli.
+    str(Path.home() / ".npm-global/bin/gh"),
+)
 
 
 def gh_binary() -> str:
     """Return the gh executable to invoke, independent of the caller's PATH."""
     found = shutil.which("gh")
-    if found:
+    # A path IS a name: `which("gh")` inside a CI job finds ./bin/gh because the runner
+    # is the cwd, and that resolves to the repo's bin DIRECTORY — which _gh_environment
+    # must then reject, because the shim cannot get a real CLI past a directory entry.
+    # `is_dir` is called on a str on purpose: tests replace `shutil` per module with
+    # SimpleNamespace(which=…), and `Path(...)` is fine there but `pathlib.Path.is_dir`
+    # on a str is what this needs.
+    if found and not os.path.isdir(found):
         return found
     for candidate in GH_FALLBACKS:
-        if os.access(candidate, os.X_OK):
+        # gh_binary() is PATH-or-fallbacks, and a fallback that is a DIRECTORY or is the
+        # shim itself names no CLI — the same refusal the `which` hit gets.
+        if _real_cli(candidate, (REPO_DIR / "bin" / "gh").resolve()):
             return candidate
     return "gh"
 
 
-def _gh_environment(executable: str) -> dict[str, str] | None:
-    """Make the real CLI visible to the repo shim without bypassing its token bridge."""
-    repo_shim = (REPO_DIR / "bin" / "gh").resolve()
-    if Path(executable).resolve() != repo_shim:
+def _real_cli(candidate: str, repo_shim: Path) -> str | None:
+    """The real gh an entry names, or None: not the shim, not executable, not a binary.
+
+    A DIRECTORY is the failure measured 2026-12-11: inside a CI job the runner is the
+    cwd, so `shutil.which("gh")` found ./bin/gh and resolved it to `$PWD/bin` — the
+    repo's Shim DIRECTORY, not the shim.  _gh_environment prepended that directory to
+    PATH, the shim then found only itself, and the gate reported "gh: …/bin/gh is the
+    only gh on PATH" as UNKNOWN — a strict-unknown FAIL on both lint jobs for a tree
+    whose own lint passes.
+    """
+    if os.path.isdir(candidate):
         return None
-    real_cli = next(
-        (
-            candidate
-            for candidate in GH_FALLBACKS
-            if os.access(candidate, os.X_OK) and Path(candidate).resolve() != repo_shim
-        ),
-        None,
-    )
+    if not os.access(candidate, os.X_OK):
+        return None
+    if Path(candidate).resolve() == repo_shim:
+        return None
+    return str(Path(candidate).resolve())
+
+
+def _gh_environment(executable: str) -> dict[str, str] | None:
+    """Give whatever gh is about to run a real CLI on PATH.
+
+    No "is this the checkout's shim" test: in a CI job `~/.local/bin/gh` resolves to the
+    MAIN checkout's shim, not this checkout's, so comparing against `REPO_DIR/bin/gh`
+    returned None and the shim ran with no real CLI (measured 2026-12-11, still
+    "refusing to exec itself" on a tree whose own lint passes).  Prepending the real
+    CLI's directory is harmless when the executable IS the real CLI, and it is what lets
+    a shim exec it while keeping its token bridge.
+    """
+    shim = Path(executable).resolve()
+    entries = (str(shim.parent), *GH_FALLBACKS)
+    # Keep the user-site dir ahead of everything a real gh would prepend: a foreign
+    # `gh` there shadows the CLI and makes the gate read a verdict it never asked for.
+    site = sysconfig.get_paths().get("purelib")
+    real_cli = next((hit for entry in entries if (hit := _real_cli(entry, shim))), None)
     if real_cli is None:
         return None
     env = os.environ.copy()
-    env["PATH"] = os.pathsep.join((str(Path(real_cli).parent), env.get("PATH", "")))
+    path = [str(Path(real_cli).parent)]
+    if site:
+        path.append(site)
+    path.append(env.get("PATH", ""))
+    env["PATH"] = os.pathsep.join(path)
     return env
 
 
@@ -627,7 +668,18 @@ def _read_cache_payload() -> dict | None:
     """
     try:
         payload = json.loads(CACHE_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
+    # TWO single-exception handlers, never `except (OSError, json.JSONDecodeError):`.
+    # PEP 758 lets the parenthesised form be written without brackets, `ruff format` targets
+    # 3.14 and REWRITES the tuple into that bracketless form, and the guard that runs this
+    # script is `/home/wayne/investigator/.venv/bin/python3` — Python 3.12, where the bracketless
+    # form is a SyntaxError.  So the tidy-looking tuple is a syntax error in production while
+    # this box's default 3.14 parses it, and the gate then returns UNKNOWN on every run (measured
+    # 2026-11-30: 434 consecutive UNKNOWN verdicts for ubuntu-console).  json.JSONDecodeError
+    # subclasses ValueError, so the split is behaviourally identical to the tuple.
+    except OSError:
+        logger.debug("no usable CI status cache", exc_info=True)
+        return None
+    except ValueError:
         logger.debug("no usable CI status cache", exc_info=True)
         return None
     return payload if isinstance(payload, dict) else None

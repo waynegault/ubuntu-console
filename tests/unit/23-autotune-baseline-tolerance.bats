@@ -151,14 +151,108 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
     [[ "$output" == *"reason=census-unbounded"* ]]
 }
 
-@test "exclusive: with no census the byte bound is unchanged" {
-    # The control: a box that declares no tenant keeps the old behaviour exactly.
-    run env -u LLM_AUTOTUNE_CENSUS LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
-        bash -c 'source "$1"; _tac_vram_baseline_verdict 81120 81920; echo "---"; _tac_vram_baseline_verdict 81119 81920' _ "$BINLIB"
-    [ "$status" -eq 1 ]
+@test "exclusive: within the tolerance the verdict is unchanged" {
+    # The bound itself: 800 MiB of hold is tolerated on a box that declares no tenant.
+    : > "$BATS_TEST_TMPDIR/holders"
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 81120 81920' _ "$BINLIB"
+    [ "$status" -eq 0 ]
     [[ "$output" == *"mode=exclusive"* ]]
     [[ "$output" == *"held_mib=800"* ]]
+    [[ "$output" == *"verdict=pass"* ]]
+    # No drift reason: nothing exceeded the bound, so there is nothing to explain.
+    [[ "$output" != *"post-boot-drift"* ]]
+}
+
+@test "exclusive: a gap no process owns passes as post-boot drift" {
+    # THE MEASURED CASE (2026-12-10 12:33-12:47, XPS15-9520).  Row 1 of an 18-row bench
+    # measured and spent 27 of the boot's 60 CUDA cycles; the next row read 2665 MiB free
+    # of 4096 (gap 1431) with NO CUDA llama-server resident — the run's own dxgkrnl drift.
+    # The old byte-only verdict refused it as "another process", so rows 2-18 each burned a
+    # row's turnaround and nothing was measured.  Criterion: the gap belongs to a PROCESS
+    # only when one can be named; with none, the row sizes against the free it actually has.
+    : > "$BATS_TEST_TMPDIR/holders"
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 2665 4096' _ "$BINLIB"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"verdict=pass"* ]]
+    [[ "$output" == *"reason=post-boot-drift"* ]]
+    [[ "$output" == *"drift_mib=1431"* ]]
+}
+
+@test "exclusive: a NAMED holder still refuses, at the same 1431 MiB gap" {
+    # The other half of the same measurement: the attribution must not become a bypass.
+    # Same free/total, one resident CUDA server -> the byte refusal stands.
+    printf '4242|llama-cuda-llama32-3b-chat.service|llama-server\n' > "$BATS_TEST_TMPDIR/holders"
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 2665 4096' _ "$BINLIB"
+    [ "$status" -eq 1 ]
     [[ "$output" == *"reason=gap-exceeds-bound"* ]]
+}
+
+@test "exclusive: a shared-memory box keeps the byte bound" {
+    # Two-box control.  On the arm64 box the card's "total" is ONE BOOT's carve of a shared
+    # pool, so an unattributed gap there is not evidence of a driver leak and must never be
+    # waved through.  That box declares a census, which never reaches this arm; this pins
+    # the exclusive arm itself so a census-less shared box cannot inherit the discrete rule.
+    : > "$BATS_TEST_TMPDIR/holders"
+    # -u the census: this box's host profile EXPORTS LLM_AUTOTUNE_CENSUS, so an inherited
+    # value put the verdict on the census arm and these cases read mode=census against the
+    # REAL lanes (measured 2026-12-11).  The exclusive arm is the one under test here.
+    # -u the shared-memory fact too: this box EXPORTS TAC_HOST_PROFILE_SHARED_MEMORY=1,
+    # which skips the drift arm and refused the 1431 MiB case as a byte breach
+    # (measured 2026-12-11).  The shared-memory CONTROL below sets it back to 1.
+    run env -u LLM_AUTOTUNE_CENSUS -u LLM_AUTOTUNE_CENSUS_MAX_MIB \
+        -u TAC_HOST_PROFILE_SHARED_MEMORY \
+        LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$BATS_TEST_TMPDIR/holders" \
+        TAC_HOST_PROFILE_SHARED_MEMORY=1 \
+        LLM_AUTOTUNE_BASELINE_GAP_MAX=800 \
+        bash -c 'source "$1"; _tac_vram_baseline_verdict 77826 81920' _ "$BINLIB"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"reason=gap-exceeds-bound"* ]]
+}
+
+@test "a repeated failure earns a halt at the configured bound, and only then" {
+    # Wayne's 2026-09-10 rule: after 2 consecutive failures stop and fix the cause.  The
+    # measured case (2026-12-10) is the counter-example this predicate must catch: an
+    # 18-row bench repeated the SAME autotune refusal for rows 2-18.  Every arm is driven
+    # here because the bench's own loop is too heavy to run for arithmetic.
+    run bash -c 'source "$1"
+        _tac_streak_reached 1 2 && echo one; :
+        _tac_streak_reached 2 2 && echo two
+        _tac_streak_reached 3 2 && echo three
+        _tac_streak_reached 2 0 && echo disabled
+        _tac_streak_reached x 2 && echo garbage
+        _tac_streak_reached 5 5 && echo five' _ "$BINLIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'two\nthree\nfive' ]
 }
 
 @test "tombstone: a listed row is retired, and comments/blank lines are ignored" {
@@ -377,4 +471,134 @@ BINLIB="$REPO_ROOT/bin/_tac-bin-lib.sh"
     [[ "$output" == *"llama-rogue.service"* ]]
     # and the kept lane must NOT be named among the unlisted
     [[ "$output" != *"llama-cuda-qwen3embedding-embed.service:llama-server"* ]]
+}
+
+# ── The banner must state what the census PROVED (2026-12-04) ──────────────────
+# Measured in the row-2 run (autotune-20261204-124829-rows-2_to_2.log): the baseline
+# banner printed "no declared tenant resident …; readings are single-tenant" while the
+# SAME run's save stamped "single-tenancy was not proved" — 3659 MiB was held by an
+# in-flight CI job the census cannot name, and the drain had warned "still moving".
+# Two lines of one report disagreeing is the defect; the weaker true fact wins.
+_am_fn() {
+    awk -v n="$1" '
+        index($0, n "() {") != 1 { if (!on) next }
+        { on = 1; print }
+        on && /^}/ { exit }
+    ' "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
+@test "census: an unsettled drain NEVER prints 'readings are single-tenant'" {
+    # CATCHES the row-2 contradiction above.  Behavioural: the banner is CALLED, not
+    # grepped, so a reworded but still-lying line fails here.
+    local fn="$BATS_TEST_TMPDIR/banner.sh"
+    _am_fn __autotune_census_banner > "$fn"
+    [ -s "$fn" ]
+
+    run env AUTOTUNE_DRAIN_UNSETTLED=1 bash -c '
+        warn() { printf "%s\n" "$*"; }
+        source "$1"
+        __autotune_census_banner 0 "llama-cuda-qwen3coder-30b-chat.service"' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no declared tenant resident"* ]]
+    [[ "$output" == *"NOT proved"* ]]
+    [[ "$output" != *"readings are single-tenant"* ]]
+}
+
+@test "census: a SETTLED drain still names single-tenancy (the control)" {
+    # CATCHES a guard so blunt it never claims single-tenancy again: on a drain that
+    # settled, the banner must keep its old, stronger statement.
+    local fn="$BATS_TEST_TMPDIR/banner.sh"
+    _am_fn __autotune_census_banner > "$fn"
+    [ -s "$fn" ]
+
+    run bash -c '
+        warn() { printf "%s\n" "$*"; }
+        source "$1"
+        __autotune_census_banner 0 "llama-cuda-qwen3coder-30b-chat.service"' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"readings are single-tenant"* ]]
+    [[ "$output" != *"NOT proved"* ]]
+}
+
+@test "census: a declared tenant resident is still CONTENDED, drain or not" {
+    # The tenant arm must not be swallowed by the drain branch: a declared tenant is
+    # contention whether or not the drain settled.
+    local fn="$BATS_TEST_TMPDIR/banner.sh"
+    _am_fn __autotune_census_banner > "$fn"
+    [ -s "$fn" ]
+
+    run env AUTOTUNE_DRAIN_UNSETTLED=1 bash -c '
+        warn() { printf "%s\n" "$*"; }
+        source "$1"
+        __autotune_census_banner 1 "llama-cuda-qwen3embedding-embed.service"' _ "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"declared tenants resident"* ]]
+    [[ "$output" == *"CONTENDED"* ]]
+    [[ "$output" != *"single-tenant"* ]]
+}
+
+# ── The drain term itself: a BAND, not an equality (2026-12-08) ────────────────
+# Measured in the autotune-1 run of 2026-12-08: the drain printed "still moving
+# (2347 MiB) after 30s" and stamped the row INDICATIVE, while the census in the same
+# run proved single tenancy (tenant_count=0, held 2361 of 6144).  The gate required
+# three BIT-EXACT consecutive memory.used readings, and on a unified-memory box the
+# value never repeats — the WSL2 compositor holds 1.6-2.4 GiB and drifts by tens of
+# MiB (idle samples the same day: 1639 1619 1608 1591 1612 1606 1604 1607 1608
+# 1606 1605 1626).  Both directions are pinned below: the jitter must SETTLE, and a
+# tenant still unloading must still be refused, or the term has lost its teeth.
+_drain_harness() {
+    # SOURCE THE LIBRARY, do not extract three functions by name (2026-12-11).  The
+    # 2026-12-10 split moved _tac_gpu_used_mib into _tac-lib-gpu.sh and
+    # _tac_cleanroom_drain_card into _tac-lib-cleanroom.sh, so the awk extractors read
+    # bin/_tac-bin-lib.sh, found nothing, and both cases died at the fixture.  The library
+    # sources its own modules, so it is the one seam that cannot go stale this way.
+    local _out="$1"
+    printf 'source %q\n' "$BINLIB" > "$_out"
+    bash -c 'source "$1"; declare -F _tac_cleanroom_drain_card >/dev/null &&
+        declare -F _tac_gpu_used_mib >/dev/null' _ "$_out"
+}
+
+# _seq_smi <name> <v1> <v2> ... — a stub nvidia-smi that walks the list, holding the
+# last value, so the drain sees a scripted card.
+_seq_smi() {
+    local _name="$1"
+    shift
+    local _stub="$BATS_TEST_TMPDIR/$_name"
+    local _state="$BATS_TEST_TMPDIR/$_name.state"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'vals=(%s)\n' "$*"
+        printf 'n=$(cat "%s" 2>/dev/null || echo 0)\n' "$_state"
+        printf 'printf "%%s\\n" "${vals[$(( n >= ${#vals[@]} ? ${#vals[@]} - 1 : n ))]}"\n'
+        printf 'echo $(( n + 1 )) > "%s"\n' "$_state"
+    } > "$_stub"
+    chmod +x "$_stub"
+    printf '%s' "$_stub"
+}
+
+@test "drain: a card that only BREATHES settles instead of stamping every row INDICATIVE" {
+    local harness="$BATS_TEST_TMPDIR/drain.sh"
+    _drain_harness "$harness" || { echo "FAIL: drain helpers not extracted from $BINLIB"; return 1; }
+    # The measured idle sequence.  No three readings are equal, so the old equality form
+    # could never settle on this box.
+    local smi
+    smi=$(_seq_smi smi-jitter 1639 1619 1608 1591 1612 1606 1604 1607 1608 1606 1605 1626)
+    run env TAC_SMI_BIN="$smi" TAC_CLEANROOM_DRAIN_INTERVAL_S=0 \
+        bash -c 'source "$1"; _tac_cleanroom_drain_card' _ "$harness"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"card drained"* ]]
+    [[ "$output" == *"band"* ]]
+}
+
+@test "drain: a tenant still UNLOADING is still refused (the control)" {
+    local harness="$BATS_TEST_TMPDIR/drain.sh"
+    _drain_harness "$harness" || { echo "FAIL: drain helpers not extracted from $BINLIB"; return 1; }
+    # 1.4 GiB released per sample: a model that is still going away.  This is the fact the
+    # term exists to catch, so the band must not swallow it.
+    local smi
+    smi=$(_seq_smi smi-drain 24000 22600 21200 19800 18400 17000 15600 14200 12800 11400 10000 8600 7200 5800 4400)
+    run env TAC_SMI_BIN="$smi" TAC_CLEANROOM_DRAIN_INTERVAL_S=0 \
+        bash -c 'source "$1"; _tac_cleanroom_drain_card' _ "$harness"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"still moving"* ]]
 }

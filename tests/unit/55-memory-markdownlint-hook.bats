@@ -34,7 +34,16 @@ setup() {
         skip "markdownlint is not installed on this box, so the hook cannot be exercised"
     fi
     FIX="$BATS_TEST_TMPDIR/home"
-    mkdir -p "$FIX/.qwen/memories" "$FIX/.qwen/tmp"
+    mkdir -p "$FIX/.qwen/memories" "$FIX/.qwen/tmp" "$FIX/.qwen/tools"
+    # v10: the hook enforces the store's name budget through the store's own shortener, so the
+    # fixture needs those two files.  They live with the store (~/.qwen/tools), not in this repo,
+    # so a box without them cannot exercise the hook at all -- say that rather than pass.
+    for tool in note_name_budget.py shorten-note-names.py; do
+        if [[ ! -f "$HOME/.qwen/tools/$tool" ]]; then
+            skip "the store's tools/$tool is not installed, so the hook cannot be exercised"
+        fi
+        cp "$HOME/.qwen/tools/$tool" "$FIX/.qwen/tools/$tool"
+    done
     # MD049 for the emphasis fixer, plus the two shape rules its v5 fixers claim (MD041/MD032).  The
     # set stays explicit so a failure here cannot be some other rule's fix leaking in.
     cat > "$FIX/.qwen/.markdownlint.jsonc" <<'JSONC'
@@ -189,6 +198,87 @@ fail_mv() {
     [ "$(sha256sum "$FIX/.qwen/memories/note.md")" = "$before" ]
 }
 
+# ── v10: the name budget (the store's 150-char index line) ───────────────────────────────────
+# The expectation comes from the store's own rule, not from the fixer: an index line is
+# `- [name](rel) — description` under 150 chars with a 25-char description reserve, so the name's
+# budget is 116 - len(rel).  The fixture's path is 58 chars, so its budget is 58 and a 73-char name
+# overflows it by 15 -- the exact shape measured 2026-11-23.
+LONG_REL="memories/reference/qwen-gate-read-head-not-the-worktree-2.md"
+LONG_NAME="The store gate reds on HEAD, so a run before the commit is a false green"
+
+write_long_note() {
+    mkdir -p "$FIX/.qwen/memories/reference"
+    printf -- '---\nname: %s\ndescription: Measured in the test.\ntype: reference\ncategory: common_pitfall\nkeywords:\n  - "a keyword"\nusage_scenarios:\n  - "a scenario"\n---\n\n# %s\n\nBody.\n' \
+        "$LONG_NAME" "$LONG_NAME" > "$FIX/.qwen/$LONG_REL"
+    printf -- '- [%s](reference/qwen-gate-read-head-not-the-worktree-2.md) — Measured in the test.\n' \
+        "$LONG_NAME" > "$FIX/.qwen/memories/MEMORY.md"
+}
+
+# The budget this fixture must exceed, asked of the STORE's own arithmetic rather than restated
+# here.  The criterion is tools/note_name_budget.py -- setup() copies it into the fixture, so this
+# is the same code the hook itself shells out to.  A hardcoded copy has already drifted: this case
+# read "116 - 58 = 58" while the live tool answers 56 for the 60-char link below, so the number in
+# the file was no longer the rule it claimed to be quoting.
+name_budget() {
+    (cd "$FIX/.qwen" && PYTHONPATH="$FIX/.qwen" python3 -c '
+import sys
+
+sys.path.insert(0, "tools")
+import note_name_budget as n
+
+print(n.budget_for(sys.argv[1]))
+' "$LONG_REL")
+}
+
+@test "memory lint hook: an over-budget name is SHORTENED and its index line re-rendered" {
+    if ! command -v python3 >/dev/null; then
+        skip "python3 is not on PATH, so the store's name budget cannot be computed"
+    fi
+    write_long_note
+    budget="$(name_budget)"
+    # Refuse a fixture that cannot exercise the fixer: a budget of 0 is a broken reading, not a
+    # clean note, and an in-budget name would let this case pass while testing nothing.
+    [ "$budget" -gt 0 ]
+    [ "${#LONG_NAME}" -gt "$budget" ]
+
+    run run_hook
+    [ "$status" -eq 0 ]
+    if [[ "$output" != *"FIXED the name budget in memories"* ]]; then
+        # Name the cause rather than only the expectation.  Without this the red read as "a string
+        # was absent", which is a failure message and not a diagnosis: the hook's own output plus
+        # the shortener's verdict when asked directly says whether the fixer was skipped, refused,
+        # or found nothing to shorten.
+        printf 'budget=%s name_len=%s\n' "$budget" "${#LONG_NAME}"
+        printf 'hook output:\n%s\n' "$output"
+        printf 'shortener, asked directly:\n'
+        (cd "$FIX/.qwen" && PYTHONPATH="$FIX/.qwen" python3 -S tools/shorten-note-names.py \
+            --store memories --apply 2>&1)
+        return 1
+    fi
+
+    new_name="$(sed -n 's/^name:[[:space:]]*//p' "$FIX/.qwen/$LONG_REL" | head -n 1)"
+    [ "${#new_name}" -le "$budget" ]
+    # The index line follows the note: a shortened name with a stale index line is the defect the
+    # store's own cap case reports, so the fix is only done when both moved.
+    grep -qF "](${LONG_REL#memories/})" "$FIX/.qwen/memories/MEMORY.md"
+    grep -qF "[$new_name]" "$FIX/.qwen/memories/MEMORY.md"
+    ! grep -qF "[$LONG_NAME]" "$FIX/.qwen/memories/MEMORY.md"
+}
+
+@test "memory lint hook: a name inside its budget is left alone" {
+    write_long_note
+    short_name="A short name"
+    sed -i "s/^name: .*/name: $short_name/" "$FIX/.qwen/$LONG_REL"
+    printf -- '- [%s](reference/qwen-gate-read-head-not-the-worktree-2.md) — Measured in the test.\n' \
+        "$short_name" > "$FIX/.qwen/memories/MEMORY.md"
+    before="$(sha256sum "$FIX/.qwen/$LONG_REL")"
+
+    run run_hook
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"FIXED the name budget"* ]]
+    [ "$(sha256sum "$FIX/.qwen/$LONG_REL")" = "$before" ]
+}
+
 # end of file
 
 # ── v8: the final newline (card MEMORY-FORMATTER-AT-WRITE-001) ────────────────────────────────
@@ -237,3 +327,28 @@ fail_mv() {
     [ -z "$output" ]
     [ "$before" = "$(md5sum "$FIX/.qwen/memories/note.md" | cut -d' ' -f1)" ]
 }
+
+# THE CRITERION, AND WHY THIS CASE IS NOT THE HOOK'S (measured 2026-12-08).  `bin/markdownlint`
+# resolves the real linter from fixed prefixes and only THEN from PATH.  On this box the real
+# linter lives solely in the npm global prefix and the listed linuxbrew prefix does not exist, so
+# a caller with a minimal PATH -- a systemd unit, a hook -- got "no real markdownlint found" and
+# `qwen-gate.service` reddened on a tool that WAS installed (`markdownlint_sweep.py` exited 2 with
+# "linter exited 127 with no MD finding (it did not run)").  The expectation is the shim's own
+# CONTRACT: an invocation without `--fix` passes through to the real linter, whatever the PATH.
+# THIS CASE FAILS IF: the npm-global prefix is dropped from the candidate list, a caller with no
+# npm-global on PATH is refused again, or the shim stops exec'ing the resolved linter through node.
+@test "markdownlint shim: a minimal PATH still resolves the npm-global linter" {
+    command -v node >/dev/null 2>&1 || skip "node is not installed, so the real linter cannot run"
+    shim_home="$BATS_TEST_TMPDIR/shim-home"
+    stub_dir="$shim_home/.npm-global/lib/node_modules/markdownlint-cli"
+    mkdir -p "$stub_dir"
+    # A stand-in linter: the shim resolves the Node interpreter itself and execs `node <js>`.
+    printf '#!/usr/bin/env node\nprocess.stdout.write("STUB-LINTER RAN\\n");\n' \
+        > "$stub_dir/markdownlint.js"
+    chmod +x "$stub_dir/markdownlint.js"
+    node_dir="$(dirname "$(command -v node)")"
+    run env -i HOME="$shim_home" PATH="$node_dir:/usr/bin:/bin" bash "$REPO_ROOT/bin/markdownlint"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STUB-LINTER RAN"* ]]
+}
+

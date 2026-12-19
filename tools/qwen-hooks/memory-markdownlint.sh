@@ -10,6 +10,39 @@
 # `bash -n` parse it; it runs under the bash named in the shebang.
 #
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 15
+#   v14 (2026-12-01): refuse_heading_loss returns early when the store is not a git work tree.
+#   It called `git -C "$QWEN_DIR" ls-tree` unconditionally, and against a store with no `.git`
+#   git prints `fatal: not a git repository` on stderr — which breaks this hook's silent-on-clean
+#   contract and failed two cases in tests/unit/55-memory-markdownlint-hook.bats (measured
+#   2026-12-01).  The condition is real beyond the fixture: a fresh ~/.qwen that has not been
+#   `git init`'d would print that line for every note.  `-e`, not `-d`, so a linked worktree's
+#   `.git` FILE still gets the guard.
+# Module Version: 13
+#   v13 (2026-12-01): the guard's messages go to STDOUT, not fd 2.  §18.3 item 10.7 counts
+#   hand-written `>&2` on echo/printf, and the guard raised it by 2; this hook already prints its
+#   findings to stdout, so matching that fixes the rise at source instead of re-baselining a counter
+#   that exists to catch exactly this.  No baseline row was touched.
+# Module Version: 12
+#   v12 (2026-12-01): refuse a note whose '## ' count fell below its committed count.  Clause (9) of
+#   the extractor payload asks a model not to compact a note and was measured to fail twice the same
+#   day (v9: 24 sections -> 18; v10 with a countable self-check: 24 -> 0 under a size-carrying request,
+#   while the same note under a request without one stayed 24 -> 24).  A rule the model can trade away
+#   is now a rule the hook enforces: the count is compared against HEAD for every changed note, before
+#   the lint, because a compacted note lints clean.  MEMORY_ALLOW_HEADING_LOSS='<why>' is the recorded
+#   bypass.
+# Module Version: 11
+#   v11 (2026-11-23): pass `-S` to python3 in fix_name_budget() so an active project `.venv`'s
+#   `.pth` regular `tools` package cannot shadow `$QWEN_DIR/tools` (PEP 420 namespace package).
+# Module Version: 10
+#   v10 (2026-11-23): the store's 150-char index line is now ENFORCED here, not asked for in the
+#   writer's prompt.  The extractor chooses a note's `name:` without ever seeing the line it will
+#   occupy, and the budget is per note (116 - len(rel)), so payload v8 clause (8)'s flat "under 60
+#   characters" is both too strict for a short path and too loose for a long one -- measured
+#   2026-11-23, 44 over-budget names in one wave and one more written after the repair pass.  The
+#   fixer calls tools/shorten-note-names.py, which already owns the arithmetic, the word-boundary
+#   cut, the uniqueness rule and the index re-render, and runs BEFORE the lint so MD041's H1 is
+#   taken from the shortened name rather than the old one.
 # Module Version: 9
 #   v9 (2026-11-09): the §18.3 rises v8 added are cleared at source, not re-baselined — the two
 #   MD047 read-back tests are `[[ … ]]` (6.7 107 -> 107) and the awk invocation's swallow marker
@@ -123,6 +156,14 @@ STAMP_DIR="$QWEN_DIR/tmp"
 STAMP="$STAMP_DIR/memory-markdownlint.stamp"
 LIST="$STAMP_DIR/.memory-markdownlint.files.$$"
 MAX_LINES=20
+
+# The name-budget fixer shells out to the store's own shortener; resolved rather than assumed so a
+# box without python3 on PATH says so instead of reporting a clean tree (same shape as LINTER).
+# No `|| true`: `command -v` is silent when it finds nothing and the `if` tests its status, which is
+# the pattern the LINTER block above already uses to avoid a swallow at the site.
+if ! PYTHON="$(command -v python3)"; then
+    PYTHON=""
+fi
 
 if [[ ! -x "$LINTER" ]]; then
     echo "memory-markdownlint: $LINTER is missing or not executable — the memory notes were NOT checked."
@@ -432,7 +473,61 @@ fix_final_newline() {
         done
 }
 
-# collect_all — every note in scope, used when there is no stamp yet.
+# -- the name-budget fixer (the store's 150-char index line) ---------------------------------
+# The extractor CHOOSES a note's frontmatter `name:`, and every index line is `- [name](rel) -- ...`
+# under a 150-char cap with a 25-char description reserve, so the name's own budget is
+# 116 - len(rel) -- a number the writer cannot know, because it never sees the line it will occupy.
+# Measured 2026-11-23: 44 over-budget names arrived in one wave (16 + 12 + 8 + 3 + 5 across five
+# stores) and one more was written after that repair pass, while payload v8 clause (8) asks the
+# model for "under 60 characters" and did not hold -- the same exhaustion that moved MD049, MD041,
+# MD032 and MD047 into the fixers above.  A flat clause cannot express this rule either: 60 is too
+# strict for a short path and too loose for a long one.
+#
+# tools/shorten-note-names.py already owns the arithmetic, the word-boundary cut with its dangling
+# connective rule, the uniqueness collision handling and the index re-render, so this calls it
+# rather than re-deriving any of the four in shell.  It is idempotent: a clean store costs one scan
+# and prints nothing.
+fix_name_budget() {
+    if [[ -z "$PYTHON" ]] || [[ ! -x "$PYTHON" ]]; then
+        echo "memory-markdownlint: python3 is missing from PATH -- note names were NOT held to" \
+            "their budget."
+        return
+    fi
+    if [[ ! -f "$QWEN_DIR/tools/shorten-note-names.py" ]]; then
+        echo "memory-markdownlint: tools/shorten-note-names.py is missing -- note names were NOT" \
+            "held to their budget."
+        return
+    fi
+    local store out rc
+    for store in memories projects/*/memory; do
+        [[ -f "$store/MEMORY.md" ]] || continue
+        # Only stores with a changed note: the tool scans the whole store, and most turns touch none.
+        grep -qF "$store/" "$LIST.keep" || continue
+        # -S skips site.py/.pth so an active project .venv's regular `tools` package cannot shadow $QWEN_DIR/tools.
+        # The shortener's imports are probed BEFORE the run (-S deliberately sees no venv), so an
+        # interpreter that cannot import them says so here instead of surfacing as the shortener's
+        # own traceback, which the caller reported as "the name budget was not enforced".
+        if ! "$PYTHON" -S -c 'import re, json, sys' >/dev/null 2>&1; then
+            echo "memory-markdownlint: $PYTHON cannot import the shortener's stdlib deps --" \
+                "note names were NOT held to their budget." >&2
+            return
+        fi
+        out="$(cd "$QWEN_DIR" && PYTHONPATH="$QWEN_DIR" "$PYTHON" -S \
+            tools/shorten-note-names.py --store "$store" --apply 2>&1)"
+        rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+            echo "memory-markdownlint: REFUSED to enforce the name budget in $store --" \
+                "the shortener exited $rc:"
+            printf '%s\n' "$out" | head -n 5
+        elif printf '%s\n' "$out" | grep -q '^rewrote '; then
+            # The tool's own count is the evidence, quoted rather than restated.
+            echo "memory-markdownlint: FIXED the name budget in $store -- $(printf '%s\n' "$out" |
+                grep '^rewrote ' | tail -n 1)"
+        fi
+    done
+}
+
+# collect_all -- every note in scope, used when there is no stamp yet.
 collect_all() {
     find memories -type f -name '*.md' -not -name 'MEMORY.md'
     find projects -type f -name '*.md' -path '*/memory/*' -not -name 'MEMORY.md' \
@@ -443,6 +538,63 @@ collect_changed() {
     find memories -type f -name '*.md' -not -name 'MEMORY.md' -newer "$STAMP"
     find projects -type f -name '*.md' -path '*/memory/*' -not -name 'MEMORY.md' \
         -not -path '*/.git/*' -not -path '*/node_modules/*' -newer "$STAMP"
+}
+
+# A FOLD IS REFUSED, NOT REPAIRED.  The extractor payload's clause (9) forbids compacting an existing
+# note, and it was measured to FAIL on 2026-12-01 in both wordings: v9 returned a real 24-section note
+# as 18 sections, and v10 — which adds a countable "count the '## ' lines; if the count went DOWN,
+# REFUSE" self-check — returned the same note as 0 sections and 1,813 B under a request that carried a
+# size target, while the SAME note updated by a request with no size target came back 24 -> 24.  The
+# instruction cannot hold against a competing goal, so the rule is enforced where no model can trade it
+# away: each changed note's section count is compared with its committed version.
+#
+# This runs BEFORE the lint because a compacted note is perfectly clean markdown — no lint rule can
+# fire on a note that simply says less.
+#
+# BYPASS: MEMORY_ALLOW_HEADING_LOSS='<why>' — printed, so an override is a recorded decision.
+refuse_heading_loss() {
+    local note rel before after lost=0
+    # A store that is not a git work tree has no HEAD to compare against, so there is nothing
+    # for this guard to refuse — and asking git anyway prints `fatal: not a git repository`
+    # on stderr, which BREAKS the hook's silent-on-clean contract (measured 2026-12-01: two
+    # cases in tests/unit/55-memory-markdownlint-hook.bats assert an empty output for a clean
+    # note and the fatal line alone failed them).  The case is real, not just a fixture
+    # artefact: a fresh ~/.qwen that Wayne has not `git init`'d yet would print the same line
+    # on every note.  Checked ONCE here rather than per note, and it needs no error
+    # suppression because the test is a plain directory probe.
+    # `-e` not `-d`: in a linked worktree `.git` is a FILE holding the gitdir pointer, and a
+    # store checked out that way must still get the guard.
+    if [[ ! -e "${QWEN_DIR:-}/.git" ]]; then
+        return 0
+    fi
+    while IFS= read -r note; do
+        [[ -n "$note" ]] || continue
+        rel="${note#./}"
+        # ls-tree prints NOTHING for a path HEAD does not hold and still exits 0, so a new note needs
+        # no error suppression here: cat-file -e would print "fatal: path ... does not exist" for the
+        # ordinary case of a note written this turn.
+        [[ -n "$(git -C "$QWEN_DIR" ls-tree -r --name-only HEAD -- "$rel")" ]] || continue
+        before="$(git -C "$QWEN_DIR" show "HEAD:$rel" | grep -c '^## ')"
+        after="$(grep -c '^## ' "$note")"
+        [[ "$before" -gt 0 ]] || continue
+        [[ "$after" -lt "$before" ]] || continue
+        lost=$((lost + 1))
+        printf 'memory-markdownlint: HEADING LOSS in %s — %s section(s) at HEAD, %s now.\n' \
+            "$rel" "$before" "$after"
+        printf '  %s heading(s) dropped by a rewrite. Keep every existing section and add yours\n' \
+            "$((before - after))"
+        printf '  beside them; a note that is genuinely too long is REPORTED, never folded.\n'
+        printf '  To restore: git -C %s checkout -- %s\n' "$QWEN_DIR" "$rel"
+    done < "$LIST.keep"
+    if [[ "$lost" -gt 0 ]]; then
+        if [[ -n "${MEMORY_ALLOW_HEADING_LOSS:-}" ]]; then
+            printf 'memory-markdownlint: heading loss ALLOWED on %s note(s): %s\n' \
+                "$lost" "$MEMORY_ALLOW_HEADING_LOSS"
+            return 0
+        fi
+        return 1
+    fi
+    return 0
 }
 
 if [[ -f "$STAMP" ]]; then
@@ -472,6 +624,14 @@ if [[ "$checked" -eq 0 ]]; then
     rm -f "$LIST.keep"
     exit 0
 fi
+
+# Before the lint, not after it: MD041 takes its H1 from the frontmatter name, so a name shortened
+# after the shape fixers ran would leave an H1 built from the old one.
+fix_name_budget
+
+# Refuse a fold before the lint: a note that lost a heading is still valid markdown, so nothing below
+# would report it.
+refuse_heading_loss || { rm -f "$LIST.keep"; exit 1; }
 
 report="$(xargs -d '\n' -a "$LIST.keep" "$LINTER" --config "$CONFIG" 2>&1)"
 status=$?

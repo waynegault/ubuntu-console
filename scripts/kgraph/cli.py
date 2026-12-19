@@ -19,12 +19,14 @@ import argparse
 import json
 import logging
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
 
 from pydantic import ValidationError
+from tools.fsutil import atomic_write_text
 
 from .constants import GRAPH_DB_DEFAULT, SAMPLE_GRAPH
 from .graph_db import load_from_graph_db, resolve_memory_db_path
@@ -124,25 +126,26 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     """
     # ── Mode flags ──
     parser.add_argument("--serve", action="store_true", help="Serve graph viewer in browser")
-    parser.add_argument("--update", action="store_true", help="Incremental rebuild from memory DB + AST")
-    parser.add_argument("--watch", action="store_true", help="Watch files and auto-rebuild")
-    parser.add_argument("--report", action="store_true", help="Generate GRAPH_REPORT.md")
-    parser.add_argument("--ast", action="store_true", help="Extract AST code concepts from a repo")
-    parser.add_argument("--wiring", action="store_true", help="Analyze source-tree wiring (stdlib AST import graph)")
     parser.add_argument("--wiring-all", action="store_true", help="Show full wiring report without truncation")
-    parser.add_argument("--communities", action="store_true", help="Detect communities/clusters")
-    parser.add_argument("--god-nodes", action="store_true", help="List most central nodes")
-    parser.add_argument("--call-flow", action="store_true", help="Generate call-flow HTML/Mermaid")
-    parser.add_argument("--mcp", action="store_true", help="Serve MCP JSON-RPC server")
-    parser.add_argument("--confidence", action="store_true", help="Show confidence stats for edges")
-    parser.add_argument("--pr-dashboard", action="store_true", help="Generate PR dashboard HTML")
-    parser.add_argument("--benchmark", action="store_true", help="Run token-reduction benchmark")
-    parser.add_argument("--audit", action="store_true", help="Show security audit report")
-    parser.add_argument("--install-hook", action="store_true", help="Install git post-commit hook")
-    parser.add_argument("--uninstall-hook", action="store_true", help="Remove git post-commit hook")
+    parser.add_argument(
+        "--deadcode-all", action="store_true", help="Show every row of the deadcode report, untruncated"
+    )
+    parser.add_argument("--deadcode-json", action="store_true", help="Emit the deadcode report as JSON instead of text")
 
     # Query tools
     parser.add_argument("--query", help="Search nodes matching a pattern")
+    parser.add_argument("--diff-before", metavar="PATH", help="Snapshot before a change (JSON or store)")
+    parser.add_argument("--diff-after", metavar="PATH", help="Snapshot after a change (JSON or store)")
+    parser.add_argument(
+        "--fail-on-orphan",
+        action="store_true",
+        help="With --diff: exit 1 when a function that had a caller loses its last one",
+    )
+    parser.add_argument(
+        "--report-html",
+        metavar="PATH",
+        help="Also write the HTML viewer with the narrative report embedded in the page",
+    )
     parser.add_argument(
         "--path", nargs=2, metavar=("SOURCE", "TARGET"), help="Path between two nodes (see --path-mode)"
     )
@@ -197,7 +200,12 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", help="Repository root for AST extraction")
     parser.add_argument("--ast-vars", action="store_true", help="Include variable nodes")
     parser.add_argument("--ast-max-files", type=int, default=0, help="Max source files to parse (0=unlimited)")
-    parser.add_argument("--ast-subdirs", nargs="*", help="Subdirs to scan (default: all)")
+    parser.add_argument(
+        "--ast-subdirs",
+        nargs="*",
+        metavar="DIR",
+        help="Subdirs to scan, comma- or space-separated and relative to --repo (default: all)",
+    )
 
     # Analysis
     parser.add_argument("--report-path", default="GRAPH_REPORT.md", help="Report output path")
@@ -252,19 +260,27 @@ def cmd_ast(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-    raw = extract_repo_graph(
-        args.repo, include_variables=args.ast_vars, max_files=args.ast_max_files, subdirs=args.ast_subdirs
-    )
+    try:
+        raw = extract_repo_graph(
+            args.repo, include_variables=args.ast_vars, max_files=args.ast_max_files, subdirs=args.ast_subdirs
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(2)
     g = tag_confidence(raw)
     s = confidence_stats(g)
     node_count = len(g.nodes)
     edge_count = len(g.edges)
+    if not node_count:
+        # Reporting 0 nodes and exiting 0 makes "nothing parsed" look like success —
+        # the same shape as the 2026-11-29 `--ast-subdirs pipeline,scripts` run.
+        print(f"Error: AST extraction found no parseable source files under {args.repo}", file=sys.stderr)
+        sys.exit(1)
     print(f"AST extraction: {node_count} nodes, {edge_count} edges")
     print(f"Confidence: {s['extracted']} EXTRACTED, {s['inferred']} INFERRED, {s['ambiguous']} AMBIGUOUS")
     out_data = g.to_dict()
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(out_data, f, indent=2)
+        atomic_write_text(args.output, json.dumps(out_data, indent=2))
         print(f"Saved to {args.output}")
     else:
         print(json.dumps(out_data, indent=2))
@@ -279,6 +295,38 @@ def cmd_wiring(args: argparse.Namespace) -> None:
     report = analyze_wiring(args.repo)
     print(format_wiring_report(report, show_all=args.wiring_all))
     print(f"\nSUMMARY: {wiring_summary(report)}")
+
+
+def cmd_diff(args: argparse.Namespace) -> None:
+    """Structural diff between two snapshots — see scripts/kgraph/diff_report.py."""
+    from .diff_report import format_report, diff
+
+    before, after = Path(args.diff_before), Path(args.diff_after)
+    report = diff(before, after)
+    print(format_report(report))
+    if args.fail_on_orphan and report.has_orphaning:
+        sys.exit(f"FAIL — {len(report.lost_last_caller)} function(s) lost their last caller")
+
+
+def cmd_deadcode(args: argparse.Namespace) -> None:
+    """Per-call code health: isolated symbols, unresolved calls, test coverage.
+
+    A report, not a verdict: every section says what it does not mean.  The
+    dead-code BAR is tools/kgraph_deadcode_audit.py --check, which is separate data.
+    """
+    from dataclasses import asdict
+
+    from .analysis import build_report, format_report
+
+    graph = Graph.from_dict(_load_graph(args))
+    # Frequency needs SOURCE: the graph holds one edge per pair by design, so the
+    # count is an overlay. Without a root the section says so rather than printing 0.
+    source_root = Path(args.repo) if args.repo else None
+    report = build_report(graph, source_root)
+    if args.deadcode_json:
+        print(json.dumps(asdict(report), indent=2, default=list))
+        return
+    print(format_report(report, show_all=args.deadcode_all))
 
 
 def _hooks_dir_or_exit() -> str:
@@ -309,8 +357,7 @@ def cmd_install_hook(args: argparse.Namespace) -> None:
             if _KGRAPH_HOOK_MARKER not in current:
                 print(f"Skipped {name}: existing hook was not installed by kgraph (left untouched)", file=sys.stderr)
                 continue
-        with open(path, "w") as f:
-            f.write(_KGRAPH_HOOK_BODY)
+        atomic_write_text(path, _KGRAPH_HOOK_BODY)
         os.chmod(path, 0o755)
         print(f"Installed {name} hook in {hook_dir}")
 
@@ -414,8 +461,7 @@ def cmd_update(args: argparse.Namespace) -> None:
     print(f"  EXTRACTED: {s['extracted']}, INFERRED: {s['inferred']}, AMBIGUOUS: {s['ambiguous']}")
     if args.output:
         out_data = g.to_dict()
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(out_data, f, indent=2)
+        atomic_write_text(args.output, json.dumps(out_data, indent=2))
 
 
 def cmd_watch(args: argparse.Namespace) -> None:
@@ -538,8 +584,7 @@ def cmd_call_flow(args: argparse.Namespace) -> None:
     graph = _load_graph(args)
     if args.output and args.output.endswith(".html"):
         html = generate_call_flow_html(graph)
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(html)
+        atomic_write_text(args.output, html)
         print(f"Written to {args.output}")
     else:
         print(generate_call_flow_mermaid(graph))
@@ -563,6 +608,12 @@ def cmd_report(args: argparse.Namespace) -> None:
     text = generate_report(graph, outpath=args.report_path)
     if args.report_path:
         print(f"Wrote {args.report_path}")
+    # The narrative can travel WITH the viewer, which is what makes the summary, god
+    # nodes and suggested questions visible beside the graph instead of in a markdown
+    # file nobody opens next to it.
+    if args.report_html:
+        generate_html(graph, args.report_html, report_text=text)
+        print(f"Wrote {args.report_html}")
     print(text)
 
 
@@ -637,6 +688,8 @@ _COMMANDS: tuple[tuple[str, str], ...] = (
     ("report", "Generate GRAPH_REPORT.md"),
     ("ast", "Extract AST code concepts from a repo"),
     ("wiring", "Analyze source-tree wiring (stdlib AST import graph)"),
+    ("deadcode", "Per-call code health: isolated symbols, unresolved calls, test coverage"),
+    ("diff", "Structural diff between two graph snapshots (what a change did to the wiring)"),
     ("communities", "Detect communities/clusters"),
     ("god-nodes", "List the most central nodes"),
     ("call-flow", "Generate call-flow HTML/Mermaid"),
@@ -662,6 +715,8 @@ _DISPATCH: dict[str, Callable[[argparse.Namespace], None]] = {
     "report": cmd_report,
     "ast": cmd_ast,
     "wiring": cmd_wiring,
+    "deadcode": cmd_deadcode,
+    "diff": cmd_diff,
     "communities": cmd_communities,
     "god-nodes": cmd_god_nodes,
     "call-flow": cmd_call_flow,
@@ -679,9 +734,25 @@ _DISPATCH: dict[str, Callable[[argparse.Namespace], None]] = {
 }
 
 
+def _normalise_ast_subdirs(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Flatten ``--ast-subdirs a,b`` and ``--ast-subdirs a b`` to one directory list.
+
+    argparse keeps ``--ast-subdirs a,b`` as the single string ``"a,b"``, which no
+    directory can ever equal, so the filter selected nothing and the run printed
+    "0 nodes, 0 edges" at exit 0 (measured 2026-11-29 in investigator).
+    """
+    if args.ast_subdirs is None:
+        return
+    dirs = [part.strip() for token in args.ast_subdirs for part in token.split(",") if part.strip()]
+    if not dirs:
+        parser.error("--ast-subdirs needs at least one directory (comma- or space-separated)")
+    args.ast_subdirs = dirs
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = _build_subcommand_parser()
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    _normalise_ast_subdirs(parser, args)
     _DISPATCH[args.command](args)
 
 
@@ -700,7 +771,7 @@ def _hooks_path_from_config(repo_root: str) -> str | None:
             timeout=5,
             check=False,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         logger.debug("core.hooksPath probe failed for %s", repo_root, exc_info=True)
         return None
     configured = result.stdout.strip()

@@ -102,7 +102,7 @@ teardown() {
 EOF
     __llm_autotune_profile_save "1" "native" "4096" "1024" "256" "1" "256" "12.3"
     local stored_threads
-    stored_threads=$(awk -F'|' '$1 == "1" {print $9; exit}' "$LLM_REGISTRY")
+    stored_threads=$(awk -F'|' '$1 == "1" {print $10; exit}' "$LLM_REGISTRY")
     [[ "$stored_threads" == "6" ]]
 
     # On an uncapped homogeneous box (LLAMA_THREAD_CAP=0, asus-n1n-rtx-spark), passing
@@ -113,7 +113,7 @@ EOF
         "chat" "150" \
         "1.2" "5" "3.4" "1.32" "certified" "profile-missing" \
         "build-1" "8192" "16"
-    stored_threads=$(awk -F'|' '$1 == "1" {print $9 "|" $43; exit}' "$LLM_REGISTRY")
+    stored_threads=$(awk -F'|' '$1 == "1" {print $10 "|" $44; exit}' "$LLM_REGISTRY")
     [[ "$stored_threads" == "16|1.32" ]]
 }
 
@@ -130,6 +130,6 @@ EOF
 EOF
     __llm_autotune_profiles_remap_by_registry "$old_reg" "$new_reg"
     local stored_threads
-    stored_threads=$(awk -F'|' '$1 == "1" {print $9; exit}' "$new_reg")
+    stored_threads=$(awk -F'|' '$1 == "1" {print $10; exit}' "$new_reg")
     [[ "$stored_threads" == "6" ]]
 }

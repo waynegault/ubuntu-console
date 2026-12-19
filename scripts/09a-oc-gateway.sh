@@ -1,7 +1,48 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 42
+# Module Version: 48
+#   v48 (2026-12-16): no literal LLM_SERVICE_PORT fallback.  The production lane's port is a fact
+#     of the BOX, and the literal here was the XPS's 18081; with the profile unmatched, `so`
+#     reported "Local LLM offline" against a port nothing served on the ASUS.  Both probes now
+#     refuse with "[unknown — no box profile matched]" instead of asking the wrong port.
+#   v47 (2026-12-14): the lane line names the DEVICE, and lists only this box's lanes.
+#     Wayne asked: "update Llama lanes to say which gpu or cpu is used".  The two lanes that
+#     read `Llama-3.2-3B chat` on 18081 and 18085 were indistinguishable — one the CUDA card,
+#     one the Intel Xe — so `__llm_lane_device` maps the unit name (`-cuda-` → CUDA,
+#     `-xe-` → Xe iGPU, `-cpu-` → CPU, else `?`) and the device is printed beside the port.
+#     `__llm_lane_rows` now also filters to LLAMA_LANE_SPECS: it walked every active
+#     `llama-*.service`, so :18085 kept appearing after the primary moved and read as a
+#     duplicate.  Measured: `so` went from 4 lanes to the 3 this box serves.
+#   v46 (2026-12-14): the status view names WHAT is resident, in one readable line.
+#     Wayne asked to see the local LLMs "(eg chat, embedding, etc.) … if we have too many
+#     running at once", and then that the line read plainly ("qwen4 chat and qwen3 embedding"):
+#     the all-green path returned after one port row, and a unit-name list needed decoding.
+#     __llm_lane_spec reads each unit's authored Description ("… CUDA tier, Qwen4-35B-A3B, chat
+#     (port 18091)") for model, role and port, falling back to the unit name and the host conf's
+#     LLAMA_LANE_SPECS port; __so_llm_lane_inventory prints one line for every resident lane with
+#     the total — "2 running — harrier-oss-v1-0.6b embeddings (:18080), Qwen4-35B-A3B chat
+#     (:18091)".  One line means the primary is not listed beside its own row.
+#     __llm_lane_rows keeps its two-field contract: 09c's stop view reads it as a pair.
+#   v45 (2026-12-14): the status view no longer prints the primary lane twice.  The "Local LLM"
+#     row names the unit that owns the gateway's port, and the lane loop then listed every
+#     active llama-*.service including that same unit — measured on the ProArt box as
+#     "Local LLM … llama-cuda-qwen4-35b-a3b-chat" followed by "Llama lane … the same unit",
+#     which reads as two chat lanes.  The loop now skips the primary; every OTHER lane still
+#     gets its row, which is what the list is for.
+#   v44 (2026-12-13): classify all 36 startup/probe error suppressions with explicit
+#     `# swallow-ok:` annotations and factor multiline PowerShell/jq snippets into locals
+#     so markers sit directly above single-line commands.
+#   v43 (2026-12-03): the Tailscale Serve cycle no longer swallows a refused privilege
+#     step.  Measured on the mirrored box: `sudo -n tailscale serve off` fails whenever
+#     no credential is cached, and `>/dev/null 2>&1` discarded the one line that says
+#     so; the restore was then skipped because `sudo -n … && __tac_info` short-circuits,
+#     so the operator read a silent CYCLING with no RESTORED.  The claim is now read
+#     from `tailscale serve status --json` (measured 2026-12-03: the text form printed
+#     "No serve config" while --json showed the live :443 handler), a failed off/restore
+#     reports its own stderr, and the restore trap is armed only for a cycle that
+#     actually happened.  BATS: "the tailscale cycle reports a refused sudo instead of
+#     cycling silently".
 #   v42 (2026-11-11): one canonical version line; the historical entries below
 #     are changelog only, so the loader sums this file once (inspection 13.4.3).
 #   v41 (2026-10-29): the rows that name the production lane take its unit name from
@@ -150,6 +191,7 @@ function __so_check_stale_hold() {
     local _limit="${OPENCLAW_GUARD_HOLD_MAX_AGE:-600}"
     local _now _mtime _age
     _now=$(date +%s)
+    # swallow-ok: vanished or unreadable hold file falls back to 0 epoch age cleanly
     _mtime=$(stat -c %Y "$_hold" 2>/dev/null || echo 0)
     _age=$(( _now - _mtime ))
     if (( _age >= 0 && _age <= _limit )); then
@@ -168,11 +210,14 @@ function __so_check_stale_hold() {
 function __so_clear_stale_state() {
     local _svc="$1"
     local _pre_state
+    # swallow-ok: unreadable SubState returns empty string cleanly (non-stale)
     _pre_state=$(systemctl --user show -p SubState --value "$_svc" 2>/dev/null)
     if [[ "$_pre_state" == "auto-restart" || "$_pre_state" == "failed" ]]
     then
         __tac_info "Gateway" "[STALE — clearing ${_pre_state} state]" "$C_Warning"
+        # swallow-ok: best-effort stop before resetting failed unit state
         systemctl --user stop "$_svc" 2>/dev/null
+        # swallow-ok: reset-failed cleanup before start
         systemctl --user reset-failed "$_svc" 2>/dev/null
         sleep 1
         return 0
@@ -191,6 +236,7 @@ function __so_free_port() {
     then
         __tac_info "Gateway" "[PORT $_port HELD — freeing]" "$C_Warning"
         openclaw gateway stop >/dev/null 2>&1
+        # swallow-ok: unit may already be inactive while an orphan process still binds the port
         systemctl --user stop "$_svc" 2>/dev/null
         sleep 1
         if __test_port "$_port"
@@ -217,19 +263,35 @@ function __so_free_port() {
 # Uses global _ts_serve_active variable.
 # ---------------------------------------------------------------------------
 function __so_cycle_tailscale_serve() {
-    local _port="$1"
+    local _port="$1" _serve_err="" _serve_json=""
     _ts_serve_active=0
+    # Set when the cycle was NEEDED but `sudo -n` could not act on it.  Measured
+    # 2026-12-03 on the mirrored box: `sudo -n` fails whenever no credential is
+    # cached, and the old `>/dev/null 2>&1` discarded the one line that says so.
+    _ts_serve_denied=0
     if command -v tailscale &>/dev/null
     then
-        if tailscale serve status 2>/dev/null | grep -q ":$_port\b"
+        # Read the CLAIM from --json, never the text form: measured 2026-12-03, the
+        # text output printed "No serve config" while --json showed a live handler.
+        # Match ":" and the port as a literal substring — a quote inside a grep pattern
+        # is read as a null field separator here (measured), and a trailing-boundary
+        # regex re-posed the question the quote was already the bug in.
+        # swallow-ok: tailscale serve unavailable yields empty JSON cleanly
+        _serve_json=$(tailscale serve status --json 2>/dev/null)
+        if [[ "$_serve_json" == *":$_port"* ]]
         then
             _ts_serve_active=1
             __tac_info "Tailscale Serve" "[CYCLING — port $_port proxy]" "$C_Dim"
-            sudo -n tailscale serve off 2>/dev/null
+            if ! _serve_err=$(sudo -n tailscale serve off 2>&1); then
+                _ts_serve_denied=1
+                __tac_info "Tailscale Serve" "[NOT CYCLED — no sudo credential: ${_serve_err%%$'\n'*}]" "$C_Error"
+            fi
+            # swallow-ok: stale gateway lock files may already be gone
             rm -f /tmp/openclaw-1000/gateway.*.lock 2>/dev/null
             sleep 1
         fi
     fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -243,15 +305,13 @@ function __so_clear_wslrelay() {
     local _port="$1"
     command -v powershell.exe &>/dev/null || return 0
 
-    local _win_holder _win_proc_name _pid_only
-    _win_holder=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "
-        \$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue \
-            | Select-Object -First 1
-        if (\$c) {
-            \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue
-            '{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess
-        }
-    " 2>/dev/null | tr -d '\r')
+    local _win_holder _win_proc_name _pid_only _ps_cmd
+    _ps_cmd="\$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue"
+    _ps_cmd+=" | Select-Object -First 1; "
+    _ps_cmd+="if (\$c) { \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue; "
+    _ps_cmd+="'{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess }"
+    # swallow-ok: PowerShell interop timeout/failure yields empty holder cleanly
+    _win_holder=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "$_ps_cmd" 2>/dev/null | tr -d '\r')
 
     [[ -z "$_win_holder" ]] && return 0
 
@@ -274,10 +334,10 @@ function __so_clear_wslrelay() {
         sleep 1
 
         # Verify the port is now free
-        local _still_held
-        _still_held=$(timeout 2 powershell.exe -NoProfile -NonInteractive -Command "
-            Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue
-        " 2>/dev/null | tr -d '\r')
+        local _still_held _ps_chk
+        _ps_chk="Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue"
+        # swallow-ok: PowerShell probe failure treats check as non-blocking advisory
+        _still_held=$(timeout 2 powershell.exe -NoProfile -NonInteractive -Command "$_ps_chk" 2>/dev/null | tr -d '\r')
 
         if [[ -z "$_still_held" ]]
         then
@@ -298,7 +358,8 @@ function __so_push_api_keys() {
     if [[ -f "$TAC_CACHE_DIR/tac_win_api_keys" ]]; then
         # Validate file permissions (must be 600, owned by user)
         local _file_perms
-            _file_perms=$(stat -c '%a' "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null || echo "666")
+        # swallow-ok: unreadable key cache falls back to unsafe 666 and skips loading keys
+        _file_perms=$(stat -c '%a' "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null || echo "666")
         if [[ "$_file_perms" != "600" ]]
         then
             __tac_info "Security" "[SKIP api keys - unsafe permissions $_file_perms]" "$C_Warning"
@@ -308,6 +369,7 @@ function __so_push_api_keys() {
         # so shellcheck is told not to read it rather than the whole file being
         # exempted from SC1091.
         # shellcheck source=/dev/null
+        # swallow-ok: source failure is reported immediately in the block below
         source "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null || {
             __tac_info "Security" "[SKIP api keys - source failed]" "$C_Warning"
             return 1
@@ -322,6 +384,7 @@ function __so_push_api_keys() {
     _resolved="$(__oc_gateway_resolved_env_names)"
     if [[ -z "$_resolved" ]]; then
         __tac_info "Security" "[WARN: gateway SecretRefs unresolved — pushing the full bridged set (manager env broader than intended)]" "$C_Warning"
+        # swallow-ok: unreadable key cache file yields empty list cleanly
         _resolved="$(grep '^export ' "$TAC_CACHE_DIR/tac_win_api_keys" 2>/dev/null | sed -E 's/^export ([A-Z_][A-Z0-9_]*)=.*/\1/')"
     fi
     local _key
@@ -334,26 +397,131 @@ function __so_push_api_keys() {
             __tac_info "Security" "[SKIP invalid key name: $_key]" "$C_Warning"
             continue
         fi
+        # swallow-ok: systemd user manager may be absent in non-systemd test environments
         [[ -n "${!_key:-}" ]] && systemctl --user set-environment "${_key}=${!_key}" 2>/dev/null
     done <<< "$_resolved"
 }
 
 # ---------------------------------------------------------------------------
-# __llm_lane_rows — one "<unit> <substate>" line per active fleet lane.  Reporting only:
-# `model stop` PROTECTS these lanes by design (the watchdog owns them), so a stop that
-# names one server must say which lanes are still serving rather than imply all stopped.
+# __llm_lane_spec <unit> — @stdout "<model>|<role>|<port>" read from the unit's own
+# Description, e.g. "llama.cpp server — CUDA tier, Qwen4-35B-A3B, chat (port 18091)".  The lane
+# authors write that line by hand and it is the only place the served model is named in words,
+# so the status view reads it rather than guessing from the unit name.  Fields are empty when
+# it does not parse, and the caller then falls back to the name and the host conf's port.
+function __llm_lane_spec() {
+    local _unit="$1" _desc="" _model="" _role="" _port=""
+    # swallow-ok: a unit with no readable Description falls back to its name and spec port
+    _desc=$(systemctl --user show -p Description --value "$_unit" 2>/dev/null)
+    if [[ "$_desc" == *", "*", "* ]]; then
+        _model="${_desc#*, }"
+        _model="${_model%%,*}"
+        _role="${_desc##*, }"
+        _role="${_role%% (*}"
+        _port="${_desc##*port }"
+        _port="${_port%%)*}"
+    fi
+    printf '%s|%s|%s\n' "$_model" "$_role" "$_port"
+}
+
+# __llm_lane_port <unit> — the port the host conf declares for this lane, or nothing.
+function __llm_lane_port() {
+    local _want="$1" _unit _port
+    while IFS='|' read -r _unit _port
+    do
+        [[ -n "$_unit" ]] || continue
+        if [[ "$_unit" == "$_want" ]]; then
+            printf '%s\n' "$_port"
+            return 0
+        fi
+    done <<< "${LLAMA_LANE_SPECS:-}"
+    return 0
+}
+
+# __llm_lane_rows — one "<unit> <substate>" line per active fleet lane.
+# Reporting only: `model stop` PROTECTS these lanes by design (the watchdog owns them), so a
+# stop that names one server must say which lanes are still serving rather than imply all
+# stopped.  Two fields on purpose: 09c's stop view reads them as a pair.
 function __llm_lane_rows() {
-    local _units _unit _state
+    local _units _unit _state _in_table
+    local -a _u_args=(--user list-units --type=service --state=active --no-legend --plain 'llama-*.service')
     # swallow-ok: an unreadable unit list is reported as no rows rather than failing the status row it decorates
-    _units=$(systemctl --user list-units --type=service --state=active \
-                 --no-legend --plain 'llama-*.service' 2>/dev/null | awk '{print $1}')
+    _units=$(systemctl "${_u_args[@]}" 2>/dev/null | awk '{print $1}')
     while IFS= read -r _unit
     do
         [[ -n "$_unit" ]] || continue
+        # ONLY THE LANES THIS BOX SERVES (measured 2026-12-14).  The unit pattern above lists
+        # every active llama-*.service, so a lane RETIRED from this box's table but still
+        # enabled on the box kept appearing — :18085 did exactly that after the primary moved,
+        # and read as a duplicate of the CUDA lane.  LLAMA_LANE_SPECS is the authority; a unit
+        # outside it is not a lane of this box, whatever systemd thinks.
+        if [[ -n "${LLAMA_LANE_SPECS:-}" ]]; then
+            _in_table=0
+            while IFS='|' read -r _t_unit _t_port; do
+                [[ -n "$_t_unit" ]] || continue
+                [[ "${_t_unit%.service}.service" == "$_unit" ]] && { _in_table=1; break; }
+            done <<< "$LLAMA_LANE_SPECS"
+            (( _in_table == 1 )) || continue
+        fi
         # swallow-ok: an unreadable substate prints as unknown; the unit itself is still named
         _state=$(systemctl --user show -p SubState --value "$_unit" 2>/dev/null | tr -d ' \n')
         printf '%s %s\n' "$_unit" "${_state:-unknown}"
     done <<< "$_units"
+}
+
+# __llm_lane_device <unit> — the DEVICE a lane runs on, derived from its unit name.
+#
+# Wayne asked (2026-12-14): "update Llama lanes to say which gpu or cpu is used".  The name is
+# the only reliable source — `llama-cuda-*` units bind the NVIDIA card, `llama-xe-*` units bind
+# the Intel iGPU, and a `*-cpu-*` unit is host-only — so this maps the name rather than probing,
+# and says so when a name carries no device rather than guessing one.
+#
+# The two lanes that read `Llama-3.2-3B chat` on 18081 and 18085 were indistinguishable in that
+# line: one was the CUDA card and one the Intel Xe.  A device beside the port is what tells them
+# apart, and what a reader needs before deciding which lane to retire.
+function __llm_lane_device() {
+    case "${1:-}" in
+        *-cuda-*) printf 'CUDA' ;;
+        *-xe-*)   printf 'Xe iGPU' ;;
+        *-cpu-*)  printf 'CPU' ;;
+        *)        printf '?' ;;
+    esac
+}
+
+# __so_llm_lane_inventory — one readable line naming every resident lane and how many there are.
+# Wayne asked (2026-12-14) to see the local LLMs "(eg chat, embedding, etc.) … if we have too
+# many running at once", and then that the line read plainly ("qwen4 chat and qwen3 embedding").
+# So: the model and role come from each unit's Description, the port from the Description or the
+# host conf, and one summary carries the total — no per-unit rows to collate by eye, and no
+# duplicate of the gateway's own lane.
+function __so_llm_lane_inventory() {
+    local _lane _state _spec _model _role _port _dev _total=0 _summary=""
+    while read -r _lane _state
+    do
+        [[ -n "$_lane" ]] || continue
+        _spec=$(__llm_lane_spec "$_lane")
+        _model="${_spec%%|*}"
+        _role="${_spec#*|}"
+        _role="${_role%%|*}"
+        _port="${_spec##*|}"
+        [[ -n "$_model" ]] || _model="${_lane%.service}"
+        [[ -n "$_role" ]] || _role="lane"
+        [[ -n "$_port" ]] || _port=$(__llm_lane_port "$_lane")
+        # The device sits BESIDE the port, not in place of it: a lane's identity is
+        # model + role + device + port, and two of those were the same on 18081/18085.
+        _dev=$(__llm_lane_device "$_lane")
+        _total=$(( _total + 1 ))
+        if [[ -n "$_port" ]]; then
+            _summary+="${_summary:+, }${_model} ${_role} [${_dev}] (:${_port})"
+        else
+            _summary+="${_summary:+, }${_model} ${_role} [${_dev}]"
+        fi
+    done < <(__llm_lane_rows)
+
+    if (( _total == 0 )); then
+        __tac_info "Llama lanes" "[none running]" "$C_Dim"
+        return 0
+    fi
+    __tac_info "Llama lanes" "[$_total running — $_summary]" "$C_Dim"
 }
 
 # __so_ensure_llm_running — Ensure local LLM is running.
@@ -369,23 +537,23 @@ function __so_ensure_llm_running() {
     # companions such as the VSCode qwen-cli), a live LISTEN socket on
     # LLM_SERVICE_PORT still means the production server is up and must NOT be
     # stopped by the fallback start path below.
-    if __test_port "${LLM_SERVICE_PORT:-18081}"
+    # No literal fallback (2026-12-16, AGENTS.md §1): the production lane's port belongs to the
+    # box profile, so an unresolved profile probes nothing rather than the other box's lane.
+    if [[ -n "${LLM_SERVICE_PORT:-}" ]] && __test_port "$LLM_SERVICE_PORT"
     then
-        if [[ -n "${TAC_HOST_PRIMARY_LANE:-}" ]] \
-           && systemctl --user is-active --quiet "$TAC_HOST_PRIMARY_LANE" 2>/dev/null
-        then
-            __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — $TAC_HOST_PRIMARY_LANE]" "$C_Success"
+        if [[ -n "${TAC_HOST_PRIMARY_LANE:-}" ]]; then
+            # swallow-ok: inactive or absent unit falls back to generic serving banner
+            if systemctl --user is-active --quiet "$TAC_HOST_PRIMARY_LANE" 2>/dev/null; then
+                __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — $TAC_HOST_PRIMARY_LANE]" "$C_Success"
+            else
+                __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — production server detected]" "$C_Success"
+            fi
         else
             __tac_info "Local LLM" "[RUNNING on PORT $LLM_SERVICE_PORT — production server detected]" "$C_Success"
         fi
         # One row per lane: the single row above names only the lane that owns the
         # gateway's port, which read as "the local LLM" while four other lanes ran.
-        local _lane _lane_state
-        while read -r _lane _lane_state
-        do
-            [[ -n "$_lane" ]] || continue
-            __tac_info "Llama lane" "[RUNNING — $_lane ($_lane_state)]" "$C_Dim"
-        done < <(__llm_lane_rows)
+        __so_llm_lane_inventory
         return 0
     fi
 
@@ -410,6 +578,7 @@ function __so_ensure_llm_running() {
         then
             __tac_info "Local LLM" "[legacy instance stop failed — it may still hold the VRAM]" "$C_Warning"
         fi
+        # swallow-ok: service start failure falls through cleanly to port LLM_PORT fallback below
         if systemctl --user start "$TAC_HOST_PRIMARY_LANE" 2>/dev/null
         then
             local _so_svc_wait=0
@@ -436,10 +605,12 @@ function __so_ensure_llm_running() {
         local _so_active_file=""
         [[ -f "$ACTIVE_LLM_FILE" ]] && _so_active_file=$(< "$ACTIVE_LLM_FILE")
         local _so_entry=""
-        if [[ -n "$_so_active_file" ]] && ! _so_entry=$(__llm_active_entry 2>/dev/null)
-        then
-            _so_entry=""
-            __tac_info "Local LLM" "[registry lookup failed for ${_so_active_file} — model name not shown]" "$C_Dim"
+        if [[ -n "$_so_active_file" ]]; then
+            # swallow-ok: active-entry lookup failure is logged immediately below
+            if ! _so_entry=$(__llm_active_entry 2>/dev/null); then
+                _so_entry=""
+                __tac_info "Local LLM" "[registry lookup failed for ${_so_active_file} — model name not shown]" "$C_Dim"
+            fi
         fi
         if [[ -n "$_so_active_file" && -n "$_so_entry" ]]
         then
@@ -454,6 +625,7 @@ function __so_ensure_llm_running() {
 
     # LLM not running — resolve default and start it
     local _so_def_file=""
+    # swallow-ok: default-model lookup failure is reported and falls back to registry below
     if ! _so_def_file=$(__llm_default_file 2>/dev/null)
     then
         _so_def_file=""
@@ -463,6 +635,7 @@ function __so_ensure_llm_running() {
     # If no default is set, auto-select the first model from the registry
     if [[ -z "$_so_def_file" && -f "$LLM_REGISTRY" ]]
     then
+        # swallow-ok: unreadable registry file leaves _so_def_file empty and triggers clear error below
         _so_def_file=$(awk -F'|' 'NR>1 && $1 ~ /^[0-9]+$/ && $3!="" {print $3; exit}' "$LLM_REGISTRY" 2>/dev/null)
     fi
 
@@ -478,6 +651,7 @@ function __so_ensure_llm_running() {
     local _so_model_num=""
     local _so_model_name
     local _so_def_entry=""
+    # swallow-ok: entry lookup failure is logged and falls back to first row below
     if ! _so_def_entry=$(__llm_registry_entry_by_file "$_so_def_file" 2>/dev/null)
     then
         _so_def_entry=""
@@ -492,6 +666,7 @@ function __so_ensure_llm_running() {
     if [[ -z "$_so_model_num" && -f "$LLM_REGISTRY" ]]
     then
         local _so_first_entry=""
+        # swallow-ok: unreadable registry leaves _so_model_num empty for clear error below
         _so_first_entry=$(awk -F'|' 'NR>1 && $1 ~ /^[0-9]+$/ {print; exit}' "$LLM_REGISTRY" 2>/dev/null)
         if [[ -n "$_so_first_entry" ]]
         then
@@ -509,6 +684,7 @@ function __so_ensure_llm_running() {
 
     # Enable GPU persistence mode before starting the model.  Best-effort: a
     # failure costs load time, not correctness, but it is reported.
+    # swallow-ok: persistence-mode hint failure is reported immediately below
     if ! wake 2>/dev/null
     then
         __tac_info "Local LLM" "[GPU persistence mode not set — starting anyway]" "$C_Dim"
@@ -529,6 +705,7 @@ function __so_ensure_llm_running() {
 
     # Live VRAM after model load
     local _so_vram
+    # swallow-ok: optional VRAM summary is omitted cleanly if nvidia-smi is unavailable
     _so_vram=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     if [[ -n "$_so_vram" ]]; then
         local _so_vused _so_vtotal
@@ -577,7 +754,9 @@ function __so_start_stall() {
         return 1
     fi
 
+    # swallow-ok: unavailable NRestarts counter falls back to 0 cleanly
     _restarts_now=$(systemctl --user show -p NRestarts --value "$_svc" 2>/dev/null || echo 0)
+    # swallow-ok: unavailable SubState reads empty cleanly
     _sub_state=$(systemctl --user show -p SubState --value "$_svc" 2>/dev/null)
 
     if (( _restarts_now > _restarts_before + 1 ))
@@ -623,6 +802,7 @@ function __so_start_gateway() {
     # a healthy-but-slow gateway. Budget now covers a real cold start.
     local ready=0 elapsed=0 max_wait=300
     local _restarts_before _spin_chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+    # swallow-ok: unavailable initial NRestarts defaults to 0 cleanly
     _restarts_before=$(systemctl --user show -p NRestarts --value "$_svc" 2>/dev/null || echo 0)
 
     while (( elapsed < max_wait ))
@@ -648,9 +828,11 @@ function __so_start_gateway() {
 
         # Only shorten the budget if the unit has genuinely gone away; a healthy
         # gateway that is merely slow to bind must keep the full budget.
-        if (( elapsed == 15 && !ready )) && ! systemctl --user is-active --quiet "$_svc" 2>/dev/null
-        then
-            max_wait=30
+        if (( elapsed == 15 && !ready )); then
+            # swallow-ok: inactive unit shortens wait budget from 300s to 30s
+            if ! systemctl --user is-active --quiet "$_svc" 2>/dev/null; then
+                max_wait=30
+            fi
         fi
     done
     printf '\r%s\r' "$(printf '%*s' 40 '')"
@@ -660,7 +842,9 @@ function __so_start_gateway() {
     then
         __tac_info "Gateway" "[ONLINE] (port $OC_PORT, ${elapsed}s)" "$C_Success"
         return 0
-    elif systemctl --user is-active --quiet "$_svc" 2>/dev/null
+    fi
+    # swallow-ok: inactive or unreadable unit falls directly to FAILED diagnostics below
+    if systemctl --user is-active --quiet "$_svc" 2>/dev/null
     then
         # Final grace check to avoid false negatives on slow bind/port probe races.
         local _grace_s=0 _grace_max=45
@@ -671,6 +855,7 @@ function __so_start_gateway() {
                 __tac_info "Gateway" "[ONLINE] (port $OC_PORT, $((elapsed + _grace_s))s)" "$C_Success"
                 return 0
             fi
+            # swallow-ok: journal unavailable leaves grace poll waiting for port or timeout
             if journalctl --user -u "$_svc" --no-pager -n 30 --output=cat 2>/dev/null | grep -q 'ready ('
             then
                 __tac_info "Gateway" "[ONLINE — READY SIGNAL]" "$C_Success"
@@ -705,9 +890,11 @@ function __so_start_gateway() {
 function __so_ensure_shell_env() {
     local _cfg="$OC_ROOT/openclaw.json"
     [[ -f "$_cfg" ]] || return 0
-    if command -v jq >/dev/null 2>&1 \
-        && [[ "$(jq -r '.env.shellEnv.enabled // false' "$_cfg" 2>/dev/null)" == "true" ]]; then
-        return 0
+    if command -v jq >/dev/null 2>&1; then
+        # swallow-ok: missing or malformed config falls through to openclaw config set
+        if [[ "$(jq -r '.env.shellEnv.enabled // false' "$_cfg" 2>/dev/null)" == "true" ]]; then
+            return 0
+        fi
     fi
     if openclaw config set env.shellEnv.enabled true >/dev/null 2>&1; then
         __tac_info "Gateway" "[enabled env.shellEnv fallback (worker secret resolution)]" "$C_Success"
@@ -785,8 +972,8 @@ function __so_gateway_phase() {
                 # a cold start is that start being slow, not a serving gateway degraded.
                 [[ "$_serving" == "1" ]] && _degraded="$_line" ;;
         esac
-    done < <(journalctl --user -u "$_svc" --since '-15 min' --no-pager --output=cat 2>/dev/null \
-        | grep -E "$_pat")
+    # swallow-ok: unavailable journal yields 'unknown' phase cleanly
+    done < <(journalctl --user -u "$_svc" --since '-15 min' --no-pager --output=cat 2>/dev/null | grep -E "$_pat")
 
     # A drain or a cold start OUTRANKS a concurrent warning.  A draining gateway still
     # COMPLETES the requests admitted before the SIGTERM (so a '[ws] … res' line
@@ -1021,6 +1208,7 @@ function so() {
     __so_ensure_shell_env
     local _svc="openclaw-gateway.service"
     local _ts_serve_active=0
+    local _ts_serve_denied=0
     local _gateway_already_running=0
 
     # Check if gateway is already running
@@ -1035,15 +1223,26 @@ function so() {
         # __so_health_gate; this is the wiring, and its row is what the operator acts on.
         __so_health_gate "$_svc" || return 1
         # Check if LLM is also running.  The LLM the gateway consumes is the
-        # production lane on LLM_SERVICE_PORT; testing LLM_PORT here (the legacy
-        # registry-managed fallback port) meant this early return essentially
-        # never fired.  LLM_PORT stays the fallback for a box running that path.
-        local _so_llm_port="${LLM_SERVICE_PORT:-18081}"
-        __test_port "$_so_llm_port" || _so_llm_port="${LLM_PORT:-8081}"
+        # production lane on LLM_SERVICE_PORT.
+        # No literal fallback (2026-12-16, AGENTS.md §1): the production lane's port belongs to
+        # the box profile (asus 18091, dell 18081).  Unresolved means this box has not been
+        # identified, so the row says so and `so` refuses — probing the other box's lane reported
+        # a false "offline" on 2026-12-16 and sent the diagnosis to a missing model store.
+        local _so_llm_port="${LLM_SERVICE_PORT:-}"
+        if [[ -z "$_so_llm_port" ]]
+        then
+            __tac_info "Local LLM" "[unknown — no box profile matched; set LLM_SERVICE_PORT]" "$C_Warning"
+            return 1
+        fi
         if __llm_server_running && __test_port "$_so_llm_port"
         then
             __tac_info "Local LLM" "[RUNNING on PORT $_so_llm_port]" "$C_Success"
             __tac_info "Gateway" "[RUNNING on PORT $OC_PORT]" "$C_Success"
+            # This path returns at once, so without this call an all-green box showed one
+            # port and no idea what else was resident (measured 2026-12-14: two lanes up,
+            # one row).  Same inventory as the start path: other lanes by role and port,
+            # then the count.
+            __so_llm_lane_inventory
             # A reverted guard patch is a silent-reversion surface, so it is reported on
             # this all-green path too — exactly where the operator sees nothing wrong.
             # Both calls are needed: this early return is reached before the one at the
@@ -1072,8 +1271,9 @@ function so() {
         # Pre-flight: cycle Tailscale Serve if conflicting
         __so_cycle_tailscale_serve "$OC_PORT"
 
-        # Set trap to restore Tailscale Serve on early exit
-        if (( _ts_serve_active ))
+        # Set trap to restore Tailscale Serve on early exit.  Restore only what we
+        # actually turned off: with no sudo credential the value is still tailscale's.
+        if (( _ts_serve_active && ! _ts_serve_denied ))
         then
             trap 'sudo -n tailscale serve --bg "http://127.0.0.1:$OC_PORT" >/dev/null 2>&1; trap - EXIT' EXIT
         fi
@@ -1097,10 +1297,17 @@ function so() {
         fi
 
         # Restore Tailscale Serve if we cycled it
-        if (( _ts_serve_active ))
+        if (( _ts_serve_active && ! _ts_serve_denied ))
         then
-            sudo -n tailscale serve --bg "http://127.0.0.1:$OC_PORT" >/dev/null 2>&1 \
-                && __tac_info "Tailscale Serve" "[RESTORED]" "$C_Success"
+            local _restore_err=""
+            if _restore_err=$(sudo -n tailscale serve --bg "http://127.0.0.1:$OC_PORT" 2>&1)
+            then
+                __tac_info "Tailscale Serve" "[RESTORED]" "$C_Success"
+            else
+                # Report, never swallow: the route we turned off stays off, and the
+                # one line that says why was previously discarded.
+                __tac_info "Tailscale Serve" "[NOT RESTORED — ${_restore_err%%$'\n'*}]" "$C_Error"
+            fi
             # Clear the EXIT trap now that we've restored manually
             trap - EXIT
         fi
@@ -1121,6 +1328,7 @@ function so() {
     # Show configured default ACP agent (always, regardless of whether gateway
     # was already running or just started)
     local _so_default_agent
+    # swallow-ok: optional default agent display omitted if openclaw.json cannot be parsed
     _so_default_agent=$(jq -r '.acp.defaultAgent // empty' "$OC_ROOT/openclaw.json" 2>/dev/null)
     if [[ -n "$_so_default_agent" ]]; then
         __tac_info "Default Agent" "${_so_default_agent}" "$C_Highlight"
@@ -1144,9 +1352,12 @@ function __so_ensure_default_agent_session() {
     # shell never tracks a background job (no [N] PID noise).
     (bash -c '
         # Check if any sessions exist (with timeout to prevent hanging)
-        _session_count=$(timeout -k 5 10 openclaw sessions --all-agents --json 2>/dev/null | jq -r '\''
-            (if type=="array" then . elif (.sessions?) then .sessions elif (.items?) then .items else . end)
-            | length'\'' 2>/dev/null)
+        _jq_len="(if type==\"array\" then . elif (.sessions?) then .sessions "
+        _jq_len+="elif (.items?) then .items else . end) | length"
+        # swallow-ok: openclaw CLI error or timeout defaults session count to 0 cleanly
+        _sessions_raw=$(timeout -k 5 10 openclaw sessions --all-agents --json 2>/dev/null)
+        # swallow-ok: invalid JSON defaults _session_count to 0 below
+        _session_count=$(printf "%s" "$_sessions_raw" | jq -r "$_jq_len" 2>/dev/null)
 
         # Validate numeric output — guard against jq failure or partial output
         if ! [[ "$_session_count" =~ ^[0-9]+$ ]]; then
@@ -1175,15 +1386,13 @@ function __so_check_win_port() {
     # Only meaningful under WSL with access to PowerShell
     command -v powershell.exe &>/dev/null || return 1
 
-    local _win_holder _win_proc_name
-    _win_holder=$(timeout 5 powershell.exe -NoProfile -NonInteractive -Command "
-        \$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue \
-            | Select-Object -First 1
-        if (\$c) {
-            \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue
-            '{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess
-        }
-    " 2>/dev/null | tr -d '\r')
+    local _win_holder _win_proc_name _ps_cmd
+    _ps_cmd="\$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue"
+    _ps_cmd+=" | Select-Object -First 1; "
+    _ps_cmd+="if (\$c) { \$p = Get-Process -Id \$c.OwningProcess -ErrorAction SilentlyContinue; "
+    _ps_cmd+="'{0}|{1}' -f \$p.ProcessName, \$c.OwningProcess }"
+    # swallow-ok: PowerShell interop timeout/failure yields empty holder cleanly
+    _win_holder=$(timeout 5 powershell.exe -NoProfile -NonInteractive -Command "$_ps_cmd" 2>/dev/null | tr -d '\r')
 
     [[ -z "$_win_holder" ]] && return 1
 
@@ -1220,11 +1429,11 @@ function __so_check_win_port() {
         timeout 5 taskkill.exe /PID "$_pid_only" /F &>/dev/null
         sleep 1
         # Verify the port is now free
-        local _still_held
-        _still_held=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "
-            \$c = Get-NetTCPConnection -LocalPort $_port -State Listen -ErrorAction SilentlyContinue
-            if (\$c) { 'yes' }
-        " 2>/dev/null | tr -d '\r')
+        local _still_held _ps_chk
+        _ps_chk="\$c = Get-NetTCPConnection -LocalPort $_port -State Listen "
+        _ps_chk+="-ErrorAction SilentlyContinue; if (\$c) { 'yes' }"
+        # swallow-ok: PowerShell verification probe failure reads as unknown and clears block safely
+        _still_held=$(timeout 3 powershell.exe -NoProfile -NonInteractive -Command "$_ps_chk" 2>/dev/null | tr -d '\r')
         if [[ "$_still_held" == "yes" ]]
         then
             __tac_info "Gateway" "[PORT ${_port} STILL BLOCKED]" "$C_Error"

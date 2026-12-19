@@ -60,7 +60,29 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 35
+# Module Version: 38
+#   v38 (2026-12-16): a STORED PLAN is narrowed before it replays.
+#     Measured: row 4 was in the plan as untuned when a run started at 15:23; it certified during
+#     that run in 10 cycles; the stored plan still named it, so the replay at 15:50 re-ran the
+#     same model by file name for 15 more cycles and failed.  `derive_rows` would never have
+#     selected it (`autotuned=yes`, certified, p2_tps not above tps) — `run_plan` replayed the
+#     plan as written (`if [[ ! -f "$PLAN" ]]` …) and never asked.
+#     `narrow_plan_to_owed` now applies derive_rows' own terminal-state rule to the rows a plan
+#     already carries: `unacceptable` is done, `indicative` is owed, `yes`/`slow` is done unless
+#     p2 outranks tps.  A NUMBER resolves to its file name once, exactly as the row loop does.
+#     A registry that cannot be read KEEPS the row — keeping it re-measures one row, dropping it
+#     loses work silently.  A plan that empties is removed and said so, so the campaign reports
+#     complete instead of handing an empty list to the entry point.
+#   v37 (2026-12-10): pause cleanly on transient contention refusals (`rc=7` CI in flight and
+#     `rc=5` foreign tenant) in `continue_after` BEFORE `apply_indicative_cap` so unmeasured
+#     contention never burns the indicative retry cap (and `rc=7` schedules retry); export
+#     `AUTOTUNE_AUTO_RESTART=0` alongside `AUTOTUNE_QUIET_GATE_PASSED=1` so `autotune-resume.sh`
+#     keeps ownership of restart decisions.
+#   v36 (2026-12-04): the row reads follow gguf_ctx (8) — ctx 9, tps 18, autotuned 19,
+#     p2_tps 26, meas_state 45 — so a pre-gguf_ctx registry is not read one field off.
+#     Carries a peer lane's plan-row resolution: a NUMERIC plan row resolves to its file
+#     NAME once before the existence test, and an unresolvable number is a NAMED refusal
+#     rather than a quiet drop.  That hunk is theirs; it is disclosed here, not folded.
 #   v35 (2026-11-19): derive_rows() treats autotuned=slow (when meas_state != indicative) and
 #   meas_state=unacceptable as terminal states, matching bin/autotune-rows.sh,
 #   scripts/run-autotune-batch.sh, and scope_rows().  Fixes multi-boot re-tuning loops on
@@ -425,8 +447,8 @@ derive_rows() {
         $1 ~ /^[0-9]+$/ && NF > 1 {
             if (tolower($6) ~ /embedding/) next
             if (parked != "" && $3 ~ ("^(" parked ")$")) next
-            if ($44 == "unacceptable") next
-            t = $17 + 0; p = $25 + 0
+            if ($45 == "unacceptable") next
+            t = $18 + 0; p = $26 + 0
             # A ruled NEW QUANT stays in BY NAME - but only while it is not certified (v6).  Pinning it
             # unconditionally re-measured law-chat-Q2_K and Spark-X2.5-4B on EVERY boot after both had
             # certified, about 40 of the 60-cycle boot budget (measured 2026-10-16).
@@ -441,9 +463,9 @@ derive_rows() {
             # such row that IS owed is MemSFT, and it is owed BY NAME through NEW_QUANTS.
             # Both "yes" and "slow" are terminal (matching bin/autotune-rows.sh and
             # scripts/run-autotune-batch.sh) unless meas_state is "indicative" or p2_tps > tps.
-            if (($18 != "yes" && $18 != "slow") || (p > t && t > 0) || $44 == "indicative") { print $3; next }
+            if (($19 != "yes" && $19 != "slow") || (p > t && t > 0) || $45 == "indicative") { print $3; next }
             # A ruled NEW QUANT is owed while its measurement is not certified, whatever its state.
-            if ($3 ~ ("^(" nq ")$") && $44 != "certified") print $3
+            if ($3 ~ ("^(" nq ")$") && $45 != "certified") print $3
         }' "$REGISTRY" | sort -u
 }
 
@@ -457,7 +479,7 @@ scope_rows() {
         NR == FNR {
             # `unacceptable` is TERMINAL too: a row capped by apply_indicative_cap is recorded,
             # not owed, so the scope cannot put it back into the plan.
-            if ($1 ~ /^[0-9]+$/ && NF > 1 && ($44 == "certified" || $44 == "unacceptable")) done[$3] = 1
+            if ($1 ~ /^[0-9]+$/ && NF > 1 && ($45 == "certified" || $45 == "unacceptable")) done[$3] = 1
             next
         }
         $0 == "" { next }
@@ -476,7 +498,7 @@ scope_rows() {
 # the armed 13:48 restart rebooted the box to re-run rows it could not load anyway.
 certified_count() {
     [[ -r "$REGISTRY" ]] || { printf '0'; return 0; }
-    awk -F'|' '$44 == "certified" { n++ } END { print n + 0 }' "$REGISTRY"
+    awk -F'|' '$45 == "certified" { n++ } END { print n + 0 }' "$REGISTRY"
 }
 
 # retired_reason <model file> — the tombstone's own reason for a row, or exit 1 when it is not
@@ -1000,11 +1022,11 @@ apply_indicative_cap() {
         }
         /^#/ { print; next }
         NF > 1 && $1 ~ /^[0-9]+$/ {
-            if (owed[$3] && $44 == "indicative") {
+            if (owed[$3] && $45 == "indicative") {
                 n = old[$3] + 1
                 printf "%s %d\n", $3, n > newstreak
                 if (n >= cap) {
-                    $44 = "unacceptable"
+                    $45 = "unacceptable"
                     # stderr, NOT stdout: stdout is the rewritten registry temp.
                     printf "cap: %s failed the drift gate %d times - meas_state=unacceptable\n", $3, n > "/dev/stderr"
                 }
@@ -1043,6 +1065,19 @@ continue_after() {
         # plan, or the campaign cannot resume without a hand re-plan (v7).
         write_plan || return "$EXIT_PAUSED"
         return "$EXIT_ADAPTER"
+    fi
+    if (( _rc == 7 )); then
+        printf 'not arming restart: chunk refused because CI was in flight (rc=7) —'
+        printf ' %s row(s) stay owed without charging the indicative cap\n' "$_before"
+        write_plan || return "$EXIT_PAUSED"
+        schedule_retry
+        return "$EXIT_PAUSED"
+    fi
+    if (( _rc == 5 )); then
+        printf 'not arming restart: chunk refused because a foreign tenant held the GPU (rc=5) —'
+        printf ' %s row(s) stay owed without charging the indicative cap\n' "$_before"
+        write_plan || return "$EXIT_PAUSED"
+        return "$EXIT_PAUSED"
     fi
     # v7: KEEP GOING while rows are owed.  This used to advance only on the exit-4 budget halt, and
     # only when the remainder SHRANK - which contradicted Wayne's own ruling that the INDICATIVE rows
@@ -1092,6 +1127,59 @@ _on_signal() {
     exit "$EXIT_PAUSED"
 }
 
+# narrow_plan_to_owed — drop plan rows the registry now reports as DONE, in place.
+#
+# Measured 2026-12-16: row 4 was in the plan as untuned when a run started at 15:23; it certified
+# during that run (10 cycles); the stored plan still named it, so the replay at 15:50 re-ran the
+# same model by name for 15 more cycles and failed.  derive_rows would never have selected it —
+# the replay path never asked.  The terminal-state test here is derive_rows' own: `unacceptable`
+# is done, `indicative` is owed, and `yes`/`slow` is done unless p2 outranks tps.
+#
+# A row is keyed the way the row loop keys it: a NUMBER resolves to its registry file name once.
+# When the registry cannot be read the row is KEPT — keeping it re-measures one row, dropping it
+# loses the work silently.  A plan that empties is REMOVED and said so, so the caller reports
+# "nothing to resume" instead of handing an empty list to the entry point.
+narrow_plan_to_owed() {
+    [[ -r "$REGISTRY" && -s "$PLAN" ]] || return 0
+    local _owed _narrowed="" _dropped=0 _p_row _p_file
+    # THE CANONICAL SELECTION, NOT A SECOND COPY OF IT.  A hand-written copy of the owed/terminal
+    # rule drifts from derive_rows the moment either changes, and on 2026-12-16 it dropped a row
+    # derive_rows keeps — which is the same two-copies-one-patched failure this session kept
+    # finding.  Ask the derivation itself which rows are owed.
+    # swallow-ok: a failed derivation leaves _owed empty, and the test below keeps the plan
+    _owed="$(derive_rows 2>/dev/null)" || _owed=""
+    # Nothing derived means the question cannot be answered (unreadable registry, unparseable
+    # fields).  Keep the plan: re-measuring one row costs cycles, silently dropping it costs the
+    # work and reads as a completed campaign.
+    [[ -n "$_owed" ]] || return 0
+    while IFS= read -r _p_row; do
+        [[ -n "$_p_row" ]] || continue
+        _p_file="$_p_row"
+        if [[ "$_p_row" =~ ^[0-9]+$ ]]; then
+            # swallow-ok: an unresolvable number keeps its NUMBER; the row loop reports it by name
+            _p_file="$(awk -F'|' -v n="$_p_row" '$1 == n {print $3; exit}' "$REGISTRY" 2>/dev/null)"
+            [[ -n "$_p_file" ]] || { _narrowed+="$_p_row"$'\n'; continue; }
+        fi
+        if grep -qxF -- "$_p_file" <<< "$_owed"; then
+            _narrowed+="$_p_row"$'\n'
+        else
+            printf 'plan row %s (%s) is already done — dropping it from the replay\n' \
+                "$_p_row" "$_p_file"
+            _dropped=$(( _dropped + 1 ))
+        fi
+    done < "$PLAN"
+    (( _dropped > 0 )) || return 0
+    if [[ -z "${_narrowed//[$'\n']/}" ]]; then
+        printf 'the plan named only completed rows (%s dropped) — nothing to resume\n' "$_dropped"
+        printf '  the plan is removed; re-derive with --plan when you want more measured\n'
+        rm -f -- "$PLAN"
+        return 0
+    fi
+    printf '%s\n' "${_narrowed%$'\n'}" > "$PLAN"
+    printf 'narrowed the plan to %s row(s) — %s completed row(s) dropped\n' \
+        "$(wc -l < "$PLAN")" "$_dropped"
+}
+
 # Run the plan: drop a row whose model file is gone (an unloadable row still burns
 # CUDA cycles walking ctx - see the load-failure note), claim the plan, hand over.
 run_plan() {
@@ -1133,12 +1221,43 @@ run_plan() {
         printf 'ERROR: entry point not executable: %s\n' "$ENTRY"
         return "$EXIT_FAILED"
     fi
+    # A STORED PLAN IS NARROWED BEFORE IT REPLAYS (v38) — see narrow_plan_to_owed, which owns the
+    # terminal-state rule and the reasons it exists.  A plan that empties is removed there, so the
+    # check below reports "nothing to resume" rather than handing an empty list onward.
+    narrow_plan_to_owed
+    if [[ ! -f "$PLAN" ]]; then
+        printf 'the plan named only completed rows — the campaign is complete\n'
+        return 0
+    fi
     while IFS= read -r _row; do
         [[ -n "$_row" ]] || continue
-        if [[ -f "$MODEL_DIR/$_row" ]]; then
-            _kept+=("$_row")
+        # A row is a FILE NAME or a ROW NUMBER.  The caller contract (autotune-model.sh)
+        # accepts either, and the batch this loop resumes was launched with NUMBERS
+        # (measured 2026-12-04: plan = `1 5 13 15 16 17`, all six present as .gguf, and
+        # every one read "no such model file" because the test was `-f $MODEL_DIR/$_row`
+        # on a number -- six drops, "nothing runnable", rc=1, while a live chunk ran row 1
+        # at 3.49 tps).  Resolve a numeric row to its file NAME for the existence test;
+        # a name is used as given.  Resolve ONCE so a rescan cannot move it mid-loop.
+        local _rfile="$_row"
+        if [[ "$_row" =~ ^[0-9]+$ ]]; then
+            # swallow-ok: an unreadable registry leaves _rfile empty; the guard below refuses with a NAMED error
+            _rfile="$(awk -F'|' -v n="$_row" '$1 == n {print $3; exit}' "$REGISTRY" 2>/dev/null)"
+            if [[ -z "$_rfile" ]]; then
+                # A number the registry cannot resolve is a refusal, never a quiet drop:
+                # "could not ask" is not "the row is gone".
+                printf 'ERROR: plan row %s is a NUMBER the registry %s cannot resolve\n' \
+                    "$_row" "$REGISTRY"
+                return "$EXIT_FAILED"
+            fi
+        fi
+        if [[ -f "$MODEL_DIR/$_rfile" ]]; then
+            # Hand the entry point the FILE NAME, not the number: the name is the row's
+            # definitive identity and survives a `model scan` renumber, which is the rule
+            # autotune-model.sh already states ("Numbers are still accepted ... resolves them
+            # once and then works from the file name throughout").
+            _kept+=("$_rfile")
         else
-            printf 'dropping %s: no such model file under %s\n' "$_row" "$MODEL_DIR"
+            printf 'dropping %s: no such model file under %s\n' "$_rfile" "$MODEL_DIR"
             _missing=$(( _missing + 1 ))
         fi
     done < "$PLAN"
@@ -1185,7 +1304,7 @@ run_plan() {
     # away by replacing this process with the chunk.
     # Already gated: autotune-resume.service execs the quiet-gate, which asks once. Tell the
     # entry point so it does not ask a second time and refuse a chunk this arm approved.
-    AUTOTUNE_QUIET_GATE_PASSED=1 "$ENTRY" "${_kept[@]}" || _rc=$?
+    AUTOTUNE_AUTO_RESTART=0 AUTOTUNE_QUIET_GATE_PASSED=1 "$ENTRY" "${_kept[@]}" || _rc=$?
     printf 'entry point exited %s after %s row(s) were handed to it\n' "$_rc" "${#_kept[@]}"
     # RETIRE before deciding: the exit code HAS been read, so this run is no longer an
     # interrupted one however continue_after resolves it.  A stall that stops for a person

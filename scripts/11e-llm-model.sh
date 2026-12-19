@@ -1,7 +1,415 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 147
+# Module Version: 221
+#   v220 (2026-12-19): own-shell serve marker no longer wedges the next
+#     model use/stop from that shell (GGUF claim stamps the interactive
+#     shell pid; claim refused its own hold, stop would not release it —
+#     Wayne had to rm the marker by hand). Active pointer re-asserted
+#     before the ONLINE witness kills a healthy server: Basalt->GGUF
+#     restore loaded in ~179s then failed the witness and was stopped.
+#   v219 (2026-12-19): Basalt preflight recognises a class-less legacy
+#     pytest holder as batch — a queued CI run from a pre-class commit
+#     writes no class= field, and reading that as measure starved
+#     `model use 5` behind CI again (Wayne, main 385a77d5).
+#   v218 (2026-12-19): OpenCL library resolved via ldconfig, arch-neutral,
+#     refusing by name if absent (was an x86_64 literal in shared code);
+#     renumbered over the lock-class v216/v217 on merge with main.
+#   v217 (2026-12-19): heavy-job exit codes split (3 busy / 4 measure-in-
+#     serve refusal) named at the build steps; the rebuild quiet gate asks
+#     explicit --class measure --status (both locks), plain --status being
+#     main-only for legacy parsers.  The ~1506 HEAVY_JOB_HELD check is a
+#     diagnostic note, not a measurement entry — left as is, by design.
+#   v216 (2026-12-19): Basalt serve preflight is class-aware — a batch
+#     holder (CI pytest) no longer refuses model use; only a measure
+#     holder on the main lock or another serve on the serve lock does.
+#   v214 (2026-12-18): Basalt /health probe matches the real json.dumps
+#     shape ('"loaded": true', space after colon) and rejects loading.
+#     PR #16 validation 4: server loaded in 11.7 s, probe waited 240 s.
+#   v209 (2026-12-18): model use on a Basalt row passes --serve and stdin
+#     /dev/null; GGUF card claim stamps purpose=serve in the suspend marker.
+#   v208 (2026-12-18): Basalt use preflights the heavy-job lock and records
+#     the real session-leader pid.  PR #16 hardware validation 2: the lane
+#     waited behind an unrelated heavy-job holder until the 240 s load
+#     timeout, and setsid had forked, so the recorded pid was its dead
+#     parent — timeout cleanup signalled nothing and orphaned the waiting
+#     wrapper.  Now a BUSY lock refuses up front naming the holder (the
+#     production lane is stood down by the measurement window only AFTER
+#     the lock is held, never before it), the leader writes its own pid,
+#     and stop/timeout signal the whole process group.
+#   v207 (2026-12-18): scan reports its .basalt outcome visibly — registered
+#     count, or each skip reason (host profile, in-flight, flat duplicate,
+#     unreadable size) — never silence.  PR #16 hardware validation: Wayne
+#     checked out the branch in a shell whose `model` function was sourced
+#     before the checkout, so the old scan ran and the pack stayed invisible
+#     with no line explaining anything; docs now state the reload step
+#     (`reload` / exec bash) after checkout/pull, and a reloaded scan names
+#     what it did with every pack it found.
+#   v206 (2026-12-18): .basalt packs are first-class registry rows (Wayne:
+#     "model scan should see .basalt packs and be able to set it as an active
+#     model").  Scan discovers *.basalt under the store on the Spark/aarch64
+#     host profile only, tagged backend=basalt (col 15, the engine column)
+#     with pack_sha256 (52) recorded without hashing 33 GiB per scan;
+#     `model list` shows an ENGINE column; `model use N` on a Basalt row
+#     validates host/pack/binary (and the recorded hash only under
+#     BASALT_VERIFY_SHA256=1) BEFORE touching the active pointer, then serves
+#     through bin/basalt-lane.sh in the background and flags the row active
+#     only once /health reports loaded.  `model stop`, and `model use` on a
+#     GGUF row, stop the lane first (its trap restores the production lane).
+#     Bench/autotune/recommend never select a Basalt row: llama.cpp,
+#     llama-bench and the depth probe cannot read the container.
+#   v205 (2026-12-13): delegate __model_mmproj_compatible GGUF header metadata validation to
+#     typed Pydantic helper tools/gguf_projector.py cleanly instead of inline heredoc Python.
+#   v204 (2026-12-13): classify all 44 remaining swallow sites and flatten multiline
+#     continuations into clean helpers/arrays with zero continuation comments.
+#   v203 (2026-12-13): __model_launch_reasoning_flags appends --reasoning-budget 96 for qwen4*
+#     hybrid-thinking rows (overridable via LLAMA_REASONING_BUDGET=<int|off>) so serve and bench
+#     paths preserve output formatting without starving 256-token probes into CODE_EMPTY.
+#   v202 (2026-12-12): __llm_build asks for NCCL only when the box has more than one CUDA device,
+#     because the recipe passed -DGGML_CUDA_NCCL=ON unconditionally and every single-card
+#     configure printed "Warning: NCCL not found" - a request nothing could satisfy.
+#     LLAMA_CUDA_NCCL=ON|OFF overrides the count.
+#     llm-build also learns LLAMA_SRC, the checkout to pull and compile, separate from LLAMA_ROOT
+#     (the tree's parent): this box clones under github-wsl and builds under ~/llama.cpp.  It
+#     defaults to LLAMA_ROOT live, so a box with one root is untouched; a tree inside a DIFFERENT
+#     source checkout is refused.  This retires the separate tools/build-box.sh recipe.
+#   v201 (2026-12-11): __model_is_embedding no longer reads `dd | grep -qa` under
+#     `set -o pipefail` (tac-exec sets it): grep's early exit SIGPIPEs dd and the pipeline
+#     reported dd's 141, so an embedding export was never recognised and the scan
+#     registered harrier-oss-v1-0.6b as a chat row.  Read the window first instead.
+#   v200 (2026-12-11): `model download` lands at the store's `<model>/<QUANT>/` convention
+#     through tools/hf_local.py (shared with the `hf` wrapper and llm-pull); a name that
+#     cannot be named is a FAIL row with the reason, never a flat or cache download.
+#     HF_HOME/HF_HUB_CACHE default to the model store, not ~/hf_cache, so a bare
+#     huggingface_hub call still lands inside it.
+#   v199 (2026-12-11): `model bench --check` names the lock holder again.  The owner read
+#     was `$(< "$lock" 2>/dev/null) || owner=""`: bash's `$(<file)` fast path needs the
+#     substitution to be exactly `< file`, so the redirect made it a null command that
+#     substituted EMPTY and exited 0 — the fallback never ran and a lock body naming pid
+#     304907 printed "lock held by PID unknown".  It now reads the first line with
+#     `IFS= read -r`, keeping the value even without a trailing newline.
+#   v198 (2026-12-11): `model scan` collapses its routine skips (under the 300 MB floor,
+#     multimodal projector, speculative draft head, embedding) into ONE counted summary
+#     line instead of a line per file — a HuggingFace snapshot tree held dozens of them and
+#     buried the found models.  In-flight and incomplete-split warnings still print per file.
+#   v197 (2026-12-11): ONE header per file.  The module's history was being kept as
+#     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
+#     version drifted from the canonical total; tests/unit/11-module-versions.bats
+#     refuses it.  Each duplicate header is now its `#   vNN (date):` entry, unchanged.
+#   v196 (2026-12-10): extract benchmark engine, eval harness, timeout wrapper,
+#     and bench history/diff/trend into scripts/11g-llm-bench.sh (with lazy source
+#     fallback when 11e is sourced standalone).
+#   v195 (2026-12-10): harden `__model_bench` and dispatch: validate selectors and run
+#     `_tac_ci_gate` before stopping watchdog or acquiring suspend; restore watchdog inside
+#     `__bench_cleanup`; propagate clean-room/CI rc (`5`/`7`) and `autotune all` rc (`3`/`4`/`5`/`7`);
+#     keep `b_notes` aligned on `FAIL_HARNESS`/`FAIL_AUTOTUNE`; stop auto-restarting WSL mid-bench on
+#     rc 3 (halt with clean-room restore + return 3); count held runners in summary; probe `.mutex`
+#     with `flock -n` in `model bench --check`.
+#   v194 (2026-12-10): `model bench` asks the CI gate before the clean-room: refuse by
+#     default, or CANCEL/WAIT on the operator's word.  Never measure beside a CI job.
+#   v193 (2026-12-10): the failure reason says WHICH stage the refusal came from.  An
+#     autotuner refusal AFTER the quick scan had measured (10,240/15,360/20,480 probed,
+#     28.75 tps) was reported as "refused BEFORE any launch" and its measurements were
+#     presented as if none had been taken; scripts/autotune-model.sh now stages that
+#     refusal as `guarded` and this arm names it "halted mid-row, after probes that
+#     measured".
+#   v192 (2026-12-10): the bench QUEUE stops after LLM_BENCH_MAX_CONSECUTIVE_FAILURES
+#     (default 2) consecutive autotune failures and returns non-zero, instead of filing the
+#     same failure for every remaining row.  Measured 2026-12-10 12:33-12:47: rows 2-18 of
+#     an 18-row bench each failed with the identical VRAM-baseline refusal for 15 minutes;
+#     a refusal is rc 1, so the existing rc-3 halt never fired.  The row was never
+#     measured, so the cause is the box, not the model — Wayne's 2026-09-10 rule.
+#   v191 (2026-12-10): the store's FULL PATH sits on the header's own row, above the columns.
+#     Every row is recorded relative to it (18 of 18 on this box), so a per-row PATH column
+#     repeated the same directory down the whole table.  Printed from $LLAMA_MODEL_DIR, never
+#     hardcoded; `model info N` still gives one row's full file.  (v190, same day, added that
+#     column; v189 put the path in a separate line — both superseded here.)
+#   v190 (2026-12-10): `model list` gains a PATH column carrying each row's FULL file path.
+#     The registry records a row's file relative to the store (that path is its identity),
+#     and the row's NAME is the GGUF's own general.name, so two copies of the same weights
+#     printed identically with nothing to tell them apart.  PATH is $LLAMA_MODEL_DIR joined
+#     to the recorded name — read from the store, never hardcoded — and --json/--plain are
+#     unchanged.  (v189, same day, put the directory in a header line alone; superseded here
+#     before it was pushed.)
+#   v189 (2026-12-10): `model list` states the ACTIVE DIRECTORY once, above the table.
+#     A row's file is recorded by name only — its identity is the path relative to the
+#     store — so the directory the names live in was absent from the list entirely.
+#     Printed from $LLAMA_MODEL_DIR, so it follows the store rather than hardcoding
+#     /mnt/m/active; `model info N` still prints one model's full file path.
+#   v188 (2026-12-10): wire LLM_BENCH_OUTCOMES_REPEAT into the eval stage.
+#     __bench_eval_outcomes forwards `--repeat N` to tools/llm_outcome_cases.py
+#     and scales both the per-phase and outer row timeouts by N; `model info N`
+#     surfaces `flaky_cases` count when repeated generations flip an outcome.
+#   v187 (2026-12-10): capability rating becomes a first-class bench output.
+#     (1) __bench_eval_enabled flips to ON by default — owner decision
+#     2026-12-10; the v179 opt-in's stray-listener risk is covered by a new
+#     served-model identity guard in __bench_eval_row: the endpoint's reported
+#     id must name this row's .gguf (or be unidentifiable, e.g. an alias) or
+#     the row's eval is skipped with a named note.  --no-eval/LLM_BENCH_EVAL=0
+#     restores speed-only.
+#     (2) `model eval [MODEL...]` and `model bench --eval-only`
+#     (LLM_BENCH_EVAL_ONLY=1): rate capability at the row's RECORDED config —
+#     the auto-autotune block and the burn are skipped, no speed TSV is written
+#     ("EVAL" marks the row), and a clamped card is a note rather than a retry
+#     since correctness is clock-independent.
+#     (3) `model report` — fleet scorecard via tools/llm_selection_report.py
+#     over this box's evals/latest + outcomes; `model info N` shows
+#     eval_accuracy/eval_contract/eval_perf independently (no raw tabs);
+#     `model list` EVAL column shows multi-axis summary (accuracy + ok/cases +
+#     inv/abs flags + contract ratio).  (4) __model_eval_artefact_path locates
+#     outcomes, contract, and perf artefacts by exact name first, then by the
+#     artefact's recorded model id (case-insensitive basename/stem), so a
+#     rescan rename no longer orphans a rating.
+#   v186 (2026-12-10): the bench names a CI-in-flight refusal instead of calling it "the
+#     clean-room refused".  The clean-room now returns 7 when a runner has a job IN FLIGHT
+#     (_tac-bin-lib.sh v49) — the count that printed "0 runner" over a running 105-file suite
+#     at 00:57, 2026-12-10.  rc 7 says wait for CI; every other refusal keeps its message.
+#   v185 (2026-12-10): __bench_row_attempt's out-params reach the caller again.
+#     v157 extracted the row attempt and left the caller with
+#     `_clk_note=$(__bench_row_attempt "$i")` — a command substitution, i.e. a
+#     SUBSHELL — so the function's own `__BENCH_ROW_RC` was assigned inside the
+#     subshell and thrown away.  The caller then read an empty string, and
+#     __bench_rc_reason '' falls to its `*)` arm: every row printed "[Model run
+#     failed for model #N (rc=)]" and was filed with the note "run failed (rc=)".
+#     Measured 2026-12-10 00:57 in bench_20261210_010616.tsv — both rows had
+#     measured (43.2 and 35.9 tps) and both read as failures.
+#     __bench_clock_note now sets __BENCH_CLK_NOTE instead of echoing, the attempt
+#     sets both globals, and the caller invokes it as a plain statement.  An empty
+#     rc can no longer render as a blank either: it prints (rc=unknown), so a lost
+#     code is visible instead of reading as a code that was never set.
+#   v184 (2026-12-09): the eval stage skips its perf phase on a clamped card.
+#     The row's VOID verdict only exists after the runner exits, so eval inside
+#     __bench_run_single_model could not see it; the still-running clock
+#     sampler's .clock-<num>.log is now read before eval, and a median under
+#     LLM_BENCH_CLOCK_FLOOR_PCT sets LLM_BENCH_SKIP_PERF for the row — outcomes
+#     and contract are clock-independent and still recorded, while a depressed
+#     TPS profile can no longer clobber a good evals/latest/ measurement.
+#   v183 (2026-12-09): wrap the v180 lane-stop notice past the 120-column bar —
+#     the §18.3 ratchet counts non-comment lines, and the one-line __tac_info
+#     call had pushed 8.1.8 to 289.  The continuation form matches the calls
+#     around it; no behaviour change.
+#   v182 (2026-12-09): bench hygiene around the eval hand-off.  __bench_rc_reason
+#     sent its operator-facing __tac_info lines to stdout, where the caller's
+#     capture filed them into bench_reason — bracketed noise in every notes
+#     column; they now go to stderr and display live instead.  And
+#     __bench_cleanup unsets the __BENCH_EVAL_* hand-off variables, so a
+#     finished bench leaves nothing exported for whatever runs next.
+#   v181 (2026-12-09): __bench_row_attempt sends the row runner's stdout to stderr.
+#     The per-row capture exists to read the clock verdict alone, but the runner
+#     inherits the substitution's fd1, so the whole burn/eval transcript landed in
+#     _clk_note — non-empty reads as "clamped", every row burned the wait budget
+#     and stamped VOID (measured: bench_20261209_001841.tsv notes held the full
+#     transcript).  >&2 keeps the transcript live for the operator and leaves the
+#     capture carrying only __bench_clock_note's verdict.
+#   v180 (2026-12-09): __model_use_claim_cuda_card disposes of lanes the table does not
+#     name.  Measured 11:02-11:37 that day: 12de1ef3 removed llama-cuda-qwen3coder-30b-chat
+#     from LLAMA_LANE_SPECS ("start it by hand only after stopping Qwen4"); the operator
+#     started it anyway, `model use 2` displaced only what the table named, and Qwen4 died
+#     6.5 s into its load with `cudaMalloc failed` on a 5,936 MiB compute buffer (77,064 MiB
+#     weights+KV + 1,914 MiB MTP draft against 82.1 GiB MemAvailable).  The table is a
+#     DECLARATION; a declaration cannot displace what it deliberately omits.  A census of
+#     resident CUDA servers (shared _tac_vram_holder_identities, cgroup unit, Xe/CPU builds
+#     excluded) now runs after the table loop and stops any unnamed llama-cuda-* unit, or
+#     names and keeps it when it is in LLAMA_LANE_KEEP_UNITS.  Units already displaced or
+#     kept by the table pass are remembered (_displaced) so none is stopped twice.
+#   v179 (2026-12-09): the capability-eval stage is OPT-IN.  Owner decision, 2026-12-09:
+#     a routine `model bench` must be deterministic and must not depend on whatever
+#     answers 127.0.0.1:$LLM_PORT.  Measured the same day: with the stage on by default
+#     it curled a dead :8081, and the per-request knob is 300 s, so a single row could
+#     wait hours — an accidental server on that port would have scored a different model
+#     as if it were this one.  `--eval` / LLM_BENCH_EVAL=1 turns it on; the default is
+#     off, and `--no-eval` still forces it off.
+#   v178 (2026-12-09): the capability eval runs INSIDE the row runner, and the served
+#     model's subshell no longer inherits the caller's stdout.  An eval after
+#     __bench_run_with_timeout returned found the endpoint already stopped by the
+#     runner's exit cleanup (measured 2026-12-09: a reparented orphan the runner
+#     TERM'd), so the eval crosses into the runner as exported definitions plus env
+#     vars and rebuilds the b_* row arrays from the registry.  Like v177's stdin
+#     keeper, the server subshell lives as long as the server, and its inherited fd1
+#     held `model bench`'s per-row capture open; both streams now go to /dev/null.
+#   v177 (2026-12-09): the stdin keeper's stdout goes to /dev/null.  The keeper lives up
+#     to an hour; an orphaned one inherited the caller's fd1, so `model bench`'s row
+#     capture sat in anon_pipe_read until the sleep expired (measured 2026-12-09).
+#   v176 (2026-12-08): `model list` gains an EVAL column — the held-out correctness
+#     accuracy the last bench capability eval recorded for the row
+#     (evals/latest/<safe-file>.outcomes.json), '-' when never evaluated; --json
+#     carries the same figure as eval_accuracy (null when absent).  The column is
+#     measured like the rest: widths come from the rendered rows.
+#   v175 (2026-12-08): `model bench` gains the capability-eval stage.  A row that
+#     reaches a measured rate now also runs three axes against the production
+#     server __model_use launched — tools/llm_benchmark.py (TTFT/prefill/decode
+#     percentiles over config/bench/workloads.jsonl), tools/llm_outcome_cases.py
+#     --run (the 12 held-out right-answer cases), and tools/llm_task_quality.py
+#     on the same legal/agentic probes autotune certifies — because speed alone
+#     cannot say what a model is FOR.  Artefacts persist under
+#     $LLM_STATE_DIR/evals/<run>/ and evals/latest/, with the outcomes copy in
+#     $LLM_STATE_DIR/outcomes/ where tools/llm_selection_report.py already reads;
+#     a per-run evals TSV summarises every row.  Each phase has its own timeout
+#     and skip knob and never aborts the sweep; LLM_BENCH_EVAL=0 or
+#     `model bench --no-eval` restores the speed-only bench.  The registry
+#     schema is untouched — ratings live in artefacts, not columns.
+#   v174 (2026-12-08): `model list`'s legend puts each row marker on its own line under a
+#     blank separator.  One crowded line ("> loaded now    * default    model info N = the
+#     full row …") read as a sentence rather than as two legend entries, which is how a
+#     reader ended up asking what it meant.
+#   v173 (2026-12-08): the table keeps v172's measured widths and folded drift, and
+#     restores the two facts v172 folded away: GGUF (the file's own metadata estimate
+#     of its maximum context, ALWAYS shown beside the certified CTX so "tuned below
+#     the file's ceiling" is visible without decoding a slash pair) and TUNED (yes/no —
+#     whether autotune has run at all, which VERDICT's untuned/unrated pair only
+#     answered to a reader who had memorised the legend).  Owner ask, same day.
+#   v172 (2026-12-08): `model list` measures its own columns.  The rows are rendered
+#     first and every width comes from them, so each header sits over its own column and
+#     the rule matches the table; the previous fixed spec drew a rule wider than the
+#     header and let a long model name push every later field off its column.  The drift
+#     folds into VERDICT ("indicative (drift 59.2%)") — a bare DRIFT column made the
+#     reader pair a number with a consequence — and the GGUF/TUNED/DRIFT columns go,
+#     their facts living in CTX's "tuned/file-max" pair and in the verdict.  The legend
+#     is rewritten to explain each column and what a verdict means, with a blank line
+#     separating it from the table.
+#     Also: the serve path's anti-repetition lookup keyed on a BASENAME while
+#     __llm_registry_field matches the row's `file` column exactly, so `model use` had
+#     been launching with llama.cpp's defaults while the row advertised 1.1/256 — the
+#     same defect autotune-model.sh v191 fixed on the measurement side.  The lookup is
+#     now __model_launch_sampler_flags, keyed on `$file` and testable without an argv.
+#     `model info` also NAMES the evidence behind a non-certified verdict ("why: the
+#     run's two timed samples disagreed by 59.2% (bound 25%)", plus the sample count,
+#     spread and load), and says so plainly when the failing term is not one the schema
+#     carries — a clamped clock or a clean-room that never settled lived only in the log.
+#   v171 (2026-12-08): `model list` names its measurements instead of implying them.
+#     TPS is the measured decode figure, CTX the window the autotune run actually
+#     certified, GGUF the file's own metadata estimate of its maximum (shown always,
+#     beside CTX, so "tuned below the file's ceiling" is visible without decoding
+#     WINDOW's slash), and TUNED states plainly whether autotune has run — VERDICT's
+#     untuned/unrated pair answered it only to a reader who had memorised the legend.
+#   v170 (2026-12-08): `model list` speaks to a reader who has not memorised the header.
+#     VERDICT (the stamped certified|indicative|unacceptable) is back and named, DRIFT is
+#     one decimal with a legend, WINDOW is humanised (1.0M) and pairs with the file's own
+#     ceiling only when the two differ, OFFLOAD prints the 999 sentinel as "all", and
+#     QUANT separates the weights from the K/V cache pair.  ARCH, BACK and FA leave the
+#     table; a 0 tps reads "-" (never measured, not zero speed).  A dim legend under the
+#     table defines every column, because "DRIFT 59.18%" beside "ATUNE yes" and a headline
+#     TPS was the one fact an operator could not act on: the row was INDICATIVE.
+#   v169 (2026-12-08): __model_use's entry normalisation now inserts at 8 only for
+#     PRE-gguf_ctx rows (NF <= 49).  Keyed on NF < ncols, the engram column's arrival
+#     would have shifted a live 50-field row's fields right and blanked gguf_ctx
+#     before the positional read — post-gguf_ctx rows missing only trailing columns
+#     resolve correctly without it.
+#   v168 (2026-12-07): the row's engram column (51) now gates the offload.  A
+#     certified "off" suppresses detection, the mmap exemption and the flags —
+#     reproducing the pre-offload argv the autotune measured — while "" and "on"
+#     keep auto-detect.  LLM_ENGRAM_OFFLOAD=0/1 still overrides the row for ops.
+#     `model info` surfaces the recorded verdict beside moe_placement.
+#   v167 (2026-12-07): engram detection now runs under __BENCH_MODE too, so `model
+#     bench` launches the same engram argv the autotune probes emit (phase 2 parity:
+#     serve = bench = autotune).  Phase 1's serve-only gate predated the autotune
+#     emitting the flags; leaving it would have made bench reproduce an argv no
+#     probe ever ran.
+#   v166 (2026-12-07): engram offload, phase 1 (serve path only).  A GGUF carrying a
+#     per-layer token-embedding table (__llm_engram_detect, 11d v64) now launches with
+#     `-ot per_layer_token_embd=CPU` and keeps mmap so --lazy-mode pages the ~20 GB
+#     table from the file instead of holding it resident; the exemption precedes the
+#     WSL /proc/version and ≥3 GB no-mmap rules (lazy paging is the point on this
+#     box) while explicit mmap_mode=off and the moe/low-VRAM guards still win.
+#     __BENCH_MODE
+#     is untouched — it must keep reproducing the certified argv until the autotune
+#     sweeps the flag (phase 2).  LLM_ENGRAM_OFFLOAD=0 disables.
+#   v165 (2026-12-07): `model list` down to ~111 chars — B, UB, RATING and STATE
+#     leave the table as well (tuning detail and provenance, all still in
+#     --json/--plain/model info N), so the row fits a ~115-col terminal.  GGUF
+#     ctx and DRIFT stay: the file's own ceiling and the one provenance signal
+#     that still fits the budget.
+#   v164 (2026-12-07): `model list` down to ~138 chars — THR, PAR, FIT and MMAP
+#     leave the table too (launch tuning, all still in --json/--plain/model info
+#     N), so the row fits a ~140-col terminal.  v163's GGUF/DEF/VRAM rationale
+#     stands.
+#   v163 (2026-12-07): `model list` fits one row per model on ~160-col terminals.
+#     The table was ~195 chars wide, so every row soft-wrapped on narrower
+#     terminals.  GGUF, DEF and VRAM leave the table — GGUF ctx duplicates CTX,
+#     and DEF/VRAM are already the >/* row marker — and the remaining columns
+#     tighten to a ~158-char spec.  All three fields still print in --json,
+#     --plain and `model info N`.
+#   v162 (2026-12-07): `model list` columns re-balanced — text columns left-align
+#     (MODEL, Q/CACHE, ARCH, BACK, MMAP) and the starved ones widen so values stop
+#     truncating: Q/CACHE 9->15 (Q8_K/q8_0/q8_0 fit whole), ARCH 7->10 (deepseek2,
+#     qwen3next), BACK 7->12 (llama_server no longer prints as llama_s), B/UB/FIT/TPS
+#     gain a digit for four/five-figure values.  The rule length now matches the spec
+#     (it was 7 chars short, stopping before DRIFT).
+#   v161 (2026-12-04): every positional binding follows gguf_ctx (8), inserted left of
+#     ctx.  The scan writes it from the file's own header (<arch>.context_length) on
+#     every pass, and `model list`/`model info`/`--plain`/`--json` show it beside CTX so
+#     a low window that is the model's own ceiling reads differently from one autotune
+#     stopped short of.  ctx and every field after it move one place right.
+#   v160 (2026-12-03): the bench launch's stderr-suppression marker moved ABOVE the `{ setsid
+#     bash -lc … }` statement.  As a line inside the backslash continuation it joined the
+#     `bash -lc` call, so that call received no `$1`/`$2` (a repro printed `A1= A2=`) and the
+#     runner script ran as a separate backgrounded command — both ran, so nothing failed
+#     visibly, but the login-shell prelude was inert.  Same class as the clocks read in
+#     scripts/autotune-model.sh v172.
+#   v159 (2026-12-03): deleted the stray second module-version header, numbered 157.  It sat
+#     directly above the v157 CHANGELOG entry and made the file carry two version lines,
+#     so the module-version case refused it (the duplicate measured in CI run
+#     47116343549 at 13:36:51Z); the v157 entry below it is unchanged.
+#   v158 (2026-12-03): __model_bench honours the clean-room's REFUSAL (rc=5, the GPU belongs
+#     to another tenant's run) and stops before the baseline instead of measuring beside it.
+#     The enter records no stop on a refusal, so the restore is already a no-op; what was
+#     missing is the caller reading the answer.  Same rule as bin/autotune-rows.sh v33,
+#     bin/bench-rows.sh v15 and bin/bench-spec-ab.sh v5.
+#   v157 (2026-12-02): a clamped row WAITS for the host instead of aborting. The guest cannot set
+#     this card clock (--lock and --reset both refused), and the clamp lifted by itself within
+#     minutes, so the attempt repeats every LLM_BENCH_CLAMP_RETRY_SECONDS (300) until the loaded
+#     clock recovers or LLM_BENCH_CLAMP_WAIT_SECONDS (900) runs out; 0 restores abort-now.
+#   v156 (2026-12-02): the bench tries RESET before a forced lock, and says what a refusal means.
+#     Measured: this driver refuses --lock-gpu-clocks at 1000 and at 2803 and refuses
+#     --reset-gpu-clocks too, while the card sat at 2236 MHz by its own DVFS — so the guest has no
+#     clock control, and a clamped row is the host's power state, not something the bench can fix.
+#   v155 (2026-12-02): the clamp lift calls bin/gpu-clock-lock.sh, the one root operation a
+#     NOPASSWD entry can name — `sudo nvidia-smi` answers "command not found" because sudo strips
+#     ~/.npm-global/bin (measured 2026-12-02). The helper bounds its own argument to the device range.
+#   v154 (2026-12-02): bench refuses to record a card it cannot trust. Wayne: "there is
+#     absolutely no point running bench when the pc is clamped. either dont run bench whilst
+#     clamped or unclamp when running bench. i'd prefer the latter." (1) A sampler runs beside each
+#     row and the LOADED-clock level (util>=50% samples, median) decides: idle reads 2431 of
+#     3003 MHz even while the clamp holds 663-871 under load, so an idle probe cannot see it.
+#     (2) Below LLM_BENCH_CLOCK_FLOOR_PCT (default 60, the autotune's own floor) the row is
+#     written VOID with the level, `sudo -n nvidia-smi -lgc` is attempted to lift the clamp, and
+#     the run stops after that row instead of spending an hour on more VOID rows. Measured
+#     2026-12-02: LFM3 13.8 tps and Calme 6.6 tps against certificates of 96.26 and 27.23.
+#   v153 (2026-12-02): the bench tells you WHY a row failed, and the MoE refusal's arithmetic
+#     reads true. Measured on bench_20261202_112019: rows 5 and 7 recorded "FAIL" with an empty
+#     notes column, and row 5's message said "MoE weights (75047 MiB) exceed 75057 MiB" — it had
+#     compared 75047 + 1024 margin against the budget and printed neither the margin nor the sum.
+#     (1) the refusal names the margin it counted; (2) every non-zero exit (timeout, unhealthy,
+#     burn, run) and the "exited 0 with no rate" case are written into that row's notes, so the
+#     table and the TSV carry the reason; (3) a row's log is copied only when that row wrote to
+#     it — a pre-flight refusal used to file the previous model's transcript under the new name.
+#   v152 (2026-12-02): two scan/launch rules for the Verre-26B-A3B card
+#     (moeru-ai/Verre-26B-A3B-Preview-1129-GGUF). (1) `__model_is_draft_head` gains the
+#     `dspark-*` basename arm: the card ships `dspark-Verre-…-Q8_0.gguf` for
+#     `--spec-type draft-dspark`, its arch IS the target's (`inkling2_loop`), and its
+#     name carries neither `mtp-` nor `dflash` — so it registered as a second chat row
+#     for the same weights. (2) The auto-attached projector now prefers a MODEL-NAMED
+#     `mmproj-<model>-<quant>.gguf` over the generic `mmproj-BF16.gguf` / `mmproj-F16.gguf`,
+#     which named no model and were tried first for every row in the shared store; a
+#     candidate the compatibility check cannot parse reads as compatible, so a generic
+#     projector could be attached to a model it was never built for and only an image
+#     request would fail. (3) `inkling2` / `inkling2_loop` join the vision-like arch list,
+#     so a row of that family with no projector beside it warns instead of answering text
+#     and failing every image silently.
+#   v151 (2026-11-28): history markers normalised — the four older entries that
+#     carried a second `# Module Version:` line now use the `#   vN` form, so the
+#     canonical marker count is ONE again (inspection 13.4.3).
+#   v150 (2026-11-25): `model info` binds and prints moe_placement (col 49) when a row
+#     states one, and the fit preflight WARNS when a row records host experts on a
+#     shared-memory host whose policy forbids them — the row is not launched from that
+#     value, and a tps measured with offload does not describe a GPU-only launch.
+#   v149 (2026-11-23): honour GPU-only rule on shared-memory hosts in __model_use_fit_verdict
+#   (never emit cpu-moe on shared=1) and broaden MoE arch detection beyond *moe*.
+#   v148 (2026-11-23): `__model_is_draft_head` reads the ARCH as its second signal, and the
+#   scan calls it after the metadata read.  The basename arms (`mtp-*`, `*dflash*`) could not
+#   see NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf — a `dflash` draft whose
+#   name says nothing — so it registered as row 7 and `--all-but-done` would have autotuned
+#   it as a chat model that can never serve.  The arch list is LLM_DRAFT_ARCHS (01-constants).
 #   v147 (2026-11-20, rebased from AUTOTUNE-CARD-ATTR-003): the CARD DISCIPLINE note in
 #   __model_use_claim_cuda_card stopped calling the spared embedding lane an Xe lane.  It named
 #   llama-xe-embeddinggemma-embed (:18080) as a lane that "keeps serving throughout", but :18080
@@ -12,7 +420,6 @@
 #   fact is now mechanical rather than a comment: every lane unit declares Environment=LLAMA_GPU
 #   and bin/llama-card-assert checks it against the binary the launcher is about to exec.
 #   (Landed as v147 because v111 was already taken on main by the model-shell PID-file note.)
-# Module Version: 146
 #   v146 (2026-11-19): __bench_heavy_lock_acquire opens the lock through its caller's
 #   scope.  Bash's `exec {var}>file` ASSIGNS `var` in the function that runs it, so
 #   `exec {_bench_heavy_fd}>` bound the name in the HELPER's own dynamic scope and left
@@ -77,7 +484,6 @@
 #   already solves: tests/unit/44 mirrors the root and drops its own `bin/gpu-busy.sh`, and no
 #   case anywhere sets the variable, so it was a mechanism with no caller.  One seam, the one
 #   the suite uses.
-# Module Version: 137
 #   v137 (2026-11-14): a rebuilt lane's own servers are sanctioned, and the quiet gate sees the
 #   card.  Two causes from the 14:xx rebuild, one per surface.  In `bin/gpu-busy.sh` a sanctioned
 #   tree's `.prev-<commit>` incarnation now counts as ours, because the lanes keep running from
@@ -85,7 +491,6 @@
 #   suite holding 5768 of 8192 MiB read "free".  `gpu-busy.sh --json` is the third input;
 #   `foreign-app`, `declared:` and `lock:` refuse, our own `util`/`serving` do not, and the
 #   override is `LLAMA_BUILD_ALLOW_CARD` because `LLAMA_BUILD_ALLOW_CI` answers another question.
-# Module Version: 136
 #   v136 (2026-11-14): the watchdog-active probe in __model_info addresses the timer through
 #   LLM_BENCH_WATCHDOG_TIMER instead of the literal llama-watchdog.timer.  A literal is a
 #   second, un-overridable call site: measured by tests/integration/e2e-bench-autotune.bats
@@ -98,7 +503,6 @@
 #   `lock:`) refuses, because a serving lane reads `util`/`serving` and that is a normal time to
 #   rebuild.  It has its own override, `LLAMA_BUILD_ALLOW_CARD` - `LLAMA_BUILD_ALLOW_CI` does not
 #   waive it, since building through a CI job and alongside a GPU tenant are different decisions.
-# Module Version: 134
 #   v134 (2026-11-12): pass --now to wsl-restart.sh so confirmation dialogue appears immediately;
 #     auto-trigger restart mid-bench on rc=3 without interactive prompt.
 #   v133 (2026-11-12): prompt for clean wsl-restart.sh restart on adapter degradation in interactive terminal.
@@ -529,7 +933,7 @@
 #   llm-autotune, llm-server, llm-gpu
 # @uses: llm-runtime
 # @exports: model, __model_scan, __model_list, __model_default, __model_use,
-#   __model_bench, __model_stop, __model_doctor, __model_recommend,
+#   __model_stop, __model_doctor, __model_recommend,
 #   __model_download, __model_register_trained, __model_split_shards_missing
 
 # Idempotent include guard: sub-modules are sourced both by their thin
@@ -681,8 +1085,21 @@ function __model_is_embedding() {
         # every chat model.
         *embed*|*bert*) return 0 ;;
     esac
-    # swallow-ok: an unreadable file yields no match, i.e. "not an embedding export", which the scan then handles as before
-    dd if="$fpath" bs=262144 count=1 2>/dev/null | grep -qa 'pooling_type'
+    # `dd | grep -qa` breaks under `set -o pipefail` (tac-exec sets it): grep exits at the
+    # first match, dd takes SIGPIPE and the pipeline's status is dd's 141 — so every
+    # embedding export read as "not an embedding" and the scan registered harrier-oss-v1-0.6b
+    # as a chat row (measured 2026-12-11: `tac-exec model scan` found 4 models, the same scan
+    # from a plain shell found 3).  Read the whole window first: no early close, no SIGPIPE.
+    local _window=""
+    # swallow-ok: an unreadable file yields an empty window, i.e. "not an embedding export"
+    # tr -d strips the header's NUL bytes before command substitution sees
+    # them: raw binary in $() printed "ignored null byte in input" once per
+    # GGUF per scan (measured 2026-12-18).  The pooling_type key is ASCII,
+    # so deleting NULs cannot hide or fabricate it.
+    # swallow-ok: an unreadable file yields an empty window, i.e. not an embedding export
+    _window="$(dd if="$fpath" bs=262144 count=1 2>/dev/null \
+        | tr -d '\000')" || return 1
+    [[ "$_window" == *pooling_type* ]]
 }
 
 # __model_is_projector <path> — true when a GGUF is a multimodal PROJECTOR, which is not a
@@ -699,13 +1116,29 @@ function __model_is_projector() {
     [[ "${_base,,}" == *mmproj* ]]
 }
 
-# __model_is_draft_head <path> — true when a GGUF is a speculative-decoding draft head
-# (`mtp-*.gguf` or `*dflash*.gguf`), which is passed via `--spec-draft-model` beside its
+# __model_is_draft_head <path> [arch] — true when a GGUF is a speculative-decoding draft
+# head (`mtp-*.gguf` or `*dflash*.gguf`), which is passed via `--spec-draft-model` beside its
 # target model and must never register as a standalone chat row in `models.conf`.
+#
+# Two signals, like `__model_is_embedding` beside it.  The BASENAME arms come first and need
+# no metadata: an exporter may name a draft `mtp-*`, `*dflash*` or `dspark-*` while its arch is
+# its target's (an MTP head shares the target's architecture).  The ARCH arm catches a draft
+# that names itself neither way — measured 2026-11-23: NVIDIA-Nemotron-3.5-Super-VL-120B-
+# A12B-NVFP4-LiLiCorr.gguf is a `dflash` draft and reached the registry as a chat row,
+# because this function looked only at the basename.
+#
+# `dspark-*` added 2026-12-02 from moeru-ai/Verre-26B-A3B-Preview-1129-GGUF, which ships
+# `dspark-Verre-…-Q8_0.gguf` as its `--spec-type draft-dspark` head.  Its arch is the
+# target's (`inkling2_loop`), so the ARCH arm cannot see it and the basename does not
+# contain `dflash` — without this arm the scan registers a 0.38 GiB draft as a second
+# chat row for the same weights, and `--all-but-done` would autotune it.
 function __model_is_draft_head() {
     local _base="${1##*/}"
     local _lc="${_base,,}"
-    [[ "$_lc" == mtp-* || "$_lc" == *dflash* ]]
+    local _arch_lc="${2,,}"
+    [[ "$_lc" == mtp-* || "$_lc" == *dflash* || "$_lc" == dspark-* ]] && return 0
+    [[ -n "$_arch_lc" && " ${LLM_DRAFT_ARCHS:-} " == *" $_arch_lc "* ]] && return 0
+    return 1
 }
 
 # __model_split_shard_walk <dir> — every split-GGUF shard under the store, excluding the
@@ -759,7 +1192,483 @@ function __model_split_shard_moves() {
 }
 
 # __model_scan — rebuild the registry from the store.
+# __model_in_flight <path> — is this file probably still being written?
+# @returns 0 when the file's mtime is inside LLM_SCAN_WRITE_GUARD_SEC (default 0 =
+# off), 1 otherwise.  A *.gguf mid-download has a fresh mtime; registering it produces
+# a row for a file that keeps changing under the registry (measured need 2026-12-08:
+# a 4-shard download was live in active/ while scan ran).  The window is a knob, not
+# a constant, because "recently copied" is indistinguishable from "still downloading"
+# by mtime alone — the skip is always logged with the override named.
+# ---------------------------------------------------------------------------
+function __model_in_flight() {
+    local _guard="${LLM_SCAN_WRITE_GUARD_SEC:-0}"
+    [[ "$_guard" =~ ^[0-9]+$ ]] || _guard=0
+    (( _guard > 0 )) || return 1
+    local _mt=0 _now
+    # swallow-ok: an unreadable mtime reads 0, which is never recent, so the file is judged on merit
+    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0) # swallow-ok: see note above
+    [[ "$_mt" =~ ^[0-9]+$ ]] || return 1
+    _now=$(date +%s)
+    (( _now - _mt < _guard ))
+}
+
+
+# ---------------------------------------------------------------------------
+# Basalt packs (.basalt) — a second engine in the same registry.
+# The row's ENGINE is the existing backend column (15): llama_server/python
+# for GGUF rows, `basalt` for a pack.  No parallel engine column to drift.
+# A pack is served ONLY by bin/basalt-lane.sh (measurement window, process-
+# group stop, --ple-io ram); nothing here builds a llama.cpp argv for it.
+# ---------------------------------------------------------------------------
+
+# __model_is_basalt_row <backend> <file> — true when a registry row is a pack.
+function __model_is_basalt_row() {
+    [[ "${1:-}" == "basalt" || "${2,,}" == *.basalt ]]
+}
+
+# __model_basalt_host_supported — true only on the Spark/aarch64 profile.
+# Basalt v0.8.0 is a linux-arm64 Blackwell (sm_121) build; the Dell
+# (intel-xe-cuda, x86_64, sm_86) must never be offered a pack it cannot load.
+# Keyed on the declared profile, never on a hostname: the named Spark profile,
+# or any aarch64 shared-memory CUDA profile (the shape a successor Spark
+# profile would declare).  An unmatched/absent profile is unsupported.
+function __model_basalt_host_supported() {
+    [[ "${TAC_HOST_PROFILE_ID:-}" == "asus-n1n-rtx-spark" ]] && return 0 # box-literal-ok: Spark-only pack
+    [[ "${TAC_HOST_PROFILE_ARCH:-}" == "aarch64" \
+        && "${TAC_HOST_PROFILE_SHARED_MEMORY:-}" == "1" \
+        && "${TAC_HOST_PROFILE_CUDA:-}" == "1" ]]
+}
+
+# __model_basalt_known_sha256 <basename> <size_gb> — the recorded hash of the
+# one pack measured on this box (2026-12-18), or empty.  Scan must not hash
+# 33 GiB on every run, so the known pack (name AND scanned size) records its
+# known hash; any other pack records empty until `model scan --hash-basalt`
+# or a previous row's carried hash supplies one.  Empty means "not taken",
+# never "verified".
+function __model_basalt_known_sha256() {
+    if [[ "$1" == "Qwen4-35B-A3B-NVFP4.basalt" && "$2" == "32.0" ]]
+    then
+        printf '%s\n' "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"
+    fi
+}
+
+# __model_basalt_validate <relative-file> <recorded-sha256> — every refusal
+# that can be known before anything is stood down or any pointer moves:
+# wrong host, missing pack, missing engine binary, and (only when
+# BASALT_VERIFY_SHA256=1, because it reads the whole pack) a recorded-hash
+# mismatch.  Prints the refusal; returns 1.  Callers leave the active/default
+# pointer exactly as it was on a non-zero return.
+function __model_basalt_validate() {
+    local _rel="$1" _recorded="${2:-}"
+    if ! __model_basalt_host_supported
+    then
+        local _msg="[Basalt packs need the Spark/aarch64 host (asus-n1n-rtx-spark);" # box-literal-ok: Spark-only pack
+        _msg+=" this profile is ${TAC_HOST_PROFILE_ID:-unmatched} — active model unchanged]"
+        __tac_info "Error" "$_msg" "$C_Error"
+        return 1
+    fi
+    if [[ ! -f "$LLAMA_MODEL_DIR/$_rel" ]]
+    then
+        __tac_info "Error" \
+            "[Basalt pack not found: $LLAMA_MODEL_DIR/$_rel — run 'model scan'; active model unchanged]" \
+            "$C_Error"
+        return 1
+    fi
+    local _bin="${BASALT_BIN:-$HOME/basalt/current/bin/basalt}"
+    if [[ ! -x "$_bin" ]]
+    then
+        __tac_info "Error" \
+            "[No Basalt binary at $_bin (set BASALT_BIN) — active model unchanged]" \
+            "$C_Error"
+        return 1
+    fi
+    if [[ "${BASALT_VERIFY_SHA256:-0}" == "1" && -n "$_recorded" ]]
+    then
+        local _actual=""
+        # swallow-ok: an unreadable pack yields no hash, which the mismatch arm below refuses by name
+        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1) # swallow-ok: see note above
+        if [[ "$_actual" != "$_recorded" ]]
+        then
+            local _msg="[Basalt pack hash mismatch for $_rel: recorded $_recorded,"
+            _msg+=" on disk ${_actual:-unreadable} — active model unchanged]"
+            __tac_info "Error" "$_msg" "$C_Error"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# __model_use_record_active <file> — atomically record the active pointer
+# (unique tmp, so a concurrent writer cannot tear it) and read it back.
+function __model_use_record_active() {
+    local _tmp="${ACTIVE_LLM_FILE}.tmp.$$"
+    # swallow-ok: write/mv failure is the return value; stderr adds nothing
+    { printf '%s\n' "$1" > "$_tmp" && mv "$_tmp" "$ACTIVE_LLM_FILE"; } 2>/dev/null \
+        || { rm -f "$_tmp"; return 1; }
+    __llm_active_state_recorded "$1"
+}
+
+# __model_basalt_lane_pid_file — where `model use` records the lane it started.
+function __model_basalt_lane_pid_file() {
+    printf '%s\n' "${BASALT_LANE_PID_FILE:-${LLM_STATE_DIR:-$HOME/.llm}/basalt-lane.pid}"
+}
+
+# __model_basalt_lane_pid — the recorded lane pid when it is alive AND its
+# cmdline still names the lane script (a recycled pid must not be signalled).
+function __model_basalt_lane_pid() {
+    local _pf _pid="" _cmd=""
+    _pf=$(__model_basalt_lane_pid_file)
+    [[ -r "$_pf" ]] || return 0
+    read -r _pid < "$_pf" || _pid=""
+    [[ "$_pid" =~ ^[0-9]+$ ]] || return 0
+    # swallow-ok: a dead pid has no cmdline, which is the not-running answer
+    kill -0 "$_pid" 2>/dev/null || return 0 # swallow-ok: see note above
+    if [[ -r "/proc/$_pid/cmdline" ]]
+    then
+        _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline")
+        [[ "$_cmd" == *basalt-lane* ]] || return 0
+    fi
+    printf '%s\n' "$_pid"
+}
+
+# __model_basalt_health_ok — true when the lane's engine reports loaded.
+function __model_basalt_health_ok() {
+    local _h=""
+    # swallow-ok: connection refused while the engine loads is the not-yet answer
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above
+    # Basalt serialises /health with json.dumps defaults: '"loaded": true'
+    # (space after the colon).  The compact form never occurs; match either,
+    # and never while it still reports loading.
+    [[ "$_h" =~ \"loaded\"[[:space:]]*:[[:space:]]*true ]] \
+        && ! [[ "$_h" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
+}
+
+# __model_basalt_stop_lane — stop the lane `model use` started and wait for
+# its restore trap to put the production lane back.  No lane is success.
+function __model_basalt_stop_lane() {
+    local _pid
+    _pid=$(__model_basalt_lane_pid)
+    if [[ -z "$_pid" ]]
+    then
+        rm -f "$(__model_basalt_lane_pid_file)"
+        return 0
+    fi
+    __tac_info "Basalt" "[stopping the Basalt lane (pid $_pid); its trap restores the production lane]" "$C_Dim"
+    # The lane is a session leader (setsid), so signal its GROUP: the leader
+    # execs heavy-job, which execs the lane again, and a wrapper still
+    # waiting on the lock must die with it — signalling one pid orphaned
+    # exactly that wrapper on the ASUS (2026-12-18).
+    # swallow-ok: a lane/group that already exited is the state sought
+    if ! kill -TERM -- "-$_pid" 2>/dev/null # swallow-ok: see note above
+    then
+        # swallow-ok: single-pid fallback for a leader that is not a group
+        kill -TERM "$_pid" 2>/dev/null || true # swallow-ok: see note above
+    fi
+    local _bound="${BASALT_STOP_TIMEOUT_S:-120}" _i=0
+    [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=120
+    while (( _i < _bound ))
+    do
+        # swallow-ok: rc 1 from this probe means the lane is gone, which ends the wait
+        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
+        sleep 1
+        ((++_i))
+    done
+    # swallow-ok: this probe decides only whether a SIGKILL is needed
+    if kill -0 "$_pid" 2>/dev/null # swallow-ok: see note above
+    then
+        __tac_info "Basalt" "[lane pid $_pid outlived SIGTERM — sending SIGKILL]" "$C_Warning"
+        # swallow-ok: an already-dead lane/group is the desired end state
+        if ! kill -KILL -- "-$_pid" 2>/dev/null # swallow-ok: see note above
+        then
+            # swallow-ok: single-pid fallback for a leader that is not a group
+            kill -KILL "$_pid" 2>/dev/null || true # swallow-ok: see note above
+        fi
+    fi
+    rm -f "$(__model_basalt_lane_pid_file)"
+    return 0
+}
+
+# __model_basalt_lock_preflight — refuse BEFORE launching when a measure
+# or serve holder owns the locks serving needs (batch never refuses).  The lane takes that lock first
+# and only then stands the production lane down (measurement window), so
+# waiting behind an unrelated holder can never succeed by stopping
+# production ourselves — it just burns the load timeout and orphans a
+# wrapper.  Name the holder so the refusal is actionable.
+function __model_basalt_lock_preflight() {
+    # Any enclosing class is fine here: measure/serve already hold serve,
+    # and batch deliberately runs beside serving — the lane's own bounded
+    # serve wait is the backstop for a serve holder this skip cannot see.
+    [[ -n "${HEAVY_JOB_HELD:-}" ]] && return 0
+    local _hj="${BASALT_HEAVY_JOB_BIN:-}"
+    if [[ -z "$_hj" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _hj="${_src%/*}/../bin/heavy-job"
+    fi
+    [[ -x "$_hj" ]] || return 0
+    local _status="" _serve_status=""
+    # swallow-ok: an unreadable status is not proof of BUSY; the lane's own
+    # bounded lock wait is the backstop
+    _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above
+    # swallow-ok: same advisory read for the serve lock
+    _serve_status="$("$_hj" --class serve --status 2>/dev/null || true)" # swallow-ok: see note above
+    # Serving is not measurement: a batch holder (CI pytest, test suite)
+    # saturates CPU but takes no measurement, so it must not starve
+    # model use.  Refuse only a measure holder or another serve already
+    # holding the serve lock.  A legacy record with no class= field
+    # predates classes: it reads as measure UNLESS its cmd is pytest,
+    # which is batch in substance — a queued CI run from a pre-class
+    # commit writes exactly that record (conftest owner "pytest ..."),
+    # and reading it as measure re-starved model use behind CI.
+    local _batch_holder=0
+    [[ "$_status" == *"class=batch"* ]] && _batch_holder=1
+    if [[ "$_status" != *"class="* ]] && \
+        { [[ "$_status" =~ cmd=pytest([[:space:]]|$) ]] || \
+          [[ "$_status" =~ cmd=[^[:space:]]*python[0-9.]*[[:space:]]+-m[[:space:]]+pytest([[:space:]]|$) ]]; }
+    then
+        _batch_holder=1
+    fi
+    if [[ "$_serve_status" == *"BUSY"* ]]
+    then
+        local _msg="[Basalt lane not started — $_serve_status; active model unchanged."
+        _msg+=" Wait for it to clear (bin/heavy-job --class serve --status), then retry]"
+        __tac_info "Error" "$_msg" "$C_Error"
+        return 1
+    fi
+    if [[ "$_status" == *"BUSY"* ]] && (( ! _batch_holder ))
+    then
+        local _msg="[Basalt lane not started — $_status; active model unchanged."
+        _msg+=" Wait for it to clear (bin/heavy-job --status), then retry]"
+        __tac_info "Error" "$_msg" "$C_Error"
+        return 1
+    fi
+    return 0
+}
+
+# __model_basalt_release_own_suspend — hand this shell's serve marker to
+# the lane. The GGUF claim stamps $$ purpose=serve; the lane is launched
+# setsid-detached, so it cannot see this shell as an ancestor and would
+# refuse the marker as a foreign hold (2026-12-19). Only our own marker
+# is cleared; a foreign hold is the lane window's to refuse.
+function __model_basalt_release_own_suspend() {
+    local _suspend="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    if [[ "$(_tac_suspend_pid "$_suspend" 2>/dev/null)" == "$$" ]]; then
+        rm -f "$_suspend"
+    fi
+}
+
+# __model_use_basalt — serve the resolved Basalt row through bin/basalt-lane.sh.
+# Uses dynamic scope from __model_use: num, name, file, ctx.  Validation runs
+# before the active pointer or any lane is touched, so a refusal leaves the
+# previously active model exactly as it was.  The lane runs in the background
+# (its own session, so the shell exiting does not strand it); the row is
+# flagged active only after /health reports loaded.
+function __model_use_basalt() {
+    local _recorded=""
+    # swallow-ok: an absent hash column reads empty, i.e. no recorded hash to verify
+    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above
+    __model_basalt_validate "$file" "$_recorded" || return 1
+    __model_basalt_lock_preflight || return 1
+
+    local _active_now=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
+    if [[ "$_active_now" == "$file" && -n "$(__model_basalt_lane_pid)" ]] \
+        && __model_basalt_health_ok
+    then
+        __tac_info "Basalt" \
+            "[#${num} ${name} is already active on http://127.0.0.1:${BASALT_PORT:-18095}/v1]" \
+            "$C_Success"
+        return 0
+    fi
+    # A different lane (or a stale one) goes down first; its trap restores the
+    # production lane before the new pack takes the card.
+    __model_basalt_stop_lane || return 1
+    __model_basalt_release_own_suspend
+
+    local _lane="${BASALT_LANE_BIN:-}"
+    if [[ -z "$_lane" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _lane="${_src%/*}/../bin/basalt-lane.sh"
+    fi
+    if [[ ! -r "$_lane" ]]
+    then
+        __tac_info "Error" "[Basalt lane script is not readable: $_lane — active model unchanged]" "$C_Error"
+        return 1
+    fi
+    # A snapshot push cannot carry file modes (measured 2026-12-18: the lane
+    # arrived 100644), so a lost +x must not wedge model use: run via bash.
+    local -a _lane_cmd=("$_lane")
+    [[ -x "$_lane" ]] || _lane_cmd=("${BASH:-bash}" "$_lane")
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    mkdir -p "$_state"
+    local _log="$_state/basalt-lane-model-use.log"
+    local _ctx="${ctx:-32768}"
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    __tac_info "Basalt" \
+        "[starting #${num} ${name} through basalt-lane (ctx $_ctx, port ${BASALT_PORT:-18095})]" \
+        "$C_Highlight"
+    # setsid forks when it is already a process-group leader (interactive
+    # job control), so $! can be the dead parent — that is how the waiting
+    # heavy-job wrapper was orphaned.  The session leader writes its OWN
+    # pid, then execs the lane (same pid, group == pid for stop/timeout).
+    rm -f "$(__model_basalt_lane_pid_file)"
+    setsid "${BASH:-bash}" -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
+        _ "$(__model_basalt_lane_pid_file)" "${_lane_cmd[@]}" \
+        --pack "$LLAMA_MODEL_DIR/$file" \
+        --serve --port "${BASALT_PORT:-18095}" --ctx "$_ctx" \
+        --kv "${BASALT_KV:-$(__model_basalt_row_kv "$file")}" >> "$_log" 2>&1 </dev/null &
+    local _pid="" _pw=0
+    while (( _pw < 50 ))
+    do
+        [[ -s "$(__model_basalt_lane_pid_file)" ]] && break
+        sleep 0.1
+        ((++_pw))
+    done
+    # swallow-ok: a missing pid file reads empty and the wait below ends on it
+    read -r _pid < "$(__model_basalt_lane_pid_file)" 2>/dev/null || _pid="" # swallow-ok: see note above
+    [[ "$_pid" =~ ^[0-9]+$ ]] || _pid=$!
+
+    local _bound="${BASALT_LOAD_TIMEOUT_S:-240}" _poll="${BASALT_HEALTH_POLL_S:-1}" _waited=0
+    [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=240
+    [[ "$_poll" =~ ^[0-9]+([.][0-9]+)?$ ]] || _poll=1
+    while (( _waited <= _bound ))
+    do
+        if __model_basalt_health_ok
+        then
+            if ! __model_use_record_active "$file"
+            then
+                __tac_info "Error" \
+                    "[Basalt is serving but $ACTIVE_LLM_FILE could not be written]" "$C_Error"
+                return 1
+            fi
+            # swallow-ok: best-effort registry sync: the health answer above is the witness
+            __llm_registry_sync_state >/dev/null 2>&1 || true # swallow-ok: see note above
+            local _ok="[#${num} ${name} is the active model —"
+            _ok+=" http://127.0.0.1:${BASALT_PORT:-18095}/v1 (model stop restores the lane)]"
+            __tac_info "Basalt" "$_ok" "$C_Success"
+            return 0
+        fi
+        # swallow-ok: a dead lane pid ends the wait; the log tail below names why
+        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
+        sleep "$_poll"
+        ((++_waited))
+    done
+    local _lock_note=""
+    # Diagnostic only, not a measurement entry point: inside any heavy
+    # session the status line would name our own family, so it is skipped
+    # rather than routed through heavy-job --class measure.
+    if [[ -z "${HEAVY_JOB_HELD:-}" ]]
+    then
+        # swallow-ok: status is diagnostic only; the log tail follows regardless
+        _lock_note="$("${BASALT_HEAVY_JOB_BIN:-${TACTICAL_REPO_ROOT:-.}/bin/heavy-job}" --status 2>/dev/null || true)"
+    fi
+    __tac_info "Error" \
+        "[Basalt lane did not report loaded within ${_bound}s${_lock_note:+ — $_lock_note} — see $_log]" "$C_Error"
+    tail -20 "$_log" >&2
+    __model_basalt_stop_lane
+    return 1
+}
+
+# __model_basalt_row_is <num> — true when registry row N is a pack.
+function __model_basalt_row_is() {
+    awk -F'|' -v n="$1" \
+        '$1 == n && ($15 == "basalt" || $3 ~ /\.basalt$/) {f=1} END {exit !f}' \
+        "$LLM_REGISTRY"
+}
+
+# __model_basalt_row_kv <file> — tuned KV type from quant_cache
+# (basalt/<kv>/<kv>), default int8 (the captured serving config).
+function __model_basalt_row_kv() {
+    local _qc=""
+    # swallow-ok: absent row reads empty and defaults below
+    _qc=$(__llm_registry_field "$1" quant_cache 2>/dev/null || true) # swallow-ok: see note above
+    local _kv="${_qc#*/}"; _kv="${_kv%%/*}"
+    case "$_kv" in int8|fp16|nvfp4|k8v4) printf '%s\n' "$_kv" ;; *) printf 'int8\n' ;; esac
+}
+
+# __model_basalt_autotune <num> [kv-list] — sweep KV types through the
+# lane's one-window autotune, then save the depth-confirm record into
+# the registry row (tps/prefill/meas_state), so model list shows a
+# measured TOK/S and verdict instead of untuned.  basalt-bench format
+# is undocumented; candidates are endpoint-probed at depth 0/8192.
+function __model_basalt_autotune() {
+    local _num="$1" _kv_list="${2:-}"
+    local _row=""
+    _row=$(awk -F'|' -v n="$_num" '$1 == n {print; exit}' "$LLM_REGISTRY")
+    [[ -n "$_row" ]] || return 1
+    local _name _file _ctx _backend
+    IFS='|' read -r _ _name _file _ _ _ _ _ _ctx _ _ _ _ _ _backend _ <<< "$_row"
+    __model_is_basalt_row "$_backend" "$_file" || return 1
+    local _recorded=""
+    # swallow-ok: absent hash reads empty, i.e. nothing to verify
+    _recorded=$(__llm_registry_field "$_file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above
+    __model_basalt_validate "$_file" "$_recorded" || return 1
+    __model_basalt_lock_preflight || return 1
+    __model_basalt_stop_lane || return 1
+    __model_basalt_release_own_suspend
+    local _lane="${BASALT_LANE_BIN:-}"
+    if [[ -z "$_lane" ]]
+    then
+        local _src; _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _lane="${_src%/*}/../bin/basalt-lane.sh"
+    fi
+    local -a _lane_cmd=("$_lane")
+    [[ -x "$_lane" ]] || _lane_cmd=("${BASH:-bash}" "$_lane")
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"; mkdir -p "$_state"
+    local _record="$_state/basalt-autotune-${_num}.json"
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    __tac_info "Basalt" \
+        "[autotuning #${_num} ${_name}: KV sweep at ctx ${_ctx}, depth 0/8192]" \
+        "$C_Highlight"
+    if [[ -n "$_kv_list" ]]
+    then
+        BASALT_KV_LIST="$_kv_list" "${_lane_cmd[@]}" --autotune \
+            --pack "$LLAMA_MODEL_DIR/$_file" --port "${BASALT_PORT:-18095}" \
+            --ctx "$_ctx" --out "$_record" || return 1
+    else
+        "${_lane_cmd[@]}" --autotune \
+            --pack "$LLAMA_MODEL_DIR/$_file" --port "${BASALT_PORT:-18095}" \
+            --ctx "$_ctx" --out "$_record" || return 1
+    fi
+    [[ -s "$_record" ]] || return 1
+    local _py="${TAC_PYTHON:-python3}" _vals=""
+    _vals=$("$_py" - "$_record" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+print("|".join(str(r.get(k) if r.get(k) is not None else "") for k in
+      ("serving_kv", "tps", "prefill_tps", "meas_spread_pct",
+       "meas_drift_pct", "meas_state", "status")))
+PYEOF
+    ) || return 1
+    local _kv _tps _prefill _spread _drift _state_v _status
+    IFS='|' read -r _kv _tps _prefill _spread _drift _state_v _status <<< "$_vals"
+    [[ -n "$_kv" && -n "$_tps" ]] || return 1
+    # batch/ubatch/fit are llama.cpp knobs with no Basalt meaning: 0.
+    __llm_autotune_profile_save "$_file" basalt "$_ctx" 0 0 1 0 "$_tps" "" \
+        "$_prefill" "" "" "" "" "" "basalt/$_kv/$_kv" "" "" "" "" "" "" "" \
+        "chat" "" "" 3 "$_spread" "$_drift" "$_state_v" || return 1
+    __tac_info "Basalt" \
+        "[#${_num} ${_name}: kv=$_kv ${_tps} tok/s, $_status ($_state_v) — record $_record]" \
+        "$C_Success"
+    return 0
+}
+
 function __model_scan() {
+    local _scan_dry_run=0 _scan_hash_basalt=0
+    while (( $# > 0 ))
+    do
+        case "$1" in
+            --dry-run|-n) _scan_dry_run=1; shift ;;
+            # Hashing a pack reads all of it (33 GiB for the known one), so it
+            # is opt-in; a plain scan records the known/carried hash instead.
+            --hash-basalt) _scan_hash_basalt=1; shift ;;
+            *) __tac_info "Usage" "[model scan [--dry-run] [--hash-basalt]]" "$C_Error"; return 2 ;;
+        esac
+    done
     if (( ! __LLAMA_DRIVE_MOUNTED ))
     then
         # The two shapes fail differently and the remedy differs: an absent mount is
@@ -783,7 +1692,7 @@ function __model_scan() {
     local _autotuned_count=0
     if [[ -f "$LLM_REGISTRY" ]]
     then
-        _autotuned_count=$(awk -F'|' '$18 == "yes" {count++} END {print count+0}' "$LLM_REGISTRY")
+        _autotuned_count=$(awk -F'|' '$19 == "yes" {count++} END {print count+0}' "$LLM_REGISTRY")
         if (( _autotuned_count > 0 ))
         then
             __tac_info "Note" "[$_autotuned_count models with autotuned data — remapped from previous scan]" "$C_Dim"
@@ -796,6 +1705,7 @@ function __model_scan() {
     if [[ -f "$LLM_REGISTRY" ]]
     then
         old_registry_snapshot=$(mktemp "${LLM_REGISTRY}.oldscan.XXXXXX") || return 1
+        # swallow-ok: failure to snapshot old registry cleans up temp file and aborts scan
         cp "$LLM_REGISTRY" "$old_registry_snapshot" 2>/dev/null || {
             rm -f "$old_registry_snapshot"
             return 1
@@ -811,6 +1721,11 @@ function __model_scan() {
     echo "$LLM_REGISTRY_HEADER" > "$tmpconf"
 
     local num=0
+    # Routine skips are counted, not printed: a store holding a HuggingFace snapshot tree
+    # carries dozens of tokenizer/floor/draft/projector files, and one line each buried the
+    # three models that were actually found.  Warnings (an in-flight file, a split model
+    # missing a shard) still print per file — those name an action, not a category.
+    local _skip_floor=0 _skip_projector=0 _skip_draft=0 _skip_embedding=0
     __tac_info "Reading" "files from $LLAMA_MODEL_DIR..." "$C_Dim"
     # Reunite a split family BEFORE pairing.  __model_split_shards_missing looks for a
     # shard in the file's OWN directory (llama.cpp resolves the rest beside the -m path),
@@ -820,9 +1735,18 @@ function __model_scan() {
     while IFS=$'\t' read -r _src _dst
     do
         [[ -n "$_src" && -n "$_dst" ]] || continue
-        if mv -n -- "$_src" "$_dst"
+        # A shard still being written must not be mv'd out from under the downloader.
+        if __model_in_flight "$_src"
+        then
+            __tac_info "Skipping" "reunite of ${_src##*/} — file is in-flight (fresh mtime)" "$C_Warning"
+            continue
+        fi
+        if (( _scan_dry_run == 0 )) && mv -n -- "$_src" "$_dst"
         then
             __tac_info "Reunited" "${_src##*/} -> ${_dst%/*}" "$C_Dim"
+        elif (( _scan_dry_run == 1 ))
+        then
+            __tac_info "Dry-run" "would reunite ${_src##*/} -> ${_dst%/*}" "$C_Dim"
         else
             __tac_info "Warning" "could not move $_src beside its shards" "$C_Warning"
         fi
@@ -839,6 +1763,13 @@ function __model_scan() {
         [[ -f "$gguf" ]] || continue
         rel="${gguf#"$LLAMA_MODEL_DIR"/}"
         fname="${rel##*/}"
+        # In-flight download guard: a *.gguf still being written has a fresh mtime and
+        # would register as a row for a file that keeps changing underneath it.
+        if __model_in_flight "$gguf"
+        then
+            __tac_info "Skipping" "possibly in-flight $rel (mtime inside LLM_SCAN_WRITE_GUARD_SEC)" "$C_Warning"
+            continue
+        fi
         # The same model seen twice: a nested entry whose basename also exists at the top
         # level is a flattened hardlink, and the FLAT one scans.  Without this a rescan after
         # flattening would add a second row for every model that was flattened.
@@ -860,19 +1791,18 @@ function __model_scan() {
         # Empty byte count = a LATER shard of a split GGUF: it gets no row of its own, and
         # the first shard's row carries the group's summed size (see the helper above).
         [[ -n "$fbytes" ]] || continue
-        (( fbytes < 300000000 )) && continue
+        if (( fbytes < 300000000 ))
+        then
+            ((++_skip_floor))
+            continue
+        fi
 
         # A projector is not a model: it rides beside its weights and is passed as
         # --mmproj, so a row for one is a model that can never load.  Checked before the
         # metadata read, because the decision does not need it.
         if __model_is_projector "$fname"
         then
-            __tac_info "Skipping" "multimodal projector $rel — a projector is not a model" "$C_Dim"
-            continue
-        fi
-        if __model_is_draft_head "$fname"
-        then
-            __tac_info "Skipping" "speculative draft head $rel — a draft head is not a standalone model" "$C_Dim"
+            ((++_skip_projector))
             continue
         fi
 
@@ -881,12 +1811,22 @@ function __model_scan() {
         local _mname march mblocks mctx mftype
         IFS='|' read -r _mname march mblocks mctx mftype <<< "$meta"
 
+        # A draft head is not a model either, but this one is checked AFTER the metadata
+        # read: a draft named neither `mtp-` nor `*dflash*` is only recognisable from its
+        # arch, and a basename-only check let a `dflash` draft register as a chat row
+        # (measured 2026-11-23).
+        if __model_is_draft_head "$fname" "$march"
+        then
+            ((++_skip_draft))
+            continue
+        fi
+
         # The registry is the CHAT registry. An embedding lane declares its own model in its
         # unit, so a row here is unused — and it is a re-add hazard for the very row Wayne had
         # removed by hand on 2026-11-05 (see the Module Version note).
         if __model_is_embedding "$gguf" "$march"
         then
-            __tac_info "Skipping" "embedding model $rel — the registry holds chat models only" "$C_Dim"
+            ((++_skip_embedding))
             continue
         fi
 
@@ -926,6 +1866,12 @@ function __model_scan() {
         # had gone through exactly that loop.  An EXISTING row still wins, including a
         # deliberately blank one — this seeds a new row, it does not repair an old one.
         local prev_repeat_penalty="${LLAMA_REPEAT_PENALTY:-1.1}" prev_repeat_last_n="${LLAMA_REPEAT_LAST_N:-256}"
+        # Columns 41-51 carry forward like every other prev_* — declared here so a file
+        # with NO previous row resets them instead of inheriting the last matched row's
+        # verdict (the "Embeddinggemma 300m" leak this block exists to prevent).
+        local prev_meas_load="" prev_meas_n="" prev_meas_spread="" prev_meas_drift=""
+        local prev_meas_state="" prev_ctx_policy="" prev_llama_build="" prev_llama_build_prev=""
+        local prev_gpu_carve="" prev_moe_placement="" prev_engram="" prev_pack_sha256=""
         # prefill/p2_* are ALSO read from the previous row — they must be declared and
         # initialised here like the rest.  They used to be assigned only by the `read`
         # below, which is skipped when the model has no previous row, so a newly added
@@ -946,10 +1892,21 @@ function __model_scan() {
         if [[ -f "$LLM_REGISTRY" ]]
         then
             local prev_row
+            # swallow-ok: missing/unreadable registry entry leaves prev_row empty for fresh scan
             prev_row=$(awk -F'|' -v f="$rel" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null || true)
             if [[ -n "$prev_row" ]]
             then
-                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n <<< "$prev_row"
+                # Normalise a PRE-gguf_ctx row (NF <= 49 — fixed history, NOT ncols-derived)
+                # before the positional read, or every carried field lands one column left.
+                # The same rule the registry writers and the remap apply; without it an
+                # old snapshot's ctx would be carried into gguf_ctx.
+                local _prev_nf
+                _prev_nf=$(awk -F'|' '{print NF}' <<< "$prev_row")
+                if (( _prev_nf <= 49 ))
+                then
+                    prev_row=$(awk -F'|' 'BEGIN{OFS="|"} {$0=$0; for(i=NF+1;i>=9;i--)$i=$(i-1); $8=""; print}' <<< "$prev_row")
+                fi
+                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n prev_meas_load prev_meas_n prev_meas_spread prev_meas_drift prev_meas_state prev_ctx_policy prev_llama_build prev_llama_build_prev prev_gpu_carve prev_moe_placement prev_engram prev_pack_sha256 <<< "$prev_row"
                 [[ -z "${prev_flash_attn:-}" ]] && prev_flash_attn="on"
             fi
         fi
@@ -983,7 +1940,10 @@ function __model_scan() {
         # undo a name the operator set.  A genuinely new file still takes the GGUF's name
         # on its first scan, which is what makes the name editable at all.
         local _row_name="${_pname:-${_mname:-$fname}}"
-        local _reg_line="${num}|${_row_name}|${rel}|${size_gb}G|${quant_cache}|${march}|${gpu_layers}"
+        # gguf_ctx (8) is the window THIS file declares, read fresh from its header on
+        # every scan — never a carried value: the file is the authority, and a re-quant
+        # that changed the ceiling must change this column rather than keep the old one.
+        local _reg_line="${num}|${_row_name}|${rel}|${size_gb}G|${quant_cache}|${march}|${gpu_layers}|${mctx}"
         _reg_line+="|${_final_ctx}|${threads}"
         _reg_line+="|${prev_batch}|${prev_ubatch}|${prev_parallel}|${prev_fit}|${prev_backend}|${prev_mmap}|${prev_flash_attn}|${prev_tps}|${prev_autotuned}|${prev_default}|${prev_active}"
         _reg_line+="|${prev_prefill}|${prev_p2_ctx}|${prev_p2_batch}|${prev_p2_ubatch}|${prev_p2_tps}|${prev_p2_prefill}"
@@ -998,11 +1958,135 @@ function __model_scan() {
         # same class of loss this file already records for the KV quant and the curated
         # name, both of which had to be carried for the same reason.
         _reg_line+="|${prev_repeat_penalty:-}|${prev_repeat_last_n:-}"
+        # Columns 41-51 (meas_*, ctx_policy, llama_build(+prev), gpu_carve, moe_placement,
+        # engram) are carried EXPLICITLY now: the row is emitted at full schema width, so a
+        # failed remap no longer silently drops the verdict and engram columns.  The remap
+        # still runs afterwards as the normaliser for pre-gguf_ctx snapshots.
+        _reg_line+="|${prev_meas_load:-}|${prev_meas_n:-}|${prev_meas_spread:-}|${prev_meas_drift:-}|${prev_meas_state:-}|${prev_ctx_policy:-}|${prev_llama_build:-}|${prev_llama_build_prev:-}|${prev_gpu_carve:-}|${prev_moe_placement:-}|${prev_engram:-}|${prev_pack_sha256:-}"
         echo "$_reg_line" >> "$tmpconf"
 
         # Progress: not printing each model individually
     # swallow-ok: an unreadable store is reported by the caller's own mount/store check
     done < <(find -L "$LLAMA_MODEL_DIR" -name '*.gguf' 2>/dev/null | sort)
+
+
+    # .basalt packs: the same walk, a different engine.  Only on the
+    # Spark/aarch64 profile — registering a pack on the Dell would offer a
+    # model that box can never load, so there it is counted as skipped, by
+    # name, and no row is written.  No 300 MB floor and no GGUF metadata
+    # read: a .basalt file IS the pack, and its header is Basalt's own.
+    local _skip_basalt_host=0 _basalt_found=0 _basalt_registered=0 _skip_basalt_other=0
+    local _pack _prel _pfname
+    while IFS= read -r _pack
+    do
+        [[ -f "$_pack" ]] || continue
+        ((++_basalt_found))
+        _prel="${_pack#"$LLAMA_MODEL_DIR"/}"
+        _pfname="${_prel##*/}"
+        if ! __model_basalt_host_supported
+        then
+            ((++_skip_basalt_host))
+            continue
+        fi
+        if __model_in_flight "$_pack"
+        then
+            __tac_info "Skipping" "possibly in-flight $_prel (mtime inside LLM_SCAN_WRITE_GUARD_SEC)" "$C_Warning"
+            continue
+        fi
+        if [[ "$_prel" == */* && -e "$LLAMA_MODEL_DIR/$_pfname" ]]
+        then
+            ((++_skip_basalt_other))
+            __tac_info "Skipping" "nested duplicate pack $_prel — flat copy at store root registers" "$C_Dim"
+            continue
+        fi
+        local _pbytes
+        _pbytes=$(__model_scan_row_bytes "$LLAMA_MODEL_DIR" "$_prel")
+        if [[ -z "$_pbytes" ]] || (( _pbytes <= 0 ))
+        then
+            ((++_skip_basalt_other))
+            __tac_info "Skipping" "pack $_prel — size unreadable or zero" "$C_Warning"
+            continue
+        fi
+        local _psize_gb
+        _psize_gb=$(awk "BEGIN{printf \"%.1f\", $_pbytes/1024/1024/1024}")
+        # Previous row, by file identity: name/default/active/ctx/hash carry.
+        local _pprev="" _pp_name="" _pp_ctx="" _pp_default="no" _pp_active="no" _pp_sha=""
+        if [[ -f "$LLM_REGISTRY" ]]
+        then
+            # swallow-ok: no previous row leaves the defaults above, i.e. a new pack
+            _pprev=$(awk -F'|' -v f="$_prel" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null || true)
+        fi
+        if [[ -n "$_pprev" ]]
+        then
+            local _pp_rest=""
+            IFS='|' read -r _pp_num _pp_name _pp_file _pp_size _pp_qc _pp_arch _pp_gpu \
+                _pp_gguf _pp_ctx _pp_thr _pp_b _pp_ub _pp_par _pp_fit _pp_be _pp_mm _pp_fa \
+                _pp_tps _pp_auto _pp_default _pp_active _pp_rest <<< "$_pprev"
+            # pack_sha256 is col 52; a pre-v206 row simply has no field there.
+            _pp_sha=$(awk -F'|' '{print $52}' <<< "$_pprev")
+        fi
+        local _psha="$_pp_sha"
+        if (( _scan_hash_basalt == 1 ))
+        then
+            # swallow-ok: an unreadable pack records no hash rather than a wrong one
+            _psha=$(sha256sum -- "$_pack" 2>/dev/null | cut -d' ' -f1)
+        elif [[ -z "$_psha" ]]
+        then
+            _psha=$(__model_basalt_known_sha256 "$_pfname" "$_psize_gb")
+        fi
+        local _pquant="basalt"
+        [[ "${_pfname^^}" == *NVFP4* ]] && _pquant="NVFP4"
+        local _pctx="${_pp_ctx:-32768}"
+        [[ "$_pctx" =~ ^[0-9]+$ ]] && (( _pctx > 0 )) || _pctx=32768
+        ((++num))
+        # Columns llama.cpp owns (threads/batch/spec/meas/engram...) stay
+        # empty or zero: a Basalt row must never read as a tuned GGUF row.
+        # backend=basalt is the engine tag every consumer keys on.
+        # Built as an array so the column count is countable: 1-10 identity,
+        # 11-21 launch, 22-38 prefill/spec/workload (empty), 39-40 sampler,
+        # 41-51 measurement/engram (empty), 52 pack_sha256.
+        local -a _pf=(
+            "$num" "${_pp_name:-${_pfname%.basalt}}" "$_prel" "${_psize_gb}G"
+            "${_pquant}/int8/int8" "basalt" "999" "" "$_pctx" "0"
+            "0" "0" "1" "0" "basalt" "auto" "on" "0" "no"
+            "${_pp_default:-no}" "${_pp_active:-no}"
+            "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" ""
+            "1.1" "256"
+            "" "" "" "" "" "" "" "" "" "" ""
+            "$_psha"
+        )
+        local _pline
+        _pline=$(IFS='|'; printf '%s' "${_pf[*]}")
+        echo "$_pline" >> "$tmpconf"
+        ((++_basalt_registered))
+    # swallow-ok: an unreadable store is reported by the caller's own mount/store check
+    done < <(find -L "$LLAMA_MODEL_DIR" -name '*.basalt' 2>/dev/null | sort)
+    if (( _skip_basalt_host > 0 ))
+    then
+        __tac_info "Skipped" \
+            "${_skip_basalt_host} .basalt pack(s) — needs Spark/aarch64, not ${TAC_HOST_PROFILE_ID:-unmatched}" \
+            "$C_Dim"
+    fi
+    if (( _basalt_found > 0 ))
+    then
+        local _basalt_msg="${_basalt_registered} pack(s) registered as engine=basalt rows"
+        _basalt_msg+=" (${_basalt_found} found, ${_skip_basalt_host} host-skipped,"
+        _basalt_msg+=" ${_skip_basalt_other} other-skipped)"
+        __tac_info "Basalt" "$_basalt_msg" "$C_Dim"
+    fi
+
+    local _skip_total=$(( _skip_floor + _skip_projector + _skip_draft + _skip_embedding ))
+    if (( _skip_total > 0 ))
+    then
+        local _skip_msg="" _skip_s
+        (( _skip_floor > 0 )) && _skip_msg+="${_skip_floor} under the 300 MB floor, "
+        _skip_s="s"; (( _skip_projector == 1 )) && _skip_s=""
+        (( _skip_projector > 0 )) && _skip_msg+="${_skip_projector} projector${_skip_s}, "
+        _skip_s="s"; (( _skip_draft == 1 )) && _skip_s=""
+        (( _skip_draft > 0 )) && _skip_msg+="${_skip_draft} draft head${_skip_s}, "
+        (( _skip_embedding > 0 )) && _skip_msg+="${_skip_embedding} embedding${_skip_s}, "
+        __tac_info "Skipped" "${_skip_total} non-model files — ${_skip_msg%, }" "$C_Dim"
+    fi
 
     if (( num == 0 ))
     then
@@ -1012,6 +2096,45 @@ function __model_scan() {
     fi
 
     __tac_info "Found" "${num} models" "$C_Success"
+
+    # --dry-run: report what a real scan WOULD do and leave every byte untouched — no
+    # registry write, no remap, no archive moves, no renumber.  The diff keys on the
+    # `file` column (col 3, the row's identity), never the row number, which renumbering
+    # makes meaningless across the two files.
+    if (( _scan_dry_run == 1 ))
+    then
+        local _dry_old _dry_new _add_n=0 _del_n=0 _keep_n=0 _dry_line
+        _dry_old=$(mktemp) || { rm -f "$tmpconf"; return 1; }
+        _dry_new=$(mktemp) || { rm -f "$tmpconf" "$_dry_old"; return 1; }
+        if [[ -f "$LLM_REGISTRY" ]]
+        then
+            awk -F'|' '$1 != "#" && NF > 2 {print $3 "\t" $2}' "$LLM_REGISTRY" | sort > "$_dry_old"
+        fi
+        awk -F'|' '$1 != "#" && NF > 2 {print $3 "\t" $2}' "$tmpconf" | sort > "$_dry_new"
+        _add_n=$(comm -13 "$_dry_old" "$_dry_new" | wc -l)
+        _del_n=$(comm -23 "$_dry_old" "$_dry_new" | wc -l)
+        _keep_n=$(comm -12 "$_dry_old" "$_dry_new" | wc -l)
+        __tac_info "Dry-run" "[+${_add_n} new  -${_del_n} removed  ${_keep_n} kept — nothing written]" "$C_Highlight"
+        local _shown=0
+        while IFS=$'\t' read -r _dry_line
+        do
+            (( _shown >= 15 )) && { __tac_info "Dry-run" "[... more additions omitted]" "$C_Dim"; break; }
+            __tac_info "Dry-run" "[+ ${_dry_line#*$'\t'} (${_dry_line%%$'\t'*})]" "$C_Success"
+            ((++_shown))
+        done < <(comm -13 "$_dry_old" "$_dry_new")
+        _shown=0
+        while IFS=$'\t' read -r _dry_line
+        do
+            (( _shown >= 15 )) && { __tac_info "Dry-run" "[... more removals omitted]" "$C_Dim"; break; }
+            __tac_info "Dry-run" "[- ${_dry_line#*$'\t'} (${_dry_line%%$'\t'*})]" "$C_Warning"
+            ((++_shown))
+        done < <(comm -23 "$_dry_old" "$_dry_new")
+        __tac_info "Dry-run" "[quant-guide archive enforcement not previewed — a real scan may still move discouraged quants]" "$C_Dim"
+        rm -f "$tmpconf" "$_dry_old" "$_dry_new"
+        [[ -n "$old_registry_snapshot" ]] && rm -f "$old_registry_snapshot"
+        return 0
+    fi
+
     # Safety: never replace the registry with an empty or header-only file.
     # A failed scan (disk full, I/O error, drive unmounted mid-scan) can
     # produce a tmpconf with only the header line.  Require ≥ 2 lines
@@ -1055,14 +2178,17 @@ function __model_scan() {
     if [[ -f "$QUANT_GUIDE" ]]
     then
         local active_file
+        # swallow-ok: absent/unreadable ACTIVE_LLM_FILE means no active model skips archive guard
         active_file=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)
         local archived=0
         local to_archive=()
-        local _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
-        while IFS='|' read -r _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
+        local _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qgguf _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
+        while IFS='|' read -r _qnum _qname _qfile _qsize _qqcache _qarch _qgpu _qgguf _qctx _qthr _qb _qub _qp _qfit _qbe _qmm _qfa _qtps _qautotuned _qdefault _qactive
         do
             [[ "$_qnum" == "#"* || -z "$_qname" ]] && continue
             [[ "$_qfile" == "$active_file" ]] && continue
+            # A .basalt pack is not a GGUF quant: the guide rates GGUF filenames.
+            [[ "$_qbe" == "basalt" || "${_qfile,,}" == *.basalt ]] && continue
             local _qrating=""
             local _r _pat _d
             while IFS='|' read -r _r _pat _d
@@ -1282,7 +2408,7 @@ function __model_scan_duplicates() {
     # look alike, and a renamed row would otherwise escape the check.
     local _cands
     _cands=$(awk -F'|' '
-        $1 ~ /^[0-9]+$/ && $4 != "" { count[$4]++; rows[$4] = rows[$4] $1 "|" $3 "\n" }
+        $1 ~ /^[0-9]+$/ && $4 != "" && $15 != "basalt" { count[$4]++; rows[$4] = rows[$4] $1 "|" $3 "\n" }
         END { for (s in count) if (count[s] > 1) printf "%s", rows[s] }
     ' "$LLM_REGISTRY")
     [[ -n "$_cands" ]] || return 0
@@ -1350,6 +2476,223 @@ function __model_scan_duplicates() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_launch_sampler_flags <registry file value> — the row's anti-repetition
+# flags (BENCH-SAMPLER-001), one argv word per line; empty when the row carries no
+# policy, in which case llama.cpp's own default applies and nothing was chosen here.
+#
+# Keyed on the row's `file` column, which 11a:225 matches EXACTLY and which is relative
+# to LLAMA_MODEL_DIR.  A basename matched no row, so this path launched with no
+# --repeat-penalty while the row advertised 1.1/256 (measured 2026-12-08 — the same
+# defect as autotune-model.sh v191, in the other half of the pair).
+# ---------------------------------------------------------------------------
+function __model_launch_sampler_flags() {
+    local _row_file="${1:-}" _rp _rln
+    [[ -n "$_row_file" ]] || return 0
+    _rp=$(__llm_registry_field "$_row_file" repeat_penalty)
+    _rln=$(__llm_registry_field "$_row_file" repeat_last_n)
+    if [[ -n "$_rp" ]]
+    then
+        printf '%s\n' "--repeat-penalty" "$_rp"
+    fi
+    if [[ -n "$_rln" ]]
+    then
+        printf '%s\n' "--repeat-last-n" "$_rln"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# __model_launch_reasoning_flags <registry file value> <arch> — bounded thinking
+# budget for hybrid-thinking models (e.g. qwen4exp), one argv word per line.
+# Defaults to --reasoning-budget 96 for qwen4* unless LLAMA_REASONING_BUDGET is
+# set (integer >= -1, or "off" to omit the flag).
+# ---------------------------------------------------------------------------
+function __model_launch_reasoning_flags() {
+    local _row_file="${1:-}" _row_arch="${2:-}" _budget="${LLAMA_REASONING_BUDGET:-}"
+    if [[ -z "$_budget" ]]
+    then
+        if [[ "${_row_arch,,}" == qwen4* || "${_row_file,,}" == *qwen4* ]]
+        then
+            _budget="96"
+        fi
+    fi
+    [[ -z "$_budget" || "$_budget" == "off" ]] && return 0
+    if [[ "$_budget" =~ ^(-1|[0-9]+)$ ]]
+    then
+        printf '%s\n' "--reasoning-budget" "$_budget"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# __model_list_ctx <tokens> — a context window in the unit a reader can hold in their
+# head: 1048576 -> 1.0M, 262144 -> 256k, 8192 -> 8k.  The registry stores the exact
+# count; a seven-digit number beside another seven-digit number is where "GGUF 1048576
+# CTX 1048576" used to read as one field printed twice.
+# @returns the humanised value on stdout (non-numeric input is echoed unchanged).
+# ---------------------------------------------------------------------------
+function __model_list_ctx() {
+    local _v="${1:-}"
+    if [[ ! "$_v" =~ ^[0-9]+$ ]]
+    then
+        printf '%s\n' "${_v:--}"
+        return 0
+    fi
+    if (( _v >= 1048576 ))
+    then
+        printf '%d.%dM\n' $(( _v / 1048576 )) $(( (_v % 1048576) * 10 / 1048576 ))
+    elif (( _v >= 1024 ))
+    then
+        printf '%dk\n' $(( _v / 1024 ))
+    else
+        printf '%s\n' "$_v"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# __model_eval_artefact_path <registry-file> <kind> — path to a row's latest
+# capability-eval artefact (`outcomes`, `contract`, or `perf`), or nothing on
+# stdout.  Tries the exact per-file name first; if a rescan renamed or
+# re-pathed the file, scans evals/latest/*.<kind>.json for a matching recorded
+# model id (case-insensitive basename or .gguf-stripped stem).
+# @returns 0 always; prints the artefact path when one is found.
+# ---------------------------------------------------------------------------
+function __model_eval_artefact_path() {
+    local _file="${1:-}" _kind="${2:-outcomes}"
+    [[ -n "$_file" ]] || return 0
+    local _dir="${LLM_STATE_DIR:-$HOME/.llm}/evals/latest"
+    local _safe="${_file//[^A-Za-z0-9._-]/_}"
+    local _p="${_dir}/${_safe}.${_kind}.json"
+    if [[ -f "$_p" ]]
+    then
+        printf '%s\n' "$_p"
+        return 0
+    fi
+    local _want="${_file##*/}"
+    local _want_lc="${_want,,}"
+    local _want_stem_lc="${_want_lc%.gguf}"
+    local _jq_field='.model // empty'
+    [[ "$_kind" == "perf" ]] && _jq_field='.manifest.model_id // .model // empty'
+    local _cand _mid _mid_base _mid_lc _mid_stem_lc
+    for _cand in "$_dir"/*."$_kind".json
+    do
+        [[ -f "$_cand" ]] || continue
+        if [[ "$_kind" == "perf" ]]
+        then
+            # swallow-ok: an unreadable perf artefact cannot vouch for an identity
+            _mid=$(jq -r "$_jq_field" "$_cand" 2>/dev/null) || continue
+        else
+            # swallow-ok: an unreadable artefact cannot vouch for an identity
+            _mid=$(jq -r "$_jq_field" "$_cand" 2>/dev/null) || continue
+        fi
+        _mid_base="${_mid##*/}"
+        _mid_lc="${_mid_base,,}"
+        _mid_stem_lc="${_mid_lc%.gguf}"
+        if [[ -n "$_mid_lc" && ( "$_mid_lc" == "$_want_lc" || "$_mid_stem_lc" == "$_want_stem_lc" ) ]]
+        then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# __model_eval_outcomes_path <registry-file> — path to the row's latest
+# outcomes artefact, or nothing on stdout.
+# @returns 0 always; prints the artefact path when one is found.
+# ---------------------------------------------------------------------------
+function __model_eval_outcomes_path() {
+    __model_eval_artefact_path "${1:-}" outcomes
+}
+
+# ---------------------------------------------------------------------------
+# __model_list_eval_accuracy <registry-file> — the held-out correctness accuracy
+# the last `model bench` capability eval recorded for this row, as a 0..1
+# fraction on stdout (empty when the row was never evaluated).
+# @returns 0 always; an absent/unreadable artefact prints nothing.
+# ---------------------------------------------------------------------------
+function __model_list_eval_accuracy() {
+    local _p
+    _p=$(__model_eval_artefact_path "$1" outcomes)
+    [[ -n "$_p" && -f "$_p" ]] || return 0
+    # swallow-ok: an unreadable artefact shows no rating; the listing must not fail on it
+    jq -r '.summary.accuracy // empty' "$_p" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# __model_list_eval_cell <registry-file> — compact multi-axis capability cell
+# for `model list` (`<pct>% <ok>/<cases>[ <inv>inv][ <abs>abs] · c<pass>/<n>`),
+# or `-` when neither outcomes nor contract artefacts exist.
+# @returns 0 always.
+# ---------------------------------------------------------------------------
+function __model_list_eval_cell() {
+    local _file="${1:-}" _out_p="" _con_p="" _out_s="" _con_s=""
+    _out_p=$(__model_eval_artefact_path "$_file" outcomes)
+    _con_p=$(__model_eval_artefact_path "$_file" contract)
+    if [[ -n "$_out_p" && -f "$_out_p" ]]
+    then
+        local _out_filter _out_row
+        _out_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
+        _out_filter+='(.summary.counts.abstain // 0), (.summary.counts.invalid // 0), '
+        _out_filter+='(.summary.cases // "-")] | @tsv'
+        # swallow-ok: an unreadable outcomes artefact omits outcome rating in model list
+        _out_row=$(jq -r "$_out_filter" "$_out_p" 2>/dev/null) || _out_row=""
+        if [[ -n "$_out_row" ]]
+        then
+            local _acc _ok _abs _inv _cases
+            IFS=$'\t' read -r _acc _ok _abs _inv _cases <<< "$_out_row"
+            if [[ "$_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
+            then
+                local _pct
+                _pct=$(awk -v a="$_acc" 'BEGIN{printf "%d%%", a*100+0.5}')
+                if [[ "$_ok" =~ ^[0-9]+$ && "$_cases" =~ ^[0-9]+$ ]]
+                then
+                    _out_s="${_pct} ${_ok}/${_cases}"
+                else
+                    _out_s="$_pct"
+                fi
+                [[ "$_inv" =~ ^[0-9]+$ ]] && (( _inv > 0 )) && _out_s+=" ${_inv}inv"
+                [[ "$_abs" =~ ^[0-9]+$ ]] && (( _abs > 0 )) && _out_s+=" ${_abs}abs"
+            fi
+        fi
+    fi
+    if [[ -n "$_con_p" && -f "$_con_p" ]]
+    then
+        local _con_filter _con_row
+        _con_filter='[to_entries[] | select(.key != "model" and .key != "policy"'
+        _con_filter+=' and (.value | type == "object")'
+        _con_filter+=' and (.value.passed | type == "number")'
+        _con_filter+=' and (.value.probes | type == "number")) | .value]'
+        _con_filter+=' | if length > 0 then [([.[].passed] | add), ([.[].probes] | add)] | @tsv'
+        _con_filter+=' else empty end'
+        # swallow-ok: an unreadable contract artefact omits contract ratio in model list
+        _con_row=$(jq -r "$_con_filter" "$_con_p" 2>/dev/null) || _con_row=""
+        if [[ -n "$_con_row" ]]
+        then
+            local _cp _cn
+            IFS=$'\t' read -r _cp _cn <<< "$_con_row"
+            if [[ "$_cp" =~ ^[0-9]+$ && "$_cn" =~ ^[0-9]+$ ]] && (( _cn > 0 ))
+            then
+                _con_s="c${_cp}/${_cn}"
+            fi
+        fi
+    fi
+    if [[ -n "$_out_s" && -n "$_con_s" ]]
+    then
+        printf '%s · %s\n' "$_out_s" "$_con_s"
+    elif [[ -n "$_out_s" ]]
+    then
+        printf '%s\n' "$_out_s"
+    elif [[ -n "$_con_s" ]]
+    then
+        printf '%s\n' "$_con_s"
+    else
+        printf '%s\n' "-"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # __model_list
 # @description Display the numbered registry with active/default markers and drive usage.
 # @returns 0 on success, 1 if the registry does not exist.
@@ -1386,25 +2729,29 @@ function __model_list() {
     then
         printf '{\n  "models": [\n'
         local first=1
-        while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy _lb _lbp _gc _moe _eng pack_sha256
         do
             [[ "$num" == "#" || -z "$num" ]] && continue
             local quant_rating="unknown"
             quant_rating=$(__llm_quant_rating "$file")
+            local _eval_acc=""
+            _eval_acc=$(__model_list_eval_accuracy "$file")
+            [[ "$_eval_acc" =~ ^[0-9]+([.][0-9]+)?$ ]] || _eval_acc="null"
             local is_active="false"
             local is_default_json="false"
             [[ "${in_vram:-no}" == "yes" ]] && is_active="true"
             [[ "${is_default:-no}" == "yes" ]] && is_default_json="true"
             (( first )) || printf ',\n'
             printf '    {"num":%s,"name":"%s","file":"%s","size":"%s","quant_cache":"%s","arch":"%s",\
-"gpu_layers":%s,"ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s"}' \
+"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","engine":"%s","pack_sha256":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s}' \
                 "$num" "$(__llm_json_escape "$name")" "$(__llm_json_escape "$file")" "$size" "$(__llm_json_escape "$quant_cache")" \
-                "$(__llm_json_escape "$arch")" "$gpu_layers" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
-                "$(__llm_json_escape "$backend")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")"
+                "$(__llm_json_escape "$arch")" "$gpu_layers" "$(__llm_json_escape "${gguf_ctx:--}")" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
+                "$(__llm_json_escape "$backend")" "$(__model_is_basalt_row "$backend" "$file" && printf basalt || printf llama)" "$(__llm_json_escape "${pack_sha256:-}")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")" "$_eval_acc"
             first=0
         done < "$LLM_REGISTRY"
         printf '\n  ],\n'
         local d_used_bytes d_total_bytes d_avail_bytes d_pct_n
+        # swallow-ok: df query failure defaults d_used_bytes to 0 for JSON drive summary
         d_used_bytes=$(df -B1 --output=used "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
         d_used_bytes=${d_used_bytes:-0}
         d_total_bytes=$LLAMA_DRIVE_SIZE
@@ -1419,34 +2766,35 @@ function __model_list() {
 
     if [[ "$output_mode" == "plain" ]]
     then
-        while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy _lb _lbp _gc _moe _eng _psha
         do
             [[ "$num" == "#" || -z "$num" ]] && continue
             local status="idle"
             [[ "${in_vram:-no}" == "yes" ]] && status="active"
             [[ "${is_default:-no}" == "yes" ]] && status="default"
-            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}"
+            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}" "$(__model_is_basalt_row "$backend" "$file" && printf basalt || printf llama)"
         done < "$LLM_REGISTRY"
         return 0
     fi
 
-    # Human-readable output — compute column widths dynamically
-    local _col_spec="%4s %28s %5s %9s %7s %4s %7s %4s %4s %4s %4s %4s %7s %4s %5s %5s %5s %4s %4s %11s %-12s %6s"
-    printf '\n%s  '"${_col_spec}"'%s\n' "$C_Dim" \
-        "#" "MODEL" "SIZE" "Q/CACHE" "ARCH" "GPU" "CTX" "THR" "B" "UB" "PAR" "FIT" "BACK" "FA" "MMAP" "TPS" "ATUNE" "DEF" "VRAM" "RATING" "STATE" "DRIFT" "$C_Reset"
-    local _list_rule
-    printf -v _list_rule '%*s' 169 ''
-    _list_rule="${_list_rule// /${BOX_SL}}"
-    printf "${C_Dim}  %s${C_Reset}\n" "$_list_rule"
+    # Human-readable output — one line per model.  The rows are rendered FIRST and the
+    # column widths come from them, so every header sits over its own column and the
+    # rule matches the table exactly: a fixed spec made the rule wider than the header
+    # and pushed long model names off theirs (measured 2026-12-08).  Every column this
+    # drops (arch, backend, flash-attn, sampler, sample count/spread, the P2 profile)
+    # stays in --json, --plain and `model info N`.
+    local -a _r_mark=() _r_num=() _r_name=() _r_size=() _r_tps=() _r_verd=()
+    local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_eval=() _r_color=() _r_engine=()
+    local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5 _w_eval=4 _w_engine=6
 
-    local num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
-    # Trailing fields bound for position only, marked unread (SC2034).
-    while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy
+    # Fields this view reads, then the ones it binds for position only (underscored, so
+    # SC2034 stays quiet and a reader can see which columns this table does not show).
+    # `file` is read, not skipped: it is the store-relative name the header's path resolves.
+    local num name file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
+    while IFS='|' read -r num name file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
-        local quant_rating="unknown"
-        quant_rating=$(__llm_quant_rating "$file")
         local marker="  "
         local color=""
         if [[ "${in_vram:-no}" == "yes" ]]
@@ -1458,18 +2806,143 @@ function __model_list() {
             marker="* "
             color="$C_Highlight"
         fi
-        local _state_disp="${meas_state:--}"
-        local _drift_disp="-"
-        [[ -n "$meas_drift" ]] && _drift_disp="${meas_drift}%"
-        printf '%s%s'"${_col_spec}"'%s\n' "$color" "$marker" \
-            "$num" "${name:0:28}" "$size" "${quant_cache:0:9}" "${arch:0:7}" \
-            "$gpu_layers" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" \
-            "$fit_target_mb" "${backend:0:7}" "${flash_attn:-on}" "${mmap_mode:-auto}" \
-            "${tps:--}" "${autotuned:-no}" "${is_default:-no}" "${in_vram:-no}" \
-            "${quant_rating:0:11}" "${_state_disp:0:12}" "${_drift_disp:0:6}" "$C_Reset"
+        # A 0 or an empty tps is "never measured", not "0 tokens per second".
+        local _tps_disp="-"
+        [[ -n "$tps" && "$tps" != "0" ]] && _tps_disp="$tps"
+        # The stamped verdict, in the word the reader needs.  `unrated` covers the rows
+        # autotuned before the registry carried a state column (v64) — they have a figure
+        # and no verdict, which is not the same as `untuned`.
+        local _verdict_disp
+        case "${_meas_state:-}" in
+            certified|indicative|unacceptable) _verdict_disp="$_meas_state" ;;
+            *) if [[ "${autotuned:-no}" == "yes" ]]
+               then _verdict_disp="unrated"
+               else _verdict_disp="untuned"
+               fi ;;
+        esac
+        # A drift past the 25% hazard bound is the CAUSE of an indicative stamp, so it
+        # travels in the verdict.  A bare "DRIFT 59.2%" column left the reader to infer
+        # both what disagreed and what it cost; one phrase answers both, and a row with
+        # no drift to report no longer prints a dash.
+        if [[ "$meas_drift" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            && awk -v d="$meas_drift" 'BEGIN{exit !(d+0 > 25)}'
+        then
+            _verdict_disp+="$(printf ' (drift %.1f%%)' "$meas_drift")"
+        fi
+        # CTX is the window the autotune certified; GGUF is the file's own estimate of
+        # its maximum, its own column and ALWAYS shown (v173): "tuned below the file's
+        # ceiling" must be visible at a glance, not only when the two happen to differ.
+        local _ctx_disp _gguf_disp
+        _ctx_disp=$(__model_list_ctx "$ctx")
+        _gguf_disp="-"
+        [[ -n "$gguf_ctx" ]] && _gguf_disp=$(__model_list_ctx "$gguf_ctx")
+        local _tuned_disp="${autotuned:-no}"
+        # 999 is the registry's "every layer" sentinel (LLAMA_GPU_LAYERS=999); a reader
+        # cannot act on the number, and a partial offload is the fact worth seeing.
+        local _offload_disp="-"
+        if [[ "$gpu_layers" =~ ^[0-9]+$ ]]
+        then
+            if (( gpu_layers >= 999 ))
+            then _offload_disp="all"
+            else _offload_disp="$gpu_layers"
+            fi
+        fi
+        # "Q8_K/q8_0/q8_0" is weights, then the K and V cache types — three facts behind
+        # three slashes, which reads as one value.  Separate the weights with a middot
+        # and leave K/V as the pair they are.
+        local _quant_disp="${quant_cache}"
+        if [[ "$quant_cache" == */* ]]
+        then
+            _quant_disp="${quant_cache%%/*} · ${quant_cache#*/}"
+        fi
+        # EVAL is a compact multi-axis capability cell (outcomes accuracy + ok/cases
+        # + inv/abs flags, and contract pass ratio), '-' when never evaluated —
+        # a missing rating must not read as a zero.
+        local _eval_disp
+        _eval_disp=$(__model_list_eval_cell "$file")
+        [[ -n "$_eval_disp" ]] || _eval_disp="-"
+        _r_mark+=("$marker"); _r_num+=("$num"); _r_name+=("$name")
+        _r_size+=("$size"); _r_tps+=("$_tps_disp"); _r_verd+=("$_verdict_disp")
+        _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
+        _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp"); _r_eval+=("$_eval_disp")
+        local _engine_disp="llama"
+        __model_is_basalt_row "$_backend" "$file" && _engine_disp="basalt"
+        _r_engine+=("$_engine_disp")
+        _r_color+=("$color")
+        (( ${#name} > _w_name )) && _w_name=${#name}
+        (( ${#size} > _w_size )) && _w_size=${#size}
+        (( ${#_tps_disp} > _w_tps )) && _w_tps=${#_tps_disp}
+        (( ${#_verdict_disp} > _w_verd )) && _w_verd=${#_verdict_disp}
+        (( ${#_ctx_disp} > _w_ctx )) && _w_ctx=${#_ctx_disp}
+        (( ${#_gguf_disp} > _w_gguf )) && _w_gguf=${#_gguf_disp}
+        (( ${#_tuned_disp} > _w_tuned )) && _w_tuned=${#_tuned_disp}
+        (( ${#_offload_disp} > _w_off )) && _w_off=${#_offload_disp}
+        (( ${#_quant_disp} > _w_quant )) && _w_quant=${#_quant_disp}
+        (( ${#_eval_disp} > _w_eval )) && _w_eval=${#_eval_disp}
+        (( ${#_engine_disp} > _w_engine )) && _w_engine=${#_engine_disp}
     done < "$LLM_REGISTRY"
 
+    local _col_spec _list_rule _rule_w _line
+    _col_spec="%s%2s  %-${_w_name}s  %-${_w_engine}s  %${_w_size}s  %${_w_tps}s"
+    _col_spec+="  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s"
+    _col_spec+="  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
+    _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_engine + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
+        + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
+    printf -v _list_rule '%*s' "$_rule_w" ''
+    _list_rule="${_list_rule// /${BOX_SL}}"
+
+    # The store's full path, once, on the header's own row.  Every row is recorded relative
+    # to it (18 of 18 on this box), so a PATH column repeated the same directory down the
+    # table; the row's own file is `model info N`, and a row living outside the store would
+    # be the one case this header cannot show.
+    printf '\n%s  %s%s\n' "$C_Dim" "$LLAMA_MODEL_DIR" "$C_Reset"
+    printf '%s' "$C_Dim"
+    printf -v _line "$_col_spec" "  " "#" "MODEL" "ENGINE" "SIZE" "TOK/S" \
+        "VERDICT" "EVAL" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
+    printf '%s%s\n' "${_line%"${_line##*[! ]}"}" "$C_Reset"
+    printf '%s%s%s\n' "$C_Dim" "$_list_rule" "$C_Reset"
+    local _i _line
+    for _i in "${!_r_num[@]}"
+    do
+        printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" "${_r_engine[$_i]}" \
+            "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_eval[$_i]}" "${_r_ctx[$_i]}" \
+            "${_r_gguf[$_i]}" "${_r_tuned[$_i]}" "${_r_off[$_i]}" "${_r_quant[$_i]}"
+        printf '%s%s%s\n' "${_r_color[$_i]}" "${_line%"${_line##*[! ]}"}" "$C_Reset"
+    done
+
+    printf '\n'
+    local -a _leg=(
+        "TOK/S    decode speed from the last autotune; '-' means it has not been measured yet."
+        "VERDICT  whether that speed can be trusted: certified = it repeats on a quiet box;"
+        "         indicative = a check failed, so treat it as a best effort (the failed check"
+        "         is named, e.g. \"drift 59.2%\"); untuned = autotune has never run."
+        "EVAL     multi-axis eval cell: held-out accuracy ok/cases (with inv/abs flags"
+        "         when >0) and contract ratio c pass/probes; '-' = never evaluated."
+        "         'model info N' breaks out perf; 'model report' is the fleet view."
+        "CTX      the context window this row runs at; for a tuned row, the window autotune certified."
+        "GGUF     the most context this file supports, estimated from its own metadata."
+        "TUNED    yes = autotune has run for this row; no = never autotuned."
+        "GPU      \"all\" = every layer runs on the card; a number = the rest runs on the CPU."
+        "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
+        "ENGINE   llama = a GGUF served by llama.cpp; basalt = a .basalt pack served"
+        "         through bin/basalt-lane.sh (Spark/aarch64 only; KV autotune)."
+        ""
+        "> loaded now"
+        "*  default"
+    )
+    local _leg_line
+    for _leg_line in "${_leg[@]}"
+    do
+        if [[ -z "$_leg_line" ]]
+        then
+            printf '\n'
+            continue
+        fi
+        printf '%s  %s%s\n' "$C_Dim" "$_leg_line" "$C_Reset"
+    done
+
     local d_used_bytes d_total_bytes d_avail_bytes d_pct_n
+    # swallow-ok: df query failure defaults d_used_bytes to 0 for list drive footer
     d_used_bytes=$(df -B1 --output=used "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
     d_used_bytes=${d_used_bytes:-0}
     d_total_bytes=$LLAMA_DRIVE_SIZE
@@ -1489,7 +2962,29 @@ function __model_list() {
 
     printf '\n%s  model use N  |  model stop  ' "$C_Dim"
     printf '|  model info N  |  model default N  '
-    printf '|  model scan  |  model bench  |  model autotune N%s\n' "$C_Reset"
+    printf '|  model scan  |  model eval  |  model bench  |  model report  |  model autotune N%s\n' "$C_Reset"
+}
+
+# ---------------------------------------------------------------------------
+# __model_report — the fleet capability scorecard.  Joins the registry's
+# certified figures to the bench capability-eval artefacts (correctness,
+# contract, perf) through tools/llm_selection_report.py — the same join `model
+# list`'s EVAL column and `model info N`'s eval block read piecemeal.  Every
+# argument passes through, so --json / --recommended N / --out PATH behave
+# exactly as the tool documents; the evals and outcomes dirs default to this
+# box's LLM_STATE_DIR.
+# @returns the report tool's exit status.
+# ---------------------------------------------------------------------------
+function __model_report() {
+    local _py _repo
+    _py="$(__bench_eval_python)"
+    _repo="${TACTICAL_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    env PYTHONPATH="$_repo" "$_py" "$_repo/tools/llm_selection_report.py" \
+        --evals "${_state}/evals/latest" \
+        --outcomes "${_state}/outcomes" \
+        --registry "$LLM_REGISTRY" \
+        "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -1540,6 +3035,14 @@ function __model_default() {
 
     local _n name file _rest
     IFS='|' read -r _n name file _rest <<< "$entry"
+    local _def_backend=""
+    _def_backend=$(awk -F'|' '{print $15}' <<< "$entry")
+    if __model_is_basalt_row "$_def_backend" "$file"
+    then
+        local _def_sha=""
+        _def_sha=$(awk -F'|' '{print $52}' <<< "$entry")
+        __model_basalt_validate "$file" "$_def_sha" || return 1
+    fi
     # swallow-ok: a best-effort mkdir: the write below is checked and reports its own failure
     mkdir -p "$(dirname "$LLM_DEFAULT_FILE")" 2>/dev/null
     if ! printf '%s\n' "$file" > "$LLM_DEFAULT_FILE"
@@ -1605,12 +3108,39 @@ function __model_use_resolve_model() {
         return 1
     fi
 
+    # A row written before gguf_ctx (col 8) existed is one field SHORT of the schema, so
+    # its ctx still sits AT 8: read positionally, that is threads, and `model use` would
+    # launch an un-certified window (or refuse a certified one).  Normalise the entry to
+    # the CURRENT header width first — the same insert-at-8 the writers apply — so a
+    # legacy row resolves to its own ctx instead of its neighbour.
+    # The schema width comes from the CODE's header, not the registry's own: a legacy
+    # registry carries a legacy header, and trusting that would compare a 20-field row
+    # against 20 columns and call it current.  NF <= 49 is exactly pre-gguf_ctx (the
+    # schema was 49 fields wide before the column): a wider row short of the header —
+    # e.g. a 50-field row the day engram landed — is post-gguf_ctx missing only
+    # TRAILING columns, which the positional read below already resolves correctly;
+    # inserting at 8 would shift every field right and blank gguf_ctx.
+    local _entry_ncols _entry_nf
+    _entry_ncols=$(awk -F'|' '{print NF; exit}' <<< "$LLM_REGISTRY_HEADER")
+    _entry_nf=$(awk -F'|' '{print NF}' <<< "$entry")
+    if [[ "$_entry_nf" =~ ^[0-9]+$ && "$_entry_ncols" =~ ^[0-9]+$ ]] && (( _entry_nf <= 49 ))
+    then
+        entry=$(awk -F'|' -v n="$_entry_ncols" '
+            BEGIN { OFS = "|" }
+            {
+                for (i = n; i > 8; i--) $i = $(i - 1)
+                $8 = ""
+                for (i = NF + 1; i <= n; i++) $i = ""
+                print
+            }' <<< "$entry")
+    fi
+
     # These variables are shared with caller via dynamic scope —
     # declared as `local` in __model_use, assigned here.
     # Every field is bound, unused ones included: the registry row is positional,
     # so dropping a name would shift every field after it.  The `_` prefix marks
     # the field as deliberately unread for SC2034 — do not delete these.
-    IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch_size ubatch_size parallel_slots fit_target_mb row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram _row_prefill _row_p2_ctx _row_p2_batch _row_p2_ubatch _row_p2_tps _row_p2_prefill row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device _row_spec_accept_len <<< "$entry"
+    IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch_size ubatch_size parallel_slots fit_target_mb row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram _row_prefill _row_p2_ctx _row_p2_batch _row_p2_ubatch _row_p2_tps _row_p2_prefill row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device _row_spec_accept_len <<< "$entry"
 
     # AUTOTUNE-004 retired (2026-09-14): the registry parallel column is no
     # longer read for launch, and --parallel is pinned to 1 below.  The column
@@ -1667,6 +3197,7 @@ function __model_use_ensure_downloaded() {
         then
             # Check file size before downloading
             local size_num="${size%G}"
+            # swallow-ok: missing bc or non-numeric size skips large-download prompt safely
             if (( $(echo "$size_num > 2" | bc -l 2>/dev/null || echo 0) ))
             then
                 __tac_info "Download Size" "[${size} - This may take several minutes]" "$C_Warning"
@@ -1745,6 +3276,7 @@ function __model_use_select_backend() {
     python_bin=""
     if [[ "$llm_backend" == "python" ]]
     then
+        # swallow-ok: missing python backend binary is reported explicitly on the next lines
         python_bin=$(__llm_python_bin_resolve 2>/dev/null || true)
         if [[ -z "$python_bin" ]]
         then
@@ -1878,10 +3410,8 @@ function __model_use_configure_params() {
     then
         if [[ -n "$smi_cmd" ]]
         then
-            free_vram_mb=$(
-                "$smi_cmd" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null \
-                | head -1 | tr -d ' '
-            )
+            # swallow-ok: nvidia-smi failure or N/A memory.free defaults free_vram_mb to 0 below
+            free_vram_mb=$("$smi_cmd" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
         fi
         [[ "$free_vram_mb" =~ ^[0-9]+$ ]] || free_vram_mb=0
     fi
@@ -1987,7 +3517,11 @@ function __model_use_claim_cuda_card() {
     # 1. Another agent's run owns the card: refuse rather than load a second LLM.
     if declare -f __llm_gpu_foreign_owner &>/dev/null && __llm_gpu_foreign_owner
     then
-        __tac_info "Error" "[CUDA card is owned by another run (pid $(__llm_gpu_lock_holder 2>/dev/null)) — not adding a second LLM to it]" "$C_Error"
+        local _holder=""
+        # swallow-ok: missing/unreadable lock holder pid reads empty inside error notice
+        _holder=$(__llm_gpu_lock_holder 2>/dev/null || true)
+        __tac_info "Error" \
+            "[CUDA card is owned by another run (pid ${_holder}) — not adding a second LLM to it]" "$C_Error"
         return 1
     fi
 
@@ -2007,7 +3541,17 @@ function __model_use_claim_cuda_card() {
     #     DEAD owner reads as NOT HELD (_tac_suspend_held checks the pid), so a killed
     #     holder can never wedge `model use`.
     local _ancestor_suspend_held=0
-    if declare -f _tac_suspend_held &>/dev/null && _tac_suspend_held "$_cuda_suspend"
+    # Our OWN shell's serve marker is this console's previous claim, not a
+    # foreign sweep: the GGUF claim stamps $$, which in an interactive
+    # shell outlives the server, so refusing it wedged every later
+    # model use from that shell until the marker was rm'd by hand.
+    local _claim_owner=""
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    _claim_owner="$(_tac_suspend_pid "$_cuda_suspend" 2>/dev/null)"
+    if [[ "$_claim_owner" == "$$" ]]
+    then
+        _ancestor_suspend_held=1
+    elif declare -f _tac_suspend_held &>/dev/null && _tac_suspend_held "$_cuda_suspend"
     then
         # Under __BENCH_MODE=1, an ancestor hold belongs to our own bench/sweep wrapper
         # (__model_bench or bin/bench-rows.sh) keeping the card down for the whole run.
@@ -2035,6 +3579,9 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
     #    box this stopped nothing and left the LIVE lane serving — two LLMs, one card.
     local _unit _keep _kept
     local -a _cuda_lanes=()
+    # Every unit this run has ALREADY dealt with (displaced above, or skipped as a keep),
+    # so the census below cannot stop one of them a second time.
+    local -a _displaced=()
     [[ -n "${LLAMA_CUDA_LANE_UNIT:-}" ]] && _cuda_lanes+=("$LLAMA_CUDA_LANE_UNIT")
     while IFS='|' read -r _lane _port
     do
@@ -2049,6 +3596,49 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
         # operator read "CUDA lanes displaced" and believed the card was cleared.
         _cuda_lanes=()
         __tac_info "CUDA" "[no host profile — no CUDA lane known, nothing displaced]" "$C_Warning"
+    fi
+    # 2b. A LANE THE TABLE DOES NOT NAME IS STILL ON THE CARD (added 2026-12-09).
+    #
+    #     Measured 11:02-11:37 on this box: llama-cuda-qwen3coder-30b-chat (:18087) was
+    #     started and held the shared pool; `model use 2` then loaded Qwen4-35B-A3B on top
+    #     of it and died 6.5 s in with `cudaMalloc failed` on a 5,936 MiB compute buffer
+    #     (Qwen4 needs 77,064 MiB of weights+KV plus a 1,914 MiB MTP draft against 82.1 GiB
+    #     MemAvailable).  The table did not name the Coder lane because commit 12de1ef3
+    #     REMOVED it from LLAMA_LANE_SPECS the same day — "start it by hand only after
+    #     stopping Qwen4".  The operator instruction was real; nothing enforced it.  A
+    #     displacement loop driven by a declaration cannot displace what the declaration
+    #     deliberately omits, and the table is the wrong instrument for "what is on the
+    #     card" — the cgroup of every resident CUDA server is the right one.
+    #
+    #     So the census runs AFTER the table loop and a unit found only here is STOPPED
+    #     (with a notice naming it) or, when it is a keep-unit, kept.  It is NOT a refusal:
+    #     the table's gap is not the operator's problem to resolve before serving a model.
+    if declare -f _tac_vram_holder_identities &>/dev/null
+    then
+        local _cpid _cunit _cexe
+        while IFS='|' read -r _cpid _cunit _cexe
+        do
+            [[ -n "$_cunit" ]] || continue
+            [[ "$_cunit" == llama-cuda-* ]] || continue
+            [[ " ${_cuda_lanes[*]-} " == *" $_cunit "* ]] && continue
+            [[ " ${_displaced[*]-} " == *" $_cunit "* ]] && continue
+            _kept=""
+            for _keep in ${LLAMA_LANE_KEEP_UNITS:-}
+            do
+                [[ "$_cunit" == "$_keep" ]] && _kept=1
+            done
+            if [[ -n "$_kept" ]]
+            then
+                [[ -z "${__BENCH_MODE:-}" ]] \
+                    && __tac_info "CUDA" "keeping $_cunit (always-on; it backs memory search)" "$C_Dim"
+                continue
+            fi
+            __tac_info "CUDA" \
+                "stopping $_cunit (resident on the card but not in this box's lane table; one LLM per card)" \
+                "$C_Warning"
+            # swallow-ok: a best-effort stop; step 3's marker is the real gate and the post-load health check proves the card was cleared
+            systemctl --user stop "$_cunit" 2>/dev/null || true
+        done < <(_tac_vram_holder_identities)
     fi
     # An INERT keep entry is worse than none: the operator reads "always-on" and believes
     # memory search is protected while the loop below stops it.  Measured 2026-11-05
@@ -2089,6 +3679,7 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
             then
                 __tac_info "CUDA" "keeping $_unit (always-on; it backs memory search)" "$C_Dim"
             fi
+            _displaced+=("$_unit")
             continue
         fi
         # swallow-ok: the probe's failure IS the answer: a unit that is not active has nothing to stop
@@ -2098,6 +3689,7 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
             # swallow-ok: a best-effort stop inside a loop already gated on the unit being active; the flock claim below is the real gate
             systemctl --user stop "$_unit" 2>/dev/null || true
         fi
+        _displaced+=("$_unit")
     done
 
     # 3. Hold the CUDA lane down for the life of this server.  `model stop`
@@ -2105,8 +3697,11 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
     #    OWNER-STAMPED (v62): the marker carries THIS shell's pid, so a holder that
     #    is killed without running its trap no longer wedges the lane — the readers
     #    see a dead owner and treat the mark as not held.
-    if (( _ancestor_suspend_held == 0 )) \
-       && ! _tac_suspend_acquire "$_cuda_suspend" \
+    local _suspend_owner=""
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    _suspend_owner="$(_tac_suspend_pid "$_cuda_suspend" 2>/dev/null)"
+    if { (( _ancestor_suspend_held == 0 )) || [[ "$_suspend_owner" == "$$" ]]; } \
+       && ! TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$_cuda_suspend" \
        && [[ "$(_tac_suspend_pid "$_cuda_suspend")" != "$$" ]]
     then
         __tac_info "Warning" "[could not mark the CUDA card as taken ($_cuda_suspend)]" "$C_Warning"
@@ -2255,21 +3850,30 @@ function __model_use_fit_verdict() {
         return 0
     fi
 
-    if [[ "${arch,,}" == *moe* ]]
+    local _is_moe=0
+    case "${arch,,}" in *moe*|gpt-oss|flint|inkling2|deepseek2|mixtral) _is_moe=1 ;; esac
+    if (( _is_moe == 0 )) && declare -F __llm_arch_is_moe >/dev/null 2>&1; then
+        __llm_arch_is_moe "$arch" "${model_path:-}" && _is_moe=1
+    fi
+    if (( _is_moe == 1 ))
     then
-        # Experts to the CPU leaves the non-expert tensors on the card; without
-        # per-tensor sizes the HOST side is bounded by the whole file, which is the
-        # conservative direction (the rows this protects load with mmap off).
+        if [[ "$shared" == "1" ]]
+        then
+            # NAME THE HEADROOM.  Measured 2026-12-02, bench row 5: the guard compared
+            # 75047 + 1024 against a 75057 MiB budget and the message printed only the two
+            # larger numbers -- "MoE weights (75047 MiB) exceed 75057 MiB", arithmetic that
+            # reads as false.  The margin is what decides a 73.3G row, so it is printed.
+            printf 'refuse:MoE weights (%s MiB) + %s MiB headroom exceed %s MiB of %s MiB RAM' \
+                "$gpu_mb" "$margin" "$budget" "$avail"
+            printf ' (%s MiB pool; GPU-only)\n' "$vram"
+            return 0
+        fi
+        # Experts to the CPU leaves non-expert tensors on the card; host side is bounded by the whole file.
         if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail > 0 )) && (( model_mb > avail ))
         then
             host_mb=$model_mb
-            local _where="${vram} MiB card"
-            [[ "$shared" == "1" ]] && _where="${budget} MiB of host RAM the guest can back"
-            local _refusal="refuse:MoE needs ${host_mb} MiB of expert weights in host RAM and"
-            _refusal+=" ${avail} MiB is available, while ${gpu_mb} MiB of weights does not"
-            _refusal+=" fit the ${_where} — use a smaller quant, or give the guest more RAM"
-            _refusal+=" (a smaller GPU carve) and reboot"
-            printf '%s\n' "$_refusal"
+            printf 'refuse:MoE needs %s MiB in RAM (%s MiB free); %s MiB misses %s MiB card\n' \
+                "$host_mb" "$avail" "$gpu_mb" "$vram"
             return 0
         fi
         printf 'cpu-moe\n'
@@ -2338,6 +3942,20 @@ function __model_use_fit_preflight() {
             fi
             ;;
     esac
+
+    # A RECORDED expert placement (col 49) is honoured only on a box whose policy permits
+    # host experts: on a shared-memory host it is refused (the GPU-only rule) and reported
+    # rather than silently launched as GPU-only, so a row measured off-box does not read
+    # here as if it had been measured here.
+    local _moe_place
+    _moe_place=$(__llm_registry_field "$file" moe_placement)
+    if [[ -n "$_moe_place" && "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]
+    then
+        local _rp="[row records moe_placement=${_moe_place}; this box's GPU-only policy forbids"
+        _rp+=" host experts, so they are placed on the device — a tps measured with offload"
+        _rp+=" does not describe this launch]"
+        __tac_info "Warning" "$_rp" "$C_Warning"
+    fi
 
     _model_mb=$(( model_bytes / 1048576 ))
     _vram_mb=$(( $(__tac_vram_total_bytes) / 1048576 ))
@@ -2413,6 +4031,10 @@ function __model_use_fit_preflight() {
             ;;
         refuse:*)
             __tac_info "Error" "[${_verdict#refuse:}]" "$C_Error"
+            # The bench row has no other way to learn this: the verdict is printed once and the
+            # run then ends with no rate, which used to be filed as a bare "FAIL" (measured
+            # 2026-12-02 on the 120B Super VL row).
+            __BENCH_LAST_REASON="refused: ${_verdict#refuse:}"
             return 1
             ;;
         *)
@@ -2451,76 +4073,10 @@ function __model_mmproj_compatible() {
         warn "             rather than attaching one that may not match this model"
         return 1
     fi
-    # swallow-ok: non-zero means GGUF metadata proved a mismatch; unreadable/parse errors return 0 below
-    "$_py" - "$_m_path" "$_p_path" 2>/dev/null <<'PY'
-import struct, sys
-
-def read_kv(path):
-    with open(path, "rb") as f:
-        data = f.read(65536)
-    if len(data) < 24 or data[:4] != b"GGUF":
-        return None
-    _, _, nkv = struct.unpack_from("<IQQ", data, 4)
-    off = 24
-    out = {}
-    def rstr(o):
-        if o + 8 > len(data): raise EOFError
-        l, = struct.unpack_from("<Q", data, o); o += 8
-        if o + l > len(data): raise EOFError
-        return data[o:o + l].decode("utf-8", "replace"), o + l
-    def skip(o, vt):
-        if vt in (0, 1, 7): return o + 1
-        if vt in (2, 3): return o + 2
-        if vt in (4, 5, 6): return o + 4
-        if vt in (10, 11, 12): return o + 8
-        if vt == 8:
-            if o + 8 > len(data): raise EOFError
-            l, = struct.unpack_from("<Q", data, o)
-            return o + 8 + l
-        if vt == 9:
-            if o + 12 > len(data): raise EOFError
-            et, al = struct.unpack_from("<IQ", data, o); o += 12
-            sz = {0:1, 1:1, 7:1, 2:2, 3:2, 4:4, 5:4, 6:4, 10:8, 11:8, 12:8}.get(et)
-            if sz is not None: return o + sz * al
-            for _ in range(al): o = skip(o, et)
-            return o
-        raise EOFError
-    for _ in range(min(nkv, 500)):
-        try:
-            k, off = rstr(off)
-            if off + 4 > len(data): break
-            vt, = struct.unpack_from("<I", data, off); off += 4
-            if vt == 8: v, off = rstr(off)
-            elif vt in (4, 5):
-                if off + 4 > len(data): break
-                v, = struct.unpack_from("<I", data, off); off += 4
-            elif vt in (10, 11):
-                if off + 8 > len(data): break
-                v, = struct.unpack_from("<Q", data, off); off += 8
-            else:
-                off = skip(off, vt); continue
-            out[k] = v
-        except EOFError:
-            break
-    return out
-
-m_kv = read_kv(sys.argv[1])
-p_kv = read_kv(sys.argv[2])
-if m_kv is None or p_kv is None:
-    sys.exit(0)
-p_dim = p_kv.get("clip.vision.projection_dim")
-m_arch = m_kv.get("general.architecture", "")
-m_emb = m_kv.get(f"{m_arch}.embedding_length")
-if m_emb is None:
-    m_emb = next((v for k, v in m_kv.items() if k.endswith(".embedding_length")), None)
-if isinstance(p_dim, int) and isinstance(m_emb, int) and p_dim != m_emb:
-    sys.exit(1)
-p_base = (p_kv.get("general.basename") or p_kv.get("general.name") or "").lower().strip()
-m_base = (m_kv.get("general.basename") or m_kv.get("general.name") or "").lower().strip()
-if p_base and m_base and p_base != m_base and not m_base.startswith(p_base) and not p_base.startswith(m_base):
-    sys.exit(1)
-sys.exit(0)
-PY
+    local _gguf_repo="${TACTICAL_REPO_ROOT:-.}"
+    local _gguf_py_path="${_gguf_repo}${PYTHONPATH:+:$PYTHONPATH}"
+    # swallow-ok: non-zero means GGUF metadata proved a mismatch; unreadable/parse errors return 0 cleanly
+    PYTHONPATH="$_gguf_py_path" "$_py" -m tools.gguf_projector "$_m_path" "$_p_path" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -2605,8 +4161,34 @@ function __model_use_build_command() {
             if [[ -z "$_mmproj" ]]
             then
                 _mmdir="$(dirname "$model_path")"
-                for _cand in "$_mmdir"/mmproj-F16.gguf "$_mmdir"/mmproj-BF16.gguf \
-                    "$_mmdir"/mmproj*.gguf
+                # A MODEL-NAMED projector wins over a GENERIC one.  The store is shared, so
+                # `mmproj-BF16.gguf` / `mmproj-F16.gguf` name no model at all and were tried
+                # FIRST for every row: the 931 MB `mmproj-BF16.gguf` sat ahead of every
+                # sibling, and a candidate the compatibility check cannot parse reads as
+                # compatible, so a generic projector could be attached to a model it was
+                # never built for — /health and text completions still answer, and only an
+                # image request fails.  `mmproj-<quant>.gguf` is the generic form;
+                # `mmproj-<model>-<quant>.gguf` is model-specific and goes first.
+                local -a _mm_specific=() _mm_generic=() _mm_ordered=()
+                local _mm_cb
+                for _cand in "$_mmdir"/mmproj*.gguf
+                do
+                    [[ -f "$_cand" ]] || continue
+                    # Match on the LOWERCASED basename: the store's own generic files are
+                    # spelled `mmproj-BF16.gguf` / `mmproj-F16.gguf`, and `=~` is
+                    # case-sensitive, so an uppercase pattern here classified them as
+                    # model-specific and the ordering above did nothing (measured: the
+                    # new case in 90-model-mmproj.bats failed with mmproj-BF16.gguf chosen).
+                    _mm_cb="${_cand##*/}"
+                    if [[ "${_mm_cb,,}" =~ ^mmproj-(bf16|f16|f32|q[0-9][^/-]*)\.gguf$ ]]
+                    then
+                        _mm_generic+=("$_cand")
+                    else
+                        _mm_specific+=("$_cand")
+                    fi
+                done
+                _mm_ordered=("${_mm_specific[@]}" "${_mm_generic[@]}")
+                for _cand in "${_mm_ordered[@]}"
                 do
                     if [[ -f "$_cand" ]] && {
                         ! declare -F __model_mmproj_compatible >/dev/null 2>&1 \
@@ -2631,7 +4213,14 @@ function __model_use_build_command() {
                 fi
             else
                 case "${arch,,}" in
+                    # The card's own multimodal arm: inkling2 and its loop variant share the
+                    # InKling-2Mini vision tower, so an image request on a registered inkling2
+                    # GGUF is answered only when a projector is attached (measured from
+                    # moeru-ai/Verre-26B-A3B-Preview-1129-GGUF, whose card ships mmproj files
+                    # and never states the arch its projector attaches to).
                     qwen2vl|qwen2_vl|qwen25vl|qwen2.5vl|qwen3vl|qwen3_vl|qwen3vlmoe)
+                        _vision_like=1 ;;
+                    inkling2|inkling2_loop)
                         _vision_like=1 ;;
                     llava*|bakllava|minicpmv*|gemma3*|mllama*|pixtral*|idefics*)
                         _vision_like=1 ;;
@@ -2777,28 +4366,26 @@ function __model_use_build_command() {
         # Speculative decoding (SPEC-DEC-004): verified llama.cpp flags from
         # the registry row / env overrides; empty when disabled.  CPU draft
         # placement by default on the 4 GB card — see __spec_launch_flags.
-        mapfile -t _spec_flags < <(__spec_launch_flags)
+        # The row's five columns are passed POSITIONALLY: handing a `local` to a
+        # callee through dynamic scope is invisible to shellcheck and to the next
+        # reader, which is how these went unset for a day (v105).
+        mapfile -t _spec_flags < <(__spec_launch_flags \
+            "$row_spec_type" "$row_spec_draft_model" "$row_spec_n_max" \
+            "$row_spec_ngl" "$row_spec_device")
         (( ${#_spec_flags[@]} > 0 )) && cmd+=("${_spec_flags[@]}")
 
         # Anti-repetition sampler (BENCH-SAMPLER-001).  Applied HERE so the serve path
         # and the bench path - which both come through this builder, and the autotune,
         # which reads the same registry columns - cannot disagree about the decode
-        # policy.  Read BY NAME from the registry row: blank means "not configured"
-        # and emits no flag, which is llama.cpp's own default, never a value chosen
-        # here.  Deliberately NOT an env knob, for the same reason the KV gate is not
-        # one - a setting two paths can be given different values for is not a setting
-        # they agree on.
-        local _model_file="${model_path##*/}" _row_repeat_penalty _row_repeat_last_n
-        _row_repeat_penalty=$(__llm_registry_field "$_model_file" repeat_penalty)
-        _row_repeat_last_n=$(__llm_registry_field "$_model_file" repeat_last_n)
-        if [[ -n "$_row_repeat_penalty" ]]
-        then
-            cmd+=("--repeat-penalty" "$_row_repeat_penalty")
-        fi
-        if [[ -n "$_row_repeat_last_n" ]]
-        then
-            cmd+=("--repeat-last-n" "$_row_repeat_last_n")
-        fi
+        # policy.  The lookup lives in __model_launch_sampler_flags so it can be tested
+        # without building an argv: it keys on the row's `file` (the column 11a matches
+        # EXACTLY), never a basename.
+        mapfile -t _samp_flags < <(__model_launch_sampler_flags "$file")
+        (( ${#_samp_flags[@]} > 0 )) && cmd+=("${_samp_flags[@]}")
+
+        local -a _reason_flags=()
+        mapfile -t _reason_flags < <(__model_launch_reasoning_flags "$file" "${arch:-}")
+        (( ${#_reason_flags[@]} > 0 )) && cmd+=("${_reason_flags[@]}")
     else
         cmd=("$python_bin" "-m" "$LLM_SERVER_MODULE")
         cmd+=("--model" "$model_path" "--port" "$LLM_PORT" "--host" "127.0.0.1")
@@ -2809,6 +4396,44 @@ function __model_use_build_command() {
         cmd+=("--flash_attn" "${LLAMA_FLASH_ATTN:-true}")
         cmd+=("--offload_kqv" "${LLAMA_OFFLOAD_KQV:-true}")
         cmd+=("--type_k" "$type_k_val")
+    fi
+
+    # Engram offload: probe once on every launch path — serve, `model bench`
+    # (__BENCH_MODE) and the systemd lane builders all come through here, and the
+    # autotune's own probes emit the same flags (phase 2), so every consumer of
+    # this argv agrees by construction.  LLM_ENGRAM_OFFLOAD=0 disables detection
+    # entirely, so a disabled row also keeps the ordinary no-mmap rules below.  The
+    # result exempts the row from the WSL/≥3 GB no-mmap rules: lazy engram paging
+    # IS page-cache-friendly, which is what those rules approximate for ordinary
+    # large files.
+    #
+    # The ROW's engram column (51) sits between the env kill-switch and detection:
+    # a certified "off" means the autotune measured the pre-offload argv as the
+    # winner, so detection, the exemption and the flags all stay off — serve then
+    # reproduces exactly what was certified.  "" (never swept) and "on" both fall
+    # through to auto-detect.  The lookup is by NAME, not position, so a registry
+    # that predates the column reads as "" — auto — rather than misparsing.
+    local _engram_detected="" _engram_enabled=1 _engram_row=""
+    case "${LLM_ENGRAM_OFFLOAD:-auto}" in
+        0|false|FALSE|no|NO|off|OFF) _engram_enabled=0 ;;
+        # An explicit 1 is the ops override: it bypasses the row verdict, so a
+        # certified "off" can be forced back on for a diagnostic launch.
+        1|true|TRUE|yes|YES|on|ON) _engram_enabled=1 ;;
+        *)
+            if [[ -n "${file:-}" ]]; then
+                # No suppression: __llm_registry_field (11a:207) returns 0 for an
+                # absent file, an absent column, and an awk failure alike, and its
+                # warning is the only signal that the column read broke.  The other
+                # five reads in this file call it the same way.
+                _engram_row=$(__llm_registry_field "$file" engram)
+                [[ "$_engram_row" == "off" ]] && _engram_enabled=0
+            fi
+            ;;
+    esac
+    if [[ "$llm_backend" == "native" && "$_engram_enabled" == "1" ]] \
+        && __llm_engram_detect "$model_path"
+    then
+        _engram_detected=1
     fi
 
     # Adaptive memory-mapping behavior (video-inspired stability tuning).
@@ -2835,6 +4460,15 @@ function __model_use_build_command() {
             elif [[ "$arch" == *"moe"* ]] || (( free_vram_mb > 0 && free_vram_mb < 1500 ))
             then
                 use_no_mmap=1
+            elif [[ -n "${_engram_detected:-}" ]]
+            then
+                # Engram rows keep mmap: --lazy-mode pages the table on demand, so
+                # the resident cost the no-mmap rules guard against does not apply.
+                # This deliberately precedes the WSL /proc/version check — lazy
+                # paging IS the experiment on this box, and LLM_ENGRAM_OFFLOAD=0
+                # restores the ordinary guards.
+                use_no_mmap=0
+            # swallow-ok: non-WSL or unreadable /proc/version falls through to size guard
             elif grep -qi microsoft /proc/version 2>/dev/null
             then
                 use_no_mmap=1
@@ -2853,6 +4487,15 @@ function __model_use_build_command() {
         else
             cmd+=("--use_mmap" "false")
         fi
+    fi
+
+    if [[ "$llm_backend" == "native" && -n "${_engram_detected:-}" ]]
+    then
+        local -a _engram_flags=()
+        # --lazy-mode requires mmap; a lane that still resolved to --load-mode
+        # none keeps -ot (CPU placement) but cannot honour lazy paging.
+        mapfile -t _engram_flags < <(__llm_engram_flags "$model_path" "$(( 1 - use_no_mmap ))")
+        (( ${#_engram_flags[@]} > 0 )) && cmd+=("${_engram_flags[@]}")
     fi
 }
 
@@ -2966,10 +4609,18 @@ function __model_use_launch_server() {
             # `|| true` left the keeper in the caller's cwd, where the reaper
             # cannot attribute it.  A failed cd must not END the keeper either
             # (closing fd 3 would EOF llama-server's stdin), so it reports.
-            mkdir -p "$LLM_KEEPER_DIR" 2>/dev/null \
-                || echo "WARN: could not create keeper dir $LLM_KEEPER_DIR" >&2
-            cd "$LLM_KEEPER_DIR" 2>/dev/null \
-                || echo "WARN: keeper could not enter $LLM_KEEPER_DIR — the orphan reaper matches /proc/PID/cwd and cannot attribute this keeper" >&2
+            # A failed cd must not END the keeper (closing fd 3 would EOF llama-server),
+            # so it explicitly prints a WARN line instead of silent suppression.
+            # swallow-ok: failure warning is explicitly emitted on stderr below
+            if ! mkdir -p "$LLM_KEEPER_DIR" 2>/dev/null; then
+                echo "WARN: could not create keeper dir $LLM_KEEPER_DIR" >&2
+            fi
+            # swallow-ok: failure warning is explicitly emitted on stderr below
+            if ! cd "$LLM_KEEPER_DIR" 2>/dev/null; then
+                local _k_warn="WARN: keeper could not enter $LLM_KEEPER_DIR"
+                _k_warn+=" — orphan reaper matches /proc/PID/cwd and cannot attribute this keeper"
+                echo "$_k_warn" >&2
+            fi
             exec 3>"$stdin_fifo"
             # The PID file is written by the parent after $! is captured.
             # We just need to keep the FIFO open.
@@ -2982,7 +4633,11 @@ function __model_use_launch_server() {
             rm -f "$stdin_fifo" "$stdin_keeper_pid_file" 2>/dev/null || true
             # swallow-ok: stdin-fifo directory cleanup: a second pass has nothing left to remove
             rm -rf "$stdin_fifo_dir" 2>/dev/null || true
-        } &
+        # stdout goes to /dev/null: this keeper lives up to an hour and must never
+        # hold a caller's pipe (or command-substitution) open — measured 2026-12-09,
+        # an orphaned keeper's inherited fd1 wedged `model bench`'s row capture
+        # in anon_pipe_read until the sleep expired.
+        } >/dev/null &
         local stdin_keeper_pid=$!
         # Write the ACTUAL keeper PID (from $!) to the PID file.
         # Previously we wrote $$ inside the block, which was the parent's PID.
@@ -3005,7 +4660,13 @@ function __model_use_launch_server() {
         # swallow-ok: stdin-fifo directory cleanup after the keeper exits
         rm -rf "$stdin_fifo_dir" 2>/dev/null || true
         exit "$server_rc"
-    ) 2>/dev/null &
+    # stdout goes to /dev/null with stderr: this subshell lives exactly as long as
+    # llama-server does, and its inherited fd1 would otherwise hold a caller's
+    # pipe (or command substitution) open until the server exits — measured
+    # 2026-12-09, `model bench`'s per-row capture wedged in anon_pipe_read for
+    # the whole server lifetime.  The subshell emits nothing on stdout: the
+    # server logs to LLM_LOG_FILE and every diagnostic here is >&2.
+    ) >/dev/null 2>&1 &
     model_shell_pid=$!
     disown
     # Save the model subshell PID so __model_stop can kill it.
@@ -3018,7 +4679,7 @@ function __model_use_launch_server() {
     # the gateway) at a DIFFERENT model, and the scan's own archive pass could then move
     # the model that was actually serving.
     # swallow-ok: the compound's status is what the if tests, so a marker that cannot be written is not ignored
-    if ! { echo "$file" > "${ACTIVE_LLM_FILE}.tmp" 2>/dev/null && mv "${ACTIVE_LLM_FILE}.tmp" "$ACTIVE_LLM_FILE"; }
+    if ! __model_use_record_active "$file"
     then
         __tac_info "Warning" "[Could not save state]" "$C_Warning"
     fi
@@ -3103,10 +4764,14 @@ function __model_use_wait_healthy() {
         if [[ -n "${__BENCH_MODE:-}" ]]
         then
             local _preflight='{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0}'
+            local -a _pf_curl=(
+                curl -s -o /dev/null -w '%{http_code}' --max-time 30
+                -H 'Content-Type: application/json' -d "$_preflight"
+                "http://127.0.0.1:$LLM_PORT/v1/chat/completions"
+            )
             local _pf_rc
-            _pf_rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 2>/dev/null \
-                -H 'Content-Type: application/json' \
-                -d "$_preflight" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" || echo 0)
+            # swallow-ok: curl error during warmup returns 0 and enters readiness retry loop
+            _pf_rc=$("${_pf_curl[@]}" 2>/dev/null || echo 0)
             # If preflight didn't get a 200, the slot wasn't ready yet — wait for
             # it to stabilise by polling /health until it sticks.
             if [[ "$_pf_rc" != "200" ]]
@@ -3115,9 +4780,8 @@ function __model_use_wait_healthy() {
                 for (( _pf=0; _pf < 60; _pf++ ))
                 do
                     sleep 1
-                    _pf_rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 2>/dev/null \
-                        -H 'Content-Type: application/json' \
-                        -d "$_preflight" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" || echo 0)
+                    # swallow-ok: curl error during warmup retry leaves _pf_rc at 0 to continue polling
+                    _pf_rc=$("${_pf_curl[@]}" 2>/dev/null || echo 0)
                     [[ "$_pf_rc" == "200" ]] && break
                 done
             fi
@@ -3129,7 +4793,9 @@ function __model_use_wait_healthy() {
         # == n_ctx_slot — which holds whether or not -kvu is ever enabled.
         # Loud, never suppressed.
         local _props_json _slot_ctx
+        # swallow-ok: absent or unreachable /props leaves _props_json empty and skips mismatch check
         _props_json=$(curl -s --max-time 10 "http://127.0.0.1:$LLM_PORT/props" 2>/dev/null || true)
+        # swallow-ok: non-JSON /props reply leaves _slot_ctx empty and skips mismatch check
         _slot_ctx=$(printf '%s' "$_props_json" | jq -r '.default_generation_settings.n_ctx // empty' 2>/dev/null || true)
         if [[ "$_slot_ctx" =~ ^[0-9]+$ ]] && (( _slot_ctx != ctx ))
         then
@@ -3144,6 +4810,7 @@ function __model_use_wait_healthy() {
             # the model itself (2026-09-14).
             if [[ -n "${__BENCH_MODE:-}" ]]
             then
+                # swallow-ok: best-effort bench sidecar note if cache path is unwritable
                 printf 'advertised=%s served=%s\n' "$ctx" "$_slot_ctx" > "$LLM_WINDOW_MISMATCH_CACHE" 2>/dev/null
             fi
         fi
@@ -3153,12 +4820,19 @@ function __model_use_wait_healthy() {
         # one every consumer will resolve.  It is re-asserted here, not only after
         # the write, because the pointer can be removed in between (a concurrent
         # `model stop`, a /dev/shm clean, a failed mv) and the echo is the claim.
-        if ! __llm_active_state_recorded "$file"
+        # The pointer can be cleared/overwritten during a multi-minute
+        # load (Basalt restore, 2026-12-19: loaded, witness failed, the
+        # healthy server was stopped). This launch owns the claim, so
+        # re-assert its pointer once before treating mismatch as failure.
+        if ! __llm_active_state_recorded "$file" \
+            && ! __model_use_record_active "$file"
         then
             __llm_server_stop
-            local _witness_msg
+            local _witness_msg _witness_actual=""
+            [[ -f "$ACTIVE_LLM_FILE" ]] && _witness_actual=$(< "$ACTIVE_LLM_FILE")
             _witness_msg="[FAILED: the server answered but the active-model state does not"
-            _witness_msg+=" record $file — refusing to report ONLINE]"
+            _witness_msg+=" record $file (holds '${_witness_actual:-nothing}')"
+            _witness_msg+=" — refusing to report ONLINE]"
             __tac_info "Error" "$_witness_msg" "$C_Error"
             # No swallows on the cleanup: this branch is already the loud failure,
             # and a remove or sync that also fails belongs in front of the reader.
@@ -3171,6 +4845,7 @@ function __model_use_wait_healthy() {
         # elapsed value is the health wait's own count, passed in deliberately.
         __model_use_switch_notice "$_health_elapsed" "$_model_swap"
         local offload_info
+        # swallow-ok: missing log file or absent offload line omits optional GPU Offload row
         offload_info=$(grep -oiE 'offload(ing|ed) [0-9]+ .* layers' "$LLM_LOG_FILE" 2>/dev/null | tail -1)
         if [[ -n "$offload_info" ]]
         then
@@ -3211,10 +4886,13 @@ function __model_use() {
     local ctx threads batch_size ubatch_size parallel_slots fit_target_mb
     local row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram
     local row_kv_k row_kv_v
-    # SPEC-DEC-004 inputs, consumed by __spec_launch_flags through dynamic scope.  That
-    # builder reads row_spec_* but nothing ever SET them here, so a row's spec columns
-    # reached no launch at all (measured 2026-11-09: row 11 carries spec_type=ngram and
-    # spec_n_max=16 while the lane it serves runs with no spec flag in its argv).
+    # SPEC-DEC-004 inputs.  __model_use_resolve_model fills these from the row (they
+    # were declared and never set until v105, which is why a row's spec columns once
+    # reached no launch at all — measured 2026-11-09: row 11 carried spec_type=ngram
+    # and spec_n_max=16 while its lane's argv had no spec flag).  They are READ at the
+    # __spec_launch_flags call below, passed positionally: the callee's dynamic-scope
+    # fallback stays for cache-ram-probe.sh, but a handoff nothing reads is a handoff
+    # the next reader cannot see.
     local row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device
     local model_path model_bytes quant_rating llm_backend python_bin
     local smi_cmd free_vram_mb type_k_val use_no_mmap
@@ -3234,6 +4912,22 @@ function __model_use() {
     __model_idle_release_stop
 
     __model_use_resolve_model "$@" || return 1
+    if __model_is_basalt_row "${row_backend:-}" "${file:-}"
+    then
+        __model_use_basalt
+        return $?
+    fi
+    # Switching back to a GGUF: the Basalt lane holds the card, so it goes
+    # down first and its trap restores the production lane before the GGUF
+    # launch claims the card through the ordinary path.
+    if [[ -n "$(__model_basalt_lane_pid)" ]]
+    then
+        __model_basalt_stop_lane || return 1
+        # The pack is no longer active; leaving its pointer standing
+        # through claim/configure/launch makes every reader resolve a
+        # model that is not serving (and the launch witness race it).
+        rm -f "$ACTIVE_LLM_FILE"
+    fi
     __model_use_ensure_downloaded || return 1
     __model_use_select_backend || return 1
     # BEFORE the card is taken: an impossible placement must not stop a serving lane.
@@ -3374,12 +5068,29 @@ function __model_use_start_idle_release() {
         "[${_timeout}s with no requests stops this lane (monitor pid ${_mon_pid})]" "$C_Dim"
 }
 
+# __model_stop_basalt_if_active — stop a serving Basalt lane and clear the
+# active pointer.  Returns 0 when a Basalt lane was the active model (the
+# caller must not fall through to the llama-server stop, which would kill
+# the production lane the lane trap just restored), 1 when it was not.
+function __model_stop_basalt_if_active() {
+    local _active=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _active=$(< "$ACTIVE_LLM_FILE")
+    [[ -n "$(__model_basalt_lane_pid)" || "${_active,,}" == *.basalt ]] || return 1
+    __model_basalt_stop_lane
+    rm -f "$ACTIVE_LLM_FILE"
+    # swallow-ok: best-effort registry sync: the lane stop above is the witness
+    __llm_registry_sync_state >/dev/null 2>&1 || true
+    __tac_info "Basalt" "[STOPPED — production lane restored by the lane trap]" "$C_Success"
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # __model_stop
 # @description Stop the running llama-server process and clear active model state.
 # @returns 0 always.
 # ---------------------------------------------------------------------------
 function __model_stop() {
+    __model_stop_basalt_if_active && return 0
     __model_idle_release_stop
     __llm_server_stop
     # Release the CUDA card mark this lane took (__model_use_claim_cuda_card) so
@@ -3390,6 +5101,11 @@ function __model_stop() {
     if [[ -f "${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}" || -f "${LLM_AUTOTUNE_LOCK_FILE:-/tmp/llm-autotune.lock}" ]]
     then
         __tac_info "CUDA" "card mark left in place (a bench/autotune run owns the card)" "$C_Dim"
+    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
+    elif [[ "$(_tac_suspend_pid "$_cuda_suspend" 2>/dev/null)" == "$$" ]]
+    then
+        rm -f "$_cuda_suspend"
+        __tac_info "CUDA" "card released — the CUDA lane may start again" "$C_Dim"
     elif _tac_suspend_held "$_cuda_suspend"
     then
         # v62: a LIVE owner holds it — leave it.  Only the holder (or a stale/dead
@@ -3412,12 +5128,13 @@ function __model_stop() {
         # exited would be TERMed — measured by inspection 2.6.3, which found 11d:199
         # checking liveness and this path not.  A pid that fails either check is left
         # alone and the fallback below (cwd-scoped, `sleep 3600` only) still reaps it.
-        if [[ "$_keeper_pid" =~ ^[0-9]+$ ]] \
-           && kill -0 "$_keeper_pid" 2>/dev/null \
-           && [[ "$(tr '\0' ' ' < "/proc/$_keeper_pid/cmdline" 2>/dev/null)" == *"sleep 3600"* ]]
-        then
-            # swallow-ok: best-effort kill of the keeper: a pid that already exited is the outcome sought
-            kill -TERM "$_keeper_pid" 2>/dev/null || true
+        # swallow-ok: dead keeper pid skips SIGTERM and proceeds to pid-file removal
+        if [[ "$_keeper_pid" =~ ^[0-9]+$ ]] && kill -0 "$_keeper_pid" 2>/dev/null; then
+            # swallow-ok: vanished keeper cmdline reads empty and leaves unmatched pid alone
+            if [[ "$(tr '\0' ' ' < "/proc/$_keeper_pid/cmdline" 2>/dev/null)" == *"sleep 3600"* ]]; then
+                # swallow-ok: best-effort kill of the keeper: a pid that already exited is the outcome sought
+                kill -TERM "$_keeper_pid" 2>/dev/null || true
+            fi
         fi
         rm -f "$_keeper_file"
     done
@@ -3526,6 +5243,56 @@ function __model_stop() {
     return 0
 }
 
+# __model_status_basalt <output-mode> <active-file> — status for a .basalt
+# active row, from the lane's own /health on BASALT_PORT.
+function __model_status_basalt() {
+    local output_mode="$1" _status_active=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _status_active=$(< "$ACTIVE_LLM_FILE")
+    [[ "${_status_active,,}" == *.basalt ]] || return 1
+    local _b_entry="" _b_num="" _b_name="" _b_file="" _b_size="" _b_rest=""
+    # swallow-ok: an unregistered pack still reports its file and health below
+    _b_entry=$(__llm_registry_entry_by_file "$_status_active" 2>/dev/null || true)
+    if [[ -n "$_b_entry" ]]
+    then
+        IFS='|' read -r _b_num _b_name _b_file _b_size _b_rest <<< "$_b_entry"
+    fi
+    local _b_online=0
+    __model_basalt_health_ok && _b_online=1
+    if [[ "$output_mode" == "json" ]]
+    then
+        local _online_json=false _health_json=UNHEALTHY
+        if (( _b_online == 1 )); then _online_json=true; _health_json=OK; fi
+        printf '{"online":%s,"port":%s,"engine":"basalt","active_num":"%s",' \
+            "$_online_json" "${BASALT_PORT:-18095}" "$(__llm_json_escape "$_b_num")"
+        printf '"active_name":"%s","active_file":"%s","size":"%s","health":"%s"}\n' \
+            "$(__llm_json_escape "$_b_name")" "$(__llm_json_escape "$_status_active")" \
+            "$(__llm_json_escape "$_b_size")" "$_health_json"
+        return 0
+    fi
+    if [[ "$output_mode" == "plain" ]]
+    then
+        printf '%s\n' "online=$_b_online"
+        printf '%s\n' "port=${BASALT_PORT:-18095}"
+        printf '%s\n' "engine=basalt"
+        printf '%s\n' "active_num=$_b_num"
+        printf '%s\n' "active_name=$_b_name"
+        printf '%s\n' "active_file=$_status_active"
+        printf '%s\n' "size=$_b_size"
+        return 0
+    fi
+    if (( _b_online == 1 ))
+    then
+        __tac_info "Active" \
+            "#${_b_num} ${_b_name} (${_b_size}) — basalt :${BASALT_PORT:-18095}/v1" \
+            "$C_Success"
+    else
+        __tac_info "Status" \
+            "[Basalt pack recorded active but not answering on :${BASALT_PORT:-18095}]" \
+            "$C_Warning"
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # __model_status
 # @description Show the currently running model, health, TPS, and build information.
@@ -3541,6 +5308,8 @@ function __model_status() {
 
     # swallow-ok: best-effort registry sync: the status report carries its own result
     __llm_registry_sync_state >/dev/null 2>&1 || true
+
+    __model_status_basalt "$output_mode" && return 0
 
     if __llm_server_running && __test_port "$LLM_PORT"
     then
@@ -3661,22 +5430,22 @@ function __model_info() {
     local _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl \
         _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx \
         _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n \
-        _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy \
-        _llama_build _llama_build_prev _gpu_carve
+        meas_load meas_n meas_spread meas_drift meas_state _ctx_policy \
+        _llama_build _llama_build_prev _gpu_carve _moe_placement _engram pack_sha256
     # The trailing fields are bound for position only, and marked unread (SC2034)
-    # so the positional binding needs no suppression.  The list runs to column 48
-    # because meas_state (44) is the registry's own not-certified flag and DEF-024
+    # so the positional binding needs no suppression.  The list runs to column 50
+    # because meas_state (45) is the registry's own not-certified flag and DEF-024
     # requires `model info` to SURFACE it: before this, the row of an unloadable model
-    # printed its FIT and TPS values and said nothing about usability.  46-47 are bound
-    # only so 48 lands on gpu_carve — the carve that qualifies the tps figure above it.
-    IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads \
+    # printed its FIT and TPS values and said nothing about usability.  47-48 are bound
+    # only so 49 lands on gpu_carve — the carve that qualifies the tps figure above it.
+    IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads \
         batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps \
         autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch \
         _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max \
         _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms \
         _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty \
-        _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state \
-        _ctx_policy _llama_build _llama_build_prev _gpu_carve <<< "$entry"
+        _repeat_last_n meas_load meas_n meas_spread meas_drift meas_state \
+        _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement _engram pack_sha256 <<< "$entry"
     local quant_rating="unknown"
     quant_rating=$(__llm_quant_rating "$file")
 
@@ -3689,6 +5458,7 @@ function __model_info() {
     __tac_info "quant_rating" "$quant_rating" "$C_Text"
     __tac_info "arch" "$arch" "$C_Text"
     __tac_info "gpu_layers" "$gpu_layers" "$C_Highlight"
+    __tac_info "gguf_ctx" "${gguf_ctx:--}" "$C_Dim"
     __tac_info "ctx" "$ctx" "$C_Text"
     __tac_info "threads" "$threads" "$C_Text"
     __tac_info "batch" "$batch" "$C_Text"
@@ -3696,12 +5466,24 @@ function __model_info() {
     __tac_info "parallel" "$parallel" "$C_Text"
     __tac_info "fit_target_mb" "$fit_target_mb" "$C_Text"
     __tac_info "backend" "$backend" "$C_Text"
+    if __model_is_basalt_row "$backend" "$file"
+    then
+        __tac_info "engine" "basalt (bin/basalt-lane.sh, port ${BASALT_PORT:-18095})" "$C_Text"
+        __tac_info "pack_sha256" "${pack_sha256:-not recorded — model scan --hash-basalt records it}" "$C_Text"
+    fi
     __tac_info "mmap_mode" "${mmap_mode:-auto}" "$C_Text"
     __tac_info "flash_attn" "${flash_attn:-on}" "$C_Text"
     __tac_info "tps" "${tps:--}" "$C_Text"
     # The carve qualifies the tps: the same model certified at 24 GiB and at 32 GiB is two
     # different numbers, so a bare figure without its pool is not comparable to anything.
     [[ -n "${_gpu_carve:-}" ]] && __tac_info "gpu_carve" "${_gpu_carve} MiB" "$C_Text"
+    # moe_placement (49): printed only when the row states one, so a GPU-only row stays quiet —
+    # but when present it is the difference between "fits the card" and "experts in host RAM",
+    # which the tps above cannot show on its own.
+    [[ -n "${_moe_placement:-}" ]] && __tac_info "moe_placement" "${_moe_placement}" "$C_Text"
+    # engram (51): the certified offload verdict, printed only when the sweep ran —
+    # "" means auto-detect at launch, which is the ordinary state and stays quiet.
+    [[ -n "${_engram:-}" ]] && __tac_info "engram" "${_engram}" "$C_Text"
     __tac_info "autotuned" "${autotuned:-no}" "$C_Text"
     __tac_info "is_default" "${is_default:-no}" "$C_Text"
     __tac_info "in_vram" "${in_vram:-no}" "$C_Text"
@@ -3720,6 +5502,100 @@ function __model_info() {
         __tac_info "certification" \
             "[${meas_state} — retuning advised; the recorded numbers are not a certification]" \
             "$C_Warning"
+        # WHY, from the row's own evidence.  The autotune stamps the verdict but the row
+        # only stores the numbers behind it, so "indicative" arrived without a reason
+        # (measured 2026-12-08: row 1 printed indicative beside tps 50.32 and
+        # meas_drift_pct 59.18, and nothing said the two belonged together).
+        local _cert_why=""
+        if [[ "$meas_drift" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            && awk -v d="$meas_drift" 'BEGIN{exit !(d+0 > 25)}'
+        then
+            _cert_why="the run's two timed samples disagreed by $(printf '%.1f' "$meas_drift")% (bound 25%)"
+        elif [[ "$meas_spread" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            && awk -v s="$meas_spread" 'BEGIN{exit !(s+0 > 25)}'
+        then
+            _cert_why="the ${meas_n:-?} samples spread $(printf '%.1f' "$meas_spread")% (bound 25%)"
+        fi
+        if [[ -n "$_cert_why" ]]
+        then
+            __tac_info "why" "[$_cert_why]" "$C_Warning"
+        else
+            # A row can be demoted for a reason the schema does not carry — a clamped
+            # clock, a clean-room that never settled.  Say so instead of implying the
+            # numbers above are the whole story.
+            __tac_info "why" "[no failing term is recorded in this row — the run's own log names it]" \
+                "$C_Dim"
+        fi
+        [[ -n "${meas_n:-}" ]] && __tac_info "run" \
+            "[${meas_n} samples, spread ${meas_spread:-?}%, load ${meas_load:-?} when this figure was taken]" \
+            "$C_Dim"
+    fi
+    # Capability eval (v187): the last bench/eval rating for this row, broken
+    # into its three independent axes — correctness, contract pass ratios, perf.
+    # `model report` carries the same join across every row.
+    local _eval_out="" _eval_con="" _eval_perf=""
+    _eval_out=$(__model_eval_artefact_path "$file" outcomes)
+    _eval_con=$(__model_eval_artefact_path "$file" contract)
+    _eval_perf=$(__model_eval_artefact_path "$file" perf)
+    if [[ -n "$_eval_out" && -f "$_eval_out" ]]
+    then
+        local _ev_filter _ev_row
+        _ev_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
+        _ev_filter+='(.summary.counts.incorrect // "-"), (.summary.counts.abstain // "-"), '
+        _ev_filter+='(.summary.counts.invalid // "-"), (.summary.cases // "-"), '
+        _ev_filter+='((.summary.flaky_cases // []) | length)] | @tsv'
+        # swallow-ok: an unreadable outcomes artefact omits the eval_accuracy line in model info
+        _ev_row=$(jq -r "$_ev_filter" "$_eval_out" 2>/dev/null) || _ev_row=""
+        if [[ -n "$_ev_row" ]]
+        then
+            local _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky
+            IFS=$'\t' read -r _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky <<< "$_ev_row"
+            if [[ "$_ev_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
+            then
+                local _ev_pct _ev_detail
+                _ev_pct=$(awk -v a="$_ev_acc" 'BEGIN{printf "%d%%", a*100+0.5}')
+                _ev_detail="${_ev_ok:-?} ok · ${_ev_wrong:-?} wrong"
+                _ev_detail+=" · ${_ev_abs:-?} abstain · ${_ev_inv:-?} invalid / ${_ev_cases:-?}"
+                [[ "$_ev_flaky" =~ ^[0-9]+$ ]] && (( _ev_flaky > 0 )) && _ev_detail+=" · ${_ev_flaky} flaky"
+                __tac_info "eval_accuracy" "${_ev_pct} (${_ev_detail})" "$C_Text"
+            fi
+        fi
+    fi
+    if [[ -n "$_eval_con" && -f "$_eval_con" ]]
+    then
+        local _ev_con _ev_l _ev_a _ev_pol
+        local _ev_contract_filter='[(.legal.passed // "-" | tostring) + "/" + (.legal.probes // "-" | tostring),
+            (.agentic.passed // "-" | tostring) + "/" + (.agentic.probes // "-" | tostring),
+            (.policy // "strict")] | @tsv'
+        # swallow-ok: an unreadable contract artefact omits the eval_contract line in model info
+        _ev_con=$(jq -r "$_ev_contract_filter" "$_eval_con" 2>/dev/null) || _ev_con=""
+        if [[ -n "$_ev_con" ]]
+        then
+            IFS=$'\t' read -r _ev_l _ev_a _ev_pol <<< "$_ev_con"
+            __tac_info "eval_contract" "legal ${_ev_l:-?} · agentic ${_ev_a:-?} (${_ev_pol:-strict})" "$C_Text"
+        fi
+    fi
+    if [[ -n "$_eval_perf" && -f "$_eval_perf" ]]
+    then
+        local _ev_perf_fields
+        local _ev_perf_filter='[([.workloads[]?.summary.decode_tokens_per_second.median | select(. != null)]
+            | sort | .[length/2] // "-"),
+            ([.workloads[]?.summary.ttft_ms.p90 | select(. != null)]
+            | if length > 0 then max else "-" end),
+            (.workloads | length)] | @tsv'
+        # swallow-ok: an unreadable perf artefact omits the eval_perf line in model info
+        _ev_perf_fields=$(jq -r "$_ev_perf_filter" "$_eval_perf" 2>/dev/null) || _ev_perf_fields=""
+        if [[ -n "$_ev_perf_fields" ]]
+        then
+            local _ev_dec _ev_ttft _ev_nwl
+            IFS=$'\t' read -r _ev_dec _ev_ttft _ev_nwl <<< "$_ev_perf_fields"
+            if [[ "$_ev_dec" != "-" || "$_ev_ttft" != "-" ]]
+            then
+                __tac_info "eval_perf" \
+                    "decode med ${_ev_dec:-?} tps · ttft p90 max ${_ev_ttft:-?} ms · ${_ev_nwl:-?} workloads" \
+                    "$C_Text"
+            fi
+        fi
     fi
     if [[ -f "$LLAMA_MODEL_DIR/$file" ]]
     then
@@ -3729,164 +5605,6 @@ function __model_info() {
     fi
 }
 
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# __bench_run_with_timeout — Wrap a command with an overall timeout.
-# Kills the entire process group if the timeout is exceeded, preventing runaway
-# llama-server or sleep processes from accumulating.
-#
-# SAFETY: Uses SIGTERM-first with a grace period to let EXIT traps fire.
-# SIGKILL is only used as a last resort, and ONLY on the child's own
-# process group — never on the parent. This prevents parent process
-# EXIT traps (lock file cleanup, model stop) from being bypassed.
-# @usage  __bench_run_with_timeout <seconds> <command...>
-# @returns 0 if command completes, 124 on timeout.
-# ---------------------------------------------------------------------------
-function __bench_run_with_timeout() {
-    local timeout_s="$1"
-    shift
-    if (( $# == 0 ))
-    then
-        __tac_info "Bench" "[Timeout wrapper called without a command]" "$C_Error"
-        return 2
-    fi
-    if [[ ! "$timeout_s" =~ ^[0-9]+$ ]] || (( timeout_s < 1 ))
-    then
-        timeout_s=120
-    fi
-    local _monitor_was_on=0
-    [[ "$-" == *m* ]] && _monitor_was_on=1
-    local _self_pgid=""
-    # swallow-ok: an empty pgid makes the SIGKILL guard below refuse to group-kill, which is its safe direction
-    _self_pgid=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')
-
-    local _is_shell_func=0
-    if declare -F "$1" >/dev/null 2>&1
-    then
-        _is_shell_func=1
-    fi
-
-    local _bench_runner_script="${TACTICAL_REPO_ROOT:-}/bin/bench-timeout-runner.sh"
-
-    local _bwt_err_fd=""
-    exec {_bwt_err_fd}>&2
-    if (( _is_shell_func == 1 ))
-    then
-        local _bench_profile_path="${TACTICAL_PROFILE_PATH:-}"
-        if [[ -z "$_bench_profile_path" || ! -f "$_bench_profile_path" ]]
-        then
-            _bench_profile_path="${TACTICAL_REPO_ROOT:-}/env.sh"
-        fi
-        # Shell functions cannot be exec'd by setsid directly.
-        # Run them in a dedicated shell process-group when available.
-        # swallow-ok: exporting a function into a subshell; the call below carries the outcome
-        declare -fx "$1" 2>/dev/null || true
-        (( _monitor_was_on == 1 )) && set +m
-        if command -v setsid >/dev/null 2>&1; then
-            { setsid bash -lc "__BENCH_MODE=${__BENCH_MODE:-1} \"\$1\" \"\$2\" \"\${@:3}\"" _ \
-                # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr
-                "$_bench_runner_script" "$_bench_profile_path" "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
-        else
-            { bash -lc "__BENCH_MODE=${__BENCH_MODE:-1} \"\$1\" \"\$2\" \"\${@:3}\"" _ \
-                # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr
-                "$_bench_runner_script" "$_bench_profile_path" "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
-        fi
-    elif command -v setsid >/dev/null 2>&1; then
-        (( _monitor_was_on == 1 )) && set +m
-        # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr on _bwt_err_fd
-        { setsid "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
-    else
-        (( _monitor_was_on == 1 )) && set +m
-        # swallow-ok: suppress interactive bash job-start noise ([1] pid) while keeping child stderr on _bwt_err_fd
-        { "$@" 2>&"${_bwt_err_fd}" & } 2>/dev/null
-    fi
-    local cmd_pid=$!
-    exec {_bwt_err_fd}>&-
-    # swallow-ok: job-control bookkeeping for a process that is already running
-    disown "$cmd_pid" 2>/dev/null || true
-    __BENCH_TIMEOUT_LAST_PID="$cmd_pid"
-    local cmd_pgid=""
-    # swallow-ok: an empty pgid falls back to signalling the PID alone, which the phase comments spell out
-    cmd_pgid=$(ps -o pgid= -p "$cmd_pid" 2>/dev/null | tr -d ' ')
-    local waited=0
-    local interval=1
-    while (( waited < timeout_s ))
-    do
-        # swallow-ok: the probe's failure IS the answer: an exited pid needs no signal
-        if ! kill -0 "$cmd_pid" 2>/dev/null
-        then
-            # swallow-ok: this branch was taken because the child had exited, so there is nothing to wait for — and its status IS returned on the next line
-            # swallow-ok: as above: the branch is 'it already exited'
-            wait "$cmd_pid" 2>/dev/null
-            if (( _monitor_was_on == 1 ))
-            then
-                # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
-                set -m 2>/dev/null || true
-            fi
-            return $?
-        fi
-        sleep "$interval"
-        waited=$(( waited + interval ))
-    done
-
-    # Phase 1 — SIGTERM with grace period (lets EXIT traps fire).
-    if [[ -n "$cmd_pgid" ]] && [[ "$cmd_pgid" =~ ^[0-9]+$ ]] && [[ -n "$_self_pgid" ]] && [[ "$cmd_pgid" != "$_self_pgid" ]]
-    then
-        # swallow-ok: TERM first, then the grace loop re-checks with kill -0; a group already gone is the outcome sought
-        kill -TERM -- "-$cmd_pgid" 2>/dev/null || true
-    else
-        # swallow-ok: the no-pgid fallback for the same TERM, checked by the same grace loop
-        kill -TERM -- "$cmd_pid" 2>/dev/null || true
-    fi
-
-    # Grace wait: poll for clean exit, giving the child time to run EXIT traps.
-    local _grace=10 _g_i
-    for (( _g_i=0; _g_i < _grace; _g_i++ ))
-    do
-        # swallow-ok: the probe's failure IS the answer: an exited pid needs no signal
-        if ! kill -0 "$cmd_pid" 2>/dev/null
-        then
-            wait "$cmd_pid" 2>/dev/null
-            if (( _monitor_was_on == 1 ))
-            then
-                # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
-                set -m 2>/dev/null || true
-            fi
-            return 124
-        fi
-        sleep 1
-    done
-
-    # Phase 2 — SIGKILL only if the child process group is distinct from ours.
-    # NEVER send SIGKILL to our own process group — it would kill the parent
-    # without triggering EXIT traps, leaving stale lock files.
-    if [[ -n "$cmd_pgid" ]] && [[ "$cmd_pgid" =~ ^[0-9]+$ ]] && [[ -n "$_self_pgid" ]] && [[ "$cmd_pgid" != "$_self_pgid" ]]
-    then
-        # swallow-ok: SIGKILL is uncatchable, so a failure here can only mean the group is already gone
-        kill -KILL -- "-$cmd_pgid" 2>/dev/null || true
-    elif [[ "$cmd_pgid" =~ ^[0-9]+$ ]] && [[ "$cmd_pgid" == "$_self_pgid" ]]
-    then
-        # Child shares our PGID — can't safely SIGKILL it without killing
-        # ourselves. Just orphan it; our EXIT trap will clean locks anyway.
-        :
-    else
-        # No PGID info — last resort, try killing just the child PID.
-        # swallow-ok: the last-resort KILL of the PID alone, on the same uncatchable-signal ground
-        kill -KILL -- "$cmd_pid" 2>/dev/null || true
-    fi
-    # swallow-ok: waiting for a child that may already have been reaped
-    wait "$cmd_pid" 2>/dev/null || true
-    if (( _monitor_was_on == 1 ))
-    then
-        # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
-        set -m 2>/dev/null || true
-    fi
-    return 124
-}
-
-# __model_bench
-# @description Benchmark on-disk models, save TPS results, and restore prior state.
-# @returns 0 on success, 1 if the registry or benchmark candidates are unavailable.
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -3959,1099 +5677,17 @@ function __model_autotune_clean_room() {
 }
 
 # ---------------------------------------------------------------------------
-# __bench_build_identity — the build a throughput number came from
-# @description Echo four TAB-separated fields: driver, cuda, build, arch.
-# @returns 0 always.  An unreadable field is echoed as "unknown", never as empty.
-#
-# Read once per bench run, not per row: the file is written when the run ends, so this
-# costs one nvidia-smi, one --version and one strings over the CUDA backend library.
-# Measured on this box 2026-11-04: 621.12 / 13.5 / commit 3c809f4 / sm_121.
+# Bench subsystem (scripts/11g-llm-bench.sh) — lazy-loaded when 11e is sourced standalone.
 # ---------------------------------------------------------------------------
-function __bench_build_identity() {
-    local _drv="unknown" _cuda="unknown" _build="unknown" _arch="unknown"
-    local _out=""
-
-    # swallow-ok: a host without nvidia-smi gets "unknown" fields, not a refused bench.
-    if command -v nvidia-smi >/dev/null 2>&1
+if ! declare -F __model_bench >/dev/null 2>&1
+then
+    _llm_bench_mod="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/11g-llm-bench.sh"
+    if [[ -f "$_llm_bench_mod" ]]
     then
-        # swallow-ok: no NVIDIA driver is a legitimate reading of "unknown", not a refused bench.
-        _out=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)
-        [[ -n "$_out" ]] && _drv="$_out"
-        # The banner names it "CUDA Version" on older drivers, "CUDA UMD Version" now.
-        # swallow-ok: the banner is informational; its absence yields "unknown", not a refusal.
-        _out=$(nvidia-smi 2>/dev/null | grep -oE 'CUDA (UMD )?Version: *[0-9]+(\.[0-9]+)*' | head -n1)
-        _out="${_out##*: }"
-        [[ -n "$_out" ]] && _cuda="$_out"
+        # shellcheck source=11g-llm-bench.sh
+        source "$_llm_bench_mod"
     fi
-
-    local _bin="${LLAMA_SERVER_BIN:-}"
-    if [[ -n "$_bin" && -x "$_bin" ]]
-    then
-        # --version writes to STDERR, not stdout: measured 2026-11-04, and the first
-        # version of this probe read the wrong stream and recorded "unknown" while the
-        # binary answered perfectly.
-        _out=$(timeout 10 "$_bin" --version 2>&1 | grep -oE 'commit [0-9a-f]+' | head -n1)
-        [[ -n "$_out" ]] && _build="${_out#commit }"
-        local _lib
-        _lib="$(dirname "$_bin")/libggml-cuda.so"
-        # swallow-ok: a missing "strings" is answered by the elif branch below, not hidden.
-        if [[ -r "$_lib" ]] && command -v strings >/dev/null 2>&1
-        then
-            # Arch targets are baked in at build time.  An empty set is the failure this
-            # column exists to make visible, so it is named rather than left blank.
-            # swallow-ok: an unreadable library is reported as "unreadable" further down.
-            _out=$(timeout 20 strings "$_lib" 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u | paste -sd, -)
-            [[ -n "$_out" ]] && _arch="$_out"
-        elif [[ -r "$_lib" ]]
-        then
-            _arch="unreadable"
-        else
-            _arch="no-cuda-lib"
-        fi
-    fi
-
-    printf '%s\t%s\t%s\t%s\n' "$_drv" "$_cuda" "$_build" "$_arch"
-}
-
-# ---------------------------------------------------------------------------
-# __bench_autotune_failure_why <result-file> <rc> — WHY an autotune failed, in the
-# autotuner's own words.  DEF-024: the bench used to print "(no working config)" for
-# EVERY non-zero return, including the measured case where the autotuner had refused
-# before launching anything ("VRAM baseline not cleared — 27626 MiB still held").
-# Reads the key=value result file the autotuner writes when LLM_AUTOTUNE_RESULT_FILE
-# is set; when it is absent it says so instead of inventing a cause.
-# @stdout a single-line reason. @returns 0 when a result file was read, 1 otherwise.
-# ---------------------------------------------------------------------------
-function __bench_autotune_failure_why() {
-    local _f="${1:-}" _rc="${2:-1}" _stage="" _reason="" _detail="" _line=""
-    if [[ -z "$_f" || ! -r "$_f" ]]; then
-        printf 'rc=%s, no result recorded — see the autotune output above' "$_rc"
-        return 1
-    fi
-    while IFS= read -r _line
-    do
-        case "$_line" in
-            # Three fixed keys and nothing else: this reads the file the autotuner writes,
-            # so the arms are exhaustive for that format rather than for any input.
-            stage=*) _stage="${_line#stage=}" ;;
-            reason=*) _reason="${_line#reason=}" ;;
-            detail=*) _detail="${_line#detail=}" ;;
-        esac
-    done < "$_f"
-    [[ -n "$_reason" ]] || _reason="unclassified failure (the autotuner recorded no reason)"
-    # The detail is the fact the caller would otherwise have to scroll up for — e.g. the
-    # 27626 MiB a foreign lane still held when the measured refusal fired.  Bounded so one
-    # failure cannot grow the summary line without limit.
-    _detail="${_detail:0:160}"
-    local _suffix=""
-    [[ -n "$_detail" ]] && _suffix=" — ${_detail}"
-    case "$_stage" in
-        preflight) printf 'refused BEFORE any launch: %s%s' "$_reason" "$_suffix" ;;
-        launch)    printf '%s — no working configuration%s' "$_reason" "$_suffix" ;;
-        collapse)  printf 'tps collapsed mid-row — %s%s' "$_reason" "$_suffix" ;;
-        *)         printf '%s%s' "$_reason" "$_suffix" ;;
-    esac
-    return 0
-}
-
-# __bench_heavy_lock_acquire — acquire the global heavy-job lock when not already held.
-# Opens the lock into the caller's `_bench_heavy_fd` (name passed as $1, by reference, so
-# the caller can gate its own release on it — see v146), sets caller-scoped
-# _bench_acquired_heavy=1 and exports HEAVY_JOB_HELD=1.
-# Returns 0 on success (or re-entrant pass-through), 1 on open failure, 3 on lock timeout.
-function __bench_heavy_lock_acquire() {
-    # The nameref must NOT be called _bench_heavy_fd: bash warns "circular name
-    # reference" when a nameref's own name matches its target, and the warning is
-    # the only thing that would tell us the indirection had gone wrong.
-    local -n _bench_heavy_fd_ref="$1"
-    shift
-    local _lock="${HEAVY_JOB_LOCK:-/tmp/heavy-job.lock}"
-    local _wait="${LLM_BENCH_HEAVY_LOCK_WAIT_SECONDS:-}"
-    if [[ -n "${HEAVY_JOB_HELD:-}" ]] || ! command -v flock >/dev/null 2>&1
-    then
-        return 0
-    fi
-    if ! exec {_bench_heavy_fd_ref}>"$_lock"
-    then
-        __tac_info "Bench" "[Unable to open heavy-job lock: $_lock]" "$C_Error"
-        return 1
-    fi
-    if [[ -n "$_wait" ]]
-    then
-        if ! flock -x -w "$_wait" "$_bench_heavy_fd_ref"
-        then
-            __tac_info "Bench" "[Heavy-job lock still busy after ${_wait}s]" "$C_Error"
-            exec {_bench_heavy_fd_ref}>&-
-            # Exit 3: matches bin/heavy-job lock-timeout status
-            return 3
-        fi
-    elif ! flock -x -n "$_bench_heavy_fd_ref"
-    then
-        __tac_info "Bench" "[Waiting for box-wide heavy-job lock ($_lock)...]" "$C_Warning"
-        flock -x "$_bench_heavy_fd_ref"
-    fi
-    local _note
-    _note="pid=$$ started=$(date -Is) cmd=model bench $*"
-    # swallow-ok: advisory last-holder record; flock owns the lock even if write fails
-    printf '%s\n' "$_note" > "$_lock" 2>/dev/null || true
-    export HEAVY_JOB_HELD=1
-    _bench_acquired_heavy=1
-    return 0
-}
-
-# __bench_heavy_lock_release — release the global heavy-job lock if this bench acquired it.
-function __bench_heavy_lock_release() {
-    if (( ${_bench_acquired_heavy:-0} == 1 ))
-    then
-        # swallow-ok: releasing the heavy-job lock; releasing twice is harmless
-        flock -u "$_bench_heavy_fd" 2>/dev/null || true
-        # swallow-ok: closing the heavy-job lock fd; closing twice is harmless
-        exec {_bench_heavy_fd}>&- 2>/dev/null || true
-        unset HEAVY_JOB_HELD
-        _bench_acquired_heavy=0
-    fi
-}
-
-# __model_bench — bench the selected registry rows one at a time, restoring traps after each.
-function __model_bench() {
-    local -a bench_selectors=("$@")
-    if [[ ! -f "$LLM_REGISTRY" ]]
-    then
-        __tac_info "Registry" "[Not found - run 'model scan']" "$C_Error"
-        return 1
-    fi
-
-    # Upfront first check: refuse immediately if WSL2 GPU adapter is degraded or cycle budget exhausted.
-    local _bench_adapter_err=""
-    if declare -f _tac_adapter_health_check &>/dev/null
-    then
-        if ! _bench_adapter_err=$(_tac_adapter_health_check)
-        then
-            __tac_info "Error" "[WSL2 GPU adapter degraded: ${_bench_adapter_err}]" "$C_Error"
-            local _wsl_restart=""
-            _wsl_restart="${TAC_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/bin/wsl-restart.sh"
-            if [[ -x "$_wsl_restart" && -t 0 ]]
-            then
-                local _ans=""
-                read -r -p "Do you want to restart WSL now? [y/N]: " _ans
-                if [[ "$_ans" =~ ^[Yy] ]]
-                then
-                    __tac_info "Restart" "Arming immediate WSL restart via wsl-restart.sh..." "$C_Highlight"
-                    bash "$_wsl_restart" --restart --now --force \
-                        --reason "adapter degraded / CUDA cycle budget reached"
-                    return 1
-                fi
-            fi
-            __tac_info "Tip" \
-                "Run 'bin/wsl-restart.sh --restart --now' or Windows 'wsl --shutdown' to clear adapter state" "$C_Dim"
-            return 1
-        fi
-    fi
-
-    # ---------------------------------------------------------------------------
-    # Singleton guard: PID file + flock with stale-process detection.
-    # Prevents duplicate bench runs and cleans up after killed processes.
-    # ---------------------------------------------------------------------------
-    local bench_pid_file="${LLM_BENCH_PID_FILE:-/tmp/llm-bench.pid}"
-    local bench_lock_file="${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
-    # The MUTEX is a separate, never-unlinked file: flock's guarantee is attached
-    # to the inode, so removing the file on release lets a waiter keep the old
-    # inode while a third process locks a fresh one — two benches at once.  The
-    # $bench_lock_file stays what every existing probe reads: a PID MARKER that
-    # exists only while the mutex is held.
-    local bench_mutex="${bench_lock_file}.mutex"
-    local bench_lock_wait_seconds="${LLM_BENCH_LOCK_WAIT_SECONDS:-5}"
-    # The timer suspended for the duration of a bench.  Overridable so a test CAN point it
-    # at a name that cannot exist: this bench used to stop and start the REAL user service,
-    # and a test run (measured 2026-09-18 14:17:53, journalctl -u llama-watchdog.timer) that
-    # starts the scheduler mid-run can disturb a foreign GPU owner's run.
-    local bench_watchdog_timer="${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}"
-
-    # Clean up any orphaned locks, keepers, and processes from prior runs
-    # before attempting to acquire the bench lock.
-    __tac_cleanup_stale_locks
-
-    # Box-wide heavy-job serialisation (same lock & order as bin/bench-rows.sh).
-    local _bench_heavy_fd="" _bench_acquired_heavy=0 _bench_heavy_rc=0
-    __bench_heavy_lock_acquire _bench_heavy_fd "${bench_selectors[@]}" || _bench_heavy_rc=$?
-    if (( _bench_heavy_rc != 0 ))
-    then
-        return "$_bench_heavy_rc"
-    fi
-
-    local bench_lock_fd=""
-    if command -v flock >/dev/null 2>&1
-    then
-        if ! exec {bench_lock_fd}>"$bench_mutex"
-        then
-            __tac_info "Bench" "[Unable to open lock file: $bench_mutex]" "$C_Error"
-            __bench_heavy_lock_release
-            return 1
-        fi
-        if ! flock -w "$bench_lock_wait_seconds" "$bench_lock_fd"
-        then
-            __tac_info "Bench" "[Another bench run is already active (lock: $bench_lock_file)]" "$C_Error"
-            exec {bench_lock_fd}>&-
-            __bench_heavy_lock_release
-            return 1
-        fi
-        # Write our PID to the lock (cooperative PID tracking)
-        echo "$$" > "$bench_lock_file"
-    fi
-
-    # Write PID file for stale detection
-    echo "$$" > "$bench_pid_file"
-
-    # ---------------------------------------------------------------------------
-    # Cleanup trap: kill orphan processes and remove guard files on exit.
-    # Handles normal completion, SIGINT (Ctrl+C), and abrupt termination.
-    # The EXIT trap fires even under set -e or normal return, so lock files
-    # are always cleaned unless the process receives SIGKILL.
-    # ---------------------------------------------------------------------------
-    local bench_cleanup_spawned_pids=()
-    local _bench_cuda_suspend="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
-    local _bench_acquired_suspend=0
-    local _bench_cleanroom_entered=0
-    local __bench_signal_rc=0
-    local __bench_cleaned=0
-    local __bench_prev_int_trap=""
-    local __bench_prev_term_trap=""
-    local __bench_prev_exit_trap=""
-    # swallow-ok: an empty result means no INT trap was set, and the restore below takes its `trap -` branch for exactly that case
-    __bench_prev_int_trap=$(trap -p INT || true)
-    # swallow-ok: the same for TERM: the restore below takes the `trap -` branch when there was none
-    __bench_prev_term_trap=$(trap -p TERM || true)
-    # swallow-ok: the same for EXIT: the restore below takes the `trap -` branch when there was none
-    __bench_prev_exit_trap=$(trap -p EXIT 2>/dev/null || true)
-    __bench_restore_traps() {
-        if [[ -n "$__bench_prev_int_trap" ]]
-        then
-            eval "$__bench_prev_int_trap"
-        else
-            trap - INT
-        fi
-        if [[ -n "$__bench_prev_term_trap" ]]
-        then
-            eval "$__bench_prev_term_trap"
-        else
-            trap - TERM
-        fi
-        if [[ -n "$__bench_prev_exit_trap" ]]
-        then
-            eval "$__bench_prev_exit_trap"
-        else
-            trap - EXIT
-        fi
-    }
-    # shellcheck disable=SC2329  # false positive: only referenced from the
-    # quoted EXIT/INT/TERM traps below, never called directly. Shellcheck 0.9.0
-    # raised the same false positive as SC2317.
-    __bench_cleanup() {
-        local _exit_code=$?
-        if (( __bench_cleaned == 1 ))
-        then
-            # Preserve original exit code from first call.
-            return "$_exit_code"
-        fi
-        __bench_cleaned=1
-        # Kill any subprocesses we spawned
-        if (( ${#bench_cleanup_spawned_pids[@]} > 0 ))
-        then
-            # swallow-ok: cleanup of spawned pids at exit; any of them may be gone already
-            kill "${bench_cleanup_spawned_pids[@]}" 2>/dev/null || true
-        fi
-        # On interrupt/termination, explicitly stop any active model server.
-        if (( __bench_signal_rc != 0 ))
-        then
-            # swallow-ok: a stop performed as part of cleanup must not fail the cleanup
-            __model_stop >/dev/null 2>&1 || true
-        fi
-        # Release the CUDA suspend hold only when this bench run acquired it.
-        if (( _bench_acquired_suspend == 1 ))
-        then
-            if declare -f _tac_suspend_release &>/dev/null
-            then
-                # swallow-ok: cleanup release of our own hold; an already-removed marker is harmless
-                _tac_suspend_release "$_bench_cuda_suspend" >/dev/null 2>&1 || true
-            else
-                rm -f "$_bench_cuda_suspend"
-            fi
-            _bench_acquired_suspend=0
-        fi
-        # Restore clean-room (watchdogs, tenants, CI runners, fleet model) if we entered it.
-        if (( _bench_cleanroom_entered == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null
-        then
-            # swallow-ok: cleanup restore at exit; failures are already reported to stderr
-            _tac_cleanroom_restore || true
-            _bench_cleanroom_entered=0
-        fi
-        # Remove guard files (unconditionally — these are /tmp files, safe to rm)
-        rm -f "$bench_pid_file"
-        if [[ -n "$bench_lock_fd" ]]
-        then
-            # swallow-ok: releasing the bench lock; releasing it twice is harmless
-            flock -u "$bench_lock_fd" 2>/dev/null || true
-            # swallow-ok: closing the bench lock fd; closing it twice is harmless
-            exec {bench_lock_fd}>&- 2>/dev/null || true
-        fi
-        rm -f "$bench_lock_file"
-        __bench_heavy_lock_release
-        __bench_restore_traps
-        return "$_exit_code"
-    }
-    trap '__bench_cleanup' EXIT
-    trap '__bench_signal_rc=130; __bench_cleanup; return 130' INT
-    trap '__bench_signal_rc=143; __bench_cleanup; return 143' TERM
-
-    local bench_run_id
-    bench_run_id=$(date +%Y%m%d_%H%M%S)
-    local bench_log_dir="${TAC_CACHE_DIR:-/dev/shm}/llm-bench-logs/${bench_run_id}"
-    mkdir -p "$bench_log_dir" 2>/dev/null
-
-    local _bench_watchdog_was_active=0
-    # swallow-ok: the probe's failure IS the answer: an inactive timer has nothing to stop
-    if systemctl --user is-active --quiet "$bench_watchdog_timer" 2>/dev/null
-    then
-        _bench_watchdog_was_active=1
-        systemctl --user stop "$bench_watchdog_timer" 2>/dev/null
-    fi
-
-    # Hold the CUDA suspend marker under this parent bench PID for the whole sweep so
-    # child subshells do not stamp short-lived PIDs that read as dead between models.
-    if declare -f _tac_suspend_acquire &>/dev/null
-    then
-        local _bench_acquire_out=""
-        # swallow-ok: acquire stdout is debug log; if refused, refusal reason is retrieved via _tac_suspend_pid below
-        if _bench_acquire_out=$(_tac_suspend_acquire "$_bench_cuda_suspend" 2>&1)
-        then
-            _bench_acquired_suspend=1
-        # swallow-ok: ancestor check output is debug info; exit code is the verdict
-        elif declare -f _tac_suspend_owner_is_ancestor &>/dev/null \
-             && _tac_suspend_owner_is_ancestor "$_bench_cuda_suspend" >/dev/null 2>&1
-        then
-            _bench_acquired_suspend=0
-        else
-            local _bench_holder=""
-            # swallow-ok: pid display only; the live hold refusal below does not depend on it
-            _bench_holder=$(_tac_suspend_pid "$_bench_cuda_suspend" 2>/dev/null)
-            __tac_info "Error" \
-                "[CUDA card is held by a live sweep/bench (owner pid ${_bench_holder:-unknown})]" "$C_Error"
-            if (( _bench_watchdog_was_active ))
-            then
-                # swallow-ok: best-effort watchdog restore on refusal; timer absence is non-fatal
-                systemctl --user start "$bench_watchdog_timer" 2>/dev/null
-                __tac_info "Watchdog" "Restored" "$C_Dim"
-            fi
-            __bench_cleanup
-            return 1
-        fi
-    fi
-
-    # Enter clean-room when this bench owns the card so declared tenants (e.g. embedding
-    # lane), watchdogs, CI runners, unsupervised CUDA servers, and the primary lane are
-    # stopped before any autotune or benchmark probe runs.
-    if (( _bench_acquired_suspend == 1 )) && declare -f _tac_cleanroom_enter &>/dev/null
-    then
-        _tac_cleanroom_enter "${TAC_ROOT:-}" "${LLAMA_CUDA_LANE_UNIT:-}" "" --quiet
-        _bench_cleanroom_entered=1
-    fi
-
-    # Capture the model to restore afterwards as its FILE name (the stable identity): a
-    # bench is exactly the window in which a rescan is plausible, and "restore whatever
-    # sits at row 26 now" is how the wrong model gets started afterwards.
-    local _bench_prev_file=""
-    [[ -f "$ACTIVE_LLM_FILE" ]] && _bench_prev_file=$(< "$ACTIVE_LLM_FILE")
-    local bench_backend=""
-    bench_backend=$(__llm_backend_normalize "${LLM_SERVER_BACKEND:-native}")
-    local bench_autotune_mode="unified"
-    if [[ -n "${LLM_BENCH_AUTOTUNE_ENGINE:-}" && "${LLM_BENCH_AUTOTUNE_ENGINE}" != "shell" ]]
-    then
-        __tac_info "Bench" "[Ignoring LLM_BENCH_AUTOTUNE_ENGINE=${LLM_BENCH_AUTOTUNE_ENGINE}; single autotuner mode uses shell]" "$C_Dim"
-    fi
-
-    local -a b_num=() b_name=() b_file=() b_size=() b_arch=() b_gpu=() b_tps=() b_notes=()
-
-    # NOTE: the __bench_* helpers below are deliberately global.  Bash has no
-    # function-local functions, so defining them here registers them for the
-    # whole shell; that is required because they are invoked from EXIT/INT/TERM
-    # traps and exported into the timeout wrapper's child shell.  They resolve
-    # this function's locals through dynamic scope while it is on the stack.
-    # shellcheck disable=SC2329  # false positive: passed by name to
-    # __bench_run_with_timeout, which runs it in a child shell, so there is no
-    # direct call site. Shellcheck 0.9.0 raised the same false positive as SC2317.
-    __bench_run_single_model() {
-        export __BENCH_MODE=1
-        # The bench loop hands over the model FILE name — the identity that survives the
-        # wait between selection and this run; __model_use takes a row number, so resolve
-        # it HERE rather than carrying a selection-time number across the boundary.
-        local bench_ref="$1" bench_num=""
-        if [[ "$bench_ref" =~ ^[0-9]+$ ]]
-        then
-            bench_num="$bench_ref"
-        else
-            bench_num=$(__llm_registry_row_for_file "$bench_ref" 2>/dev/null || true)
-        fi
-        if [[ -z "$bench_num" ]]
-        then
-            __tac_info "Bench" "[Model not in the registry any more: $bench_ref]" "$C_Error"
-            return 2
-        fi
-        if ! __model_use "$bench_num"
-        then
-            return 2
-        fi
-        if ! burn
-        then
-            return 3
-        fi
-        return 0
-    }
-    local num name file size _quant_cache _arch gpu_layers _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram
-    while IFS='|' read -r num name file size _quant_cache _arch gpu_layers _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram _prefill _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
-    do
-        [[ "$num" == "#" || -z "$num" ]] && continue
-        [[ ! -f "$LLAMA_MODEL_DIR/$file" ]] && continue
-        if (( ${#bench_selectors[@]} > 0 ))
-        then
-            local _bench_match=0
-            local _selector _selector_lc
-            for _selector in "${bench_selectors[@]}"
-            do
-                [[ -z "$_selector" ]] && continue
-                _selector_lc="${_selector,,}"
-                if [[ "$_selector" =~ ^[0-9]+$ ]]; then
-                    [[ "$num" == "$_selector" ]] || continue
-                elif [[ "${name,,}" != *"$_selector_lc"* && "${file,,}" != *"$_selector_lc"* ]]; then
-                    continue
-                fi
-                if [[ "${num,,}" == "$_selector_lc" || "${name,,}" == *"$_selector_lc"* || "${file,,}" == *"$_selector_lc"* ]]
-                then
-                    _bench_match=1
-                    break
-                fi
-            done
-            (( _bench_match == 1 )) || continue
-        fi
-        b_num+=("$num")
-        b_name+=("$name")
-        b_file+=("$file")
-        b_size+=("$size")
-        b_arch+=("${_arch:-}")
-        b_gpu+=("${gpu_layers:-0}")
-    done < "$LLM_REGISTRY"
-
-    if (( ${#b_num[@]} == 0 ))
-    then
-        if (( ${#bench_selectors[@]} > 0 ))
-        then
-            __tac_info "Bench" "[No models matched selectors: ${bench_selectors[*]}]" "$C_Error"
-        fi
-        __tac_info "Bench" "[No on-disk models]" "$C_Warning"
-        if (( _bench_watchdog_was_active ))
-        then
-            systemctl --user start "$bench_watchdog_timer" 2>/dev/null
-            __tac_info "Watchdog" "Restored" "$C_Dim"
-        fi
-        if [[ -n "$bench_lock_fd" ]]
-        then
-            # swallow-ok: releasing the bench lock; releasing it twice is harmless
-            flock -u "$bench_lock_fd" 2>/dev/null || true
-            exec {bench_lock_fd}>&-
-            rm -f "$bench_lock_file" "$bench_pid_file"
-        fi
-        __bench_restore_traps
-        return 1
-    fi
-
-    __tac_header "MODEL BENCHMARK" "open"
-    if (( _bench_watchdog_was_active )) || (( ${#_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]} > 0 ))
-    then
-        __tac_info "Watchdog" "Suspended for bench (will restore)" "$C_Dim"
-    fi
-    if (( _bench_cleanroom_entered == 1 ))
-    then
-        local _cr_summary="Isolated"
-        _cr_summary+=" (${#_TAC_CLEANROOM_TENANTS_STOPPED[@]} tenant,"
-        _cr_summary+=" ${#_TAC_CLEANROOM_RUNNERS_STOPPED[@]} runner,"
-        _cr_summary+=" ${#_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]} watchdog held)"
-        __tac_info "Clean-Room" "$_cr_summary" "$C_Success"
-    fi
-    if (( ${#bench_selectors[@]} > 0 ))
-    then
-        local _sel_str="${bench_selectors[*]}"
-        if (( ${#_sel_str} > 28 ))
-        then
-            _sel_str="${_sel_str:0:25}..."
-        fi
-        __tac_info "Models" "${#b_num[@]} selected (${_sel_str})" "$C_Text"
-    else
-        __tac_info "Models" "${#b_num[@]} queued" "$C_Text"
-    fi
-    # swallow-ok: a wake signal to a helper that may already have exited
-    wake 2>/dev/null || true
-    __llm_bench_perf_prep
-    printf '\n'
-
-    local __BENCH_MODE=1
-    local i
-    for i in "${!b_num[@]}"
-    do
-        local _prog_total="${#b_num[@]}"
-        local _prog_num="$(( i+1 ))"
-        printf "\n\n%s── [%s/%s] %s (%s) ──%s\n" "$C_Highlight" "$_prog_num" "$_prog_total" "${b_name[$i]}" "${b_size[$i]}" "$C_Reset"
-
-        # Full VRAM cleanup BEFORE checking VRAM state
-        # swallow-ok: the VRAM clear is best-effort; the free-VRAM reading taken immediately after is what the run reports
-        sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
-
-        local _bench_safe_overrides=0
-        local _bench_min_free_vram_mb="${LLM_BENCH_MIN_FREE_VRAM_MB:-1200}"
-        local _bench_free_vram_mb=0
-        local _bench_smi
-        _bench_smi=$(__resolve_smi 2>/dev/null || true)
-        if [[ -n "$_bench_smi" ]]
-        then
-            _bench_free_vram_mb=$("$_bench_smi" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
-        fi
-        [[ "$_bench_min_free_vram_mb" =~ ^[0-9]+$ ]] || _bench_min_free_vram_mb=256
-        [[ "$_bench_free_vram_mb" =~ ^[0-9]+$ ]] || _bench_free_vram_mb=0
-        if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]
-        then
-            local _bench_host_avail_mb _bench_keep_mb="${LLAMA_FIT_KEEP_RESERVE_MB:-12288}"
-            # swallow-ok: an unreadable /proc/meminfo leaves _bench_host_avail_mb empty and keeps the card figure
-            _bench_host_avail_mb=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
-            [[ "$_bench_keep_mb" =~ ^[0-9]+$ ]] || _bench_keep_mb=12288
-            if [[ "$_bench_host_avail_mb" =~ ^[0-9]+$ ]] && (( _bench_host_avail_mb > _bench_keep_mb ))
-            then
-                local _bench_eff_mb=$(( _bench_host_avail_mb - _bench_keep_mb ))
-                (( _bench_eff_mb > _bench_free_vram_mb )) && _bench_free_vram_mb=$_bench_eff_mb
-            fi
-        fi
-
-        # Compact VRAM line
-        if [[ "$_bench_free_vram_mb" =~ ^[0-9]+$ ]] && (( _bench_free_vram_mb > 0 )); then
-            printf "VRAM %s MiB VRAM free\n" "$_bench_free_vram_mb"
-        fi
-
-        if (( _bench_free_vram_mb > 0 && _bench_free_vram_mb < _bench_min_free_vram_mb ))
-        then
-            export LLAMA_GPU_LAYERS=0
-            export LLAMA_BATCH_SIZE=512
-            export LLAMA_UBATCH_SIZE=128
-            export LLAMA_PARALLEL_SLOTS=1
-            _bench_safe_overrides=1
-            __tac_info "  VRAM" "low (${_bench_free_vram_mb} MiB) — safe overrides: ngl=0" "$C_Warning"
-        fi
-
-        local _bench_quant_rating="unknown"
-        _bench_quant_rating=$(__llm_quant_rating "${b_file[$i]}")
-
-        # Auto-autotune only if this model/backend has never been autotuned.  Keyed by FILE
-        # (b_file[$i]): the row number is resolved from it inside, so a rescan during a
-        # bench run cannot make this read another model's status.
-        if ! __llm_autotune_done_for_model "${b_file[$i]}" "$bench_backend"
-        then
-            if [[ "$_bench_quant_rating" == "discouraged" && "${LLM_ALLOW_AUTOTUNE_DISCOURAGED:-0}" != "1" ]]
-            then
-                __tac_info "Bench" "[Skipping autotune for discouraged quant on model #${b_num[$i]} (set LLM_ALLOW_AUTOTUNE_DISCOURAGED=1 to override)]" "$C_Warning"
-            else
-                # If safe overrides are active (low VRAM), temporarily lift them for
-                # autotune so the binary search finds the GPU-stable values, not
-                # CPU-gated ones. Restore safe overrides after autotune for the
-                # benchmark run itself.
-                if (( _bench_safe_overrides == 1 ))
-                then
-                    unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS
-                fi
-                __tac_info "  Autotune" "model #${b_num[$i]} (${bench_autotune_mode})..." "$C_Dim"
-                export LLM_AUTOTUNE_RESTORE_PREV=0
-                export LLM_AUTOTUNE_SKIP_LOCK=1
-
-
-                local _autotune_rc=0
-                local _autotune_result="${bench_log_dir}/autotune-${b_num[$i]}.result"
-                # Single autotuner policy: bench and interactive flows both
-                # use the standalone autotune script (no --fit bug, verified).
-                # DEF-024: the result file is how the failure gets a REASON — the
-                # autotuner writes it on every exit path, including a pre-flight refusal.
-                LLM_AUTOTUNE_RESULT_FILE="$_autotune_result" \
-                    bash "$(__autotune_script_path)" "${b_file[$i]}" 2>&1 || _autotune_rc=$?
-                if (( _autotune_rc != 0 ))
-                then
-                    # Clear any lifted/safe overrides before skipping this model so
-                    # later iterations do not inherit a failed model's bench state.
-                    unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS
-                    unset LLM_AUTOTUNE_RESTORE_PREV
-                    unset LLM_AUTOTUNE_SKIP_LOCK
-                    local _autotune_why=""
-                    # swallow-ok: the helper's non-zero return means "no result file", which its own stdout already states; the bench line below must still print
-                    _autotune_why=$(__bench_autotune_failure_why "$_autotune_result" "$_autotune_rc") || true
-                    __tac_info "Bench" \
-                        "[Autotune failed for model #${b_num[$i]}: ${_autotune_why} - skipping benchmark]" \
-                        "$C_Error"
-                    b_tps+=("FAIL_AUTOTUNE")
-                    sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
-                    # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
-                    __model_stop 2>/dev/null || true
-                    __gpu_clear_stale_processes
-                    if (( _autotune_rc == 3 ))
-                    then
-                        __tac_info "Bench" \
-                            "[Halting bench queue: adapter degraded / budget exhausted]" \
-                            "$C_Error"
-                        local _wsl_restart=""
-                        _wsl_restart="${TAC_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/bin/wsl-restart.sh"
-                        if [[ -x "$_wsl_restart" ]]
-                        then
-                            __tac_info "Restart" "Triggering immediate WSL restart via wsl-restart.sh..." "$C_Highlight"
-                            bash "$_wsl_restart" --restart --now --force \
-                                --reason "adapter degraded / dxgkrnl error mid-bench"
-                        fi
-                        break
-                    fi
-                    sleep 2
-                    continue
-                fi
-                unset LLM_AUTOTUNE_RESTORE_PREV
-                unset LLM_AUTOTUNE_SKIP_LOCK
-                # Restore safe overrides that were lifted before autotune.
-                if (( _bench_safe_overrides == 1 ))
-                then
-                    export LLAMA_GPU_LAYERS=0
-                    export LLAMA_BATCH_SIZE=512
-                    export LLAMA_UBATCH_SIZE=128
-                    export LLAMA_PARALLEL_SLOTS=1
-                fi
-                # FIX-C2: Autotune success path must also clear VRAM before bench.
-                # Autotune's 6 OOM tests can leave VRAM fragmented or CUDA in a
-                # corrupted state. The failure path already calls clear_vram.sh;
-                # the success path was missing it, jumping straight to the bench.
-                # REF: ubuntu-console card b9ba4596 — Card 2
-                sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
-            fi
-        fi
-
-        rm -f "$LLM_TPS_CACHE" "$LLM_WINDOW_MISMATCH_CACHE"
-        # Timeout guard: force-bound full model run (__model_use + burn).
-        # Derive from health + burn timeouts when LLM_BENCH_MODEL_TIMEOUT is unset
-        # so large checkpoints (e.g. 70G+ --cpu-moe) are not killed mid-load/burn.
-        local bench_model_timeout="${LLM_BENCH_MODEL_TIMEOUT:-}"
-        if [[ -z "$bench_model_timeout" ]]
-        then
-            local _bm_health_t _bm_burn_t=600
-            _bm_health_t=$(__llm_health_timeout "${b_size[$i]}" "${b_gpu[$i]}" "${b_name[$i]}")
-            if declare -F __llm_burn_request_timeout >/dev/null 2>&1
-            then
-                _bm_burn_t=$(__llm_burn_request_timeout \
-                    "${b_size[$i]}" "${b_gpu[$i]}" "${b_arch[$i]:-}" 1)
-            fi
-            bench_model_timeout=$(( _bm_health_t + _bm_burn_t ))
-            (( bench_model_timeout < 600 )) && bench_model_timeout=600
-        fi
-        local bench_model_rc=0
-        # Use || to capture non-zero exit codes safely under set -e.
-        __bench_run_with_timeout "$bench_model_timeout" __bench_run_single_model "${b_file[$i]}" || bench_model_rc=$?
-        if [[ "${__BENCH_TIMEOUT_LAST_PID:-}" =~ ^[0-9]+$ ]]
-        then
-            bench_cleanup_spawned_pids+=("$__BENCH_TIMEOUT_LAST_PID")
-        fi
-        if (( bench_model_rc == 124 ))
-        then
-            __tac_info "Bench" "[Timed out after ${bench_model_timeout}s for model #${b_num[$i]} (__model_use + burn)]" "$C_Error"
-        elif (( bench_model_rc == 2 ))
-        then
-            local bench_ready_timeout
-            bench_ready_timeout=$(__llm_health_timeout "${b_size[$i]}" "${b_gpu[$i]}" "${b_name[$i]}")
-            __tac_info "Bench" "[Model did not reach healthy state in ${bench_ready_timeout}s]" "$C_Error"
-        elif (( bench_model_rc == 3 ))
-        then
-            __tac_info "Bench" "[Burn failed for model #${b_num[$i]}]" "$C_Error"
-        elif (( bench_model_rc != 0 ))
-        then
-            __tac_info "Bench" "[Model run failed for model #${b_num[$i]} (rc=${bench_model_rc})]" "$C_Error"
-        fi
-        if [[ -f "$LLM_LOG_FILE" ]]
-        then
-            # Named by FILE, not by selection-time number: the run-id directory bounds the
-            # ambiguity either way, but a number in the name is a claim about a row that a
-            # rescan can reassign.
-            cp "$LLM_LOG_FILE" "$bench_log_dir/${b_file[$i]//[^A-Za-z0-9._-]/_}.log" 2>/dev/null
-        fi
-        local tps="FAIL"
-        [[ -f "$LLM_TPS_CACHE" ]] && tps=$(< "$LLM_TPS_CACHE")
-        b_tps+=("$tps")
-        local win_note=""
-        [[ -f "$LLM_WINDOW_MISMATCH_CACHE" ]] && win_note="window mismatch: $(< "$LLM_WINDOW_MISMATCH_CACHE")"
-        b_notes+=("$win_note")
-        # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
-        __model_stop 2>/dev/null
-        printf "\nClearing VRAM\n"
-        sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
-        # Always clean up any leaked overrides between model iterations.
-        # LLAMA_GPU_LAYERS etc. may have been set by a previous model's safe
-        # override block and persist into the next model if that model doesn't
-        # enter the override block._bench_safe_overrides only tracks whether
-        # //WE// set them, but another iteration may have set them earlier.
-        unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS
-        # Cooldown: flush cached file handles and release any lingering locks
-        # on the previous model's GGUF before the next model starts. Without
-        # this, rapid model cycling causes curl 52 (empty reply) as
-        # llama-server stalls on congested I/O.
-        local _cooldown_s="${LLM_BENCH_COOLDOWN_SEC:-4}"
-        [[ "$_cooldown_s" =~ ^[0-9]+$ ]] || _cooldown_s=4
-        if (( _cooldown_s > 0 )); then
-            sync 2>/dev/null || true
-            sleep "$_cooldown_s"
-        fi
-    done
-    unset __BENCH_MODE
-
-    echo ""
-    printf "${C_Dim}  %-4s %-30s %-7s %s${C_Reset}\n" "#" "MODEL" "SIZE" "TPS"
-    local _bench_rule
-    printf -v _bench_rule '%*s' $((UIWidth - 4)) ''
-    _bench_rule="${_bench_rule// /${BOX_SL}}"
-    printf "%s  %s${C_Reset}\n" "${C_Dim}" "$_bench_rule"
-    for i in "${!b_num[@]}"
-    do
-        printf "  %-4s %-30s %-7s %s\n" "${b_num[$i]}" "${b_name[$i]}" "${b_size[$i]}" "${b_tps[$i]}"
-        [[ -n "${b_notes[$i]:-}" ]] && printf "       ${C_Warning}⚠ %s${C_Reset}\n" "${b_notes[$i]}"
-    done
-
-    local bench_file _bench_tmp _bench_save_rc=0
-    bench_file="$LLM_STATE_DIR/bench_$(date +%Y%m%d_%H%M%S).tsv"
-    _bench_tmp="${bench_file}.tmp.$$"
-    # Build identity is read ONCE for the file, not per row: every row in one run came from
-    # the same binary, and a per-row probe would invent a difference that does not exist.
-    local _bi_drv _bi_cuda _bi_build _bi_arch
-    IFS=$'\t' read -r _bi_drv _bi_cuda _bi_build _bi_arch < <(__bench_build_identity)
-    if {
-        printf "#\tmodel\tsize\ttps\tnotes\tdriver\tcuda\tbuild\tarch\n"
-        for i in "${!b_num[@]}"
-        do
-            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-                "${b_num[$i]}" "${b_name[$i]}" "${b_size[$i]}" "${b_tps[$i]}" "${b_notes[$i]:-}" \
-                "${_bi_drv:-unknown}" "${_bi_cuda:-unknown}" "${_bi_build:-unknown}" "${_bi_arch:-unknown}"
-        done
-    } > "$_bench_tmp" && mv -f "$_bench_tmp" "$bench_file"
-    then
-        __tac_info "Saved" "$bench_file" "$C_Dim"
-    else
-        # swallow-ok: removing partial temp TSV after write/mv failure; absence is fine
-        rm -f "$_bench_tmp" 2>/dev/null || true
-        __tac_info "Error" "[Failed to save benchmark TSV: $bench_file]" "$C_Error"
-        _bench_save_rc=1
-    fi
-    __tac_info "Bench Logs" "$bench_log_dir" "$C_Dim"
-
-    # Rotate old bench log directories — keep only the last 5 runs.
-    local _bench_log_base="${TAC_CACHE_DIR:-/dev/shm}/llm-bench-logs"
-    if [[ -d "$_bench_log_base" ]]
-    then
-        local _stale_count
-        _stale_count=$(find "$_bench_log_base" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
-        if (( _stale_count > 5 ))
-        then
-            find "$_bench_log_base" -maxdepth 1 -mindepth 1 -type d -printf '%T@ %p\n' 2>/dev/null \
-                | sort -n | head -n $(( _stale_count - 5 )) | cut -d' ' -f2- \
-                | while IFS= read -r _old_dir
-                  do
-                      rm -rf "$_old_dir" 2>/dev/null || true
-                  done
-        fi
-    fi
-
-    # Release our bench suspend hold before restoring the prior model (now outside __BENCH_MODE).
-    if (( _bench_acquired_suspend == 1 ))
-    then
-        if declare -f _tac_suspend_release &>/dev/null
-        then
-            # swallow-ok: normal-exit release before restoring prior model; absence is harmless
-            _tac_suspend_release "$_bench_cuda_suspend" >/dev/null 2>&1 || true
-        else
-            rm -f "$_bench_cuda_suspend"
-        fi
-        _bench_acquired_suspend=0
-    fi
-
-    if [[ -n "$_bench_prev_file" ]]
-    then
-        # Resolve the row number NOW, from the captured file name (__model_use still takes
-        # a number; the identity that survives the wait is the file).
-        local _bench_prev_num=""
-        _bench_prev_num=$(__llm_registry_row_for_file "$_bench_prev_file" 2>/dev/null || true)
-        __tac_info "Restoring" "Model #${_bench_prev_num:-?} ${_bench_prev_file}" "$C_Dim"
-        [[ -n "$_bench_prev_num" ]] && __model_use "$_bench_prev_num" 2>/dev/null
-    fi
-
-    if (( _bench_cleanroom_entered == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null
-    then
-        _tac_cleanroom_restore
-        _bench_cleanroom_entered=0
-    fi
-
-    if (( _bench_watchdog_was_active ))
-    then
-        systemctl --user start "$bench_watchdog_timer" 2>/dev/null
-        __tac_info "Watchdog" "Restored" "$C_Dim"
-    fi
-    if [[ -n "$bench_lock_fd" ]]
-    then
-        # swallow-ok: releasing the bench lock; releasing it twice is harmless
-        flock -u "$bench_lock_fd" 2>/dev/null || true
-        exec {bench_lock_fd}>&-
-        rm -f "$bench_lock_file" "$bench_pid_file"
-    fi
-    __bench_heavy_lock_release
-    __bench_restore_traps
-    __tac_footer
-    return "$_bench_save_rc"
-}
-
-# ---------------------------------------------------------------------------
-# __model_bench_diff
-# @description Compare two benchmark TSV files and print throughput deltas.
-# @returns 0 on success, 1 if the bench files cannot be resolved.
-# ---------------------------------------------------------------------------
-function __model_bench_diff() {
-    local diff_files old_bench new_bench
-    diff_files=$(__bench_resolve_files "$@") || {
-        __tac_info "Usage" "[model bench-diff [old.tsv new.tsv]]" "$C_Error"
-        __tac_info "Hint" "Need two bench TSVs in $LLM_STATE_DIR" "$C_Dim"
-        return 1
-    }
-    IFS='|' read -r old_bench new_bench <<< "$diff_files"
-
-    if [[ ! -f "$old_bench" || ! -f "$new_bench" ]]
-    then
-        __tac_info "Error" "[Bench file missing]" "$C_Error"
-        return 1
-    fi
-
-    __tac_header "MODEL BENCH DIFF" "open"
-    __tac_info "Old" "$old_bench" "$C_Dim"
-    __tac_info "New" "$new_bench" "$C_Dim"
-    echo ""
-    printf "${C_Dim}  %-30s %-8s %-8s %-8s %s${C_Reset}\n" "MODEL" "OLD" "NEW" "DELTA" "TREND"
-    local _diff_rule
-    printf -v _diff_rule '%*s' $((UIWidth - 4)) ''
-    _diff_rule="${_diff_rule// /${BOX_SL}}"
-    printf "${C_Dim}  %s${C_Reset}\n" "$_diff_rule"
-
-    awk -F'\t' '
-        function tps_num(raw, val) {
-            val = raw
-            gsub(/ tps/, "", val)
-            return val + 0
-        }
-        FNR == NR {
-            if ($1 == "#" || $2 == "model") next
-            old[$2] = tps_num($4)
-            next
-        }
-        {
-            if ($1 == "#" || $2 == "model") next
-            model = $2
-            newv = tps_num($4)
-            oldv = ((model in old) ? old[model] : 0)
-            delta = newv - oldv
-            pct = (oldv > 0 ? (delta * 100.0 / oldv) : 0)
-            trend = (delta > 0.05 ? "UP" : (delta < -0.05 ? "DOWN" : "FLAT"))
-            printf "  %-30s %-8.1f %-8.1f %+7.1f %s (%+.1f%%)\n", model, oldv, newv, delta, trend, pct
-        }
-    ' "$old_bench" "$new_bench"
-    __tac_footer
-}
-
-# ---------------------------------------------------------------------------
-# __model_bench_latest
-# @description Show the most recent benchmark TSV summary.
-# @returns 0 on success, 1 if no benchmark TSV exists.
-# ---------------------------------------------------------------------------
-function __model_bench_latest() {
-    local latest_bench
-    latest_bench=$(__bench_latest_file)
-    if [[ -z "$latest_bench" || ! -f "$latest_bench" ]]
-    then
-        __tac_info "Bench" "[No benchmark TSV found]" "$C_Error"
-        return 1
-    fi
-    __tac_header "LATEST BENCH" "open"
-    __tac_info "File" "$latest_bench" "$C_Dim"
-    echo ""
-    awk -F'\t' '
-        $1 == "#" || $2 == "model" { next }
-        { printf "  %-4s %-30s %-7s %s\n", $1, $2, $3, $4 }
-    ' "$latest_bench"
-    __tac_footer
-}
-
-# ---------------------------------------------------------------------------
-# __model_bench_history
-# @description Summarise recent benchmark TSV files so throughput trends are visible at a glance.
-# @returns 0 on success, 1 if no benchmark TSV exists.
-# ---------------------------------------------------------------------------
-function __model_bench_history() {
-    local limit="${1:-5}"
-    [[ "$limit" =~ ^[0-9]+$ ]] || limit=5
-
-    local -a bench_files=()
-    while IFS= read -r bench_file
-    do
-        bench_files+=("$bench_file")
-    done < <(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f \
-        -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -n "$limit" | cut -d' ' -f2-)
-
-    if (( ${#bench_files[@]} == 0 ))
-    then
-        __tac_info "Bench" "[No benchmark TSV found]" "$C_Error"
-        return 1
-    fi
-
-    __tac_header "BENCH HISTORY" "open"
-    printf "${C_Dim}  %-20s %-6s %-28s %s${C_Reset}\n" "RUN" "MODELS" "BEST MODEL" "AVG TPS"
-    local _hist_rule
-    printf -v _hist_rule '%*s' $((UIWidth - 4)) ''
-    _hist_rule="${_hist_rule// /${BOX_SL}}"
-    printf "${C_Dim}  %s${C_Reset}\n" "$_hist_rule"
-
-    local bench_file
-    for bench_file in "${bench_files[@]}"
-    do
-        local bench_label
-        bench_label="${bench_file##*/}"
-        bench_label="${bench_label#bench_}"
-        bench_label="${bench_label%.tsv}"
-        local summary
-        summary=$(
-            awk -F'\t' '
-                function tps_num(raw, val) {
-                    val = raw
-                    gsub(/ tps/, "", val)
-                    return (val ~ /^[0-9.]+$/ ? val + 0 : -1)
-                }
-                $1 == "#" || $2 == "model" { next }
-                {
-                    t = tps_num($4)
-                    total++
-                    if (t >= 0) {
-                        good++
-                        sum += t
-                        if (t > best_tps) {
-                            best_tps = t
-                            best_model = $2
-                        }
-                    }
-                }
-                END {
-                    avg = (good > 0 ? sum / good : 0)
-                    printf "%d|%s|%.1f", total, best_model, avg
-                }
-            ' "$bench_file"
-        )
-        local models_count best_model avg_tps
-        IFS='|' read -r models_count best_model avg_tps <<< "$summary"
-        [[ -z "$best_model" ]] && best_model="No valid TPS data"
-        printf "  %-20s %-6s %-28s %s\n" \
-            "$bench_label" "$models_count" "${best_model:0:28}" "${avg_tps} tps"
-    done
-    __tac_footer
-}
-
-
-# ---------------------------------------------------------------------------
-# __model_bench_trend
-# @description Compare latest two bench TSV files and flag per-model TPS drops >15%.
-# Stores a basic benchmark history so regressions are visible without manual
-# comparison.  Flags models whose TPS dropped >15% from the previous run.
-#
-# Reference: G-6 — node-level slowdown detection
-# (source: Kaarat, TDS 2026-06-11)
-# ---------------------------------------------------------------------------
-function __model_bench_trend() {
-    local -a bench_files=()
-    while IFS= read -r bench_file
-    do
-        bench_files+=("$bench_file")
-    done < <(find "$LLM_STATE_DIR" -maxdepth 1 -name 'bench_*.tsv' -type f \
-        -printf '%T@ %p\n' 2>/dev/null | sort -n -r | head -2 | cut -d' ' -f2-)
-
-    if (( ${#bench_files[@]} < 2 ))
-    then
-        __tac_info "Bench Trend" "[Need at least 2 benchmark runs — only ${#bench_files[@]} found]" "$C_Error"
-        return 1
-    fi
-
-    local old_file="${bench_files[1]}"  # older
-    local new_file="${bench_files[0]}"  # newer (latest)
-
-    # Read per-model TPS from both files (TSV format: #  model  file  tps  ...)
-    # Using awk to build lookup from old file, then compare with new file
-    local trend_output
-    trend_output=$(
-        awk -F'\t' '
-            function tps_num(raw, val) {
-                val = raw
-                gsub(/ tps/, "", val)
-                return (val ~ /^[0-9.]+$/ ? val + 0 : -1)
-            }
-
-            # First file (old): build lookup
-            NR == FNR {
-                if (FNR == 1 || $1 == "#") next
-                old_tps[$2] = tps_num($4)
-                old_ctx[$2] = $5  # ctx
-                next
-            }
-
-            # Second file (new): compare
-            {
-                if (FNR == 1 || $1 == "#") next
-                if ($1 == "") next
-                new_t = tps_num($4)
-                old_t = old_tps[$2]
-                if (old_t > 0 && new_t > 0) {
-                    pct = (new_t - old_t) / old_t * 100
-                    if (pct < -15) {
-                        printf "FLAG|%s|%.1f|%.1f|%.0f%%|%s\n", $2, old_t, new_t, pct, $5
-                    } else if (pct < -5) {
-                        printf "WARN|%s|%.1f|%.1f|%.0f%%|%s\n", $2, old_t, new_t, pct, $5
-                    }
-                }
-            }
-        ' "$old_file" "$new_file"
-    )
-
-    if [[ -z "$trend_output" ]]
-    then
-        __tac_info "Bench Trend" "[No significant TPS changes detected between last two runs]" "$C_Success"
-        return 0
-    fi
-
-    __tac_header "TPS TREND (last 2 runs)" "open"
-    printf "${C_Dim}  %-6s %-50s %10s %10s %8s %s${C_Reset}\n" "STATUS" "MODEL" "OLD TPS" "NEW TPS" "CHANGE" "CTX"
-    printf -v _trend_rule '%*s' $((UIWidth - 4)) ''
-    _trend_rule="${_trend_rule// /${BOX_SL}}"
-    printf "${C_Dim}  %s${C_Reset}\n" "$_trend_rule"
-
-    local old_ifs="$IFS"
-    while IFS='|' read -r status model old_tps new_tps pct ctx
-    do
-        local color="$C_Dim"
-        local label="ok"
-        case "$status" in
-            FLAG) color="$C_Error";  label="DROP" ;;
-            WARN) color="$C_Warning"; label="warn" ;;
-            *) ;;
-        esac
-        printf "  ${color}%-6s %-50s %8.1f %8.1f %7.0f%% %s${C_Reset}\n" "$label" "${model:0:50}" "$old_tps" "$new_tps" "$pct" "$ctx"
-    done <<< "$trend_output"
-    IFS="$old_ifs"
-    __tac_footer
-    __tac_info "Tip" "Run model bench-diff for detailed per-model comparison" "$C_Dim"
-}
-
-# ---------------------------------------------------------------------------
+fi
 # __model_doctor
 # @description Validate registry integrity, default model wiring, GPU visibility, watchdog state, and ports.
 # @returns 0 on success, 1 if one or more checks fail.
@@ -5109,6 +5745,7 @@ function __model_doctor() {
         done < "$LLM_REGISTRY"
     fi
 
+    # swallow-ok: missing default file leaves default_file empty for doctor checks
     default_file=$(__llm_default_file 2>/dev/null || true)
     if [[ -n "$default_file" ]]
     then
@@ -5120,10 +5757,13 @@ function __model_doctor() {
     # un-overridable call site, and the F3 contract is that the bench addresses the
     # watchdog ONLY through LLM_BENCH_WATCHDOG_TIMER (measured 2026-11-14: this line
     # named llama-watchdog.timer literally, so a stubbed run still queried the real unit).
-    if command -v systemctl >/dev/null 2>&1 \
-       && systemctl --user is-active --quiet "${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}" 2>/dev/null
+    if command -v systemctl >/dev/null 2>&1
     then
-        watchdog_active=1
+        # swallow-ok: inactive/disabled watchdog timer returns non-zero cleanly (watchdog_active stays 0)
+        if systemctl --user is-active --quiet "${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}" 2>/dev/null
+        then
+            watchdog_active=1
+        fi
     fi
 
     if __resolve_smi >/dev/null 2>&1
@@ -5144,6 +5784,7 @@ function __model_doctor() {
     if [[ -f "$ACTIVE_LLM_FILE" ]]
     then
         # The pointer holds the model FILE; the number and name come from the resolved row.
+        # swallow-ok: absent or corrupt active-model entry leaves active_known=0 for doctor
         active_entry=$(__llm_active_entry 2>/dev/null || true)
         if [[ -n "$active_entry" ]]
         then
@@ -5252,10 +5893,12 @@ function __model_recommend() {
     local num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
     # Unused fields keep their position and take a `_` prefix — the registry line
     # is positional, so dropping a name would shift every field after it.
-    while IFS='|' read -r num name file size quant_cache arch gpu_layers ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
+    while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         [[ -f "$LLAMA_MODEL_DIR/$file" ]] || continue
+        # A .basalt pack has no llama.cpp tps to rank; `model list` shows it.
+        __model_is_basalt_row "$backend" "$file" && continue
 
         local score=0
         local rating tps_num size_tenths=0
@@ -5391,6 +6034,7 @@ function __model_delete() {
     local fpath="$LLAMA_MODEL_DIR/$file"
 
     local _del_def_file=""
+    # swallow-ok: missing default-model file leaves _del_def_file empty so delete proceeds
     _del_def_file=$(__llm_default_file 2>/dev/null || true)
     if [[ -n "$_del_def_file" && "$file" == "$_del_def_file" ]]
     then
@@ -5444,6 +6088,7 @@ function __model_delete() {
 
     if (( ${#_del_files[@]} > 0 ))
     then
+        # swallow-ok: failure branch explicitly reports permission denied and returns 1
         if rm -f "${_del_files[@]}" 2>/dev/null
         then
             __tac_info "File" "[DELETED]" "$C_Success"
@@ -5513,7 +6158,9 @@ function __model_download() {
         echo ""
     fi
 
-    export HF_HOME="${HF_HOME:-$HOME/hf_cache}"
+    # The cache root IS the store (Wayne, 2026-12-11): a bare hub call still lands inside.
+    export HF_HOME="${HF_HOME:-$LLAMA_MODEL_DIR}"
+    export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME}"
     mkdir -p "$HF_HOME" "$LLAMA_MODEL_DIR"
 
     local ok=0
@@ -5642,9 +6289,11 @@ function __model_download() {
         fi
 
         local d_used_bytes
+        # swallow-ok: df query failure defaults d_used_bytes to 0 before download check
         d_used_bytes=$(df -B1 --output=used "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
         d_used_bytes=${d_used_bytes:-0}
         local d_total_now
+        # swallow-ok: df query failure falls back to LLAMA_DRIVE_SIZE budget constant
         d_total_now=$(df -B1 --output=size "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
         d_total_now=${d_total_now:-$LLAMA_DRIVE_SIZE}
         local d_avail_bytes=$(( d_total_now - d_used_bytes ))
@@ -5652,12 +6301,12 @@ function __model_download() {
 
         if [[ "$d_avail_bytes" =~ ^[0-9]+$ ]]
         then
-            local remote_size
+            local remote_size _hf_hdrs
             local _hf_url="https://huggingface.co"
             _hf_url+="/${dl_repo}/resolve/main/${dl_file}"
-            remote_size=$(curl -sfI --max-time 10 \
-                "$_hf_url" 2>/dev/null \
-                | awk 'BEGIN{IGNORECASE=1} /^content-length:/ {sub(/\r$/,"",$2); print $2; exit}')
+            # swallow-ok: remote HEAD probe failure skips optional pre-flight space check
+            _hf_hdrs=$(curl -sfI --max-time 10 "$_hf_url" 2>/dev/null || true)
+            remote_size=$(awk 'BEGIN{IGNORECASE=1} /^content-length:/ {sub(/\r$/,"",$2); print $2; exit}' <<< "$_hf_hdrs")
             if [[ "$remote_size" =~ ^[0-9]+$ ]] && (( remote_size > 0 ))
             then
                 if (( remote_size > d_avail_bytes ))
@@ -5673,6 +6322,19 @@ function __model_download() {
             fi
         fi
 
+        # <model>/<QUANT>/ is the store's convention (Wayne, 2026-12-11).  The pull form
+        # derives from the include pattern (which carries the quant), the direct form
+        # from the file name; an underivable target is a FAIL row, never a guess.
+        local _dl_source="$dl_file" _dl_pair="" _dl_target="" _dl_dest=""
+        (( _use_llm_pull )) && _dl_source="$_dl_pattern"
+        if ! _dl_pair="$(__model_download_target "$dl_repo" "$_dl_source")"
+        then
+            ((++fail))
+            continue
+        fi
+        _dl_target="${_dl_pair%%|*}"
+        _dl_dest="${_dl_pair#*|}"
+
         __tac_info "Downloading" "$dl_repo ${ARROW_R} $_dl_pattern" "$C_Highlight"
         if (( _use_llm_pull ))
         then
@@ -5682,7 +6344,8 @@ function __model_download() {
             [[ -z "$_pull_bin" && -x "${TACTICAL_REPO_ROOT:-}/bin/llm-pull" ]] \
                 && _pull_bin="${TACTICAL_REPO_ROOT}/bin/llm-pull"
             if [[ -n "$_pull_bin" ]] \
-               && LLM_MODELS_DIR="$LLAMA_MODEL_DIR" "$_pull_bin" "$dl_repo" "$_dl_pattern"
+               && LLM_MODELS_DIR="$LLAMA_MODEL_DIR" LLM_PULL_TARGET="$_dl_target" \
+                  "$_pull_bin" "$dl_repo" "$_dl_pattern"
             then
                 __tac_info "OK" "$_dl_pattern" "$C_Success"
                 ((++ok))
@@ -5690,7 +6353,7 @@ function __model_download() {
                 __tac_info "FAIL" "$dl_repo $_dl_pattern" "$C_Error"
                 ((++fail))
             fi
-        elif hf download "$dl_repo" "$dl_file" --local-dir "$LLAMA_MODEL_DIR"
+        elif hf download "$dl_repo" "$dl_file" --local-dir "$_dl_dest"
         then
             __tac_info "OK" "$dl_file" "$C_Success"
             ((++ok))
@@ -5704,6 +6367,55 @@ function __model_download() {
     __tac_info "Done" "$ok succeeded, $fail failed. Models in $LLAMA_MODEL_DIR" "$C_Dim"
     (( fail > 0 )) && return 1
     __model_scan
+}
+
+# __tac_hf_target <repo> [<include>] [<name>...] — <model>/<QUANT>, or a named refusal.
+# The derivation lives ONCE in tools/hf_local.py; this is the shell adapter used by
+# `model download` (11e), the `hf` wrapper (04-aliases) and anything else that needs it.
+function __tac_hf_target() {
+    local _repo="$1" _include="$2" _root="${TACTICAL_REPO_ROOT:-}" _py=""
+    shift 2
+    if [[ -z "$_root" ]]
+    then
+        __tac_info "Error" "TACTICAL_REPO_ROOT is not set, so tools/hf_local.py cannot be found" "$C_Error"
+        return 1
+    fi
+    if declare -F _tac_python_path >/dev/null 2>&1
+    then
+        _py="$(_tac_python_path "$_root")" || return 1
+    else
+        _py="$(command -v python3)"
+    fi
+    if [[ -z "$_py" ]]
+    then
+        __tac_info "Error" "no python3 to derive <model>/<QUANT>" "$C_Error"
+        return 1
+    fi
+    local -a _cmd=(--target "$_repo")
+    [[ -n "$_include" ]] && _cmd+=(--include "$_include")
+    (( $# > 0 )) && _cmd+=("$@")
+    PYTHONPATH="${_root}${PYTHONPATH:+:$PYTHONPATH}" "$_py" -m tools.hf_local "${_cmd[@]}"
+}
+
+# __model_download_target <repo> <file-or-pattern> — "<target>|<dest>", created, or a
+# named FAIL.  Keeps `model download` inside the function-length budget while giving
+# every caller the SAME derivation (tools/hf_local.py through __tac_hf_target).
+function __model_download_target() {
+    local _repo="$1" _source="$2" _target="" _dest=""
+    if ! _target="$(__tac_hf_target "$_repo" "" "$_source")"
+    then
+        __tac_info "FAIL" \
+            "$_repo $_source — cannot derive <model>/<QUANT>; name the files or pass --local-dir" \
+            "$C_Error"
+        return 1
+    fi
+    _dest="$LLAMA_MODEL_DIR/$_target"
+    if ! mkdir -p "$_dest"
+    then
+        __tac_info "FAIL" "$_repo $_source — cannot create $_dest" "$C_Error"
+        return 1
+    fi
+    printf '%s|%s\n' "$_target" "$_dest"
 }
 
 # ---------------------------------------------------------------------------
@@ -5745,6 +6457,7 @@ function __model_archive() {
     local archive_dir="$LLAMA_ARCHIVE_DIR"
 
     local _arc_def_file=""
+    # swallow-ok: missing default-model file leaves _arc_def_file empty so archive proceeds
     _arc_def_file=$(__llm_default_file 2>/dev/null || true)
     if [[ -n "$_arc_def_file" && "$file" == "$_arc_def_file" ]]
     then
@@ -5788,6 +6501,7 @@ function __model_archive() {
     mkdir -p "$archive_dir"
     if (( ${#_arc_files[@]} > 0 ))
     then
+        # swallow-ok: failure branch explicitly reports move error and returns 1
         if mv "${_arc_files[@]}" "$archive_dir/" 2>/dev/null
         then
             __tac_info "File" "[MOVED]" "$C_Success"
@@ -5928,8 +6642,8 @@ function __model_register_trained() {
 # @returns 0 always.
 # ---------------------------------------------------------------------------
 function __model_usage() {
-    echo "Usage: model {scan|list|default|use|stop|status|doctor|recommend|info|bench|autotune|bench-diff|\
-bench-compare|bench-latest|bench-history|delete|archive|download|register-trained}"
+    echo "Usage: model {scan|list|default|use|stop|status|doctor|recommend|info|eval|bench|report|autotune|\
+bench-diff|bench-compare|bench-latest|bench-history|delete|archive|download|register-trained}"
     echo "  scan       - Scan $LLAMA_MODEL_DIR, read GGUF metadata, auto-calculate params"
     echo "  list       - Show numbered model registry (${PLAY_MARK} = active, * = default)"
     echo "  default [N] - Show current default LLM, or set it to model #N"
@@ -5940,7 +6654,10 @@ bench-compare|bench-latest|bench-history|delete|archive|download|register-traine
     echo "  doctor     - Validate registry/default/GPU/watchdog/ports"
     echo "  recommend  - Rank scanned models for a 4GB VRAM system"
     echo "  info N     - Detailed info for model #N"
+    echo "  eval [MODEL...] - Rate capability at recorded config (alias for bench --eval-only)"
     echo "  bench [MODEL...] - Benchmark all on-disk models or a selected subset"
+    echo "             --eval-only rates capability without autotune/burn; --no-eval is speed-only"
+    echo "  report     - Fleet capability scorecard (throughput + correctness + contract + perf)"
     echo "  bench check - Check if a bench run is active (lock status)"
     echo "  bench --help - Show bench-specific usage and selector examples"
     echo "  autotune N [--backend native|python] [--ctx-size N] [--trials N]"
@@ -5974,7 +6691,7 @@ function model() {
 
     case "$action" in
         scan)
-            __model_scan
+            __model_scan "$@"
             ;;
 
         list)
@@ -6060,11 +6777,54 @@ function model() {
             __model_info "${1:-}"
             ;;
 
+        report)
+            __model_report "$@"
+            ;;
+
+        eval)
+            case "${1:-}" in
+                --help|-h|help)
+                    echo "Usage: model eval [MODEL ...]"
+                    echo ""
+                    echo "Rate capability at each row's recorded config (no autotune, no burn)."
+                    echo "Equivalent to: model bench --eval-only [MODEL ...]"
+                    echo "Artefacts write to \$LLM_STATE_DIR/evals/ and \$LLM_STATE_DIR/outcomes/."
+                    echo "Knobs: LLM_BENCH_OUTCOMES_REPEAT (default 1), LLM_BENCH_CONTRACT_REPEAT (default 3)."
+                    echo "View results with: model list | model info N | model report"
+                    return 0
+                    ;;
+                *)
+                    model bench --eval-only "$@"
+                    ;;
+            esac
+            ;;
+
         bench)
+            # Capability-eval flags are consumed HERE, before selector matching:
+            # a "--eval" left in "$@" would be substring-matched against model
+            # names like any other selector text.  The stage is on by default
+            # (v187); --eval-only rates capability without the burn or autotune.
+            local -a _bench_eval_args=()
+            local _bench_eval_arg
+            for _bench_eval_arg in "$@"
+            do
+                case "$_bench_eval_arg" in
+                    --eval|--with-eval) export LLM_BENCH_EVAL=1 ;;
+                    --eval-only|--rate-only) export LLM_BENCH_EVAL=1 LLM_BENCH_EVAL_ONLY=1 ;;
+                    --no-eval|--skip-eval) export LLM_BENCH_EVAL=0; unset LLM_BENCH_EVAL_ONLY ;;
+                    *) _bench_eval_args+=("$_bench_eval_arg") ;;
+                esac
+            done
+            if (( ${#_bench_eval_args[@]} > 0 ))
+            then
+                set -- "${_bench_eval_args[@]}"
+            else
+                set --
+            fi
             # Check subcommand: --check / check queries lock status without running.
             case "${1:-}" in
                 --help|-h|help)
-                    echo "Usage: model bench [MODEL ...]"
+                    echo "Usage: model bench [--eval|--no-eval|--eval-only] [MODEL ...]"
                     echo ""
                     echo "Selectors (OR semantics):"
                     echo "  - Number: exact model row match (e.g. 6 15)"
@@ -6074,8 +6834,16 @@ function model() {
                     echo "  model bench"
                     echo "  model bench 6 15"
                     echo "  model bench qwen phi"
+                    echo "  model bench --eval-only 6    (rate capability only: no autotune, no burn)"
+                    echo "  model bench --no-eval        (speed-only; eval is ON by default)"
                     echo ""
                     echo "Environment knobs:"
+                    echo "  LLM_BENCH_EVAL               0 disables the capability-eval stage (default: on)"
+                    echo "  LLM_BENCH_EVAL_ONLY          1 = eval-only mode (same as --eval-only)"
+                    echo "  LLM_BENCH_SKIP_PERF/OUTCOMES/CONTRACT   Skip one eval axis"
+                    echo "  LLM_BENCH_EVAL_REPETITIONS   Perf workload repetitions (default 3)"
+                    echo "  LLM_BENCH_OUTCOMES_REPEAT    Outcome samples per case (default 1)"
+                    echo "  LLM_BENCH_CONTRACT_REPEAT    Contract probes per workload (default 3)"
                     echo "  LLM_BENCH_MODEL_TIMEOUT      Per-model timeout seconds"
                     echo "  LLM_BENCH_REQUEST_TIMEOUT    Burn request timeout seconds"
                     echo "  LLM_BENCH_BURN_TOKENS        Burn max_tokens (default 768)"
@@ -6084,30 +6852,55 @@ function model() {
                     ;;
                 --check|check)
                     local _bench_lock="${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
-                    local _bench_pid="${LLM_BENCH_PID_FILE:-/tmp/llm-bench.pid}"
-                    if [[ -f "$_bench_lock" ]]
+                    local _bench_mutex="${_bench_lock}.mutex"
+                    local _bench_owner="" _bench_live=0
+                    if [[ -e "$_bench_mutex" ]] && command -v flock >/dev/null 2>&1
                     then
-                        if command -v lsof >/dev/null 2>&1 && lsof "$_bench_lock" >/dev/null 2>&1
+                        # swallow-ok: non-blocking flock failure means the bench mutex is actively held
+                        if ! flock -n "$_bench_mutex" -c true >/dev/null 2>&1
                         then
-                            # Read the owner through a plain assignment: `$(<file || cmd)` is
-                            # not the read-then-fallback it looks like.  Bash's `$(<file)` takes
-                            # no trailing command, so the `|| echo unknown` never ran and an
-                            # unreadable lock reported an empty PID instead of `unknown`.
-                            local _bench_owner
-                            _bench_owner=$(< "$_bench_lock" 2>/dev/null) || _bench_owner=""
-                            __tac_info "Bench" "[RUNNING — lock held by PID ${_bench_owner:-unknown}]" "$C_Warning"
-                            return 0
-                        else
-                            __tac_info "Bench" "[STALE — lock file exists but no active holder]" "$C_Warning"
-                            __tac_info "Bench" "[Run 'model bench' to auto-clean and start]" "$C_Dim"
-                            return 0
+                            _bench_live=1
                         fi
+                    elif [[ -f "$_bench_lock" ]] && command -v lsof >/dev/null 2>&1 \
+                        && lsof "$_bench_lock" >/dev/null 2>&1
+                    then
+                        _bench_live=1
+                    fi
+                    if (( _bench_live == 1 ))
+                    then
+                        # `$(<file)`'s fast path needs the substitution to be EXACTLY
+                        # `< file`.  A trailing redirection turns it into a null command
+                        # that substitutes EMPTY and exits 0, so `$(<file 2>/dev/null)
+                        # || fallback` both lost the value and never ran the fallback:
+                        # measured 2026-12-11, `/tmp/llm-bench.lock` named 304907 while
+                        # `model bench --check` printed "lock held by PID unknown".  Read
+                        # the first line and KEEP it even without a trailing newline
+                        # (read returns 1 at EOF after assigning).
+                        _bench_owner=""
+                        # swallow-ok: an unreadable body leaves the value empty, rendered as 'unknown' below
+                        IFS= read -r _bench_owner < "$_bench_lock" 2>/dev/null
+                        _bench_owner="${_bench_owner//[[:space:]]/}"
+                        __tac_info "Bench" "[RUNNING — lock held by PID ${_bench_owner:-unknown}]" "$C_Warning"
+                        return 0
+                    elif [[ -f "$_bench_lock" ]]
+                    then
+                        __tac_info "Bench" "[STALE — lock file exists but no active holder]" "$C_Warning"
+                        __tac_info "Bench" "[Run 'model bench' to auto-clean and start]" "$C_Dim"
+                        return 0
                     fi
                     __tac_info "Bench" "[IDLE — no bench running]" "$C_Success"
                     return 0
                     ;;
                 *) ;;
             esac
+            if (( $# == 1 )) && [[ "$1" =~ ^[0-9]+$ ]] \
+                && __model_basalt_row_is "$1"
+            then
+                local _bfile=""
+                _bfile=$(awk -F'|' -v n="$1" '$1 == n {print $3; exit}' "$LLM_REGISTRY")
+                __model_basalt_autotune "$1" "$(__model_basalt_row_kv "$_bfile")"
+                return $?
+            fi
             __model_bench "$@"
             ;;
 
@@ -6128,10 +6921,10 @@ function model() {
                 elif (( _at_rc == 3 ))
                 then
                     __tac_info "Autotune All" "[STOPPED for the adapter (exit 3) — see the HALTED line above; restart WSL before re-running the printed resume command]" "$C_Error"
-                    return 1
+                    return 3  # 3 = stopped for adapter / exhausted cycle budget
                 else
-                    __tac_info "Autotune All" "[INCOMPLETE — see the FAILED line above, then re-run the printed resume command]" "$C_Error"
-                    return 1
+                    __tac_info "Autotune All" "[INCOMPLETE (exit ${_at_rc}) — see the FAILED line above, then re-run the printed resume command]" "$C_Error"
+                    return "$_at_rc"
                 fi
                 return 0
             fi
@@ -6161,6 +6954,14 @@ function model() {
                     __tac_info "Autotune" "[RETIRED row — ${_at_why}]" "$C_Warning"
                     __tac_info "Autotune" "[running it because you named it explicitly; a sweep skips it]" "$C_Warning"
                 fi
+            fi
+            if [[ "${1:-}" =~ ^[0-9]+$ ]] && __model_basalt_autotune "$1"
+            then
+                return 0
+            elif [[ "${1:-}" =~ ^[0-9]+$ ]] \
+                && __model_basalt_row_is "$1"
+            then
+                return 1
             fi
             __model_autotune_clean_room "$@"
             ;;
@@ -6343,7 +7144,20 @@ function __llm_build_opencl() {
     if [[ "$quick" != "true" || ! -f "$odir/CMakeCache.txt" ]]; then
         # No libOpenCL.so dev symlink exists on this box (only libOpenCL.so.1), so the
         # library is pinned by path rather than left to find_package.
-        local ocl_lib="${LLAMA_OPENCL_LIBRARY:-/usr/lib/x86_64-linux-gnu/libOpenCL.so.1}"
+        local ocl_lib="${LLAMA_OPENCL_LIBRARY:-}"
+        if [[ -z "$ocl_lib" ]]
+        then
+            # Arch-neutral: the multiarch dir differs (x86_64-linux-gnu on the
+            # Dell, aarch64-linux-gnu on the Spark), so ask the loader cache
+            # rather than naming one box's path in shared code.
+            # swallow-ok: no ldconfig or no libOpenCL leaves ocl_lib empty, refused below
+            ocl_lib=$(ldconfig -p 2>/dev/null | awk '/libOpenCL\.so\.1 /{print $NF; exit}' || true)
+        fi
+        if [[ -z "$ocl_lib" || ! -e "$ocl_lib" ]]
+        then
+            __tac_info "OpenCL" "no libOpenCL.so.1 found (set LLAMA_OPENCL_LIBRARY)" "$C_Error"
+            return 1
+        fi
         __tac_info "OpenCL" "configuring ${odir} from ${root} (target ${target}, adreno ${adreno_flag})" \
             "$C_Info"
         # -S is not decoration: `cmake -B` without it takes the CALLER's working directory as
@@ -6364,8 +7178,8 @@ function __llm_build_opencl() {
             -DLLAMA_BUILD_SERVER=ON \
             2>&1 | tail -5
         rc_configure=${PIPESTATUS[0]}
-        # 3 is bin/heavy-job's lock-timeout status, as at the CUDA configure above.
-        if (( rc_configure == 3 )); then
+        # 3 = lock busy, 4 = measure-in-serve refusal (bin/heavy-job): both refuse.
+        if (( rc_configure == 3 || rc_configure == 4 )); then
             __tac_info "Refused" "heavy-job lock not acquired for the OpenCL configure" "$C_Error"
         elif (( rc_configure != 0 )); then
             __tac_info "Error" "OpenCL configuration failed (exit=${rc_configure})" "$C_Error"
@@ -6379,7 +7193,7 @@ function __llm_build_opencl() {
         __tac_info "OpenCL" "compiling llama-server (${jobs} threads) ..." "$C_Info"
         "$heavy_job" --timeout "$lock_wait" cmake --build "$odir" --target llama-server -j"$jobs" 2>&1 | tail -5
         rc_build=${PIPESTATUS[0]}
-        if (( rc_build == 3 )); then
+        if (( rc_build == 3 || rc_build == 4 )); then
             __tac_info "Refused" "heavy-job lock not acquired for the OpenCL build" "$C_Error"
         elif (( rc_build != 0 )); then
             __tac_info "Error" "OpenCL build failed (exit=${rc_build})" "$C_Error"
@@ -6405,6 +7219,13 @@ function __llm_build_opencl() {
     return 0
 }
 
+# llama-box — place this box's llama.cpp setup (editor test adapter, the rules pointer, the local
+# pyproject edits) into its checkout.  That content is versioned here because the llama.cpp
+# checkout is a pure upstream mirror this box cannot push to.  See tools/llama-box/README.md.
+function llama-box() {
+    "$TACTICAL_REPO_ROOT/tools/llama-box/install.sh" "$@"
+}
+
 # llm-build — the entry point; its options and the pull/rebuild reasoning are in the block above.
 function llm-build() {
     local quick=false no_pull=false yes=false fresh=false
@@ -6419,15 +7240,21 @@ function llm-build() {
     done
 
     local root="${LLAMA_ROOT:-$HOME/llama.cpp}"
-    if [[ ! -d "$root" ]]; then
-        __tac_info "Clone" "Cloning llama.cpp from github.com/ggml-org/llama.cpp ..." "$C_Info"
-        git clone https://github.com/ggml-org/llama.cpp.git "$root" || {
+    # The CHECKOUT to pull and build from, which a box may keep away from the tree's parent:
+    # the arm64 box clones under ~/github-wsl/llama.cpp while the served tree is
+    # ~/llama.cpp/build-cuda, and there is no checkout under ~/llama.cpp at all.  Declared by
+    # the host profile (LLAMA_SRC); everywhere else the checkout IS LLAMA_ROOT, so this
+    # defaults to it rather than naming a second literal.
+    local src="${LLAMA_SRC:-$root}"
+    if [[ ! -d "$src" ]]; then
+        __tac_info "Clone" "Cloning llama.cpp from github.com/ggml-org/llama.cpp into ${src} ..." "$C_Info"
+        git clone https://github.com/ggml-org/llama.cpp.git "$src" || {
             __tac_info "Error" "Clone failed" "$C_Error"; return 1
         }
         no_pull=true  # already on latest after clone
     fi
 
-    cd "$root" || return 1
+    cd "$src" || return 1
 
     # The tree to build in.  One tree per box: the arm64 host serves build-cuda/, so a
     # rebuild that landed in build/ would spend 40-60 minutes producing a binary no
@@ -6441,6 +7268,15 @@ function llm-build() {
     if [[ "$build_dir" != "$root"/* ]]
     then
         __tac_info "Error" "LLAMA_BUILD_DIR (${build_dir}) is outside the checkout (${root}) - refusing" "$C_Error"
+        return 1
+    fi
+    # The same mistake from the other side: a build tree INSIDE the source checkout mixes the
+    # pair this function keeps apart and litters the checkout with objects.  Only a mistake when
+    # the two roots differ - a box with the checkout at LLAMA_ROOT builds in-tree on purpose.
+    if [[ "$src" != "$root" ]] && [[ "$build_dir" == "$src" || "$build_dir" == "$src"/* ]]
+    then
+        __tac_info "Error" "${build_dir} is inside the source checkout (${src}) - build somewhere\
+ else, or unset LLAMA_SRC to build in-tree" "$C_Error"
         return 1
     fi
 
@@ -6465,13 +7301,23 @@ function llm-build() {
     local heavy_job="${TACTICAL_REPO_ROOT:?}/bin/heavy-job"
     local lock_wait="${LLAMA_BUILD_LOCK_WAIT_S:-0}"
     local lock_busy=false lock_note="free"
-    if [[ -n "${HEAVY_JOB_HELD:-}" ]]
+    if [[ "${HEAVY_JOB_HELD:-}" == "measure" || "${HEAVY_JOB_HELD:-}" == "1" ]]
     then
-        lock_note="inside a heavy-job session (already held)"
+        lock_note="inside a measure heavy-job session (already held)"
     else
+        # A batch ancestor holds main itself, so only serve can block the
+        # rebuild; anyone else asks the aggregate measure status (plain
+        # --status is main-only, legacy).  A serve ancestor reads BUSY
+        # there, correctly: measure inside serve is refused (exit 4).
         local lock_state=""
-        # swallow-ok: an unreadable lock state is treated as NOT quiet by the branch below
-        lock_state="$("$heavy_job" --status 2>&1)"
+        if [[ "${HEAVY_JOB_HELD:-}" == "batch" ]]
+        then
+            # swallow-ok: an unreadable lock state is treated as NOT quiet below
+            lock_state="$("$heavy_job" --class serve --status 2>&1)"
+        else
+            # swallow-ok: an unreadable lock state is treated as NOT quiet below
+            lock_state="$("$heavy_job" --class measure --status 2>&1)"
+        fi
         case "$lock_state" in
             *"heavy-job: free"*) ;;
             *BUSY*) lock_busy=true; lock_note="${lock_state#heavy-job: }" ;;
@@ -6559,17 +7405,17 @@ function llm-build() {
         upstream="(skipped: --no-pull)"
     else
         # swallow-ok: a best-effort fetch that updates the comparison; the rows print '?' when it could not
-        git fetch --quiet origin 2>/dev/null || true
+        git -C "$src" fetch --quiet origin 2>/dev/null || true
         # swallow-ok: an unset upstream is the case the '?' rows below exist for
-        upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+        upstream=$(git -C "$src" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
         if [[ -n "$upstream" ]]; then
             # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-            behind=$(git rev-list --count "HEAD..$upstream" 2>/dev/null || echo "?")
+            behind=$(git -C "$src" rev-list --count "HEAD..$upstream" 2>/dev/null || echo "?")
             # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-            target=$(git rev-parse --short "$upstream" 2>/dev/null || echo "?")
+            target=$(git -C "$src" rev-parse --short "$upstream" 2>/dev/null || echo "?")
             # The hazard class that has actually bitten us: flag/default churn.
             # swallow-ok: a diffstat for the report; no output means the row simply omits the figure
-            churn=$(git diff --stat "HEAD..$upstream" -- common/arg.cpp common/common.h 2>/dev/null | tail -1)
+            churn=$(git -C "$src" diff --stat "HEAD..$upstream" -- common/arg.cpp common/common.h 2>/dev/null | tail -1)
             [[ -z "$churn" ]] && churn="none (no changes to common/arg.cpp or common/common.h)"
         else
             upstream="(no upstream tracking branch)"
@@ -6579,7 +7425,7 @@ function llm-build() {
     echo ""
     __tac_info "Plan" "llama.cpp build plan - nothing has changed yet" "$C_Info"
     # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-    echo "  source:   $root   @ $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+    echo "  source:   $src   @ $(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo '?')"
     if [[ "$no_pull" == "true" ]]; then
         echo "  pull:     $upstream"
     else
@@ -6636,7 +7482,7 @@ function llm-build() {
     if [[ "$no_pull" != "true" ]]
     then
         # swallow-ok: an untracked branch or a failed read counts as no jump, which leaves the tree alone
-        jump=$(git rev-list --count "HEAD..@{u}" 2>/dev/null) || jump=0
+        jump=$(git -C "$src" rev-list --count "HEAD..@{u}" 2>/dev/null) || jump=0
     fi
     # The tree's OWN commit, not only the pull's.  `HEAD..@{u}` answers "how far is the source
     # from upstream", which is 0 when the checkout has already advanced and only the build stood
@@ -6652,14 +7498,14 @@ function llm-build() {
     fi
     local head_short
     # swallow-ok: a checkout that cannot name HEAD has nothing to compare the tree against
-    head_short=$(git rev-parse --short HEAD 2>/dev/null) || head_short=""
+    head_short=$(git -C "$src" rev-parse --short HEAD 2>/dev/null) || head_short=""
     if [[ -n "$head_short" ]]
     then
         # swallow-ok: an object id this repo does not know cannot date the tree, and the elif reads that as stale
         if [[ -n "$tree_commit" ]] && git cat-file -e "${tree_commit}^{commit}" 2>/dev/null
         then
             # swallow-ok: a failed count leaves 0, which reads as a tree that matches HEAD
-            tree_behind=$(git rev-list --count "${tree_commit}..HEAD" 2>/dev/null) || tree_behind=0
+            tree_behind=$(git -C "$src" rev-list --count "${tree_commit}..HEAD" 2>/dev/null) || tree_behind=0
         elif [[ -d "$build_dir" ]]
         then
             # A tree that exists but cannot say what it was built from is stale by definition.
@@ -6707,7 +7553,7 @@ function llm-build() {
     # Pull latest upstream
     if [[ "$no_pull" != "true" ]]; then
         __tac_info "Pull" "Fetching latest upstream ..." "$C_Info"
-        git pull --ff-only || {
+        git -C "$src" pull --ff-only || {
             __tac_info "Error" "git pull failed (force-push? try: git fetch && git reset --hard origin/master)" "$C_Error"
             return 1
         }
@@ -6782,9 +7628,10 @@ function llm-build() {
         # between the pipeline and the assignment clobbers PIPESTATUS (measured), and
         # the expansion happens before the builtin runs, so this form is correct.
         local configure_rc=${PIPESTATUS[0]}
-        # 3 is bin/heavy-job's own status for "lock not acquired within --timeout" - not a
-        # cmake failure: the box stopped being quiet between the gate and this step.
-        if [[ $configure_rc -eq 3 ]]; then
+        # 3 = lock busy within --timeout, 4 = measure-in-serve refusal
+        # (bin/heavy-job) - neither is a cmake failure: the box stopped
+        # being quiet between the gate and this step.
+        if [[ $configure_rc -eq 3 || $configure_rc -eq 4 ]]; then
             __tac_info "Refused" "heavy-job lock not acquired for configure - box not quiet, nothing built" "$C_Error"
             return 1
         fi
@@ -6803,8 +7650,8 @@ function llm-build() {
     # success and the script then reported a binary it had not produced.  Captured in
     # the same command as `local` — see the configure check above for why.
     local rc=${PIPESTATUS[0]}
-    # 3 is bin/heavy-job's lock-timeout status, as at the configure step above.
-    if [[ $rc -eq 3 ]]; then
+    # 3 = lock busy, 4 = measure-in-serve refusal, as at configure above.
+    if [[ $rc -eq 3 || $rc -eq 4 ]]; then
         __tac_info "Refused" "heavy-job lock not acquired for the build - box not quiet" "$C_Error"
         return 1
     fi
@@ -6835,7 +7682,9 @@ function llm-build() {
     # Verify
     local bin="$build_dir/bin/llama-server"
     if [[ -x "$bin" ]]; then
-        local size; size=$(stat --format=%s "$bin" 2>/dev/null)
+        local size
+        # swallow-ok: unreadable binary stat yields empty size and displays ? below
+        size=$(stat --format=%s "$bin" 2>/dev/null)
         local human_size
         if [[ -n "$size" ]]; then
             # swallow-ok: falls back to the raw byte count when numfmt cannot scale it
@@ -6844,7 +7693,7 @@ function llm-build() {
             human_size="?"
         fi
         # swallow-ok: a question mark is the printed unknown; the report shows it as one rather than as zero
-        local commit; commit=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo "?")
+        local commit; commit=$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo "?")
         __tac_info "Done" "llama-server built: commit ${commit}, ${human_size}" "$C_Success"
 
         # No convenience symlink any more.  This used to create
@@ -6872,7 +7721,7 @@ function llm-build() {
     # Xe/OpenCL SECOND, never instead (Wayne, 2026-11-17: "add the Xe rebuild to the plan
     # after the CUDA one").  Non-fatal on purpose: the CUDA lane is the primary reader of
     # this function, and a Xe failure must not undo a build that just succeeded.
-    if ! __llm_build_opencl "$root" "$jobs" "$lock_wait" "$heavy_job" "$quick"; then
+    if ! __llm_build_opencl "$src" "$jobs" "$lock_wait" "$heavy_job" "$quick"; then
         __tac_info "Warning" "the OpenCL (Xe) tree did not build - the CUDA build above is unaffected" \
             "$C_Warning"
     fi
@@ -6893,14 +7742,17 @@ function __model_token_plan_quota() {
     local cache_file="${TAC_CACHE_DIR}/tac_token_plan_quota"
     local cache_ttl=60
 
+    local -a _tp_curl=(
+        curl -s -w "\n%{http_code}"
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+        -H "Authorization: Bearer ${BAILIAN_TOKEN_PLAN_API_KEY}"
+        -H "Content-Type: application/json"
+        -d '{"model":"qwen3.7-plus","messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
+        --connect-timeout 10 --max-time 20
+    )
     local result
-    result=$(__os_fetch_cached "$cache_file" "$cache_ttl" \
-        curl -s -w "\n%{http_code}" \
-            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions" \
-            -H "Authorization: Bearer ${BAILIAN_TOKEN_PLAN_API_KEY}" \
-            -H "Content-Type: application/json" \
-            -d '{"model":"qwen3.7-plus","messages":[{"role":"user","content":"hi"}],"max_tokens":1}' \
-            --connect-timeout 10 --max-time 20 2>/dev/null) || result=""
+    # swallow-ok: network timeout or curl error yields empty result reported as unreachable below
+    result=$(__os_fetch_cached "$cache_file" "$cache_ttl" "${_tp_curl[@]}" 2>/dev/null) || result=""
 
     local http_code
     http_code=$(tail -1 <<< "$result")
@@ -6912,6 +7764,7 @@ function __model_token_plan_quota() {
     if [[ "$http_code" == "429" ]]; then
         # Extract reset time from the error message
         local reset_msg
+        # swallow-ok: malformed 429 JSON body yields empty reset_msg cleanly
         reset_msg=$(jq -r '.error.message // empty' <<< "$body" 2>/dev/null)
         if [[ -n "$reset_msg" ]]; then
             # Parse: "Your token-plan 5-hour quota has been exhausted. The quota will reset at 07-22 14:44:00 UTC."
@@ -6921,6 +7774,7 @@ function __model_token_plan_quota() {
                 local current_year
                 current_year=$(date +%Y)
                 local reset_epoch
+                # swallow-ok: unparseable reset timestamp yields empty reset_epoch cleanly
                 reset_epoch=$(date -d "${current_year}-${reset_date} UTC" +%s 2>/dev/null || echo "")
                 local now_epoch
                 now_epoch=$(date +%s)
@@ -6966,7 +7820,9 @@ function __model_token_plan_quota() {
         # 200) but no plan was active for it, which the status code alone cannot
         # distinguish from a transient fault.
         local err_code err_msg
+        # swallow-ok: non-JSON error body leaves err_code empty for fallback message below
         err_code=$(jq -r '.error.code // empty' <<< "$body" 2>/dev/null)
+        # swallow-ok: non-JSON error body leaves err_msg empty for fallback message below
         err_msg=$(jq -r '.error.message // empty' <<< "$body" 2>/dev/null)
         if [[ "$err_code" == *Unpurchased* || "$err_code" == AccessDenied* ]]
         then

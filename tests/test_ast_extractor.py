@@ -56,13 +56,13 @@ class TestAstExtractor(unittest.TestCase):
     def test_extracts_python_definitions_imports_and_calls(self):
         result = kgraph.extract_repo_graph(self.root)
         ids = self._ids(result)
-        # The fixture declares `class Greeter`.  Ids carry the language AND the name
-        # verbatim, so this is ast_class:python:Greeter — not the old lowercased
-        # 'greeter' slug, which also refused to round-trip.
+        # The fixture declares `class Greeter`.  Ids carry the language, the file and
+        # the name verbatim, so this is ast_class:python:main-py::Greeter — a
+        # same-named class in another file is a DIFFERENT node.
         for nid in (
             "ast_file:main-py",
-            "ast_func:python:hello",
-            "ast_class:python:Greeter",
+            "ast_func:python:main-py::hello",
+            "ast_class:python:main-py::Greeter",
             "ast_module:python:os",
             "ast_module:python:helper",
             "ast_call:python:print",
@@ -70,8 +70,8 @@ class TestAstExtractor(unittest.TestCase):
             self.assertIn(nid, ids)
         edges = self._edges(result)
         for edge in (
-            ("ast_file:main-py", "ast_func:python:hello", "defines"),
-            ("ast_file:main-py", "ast_class:python:Greeter", "defines"),
+            ("ast_file:main-py", "ast_func:python:main-py::hello", "defines"),
+            ("ast_file:main-py", "ast_class:python:main-py::Greeter", "defines"),
             ("ast_file:main-py", "ast_module:python:os", "imports"),
             ("ast_file:main-py", "ast_call:python:print", "calls"),
         ):
@@ -80,8 +80,8 @@ class TestAstExtractor(unittest.TestCase):
         # ``is_async``, not ``async``: the latter is a Python reserved word and
         # cannot be a GraphNode field, so the emitter uses the declarable name
         # (card d25d3b8b).
-        self.assertTrue(by_id["ast_func:python:aio"]["is_async"])
-        self.assertFalse(by_id["ast_func:python:hello"]["is_async"])
+        self.assertTrue(by_id["ast_func:python:main-py::aio"]["is_async"])
+        self.assertFalse(by_id["ast_func:python:main-py::hello"]["is_async"])
         # Two identical calls collapse onto one node and one edge.
         self._write("twice.py", "def go():\n    pass\n\ngo()\ngo()\n")
         calls = [
@@ -89,25 +89,24 @@ class TestAstExtractor(unittest.TestCase):
             for e in kgraph.extract_repo_graph(self.root)["edges"]
             if e["source"] == "ast_file:twice-py" and e["label"] == "calls"
         ]
-        self.assertEqual(calls, [("ast_file:twice-py", "ast_call:python:go", "calls")])
+        self.assertEqual(calls, [("ast_file:twice-py", "ast_call:python:twice-py::go", "calls")])
 
     def test_extracts_bash_variables_imports_and_call_links(self):
         result = kgraph.extract_repo_graph(self.root, include_variables=True)
-        self.assertIn("ast_func:bash:greet", self._ids(result))
+        self.assertIn("ast_func:bash:run-sh::greet", self._ids(result))
         # The fixture declares MY_VAR.  Ids carry the language and keep the name verbatim
         # — case and underscores included — so this is ast_var:bash:MY_VAR, not the old
         # lowercased 'my-var' slug, which could not round-trip.
         self.assertIn("ast_var:bash:MY_VAR", self._ids(result))
         self.assertNotIn("ast_var:bash:MY_VAR", self._ids(kgraph.extract_repo_graph(self.root)))
         edges = self._edges(result)
-        self.assertIn(("ast_file:run-sh", "ast_func:bash:greet", "defines"), edges)
+        self.assertIn(("ast_file:run-sh", "ast_func:bash:run-sh::greet", "defines"), edges)
         self.assertIn(("ast_module:python:helper", "ast_file:helper-py", "resolves_to"), edges)
-        self.assertIn(("ast_call:bash:greet", "ast_func:bash:greet", "calls"), edges)
+        self.assertIn(("ast_call:bash:run-sh::greet", "ast_func:bash:run-sh::greet", "calls"), edges)
         # print() has no definition in the tree, so it stays unlinked — and a Python call
         # can only ever resolve to a Python definition, which is the point of the
         # language segment.
-        self.assertNotIn(("ast_call:python:print", "ast_func:python:print", "calls"), edges)
-        self.assertNotIn(("ast_call:python:print", "ast_func:bash:print", "calls"), edges)
+        self.assertFalse(any(src == "ast_call:python:print" and label == "calls" for src, _dst, label in edges))
 
     def test_maps_extra_extensions_and_skips_hidden_and_unreadable(self):
         self._write("script.zsh", "greet_zsh() {\n  echo hi\n}\n")
@@ -117,17 +116,17 @@ class TestAstExtractor(unittest.TestCase):
         os.chmod(locked, 0o000)
         self.addCleanup(os.chmod, locked, 0o644)
         ids = self._ids(kgraph.extract_repo_graph(self.root))
-        self.assertIn("ast_func:bash:greet_zsh", ids)  # .zsh maps to the bash grammar
-        self.assertIn("ast_func:python:pywfunc", ids)  # .pyw maps to the python grammar
-        self.assertNotIn("ast_func:python:locked", ids)  # unreadable file is skipped
-        self.assertIn("ast_func:python:hello", ids)  # other files still parse
-        self.assertNotIn("ast_func:python:hiddenfunc", ids)  # .hidden/ is ignored
+        self.assertIn("ast_func:bash:script-zsh::greet_zsh", ids)  # .zsh maps to the bash grammar
+        self.assertIn("ast_func:python:thing-pyw::pywfunc", ids)  # .pyw maps to the python grammar
+        self.assertNotIn("ast_func:python:locked-py::locked", ids)  # unreadable file is skipped
+        self.assertIn("ast_func:python:main-py::hello", ids)  # other files still parse
+        self.assertNotIn("ast_func:python:hidden-py::hiddenfunc", ids)  # .hidden/ is ignored
 
     def test_subdirs_max_files_empty_and_meta(self):
         subdirs = kgraph.extract_repo_graph(self.root, subdirs=["pkg"])
-        self.assertIn("ast_func:python:pkgfunc", self._ids(subdirs))
-        self.assertIn("ast_func:python:deepfunc", self._ids(subdirs))
-        self.assertNotIn("ast_func:python:hello", self._ids(subdirs))
+        self.assertIn("ast_func:python:pkg-mod-py::pkgfunc", self._ids(subdirs))
+        self.assertIn("ast_func:python:pkg-sub-deep-py::deepfunc", self._ids(subdirs))
+        self.assertNotIn("ast_func:python:main-py::hello", self._ids(subdirs))
         self.assertEqual(kgraph.extract_repo_graph(self.root, max_files=1)["_meta"]["files_parsed"], 1)
         with tempfile.TemporaryDirectory() as empty:
             result = kgraph.extract_repo_graph(empty)
@@ -140,8 +139,8 @@ class TestAstExtractor(unittest.TestCase):
 
         with mock.patch.object(ast_extractor, "_LANGUAGES", {"bash": ast_extractor._LANGUAGES["bash"]}):
             ids = self._ids(kgraph.extract_repo_graph(self.root))
-        self.assertNotIn("ast_func:python:hello", ids)  # python grammar dropped
-        self.assertIn("ast_func:bash:greet", ids)
+        self.assertNotIn("ast_func:python:main-py::hello", ids)  # python grammar dropped
+        self.assertIn("ast_func:bash:run-sh::greet", ids)
 
 
 class TestAstExtractorWithoutParser(unittest.TestCase):
@@ -202,6 +201,31 @@ class TestAstExtractorWithoutParser(unittest.TestCase):
         builder.add_node({"id": "ast_call:x", "label": "  ", "type": "call"})
         ast_extractor._link_call_defs(builder)
         self.assertFalse(builder.has_edge("ast_call:x", "ast_func:", "calls"))
+
+    def test_link_call_defs_resolves_a_class_constructor(self):
+        # The wrong outcome this detects: `Foo(...)` linking to nothing, so an
+        # instantiated class carries only its `defines` edge and reads as isolated.
+        # Measured 2026-11-28: 21 classes were reported that way.
+        from kgraph import ast_extractor
+        from kgraph.models import GraphBuilder
+
+        builder = GraphBuilder()
+        builder.add_node({"id": "ast_class:python:Greeter", "label": "Greeter", "type": "class", "language": "python"})
+        builder.add_node({"id": "ast_call:python:Greeter", "label": "Greeter", "type": "call", "language": "python"})
+        ast_extractor._link_call_defs(builder)
+        self.assertTrue(builder.has_edge("ast_call:python:Greeter", "ast_class:python:Greeter", "calls"))
+
+    def test_link_call_defs_prefers_a_function_over_a_class_of_the_same_name(self):
+        from kgraph import ast_extractor
+        from kgraph.models import GraphBuilder
+
+        builder = GraphBuilder()
+        builder.add_node({"id": "ast_func:python:Run", "label": "Run", "type": "function", "language": "python"})
+        builder.add_node({"id": "ast_class:python:Run", "label": "Run", "type": "class", "language": "python"})
+        builder.add_node({"id": "ast_call:python:Run", "label": "Run", "type": "call", "language": "python"})
+        ast_extractor._link_call_defs(builder)
+        self.assertTrue(builder.has_edge("ast_call:python:Run", "ast_func:python:Run", "calls"))
+        self.assertFalse(builder.has_edge("ast_call:python:Run", "ast_class:python:Run", "calls"))
 
 
 if __name__ == "__main__":

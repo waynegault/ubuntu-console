@@ -1949,7 +1949,7 @@ def _registry_row_is_live(row: dict, include_all: bool) -> bool:
         try:
             if float(vs) < 0.5:
                 return False
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             # A non-numeric score cannot be compared to the 0.5 floor.  FAIL
             # CLOSED: an unscoreable row is not evidence that it is live, and
             # importing it hid a corrupt registry cell.  Name the row so the

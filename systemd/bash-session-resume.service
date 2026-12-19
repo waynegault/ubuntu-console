@@ -1,0 +1,16 @@
+[Unit]
+Description=Rebuild the tmux session after a WSL restart (bash-session-resume)
+Documentation=file:/home/wayne/github-wsl/ubuntu-console/bin/bash-session-resume.sh
+After=default.target
+
+[Service]
+Type=oneshot
+# MEASURED 2026-12-12 02:16:49: without these the session was rebuilt, ran its witness command, and then
+# vanished - `tmux ls` read "no server running". tmux starts inside this unit's cgroup, and when a
+# oneshot's main process exits systemd kills the rest of the group, taking the tmux server with it.
+# KillMode=process leaves the children alone; RemainAfterExit stops a finished start reading as a teardown.
+KillMode=process
+RemainAfterExit=yes
+# `-` so a refusal (nothing armed, boot unchanged, already resumed) cannot mark the unit failed.
+ExecStart=-/home/wayne/.local/bin/bash-session-resume.sh --resume
+TimeoutStartSec=120

@@ -6,22 +6,39 @@ These workspace rules govern all AI agent contributions across `/home/wayne/gith
 
 ## 1. Box-Awareness & Hardware Profile Optimization
 
-This repository runs in production across two distinct hardware boxes and must never hardcode one machine's assumptions into shared code:
+This repository runs in production across two distinct hardware boxes and must never hardcode one machine's assumptions into shared code. The full two-box standard — the box table, dependency builds, per-box state and the verification rule — is `docs/box-sensitive-code.md`; a change correct on one box is not evidence for the other.
 
 1. **Asus ProArt P16 / RTX Spark N1X (`asus-n1n-rtx-spark`)**:
    - **Architecture**: `aarch64` (`10x Cortex-X925 + 10x Cortex-A725`, 20 logical CPUs), NVIDIA Blackwell GB10 / RTX Spark N1X (`sm_121a`, `LLAMA_CUDA_ARCH="121a-real"`, `LLAMA_CUDA_FA_QUANTS="all"`).
-   - **Memory Model**: 128 GB unified LPDDR5X (`TAC_HOST_PROFILE_SHARED_MEMORY=1`). Sizes against the guest/pool with a `12288 MiB` host reserve (`LLAMA_FIT_KEEP_RESERVE_MB=12288`), full offload (`LLAMA_GPU_LAYERS=999`, `ngl_strategy="full_only"`), `parallel_slots=4`, `threads_base=10`, `thread_cap=0`.
-   - **Primary Serving Lane**: `llama-cuda-qwen3coder-30b-chat.service` on port `18087` (`LLM_SERVICE_PORT=18087`), protected embedding lane `llama-cuda-qwen3embedding-embed.service` on port `18080`.
+   - **Memory Model**: **128 GB unified LPDDR5X** — the GPU has no separate VRAM; the card's memory IS the system pool (`TAC_HOST_PROFILE_SHARED_MEMORY=1`). Sizes against the guest/pool with a `12288 MiB` host reserve (`LLAMA_FIT_KEEP_RESERVE_MB=12288`), full offload (`LLAMA_GPU_LAYERS=999`, `ngl_strategy="full_only"`), `parallel_slots=4`, `threads_base=10`, `thread_cap=0`.
+   - **Primary Serving Lane**: `llama-cuda-qwen4-35b-a3b-chat.service` on port `18091` (`LLM_SERVICE_PORT=18091`, `TAC_HOST_PRIMARY_LANE`), protected embedding lane `llama-cuda-qwen3embedding-embed.service` on port `18080`. (`llama-cuda-qwen3coder-30b-chat.service` at `18087` is the lane this replaced — see `config/hosts.d/asus-n1n-rtx-spark.conf`, the source of both facts.)
    - **WSL2 Unified Memory Quirks**: `nvidia-smi --query-compute-apps=pid` returns empty on unified memory; process discovery (`scripts/oc-restart-check.py`, `tools/box/prober.py`) must fall back to scanning `/proc/[0-9]*/exe` and `/proc/[0-9]*/cmdline` for `llama-server` (excluding `build-opencl`), and treat `/proc/1/comm` values `("systemd", "exe", "init")` as valid PID 1 supervisors.
 
-2. **Dell XPS 15 (`intel-xe-cuda`)**:
-   - **Architecture**: `x86_64` (`i9-12900HK` hybrid P/E cores), NVIDIA RTX 3050 Ti (`sm_86`) + Intel Iris Xe iGPU (`TAC_HOST_PROFILE_XE=1`).
-   - **Memory Model**: 4 GB discrete CUDA VRAM (`TAC_HOST_PROFILE_SHARED_MEMORY=0`, `4096 MiB`). Uses `LLAMA_GPU_LAYERS=24`, `parallel_slots=1`, `threads_base=6`, and hybrid P-core ceiling `LLAMA_THREAD_CAP=6` so decode threads never spill onto E-cores.
+2. **Dell XPS15-9520 (`intel-xe-cuda`)**:
+   - **Architecture**: `x86_64` (`Intel Core i9-12900HK`, 14 cores — 6 P + 8 E — 20 logical), NVIDIA RTX 3050 Ti (`sm_86`) + Intel Iris Xe iGPU (`TAC_HOST_PROFILE_XE=1`).
+   - **Memory**: **64 GB system RAM** (63.7 GiB seen by the Windows host) plus the card's own 4 GiB.
+   - **Serving model**: 4 GB discrete CUDA VRAM, never shared with system RAM (`TAC_HOST_PROFILE_SHARED_MEMORY=0`, `4096 MiB`). Uses `LLAMA_GPU_LAYERS=24`, `parallel_slots=1`, `threads_base=6`, and hybrid P-core ceiling `LLAMA_THREAD_CAP=6` so decode threads never spill onto E-cores.
    - **Primary Serving Lane**: `llama-xe-minicpm5-1b-chat.service` on port `18081` (`LLM_SERVICE_PORT=18081`).
 
 3. **Single Source of Truth**:
    - Python tools resolve hardware profiles, VRAM headroom, and serving parameters through `tools.box` (`tools/box/models.py`, `tools/box/profiles.py`, `tools/box/prober.py`, `tools/box/cli.py`).
    - Shell scripts resolve host profiles through `tools/host-profile.sh` and `config/hosts.d/*.conf` (or `.venv/bin/python3 -m tools.box`).
+   - **A checkout that cannot push carries no box content.** The `llama.cpp` checkout's `origin` is `ggml-org/llama.cpp`, which refuses this fleet's push, so its box content (editor test adapter, rules pointer, a root `pytest.ini`) is versioned **here** in `tools/llama-box/` and placed by `llama-box`. That checkout stays an upstream mirror: `git status` empty, its history and reflog holding none of it, and no tracked file ever edited locally. See `docs/box-sensitive-code.md` §5.
+
+4. **Dependencies install the host's own build** (Wayne, 2026-12-10):
+   - Whatever mechanism the repo declares dependencies through is the only one — `pyproject.toml` here — and every one of them must resolve the **x86_64 build on the Dell** and the **aarch64 build on this box**, never a single architecture baked in.
+   - Bins and tools are pinned per architecture already: `tools/arch.sh` is the one host reading, and each installer maps its own upstream spelling (`linux.x86_64`/`linux.aarch64`, `linux_x64`/`linux_arm64`). A new installer resolves the asset from `tac_host_arch` and pins both checksums; an unsupported host is refused by name, never mapped onto a neighbouring asset.
+   - No `requirements.txt` beside `pyproject.toml` unless one is removed: two lists drift, and the second is the one that goes stale.
+   - The `.venv` stays gitignored and is built per box. After a rebuild, prove the interpreter and a wheel-backed import on that box rather than assuming; "it installed" on one box is not evidence for the other.
+
+5. **Each box tends only its own registrations and state**:
+   - The runner/CI registration for **x86_64 belongs to the Dell XPS15-9520** and for **aarch64 to the ASUS ProArt P16**; this repo's two boxes are `intel-xe-cuda` (x86_64) and `asus-n1n-rtx-spark` (aarch64).
+   - A session diagnoses, reports and acts on the registrations of the box it is running on — the one whose `ARCHITECTURE` it just read — and not on the other box's. A job queued for the other box's labels is that box's to serve.
+   - Before installing, registering, restarting or re-pointing a runner, establish which box this is (`tools/arch.sh`) and which repo the registration serves.
+   - The same confinement applies to state: this box's services, timers and lanes are yours to inspect; the other box's are not.
+
+6. **State which box a change was verified on**:
+   - A hand-back that says "verified" names the box; a change verified on one box and not the other is reported exactly that way, never as "works".
 
 ---
 

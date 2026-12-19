@@ -20,11 +20,12 @@ The following file classes are in-scope for every audit pass:
 - `scripts/09b-gog.sh` — a profile module with a non-numeric name, listed in the same
   canonical list
 - `tools/*.sh` — utility scripts. Enumerated by the DIRECTORY, not by a hand-list: the
-  hand-list that used to sit here had drifted (21 named against **24** on disk, measured
-  2026-11-03). Read `ls tools/*.sh` for the current set; the ones an audit pass is most
-  likely to need are `lint.sh`, `run-tests.sh`, `check-contracts.py`,
-  `check-module-versions.sh`, `count-ratchet.sh`, `docs-sync-check.sh`,
-  `check-swallows-staged.sh` and `check-repo-boundaries.sh`.
+  hand-list that used to sit here had drifted (21 named against **28** on disk, re-derived
+  2026-11-28; it was 27 on 2026-11-21). Read `ls tools/*.sh` for the current set; the ones
+  an audit pass is most likely to need are `lint.sh`, `run-tests.sh`, `check-contracts.sh`
+  (which dispatches to `tools/contracts_check.py`), `check-module-versions.sh`,
+  `count-ratchet.sh`, `docs-sync-check.sh`, `check-swallows-staged.sh` and
+  `check-repo-boundaries.sh`.
 - `tools/hooks/*` — the repo's git hooks (`pre-commit`, `pre-push`, `post-commit`,
   `post-merge`, `_kgraph-auto-rebuild`). Tracked here, NOT in `.git/hooks/`
   (which holds only git's own samples); activated via `core.hooksPath`
@@ -52,10 +53,12 @@ The following file classes are in-scope for every audit pass:
 - `tests/test_<module>.py` — per-module kgraph tests (call_flow, update, life_index, benchmark, mcp_server, pr_dashboard, validate, server, report, cli, memory_import, projection, ast_extractor, source_import), split out of the former `test_untested_modules.py` (card 842f2b93); `tests/_kgraph_fixtures.py` holds the shared graph fixtures
 - `tests/conftest.py` — Pytest fixtures (BATS serialization via flock)
 
-Inventory re-derived 2026-10-25: 41 `tests/*.py` files, 3 root `.bats`,
-71 `tests/unit/*.bats` and 6 `tests/integration/*.bats`. The per-file list
+Inventory re-derived 2026-11-28: 59 `tests/*.py` files (plus 7 `tests/e2e/test_*.py`),
+3 root `.bats`, 116 `tests/unit/*.bats` and 6 `tests/integration/*.bats`. The per-file list
 above is illustrative, not exhaustive — a new suite in any of those directories
-joins the audit even when it is not named here.
+joins the audit even when it is not named here. (The 2026-11-21 figures — 66 Python
+files, 4 e2e, 112 unit — are superseded; the unit count rose because suites were split,
+not because coverage moved.)
 
 - `pytest.ini` — Pytest configuration (markers, testpaths)
 - `scripts/kgraph/models.py` — Pydantic models (GraphNode, GraphEdge, Graph, GraphBuilder, ConfidenceLevel)
@@ -86,11 +89,26 @@ joins the audit even when it is not named here.
   because `.git/hooks/` is not version-controlled — a hook inlined there drifted
   from `tools/lint.sh` on 2026-09-15 when only one copy of its shellcheck flags
   was updated. Keep persistent checks in `tools/`, never inline in a hook.
-- `systemd/*` — systemd unit files
+- `systemd/*` — systemd unit files. These are per-box LANE declarations, not shared
+  code: a unit names one model, one port and one card, so its absence on the other box
+  is not an orphan. §14 audits the declaration, not a repo-wide lane set.
+- `tools/box/**` — the single source of truth for hardware profiles: `models.py`
+  (typed profile, `compute_effective_vram_mb`), `profiles.py` (the two declared boxes),
+  `conf_facts.py` (reads `config/hosts.d/<id>.conf`), `prober.py` (detection) and
+  `cli.py` (`python -m tools.box detect|query|export-env`). §14 audits it.
+- `tools/host-profile.sh` — the shell resolver: picks the box's profile (override, then
+  `~/.llm/host-profile`, then detection) and exports its facts. `config/hosts.d/*.conf`
+  — the per-box declarations it selects; the `TAC_HOST_PROFILE_*` lines are matching
+  metadata, everything else a value the console reads. §14 audits both.
+- `tests/test_box_awareness.py` — the parity gate for BOTH profiles' declared facts
+  (arch, memory model, VRAM, serving shape, ports). Run it after any conf change.
+- `config/kv-recall-baseline.tsv` and `config/wslconfig` — machine-local MEASUREMENTS,
+  gitignored by design. Audit their ignore status (§14.9), never their contents.
 
-Files excluded by `.gitignore` are out of scope. Companion config files
-(`config/quant-guide.conf`, `*.json`) are reviewed for correctness but not subject
-to shell-specific checks.
+Files excluded by `.gitignore` are out of scope — with the box-local exception above: a
+machine-local file that becomes TRACKED is the defect §14.9 exists to catch. Companion
+config files (`config/quant-guide.conf`, `*.json`) are reviewed for correctness but not
+subject to shell-specific checks.
 
 Usage: Work through each section top-to-bottom. Mark items [x] as you
 go. Items marked 🔧 require code changes; items marked 🔍 are read-only checks.
@@ -150,6 +168,13 @@ These are instructions for an agent running this checklist, not historical notes
   When a probe returns zero or thousands, reduce the pattern and show both forms return the same
   thing; that is what proved §6.1 blind.
 
+**Added 2026-11-28 — record the BOX, not just the commit.** The repo serves two machines
+with one tree (`asus-n1n-rtx-spark`: aarch64, one 128 GiB unified-memory GPU; `intel-xe-cuda`:
+x86_64, an Intel Xe iGPU plus a 4 GiB RTX 3050 Ti). Run
+`.venv/bin/python3 -m tools.box detect` before the pass and cite the id beside every
+measurement. A GPU-count, VRAM or lane finding is a fact about the box it ran on until
+re-measured on the other; §14 is the item set for that difference.
+
 Table of Contents
 
 Pre-Flight
@@ -177,6 +202,8 @@ Testing & CI — Low
 llama.cpp Integration — Medium
 
 Cross-Script Consistency — Medium
+
+Box Awareness — High
 
 AI Agent Access — High
 
@@ -244,7 +271,7 @@ Backup exists
 
 head -1 <file>
 
-`#!/usr/bin/env bash` or `#!/bin/bash` for standalone scripts. Sourced modules use `# shellcheck shell=bash` instead of a shebang. The `nas/butler/` mirror is the exception: its scripts run on the Debian NAS and deliberately use `#!/bin/sh` (12 at 2026-10-25) — foreign code for a different target, not a repo shebang.
+`#!/usr/bin/env bash` or `#!/bin/bash` for standalone scripts. Sourced modules and tracked hook libraries (`tools/hooks/_kgraph-auto-rebuild`) use `# shellcheck shell=bash` instead of a shebang. The `nas/butler/` mirror is the exception: its scripts run on the Debian NAS and deliberately use `#!/bin/sh` (11 at 2026-11-21) — foreign code for a different target, not a repo shebang.
 
 1.7
 
@@ -293,13 +320,12 @@ rather than matching the line exactly. Both halves are checked because they rot
 independently: `bin/llama-gpu-clear.sh` had the comment but no final newline, and six
 files had neither — all fixed 2026-09-16.
 
-COVERAGE GAP, and this item is what closed most of it on 2026-10-25: the automated
-hygiene tests (`tests/tactical-console.bats`, "hygiene: all scripts end with …") now
-glob `scripts/*.sh`, `bin/*.sh`, `install.sh`, `tools/*.sh` and
-`tools/qwen-hooks/*.sh`. That still MISSES `tools/hooks/*` and the `nas/butler/`
-mirror; the 2026-10-25 census found 15 NAS files without the marker (out of scope for
-the repo's Bash style, but not for this item). A new script in either remaining gap
-has nothing watching it but this item.
+COVERAGE GAP, closed for `tools/hooks/*` on 2026-11-21: the automated hygiene tests
+(`tests/tactical-console.bats`, "hygiene: all scripts end with …") glob `scripts/*.sh`,
+`bin/*.sh`, `install.sh`, `tools/*.sh` and `tools/qwen-hooks/*.sh`, and all 5 tracked files
+in `tools/hooks/*` (`pre-commit`, `pre-push`, `post-commit`, `post-merge`,
+`_kgraph-auto-rebuild`) now carry `# end of file`. That leaves only the `nas/butler/`
+mirror outside the repo's Bash EOF convention.
 
 1.12
 
@@ -327,7 +353,8 @@ last happened to write.
 
 **WITHDRAWN as an arrangement, 2026-11-20 — the substitution described below no
 longer exists on this box, and the audit that recorded it is wrong about the state.**
-The 2026-11-11 audit (`docs/inspection-audit-2026-11-11.md` §1.13) already measured
+The 2026-11-11 audit (§1.13 of the audit record, removed from the tree as a stale
+record on 2026-11-28 — it remains in git history at `df5fb8aa`) already measured
 "no symlink, no `.distrib`, no diversion" on `asus-n1n-rtx-spark`; re-measured
 2026-11-20 at `27a6b32c`: `dpkg -S /usr/bin/bash` answers `bash: /usr/bin/bash`,
 `ls /usr/bin/bash.distrib` is absent, `dpkg-divert --list | grep usr/bin/bash` is
@@ -1047,9 +1074,17 @@ the same caveat.
 
 🔧 No dead/unused functions
 
-grep '^function' <file> then search usages
+kgraph — caller identity from the code graph (`kgraph deadcode --repo .`), **not** `grep '^function'`
 
-Delete unused functions to reduce bloat
+Delete unused functions to reduce bloat — after verifying each by hand. **Use the graph, not a
+text probe.** Measured 2026-11-27: a regex over the 80 shell files named **162** candidates, and
+three of four spot-checks had real call sites it could not see (`if chunk_is_live; then` puts the
+name after `if`, which a command-position regex misses) — so that count was a not-run, not a
+finding. kgraph, which resolves enclosing-caller identity, reports **2** bash functions with no
+caller: `_tac_cuda_lane_units` (named only in comments) and `ocstat` (replaced by `oc-status`; its
+only mention is an argument list of alias names). Both were confirmed dead by reading them, and
+its caller verdicts are certified at 197/200 on this repo's sample
+(`tools/kgraph_deadcode_audit.py --check tools/kgraph-deadcode-sample.tsv`).
 
 4.3.5
 
@@ -1317,17 +1352,16 @@ single digits.
 
 `grep -nE '\bcat [^|]*\|[[:space:]]*[a-z]' <file>`
 
-No `cmd <file> | cmd` where `<file` or `<<<` would do. **Three hits at 2026-10-25, two
-of them known false positives:** `journalctl --output=cat | grep`
-(`scripts/09a-oc-gateway.sh:679`, where `cat` is a flag value), a usage comment
-(`scripts/11f-llm-runtime.sh:798` — the line has moved since the 2026-09-16 audit while
-the old citation did not), and one **genuine UUOC** —
-`cat /dev/shm/autotune-cuda-cycles-* | awk` (`scripts/cache-ram-probe-watch.sh:118`),
-where `awk` can take the glob directly. The third is a follow-up, not fixed in this
-pass: replacing the pipeline with `awk '…' /dev/shm/autotune-cuda-cycles-* 2>/dev/null`
-removes the fork and preserves the `0` on no-match. The previous command here had a
-literal newline inside its character class plus an empty alternative, so grep rejected
-it rather than reporting anything.
+No `cmd <file> | cmd` where `<file` or `<<<` would do. **Re-derived 2026-11-21: 0 real
+UUOCs remain.** The three hits from the probe over `scripts/*.sh`, `bin/*` and `tools/*.sh`
+are all non-UUOC false positives: `journalctl --output=cat | grep`
+(`scripts/09a-oc-gateway.sh:674`, where `cat` is a flag value), `systemctl --user cat
+"$_unit" | grep` (`scripts/11e-llm-model.sh:1184`, where `cat` is a systemctl subcommand),
+and a usage comment (`scripts/11f-llm-runtime.sh:816`). The genuine UUOC that used to sit
+at `scripts/cache-ram-probe-watch.sh` (`cat /dev/shm/autotune-cuda-cycles-* | awk`) was
+fixed in `8083d981` (v2 of that script: `awk` now reads the glob directly). The previous
+command here had a literal newline inside its character class plus an empty alternative, so
+grep rejected it rather than reporting anything.
 
 6.3
 
@@ -1853,11 +1887,14 @@ Expected
 
 `grep -cE '^function ' <file>` and `grep -cE '^[a-z_][A-Za-z0-9_]*\(\)' <file>`
 
-House style is `function name() {`. Re-derived 2026-10-25: **396** definitions use the
-`function` keyword and **309** use the bare `name()`, and **no file mixes the two** —
-each file is internally consistent, which is the property that actually matters.  The
-2026-10-25 pass restored that property: `13-init.sh` and `cache-ram-probe.sh` each
-carried one outlier, now converted to the file's majority style.
+House style is `function name() {`. Re-derived 2026-11-21: **453** definitions use the
+`function` keyword and **946** use the bare `name()`, and **no shell or BATS file mixes the
+two** — each file is internally consistent, which is the property that actually matters.
+The 2026-11-21 pass restored that property after three modules (`01-constants.sh`,
+`11b-llm-autotune.sh`, `11d-llm-gpu.sh`) and seven BATS suites had drifted by one or two
+outlier declarations (note: `51-memory-index-patch.bats` and
+`76-vscode-bats-timeout-patch.bats` embed JavaScript `function name(...)` inside heredocs,
+not Bash declarations).
 
 So the requirement is ONE STYLE PER FILE. The previous wording ("prefer func_name() { }")
 implied migrating the 298, and that is not wanted: it is churn that buries findings, and
@@ -1946,7 +1983,7 @@ Difficult regex, file-descriptor manipulation, or Bash-specific tricks have comm
 
 `ls scripts/[0-9][0-9]-*.sh | grep -v 18-lint.sh; ls scripts/09b-gog.sh`
 
-16 profile module files exist under scripts/ (01-constants through 15-model-recommender + 09b-gog). **Do not count the raw glob:** `ls scripts/[0-9][0-9]-*.sh scripts/09b-gog.sh` returns **17**, because the numbered pattern also matches `scripts/18-lint.sh`, a standalone utility that is not a profile module — so "16 numbered + 09b" double-counts against both the glob (17) and `scripts/_module-list.sh` (16). Correct composition: 15 numbered profile modules + `09b-gog.sh` = 16. 21 utility scripts live in tools/ (re-derived 2026-10-25; see the Scope list). The loaders (tactical-console.bashrc, env.sh) source the profile modules in the order given by scripts/_module-list.sh. Each module has `@modular-section`, `@depends`, and `@exports` annotations below its header.
+16 profile module files exist under scripts/ (01-constants through 15-model-recommender + 09b-gog). **Do not count the raw glob:** `ls scripts/[0-9][0-9]-*.sh scripts/09b-gog.sh` returns **17**, because the numbered pattern also matches `scripts/18-lint.sh`, a standalone utility that is not a profile module — so "16 numbered + 09b" double-counts against both the glob (17) and `scripts/_module-list.sh` (16). Correct composition: 15 numbered profile modules + `09b-gog.sh` = 16. The utility scripts in `tools/` are enumerated by the DIRECTORY, not by a hand-count: read `ls tools/*.sh` for the current set (2026-11-27: **28**). A fixed figure used to sit here and had drifted twice over — "21" against 27 in the Scope section forty lines above, itself stale against the 28 on disk — which is why this line now names the command rather than a number, matching the change made in the Scope list for the same reason. The loaders (tactical-console.bashrc, env.sh) source the profile modules in the order given by scripts/_module-list.sh. Each module has `@modular-section`, `@depends`, and `@exports` annotations below its header.
 
 9.4.1
 
@@ -1978,13 +2015,15 @@ Both loaders read the canonical module list from `scripts/_module-list.sh` (via 
 
 Inspect tactical-console.bashrc
 
-The loader contains only: header comments, the interactive guard, sourcing of the
-shared fragments (`_startup-env.sh`, `_module-list.sh`), `TACTICAL_PROFILE_VERSION`,
-the module loop, `unset` cleanup — PLUS two blocks this item originally omitted: the
-`-f`-guarded host-env sources (`~/.openclaw/secrets.env`, wrapped in `set -a`/`set +a`,
-and `~/.config/environment.d/90-openclaw.conf`) and the optional display banner
-(`__TAC_DISPLAY_BANNER`, which calls `clear_tactical`). All LOGIC lives in modules.
-Measured 2026-09-16: those are the loader's only non-comment lines — nothing else.
+The loader contains only: header comments, the interactive guard, the 10-line
+startup output-hold block (`mktemp` + `exec 8>&1 9>&2` to hold notices until the
+header renders), `HOMEBREW_NO_PATH_SHADOW_CHECK`, sourcing of the shared fragments
+(`_startup-env.sh`, `_module-list.sh`), `TACTICAL_PROFILE_VERSION`, the module loop,
+`unset` cleanup, the `-f`-guarded host-env sources (`~/.openclaw/secrets.env`, wrapped
+in `set -a`/`set +a`, and `~/.config/environment.d/90-openclaw.conf`) and the optional
+display banner (`__TAC_DISPLAY_BANNER`, which calls `clear_tactical`). All LOGIC lives
+in modules. Re-derived 2026-11-21: 113 non-comment lines — those are the loader's only
+non-comment lines.
 
 9.5
 
@@ -2275,7 +2314,7 @@ TWO assertions are required, and the reason matters:
 
 🔧 Python lint (ruff) passes
 
-`.venv/bin/python -m ruff check scripts/kgraph/ scripts/oc-health-check.py tests/`
+`.venv/bin/python3 -m ruff check tools/ scripts/ bin/ tests/ nas/`
 
 All checks passed — no bare excepts (BLE001), no unused imports (F401), no import order violations (E402)
 
@@ -2283,13 +2322,12 @@ All checks passed — no bare excepts (BLE001), no unused imports (F401), no imp
 
 🔧 Python tests pass
 
-`.venv/bin/python -m pytest tests/test_kgraph.py tests/test_models.py tests/test_call_flow.py tests/test_update.py tests/test_life_index.py tests/test_benchmark.py tests/test_mcp_server.py tests/test_pr_dashboard.py tests/test_validate.py tests/test_graph_server.py tests/test_report.py tests/test_cli.py tests/test_memory_import.py tests/test_projection.py tests/test_ast_extractor.py tests/test_kgraph_package.py --timeout=60 -q`
+`.venv/bin/python3 -m pytest tests/test_kgraph.py tests/test_models.py tests/test_call_flow.py tests/test_update.py tests/test_life_index.py tests/test_benchmark.py tests/test_mcp_server.py tests/test_pr_dashboard.py tests/test_validate.py tests/test_graph_server.py tests/test_report.py tests/test_cli.py tests/test_memory_import.py tests/test_projection.py tests/test_ast_extractor.py tests/test_kgraph_package.py --timeout=60 -q`
 
 All collected tests pass. Do not trust a written-down count: derive it with
-`--collect-only -q` before quoting one. Measured 2026-10-25 by collection: **463**
-tests, with ZERO skip/xfail markers — so the "174 passed" this item
-used to state cannot describe the command any more (that would require ~150 failures,
-which would itself be the finding). A stale pass-count is worse than none: it reads as
+`--collect-only -q` before quoting one. Measured 2026-11-21 by collection: **477**
+tests across the 16 kgraph test modules (and **981** across the full non-BATS unit suite
+plus **333** in `tests/e2e/runner.py`). A stale pass-count is worse than none: it reads as
 a target and quietly stops being checked. The 16 files named above are the kgraph
 split of the former `test_untested_modules.py` (card 842f2b93).
 
@@ -2313,17 +2351,17 @@ Check `.github/workflows/ci.yml`
 
 🔍 No bare `except Exception:` in Python
 
-`.venv/bin/python -m ruff check --select BLE001,S110,S112 scripts/kgraph/ scripts/oc-health-check.py`
+`.venv/bin/python3 -m ruff check --select BLE001,S110,S112 tools/ scripts/ bin/`
 
-0 violations — all exception handlers use specific types
+0 violations across `tools/`, `scripts/`, and `bin/` — all exception handlers use specific types (re-verified 2026-11-21 after narrowing the remaining `BLE001`/`S110` handlers in `scripts/bench-openai-endpoint.py`, `scripts/grpo-vram-probe.py`, `scripts/oc-converge-shared-auth-profiles.py`, `tools/llm_benchmark.py`, and `tools/vscode-pytest-log/vscode_pytest_log.py`)
 
 11.13
 
 🔍 Python .venv compliance
 
-Check shebangs in `scripts/oc-health-check.py`
+Check `tools/python-runtime.sh` (`_tac_python_path`), `scripts/01-constants.sh` (`TAC_PYTHON`), and shebangs across `scripts/`, `tools/`, `bin/`, and `nas/butler/scripts/`
 
-Shebangs point to `.venv/bin/python`, not system `python3`
+Linux shebangs cannot carry repo-relative paths, so standalone Python scripts use `#!/usr/bin/env python3` (the last hardcoded `#!/opt/bin/python3` in `nas/butler/scripts/mi-scale-subscriber.py` was replaced on 2026-11-21), while every shell caller (`scripts/01-constants.sh`, `tools/python-runtime.sh`, `tools/lint.sh`, `tools/check-contracts.sh`, `tools/count-ratchet.sh`, `tools/docs-sync-check.sh`) resolves `.venv/bin/python3` explicitly via `_tac_python_path "$REPO_ROOT"` or `TAC_PYTHON`. `.venv/lib/python3.14/site-packages/ubuntu_console.pth` and `pytest.ini` (`pythonpath = . scripts tools nas/butler/scripts`) provide repo import resolution without `sys.path.insert` hacks.
 
 11.14
 
@@ -2365,11 +2403,15 @@ Build version or commit hash stored/displayed so a regression can be traced to a
 
 12.1.2
 
-🔍 Build flags validated
+🔍 Build flags validated, per box
 
-Inspect build/compilation notes
+`grep -rnE 'CMAKE_CUDA_ARCHITECTURES|sm_121a|sm_86|GGML_CUDA|AVX' scripts/ bin/ tools/ config/`
 
-CUDA build uses -DGGML_CUDA=ON; AVX2/AVX512 detected and used where available
+CUDA build uses `-DGGML_CUDA=ON`, and the CUDA arch is read from the box's profile
+(`LLAMA_CUDA_ARCH`): `sm_121a` on `asus-n1n-rtx-spark`, `sm_86` on `intel-xe-cuda`.
+AVX2/AVX512 is an x86_64 question only — the aarch64 ASUS has neither, so a zero AVX
+hit there is CORRECT, not a missing feature (§14.7). A hardcoded arch in shared code is
+the defect; see §14.2.
 
 12.1.3
 
@@ -2454,6 +2496,12 @@ to 448 MiB and the kernel OOM killer fired 8 times in three minutes; the same mo
 shared-memory profile is the opposite: `-ngl 999` is the SAFE value, and any partial
 offload needs a stated reason.
 
+Measured 2026-11-28 against the declared profiles: `gpu_layers=999` on
+`asus-n1n-rtx-spark` and `24` on `intel-xe-cuda`
+(`.venv/bin/python3 -m tools.box query serving.gpu_layers`). The two boxes therefore sit
+on OPPOSITE sides of this item, which is why the profile — not a repo-wide default —
+owns the value (§14.4).
+
 12.2.5
 
 🔍 --load-mode mlock used consciously
@@ -2485,8 +2533,14 @@ And something IS passed: every lane unit pins `--reasoning off` in its ExecStart
 (`systemd/llama-cuda-llama32-3b-chat.service`, `llama-cuda-qwen35-4b-pipeline.service`,
 `llama-xe-minicpm5-1b-chat.service`, and — added since this item was written —
 `llama-xe-llama32-3b-chat.service` and `llama-cpu-qwen25-3b-chat.service`; five at
-2026-10-25), confirmed against the live processes. That is the
+2026-10-25; four since the CPU tier was retired on 2026-12-04), confirmed against the
+live processes. That is the
 deliberate choice — thinking traces off for the served lanes.
+
+Update 2026-12-13: later upstream llama.cpp builds added `--reasoning-budget N` (`-1`
+unrestricted, `0` immediate end), wired across `systemd/llama-cuda-qwen4-35b-a3b-chat.service`
+(`e7096980`, `6965ef25`), `scripts/11e-llm-model.sh` (`v203`, `__model_launch_reasoning_flags`),
+and `scripts/autotune-model.sh` (`v214`) via `tools/autotune/sizing.py::reasoning_flags`.
 
 A 2026-09-16 audit pass reported "no `--reasoning*` flag is passed" and was WRONG: its
 grep covered `scripts/ bin/ tools/ .github/` and missed `systemd/`, which is where these
@@ -2883,6 +2937,15 @@ the loader sums EVERY match, so a changelog heading that repeats the prefix infl
 `TACTICAL_PROFILE_VERSION` silently — measured 2026-10-25 it read **10.538** against a
 correct **411** until the duplicate lines were removed.
 
+**RECURRED and re-fixed 2026-11-28.** Three files carried the same shape again:
+`scripts/11d-llm-gpu.sh` 2 markers, `scripts/11e-llm-model.sh` 5, and
+`scripts/autotune-model.sh` 13. The 16 canonical modules were clean, so
+`TACTICAL_PROFILE_VERSION` was NOT inflated on this occasion — 11d/11e are sub-modules and
+autotune-model is standalone — but the guard only looked at the canonical list. All three
+now carry one marker, and `tests/unit/11-module-versions.bats` sweeps every `scripts/*.sh`
+that carries the marker, not only the 16. The canonical sum is unchanged; the trap is
+closed for the day a sub-module joins the list.
+
 13.4.4
 
 🔍 Profile version reflects module versions
@@ -2906,6 +2969,90 @@ cross-module SC2034/SC2154 class is now resolved by analysing the module graph i
 `tools/lint.sh`, so a module no longer needs a disable to describe an interface its
 consumers use. Never "fix" a module by ADDING a disable to match this item. Measured
 2026-09-16: 6 of 17 files carry no file-wide disable, deliberately.
+
+14. Box Awareness — High
+
+**Added 2026-11-28.** This repository is the SAME CODE on two machines, and the machines
+do not share a single tuning default. A check that assumes one box's GPU count, VRAM size,
+architecture or lane set is wrong on the other — silently, because the code still runs.
+The governing rule (Wayne, 2026-11-18): *"keep commonality shared; each box supplies its
+own facts."* Shared logic lives in `tools/box/` and `tools/host-profile.sh`; the facts live
+in `config/hosts.d/<id>.conf`; `~/.llm/host-profile` (machine-local, never committed)
+records which profile this box chose.
+
+The two DECLARED profiles are `config/hosts.d/asus-n1n-rtx-spark.conf` and
+`config/hosts.d/intel-xe-cuda.conf`:
+
+| id | ARCH | GPU devices | memory model | serving shape | primary lane |
+|---|---|---|---|---|---|
+| `asus-n1n-rtx-spark` | `aarch64`, 20 logical CPUs (10 Cortex-X925 + 10 Cortex-A725) | ONE NVIDIA GB10 / RTX Spark N1X (`sm_121a`) | 128 GiB unified LPDDR5X, split as a GPU pool; `TAC_HOST_PROFILE_SHARED_MEMORY=1`, host reserve 12288 MiB | `gpu_layers=999`, `parallel_slots=4`, `threads_base=10`, `thread_cap=0` | `llama-cuda-qwen3coder-30b-chat.service`, port 18087 |
+| `intel-xe-cuda` | `x86_64`, i9-12900HK hybrid P/E cores | TWO: an Intel Iris Xe iGPU (uses system RAM, `TAC_HOST_PROFILE_XE=1`) and an NVIDIA RTX 3050 Ti (`sm_86`) | 4 GiB DISCRETE CUDA VRAM; `TAC_HOST_PROFILE_SHARED_MEMORY=0` | `gpu_layers=24`, `parallel_slots=1`, `threads_base=6`, `thread_cap=6` | `llama-xe-minicpm5-1b-chat.service`, port 18081 |
+
+A measurement is only meaningful with the box it was taken on. Record the profile id
+(`.venv/bin/python3 -m tools.box detect`) beside any count or verdict in this document.
+A figure with no box is a figure for whichever box last ran the probe — the 2026-11-11
+audit's CUDA figures were taken on `asus-n1n-rtx-spark` and must not be read as XPS facts.
+
+#
+
+Check
+Command
+Expected
+
+14.1
+🔍 Identify the box before any probe
+`.venv/bin/python3 -m tools.box detect` and `source tools/host-profile.sh; tac_host_profile_apply; echo "$TAC_HOST_PROFILE_ID"`
+Exactly one id from `PROFILES`. Resolution REFUSES an unknown override, no match, or two matches, and prints the machine's own `ARCH`/`CUDA`/`RENDER` facts — never a silently chosen neighbour. That refusal is the feature: a 4 GiB box served with 128 GiB defaults fails only when a model does not fit.
+
+14.2
+🔍 No box's literal in shared code
+`grep -rnE '18087|18081|sm_121a|sm_86' scripts/ bin/ tools/ | grep -vE '^tools/(box|host-profile)|:[0-9]+: *#'`
+Ideally ZERO. Measured 2026-11-28 at `df5fb8aa`, six uncommented sites remain — `scripts/01-constants.sh:768` (`LLM_SERVICE_PORT:-18081`), `scripts/09a-oc-gateway.sh:372,1041`, `scripts/11c-llm-server.sh:268`, `tools/clean-orphans.sh:218` and `bin/llm-rebuild-monthly.sh:82` (`CHAT_PORT:=18087`). Each is a profile-less fallback; the 18087 one is an ASUS-only monthly script. A box literal belongs in `config/hosts.d/*.conf` (the declaration) or `tools/box` (shared defaults); a fallback is permitted only where a profile genuinely cannot be applied, and then it must say so at the site.
+
+14.3
+🔍 Both GPU devices are NAMED, not guessed
+On the XPS: `nvidia-smi -L` and `ls /dev/dri/renderD*`; then `nvidia-smi --query-gpu=name,memory.total --format=csv`
+The CUDA card is named (RTX 3050 Ti, 4096 MiB) and the Intel iGPU is a separate render node. A probe that sees two devices and cannot say which one a lane uses must REFUSE with both names; "first device wins" is how a lane gets sized against the iGPU or the wrong card. The ASUS has ONE device, so its probe must not require two.
+
+14.4
+🔍 VRAM sizing uses the box's memory model
+`.venv/bin/python3 -m tools.box query total_memory_mb`; `… query serving.gpu_layers`; `… query serving.parallel_slots`
+131072 / 999 / 4 on the ASUS; 4096 / 24 / 1 on the XPS. `compute_effective_vram_mb` subtracts the declared host reserve on a unified box and uses the card's own total on a discrete one. A partial-offload ladder is a HOST-RAM amplifier on a split unified pool (§12.2.4), so the safe direction reverses.
+
+14.5
+🔍 Thread counts respect the core topology
+`.venv/bin/python3 -m tools.box query serving.threads_base`; `… query serving.thread_cap`
+10 / 0 (no ceiling) on the homogeneous 20-core ASUS; 6 / 6 on the hybrid XPS, so decode never spills onto E-cores. `nproc` is wrong on both boxes as a decode-thread answer.
+
+14.6
+🔍 Serving flags are read from the profile, not restated
+`grep -nE 'gpu_layers|parallel_slots|threads_base|thread_cap' scripts/11e-llm-model.sh scripts/01-constants.sh`
+Every value is consumed from the profile. A second literal copy is drift waiting to happen: the ASUS lane would get 24 layers, or the XPS 999. `tests/test_box_awareness.py` pins the declared facts of BOTH profiles and is the parity gate for a conf edit.
+
+14.7
+🔍 Build flags are per box, including the CUDA arch
+`grep -rnE 'CMAKE_CUDA_ARCHITECTURES|sm_121a|sm_86|GGML_CUDA' scripts/ bin/ tools/ config/`
+`sm_121a` on the ASUS, `sm_86` on the XPS, read from the box's conf (`LLAMA_CUDA_ARCH`). AVX2/AVX512 is an x86_64 question only: the aarch64 box has neither, so a bare `grep AVX` returning zero there is CORRECT, not a missing feature.
+
+14.8
+🔍 A lane is a box's declaration, not a repo-wide fact
+`grep -c '^# install-dropin:' systemd/*.conf`; `grep -rn '^ExecStart' systemd/*.service`; `tools/check-hooks-path.sh`
+Every `.conf` names its own destinations and every service names one lane. Do not delete a lane because it is not installed on the box you are sitting at — the other box may serve it. A unit that exists on only one box is still reviewed text for that box.
+
+14.9
+🔍 Machine-local measurements are never committed
+`git check-ignore -v config/wslconfig config/kv-recall-baseline.tsv`; `ls ~/.llm/host-profile`
+All three are box-local: this box's WSL memory/CPU shape, the KV-quant rows measured on THIS card at THIS ctx, and which profile the box picked. A committed copy makes one box's facts the other box's default. `config/hosts.d/*.conf` and `systemd/*` ARE tracked — they are declarations, not measurements.
+
+14.10
+🔍 Both boxes can run the changed path
+`.venv/bin/python3 -m pytest -W error tests/test_box_awareness.py -q`; `tools/ci-boxes.sh`
+The parity suite passes for both declared profiles, and the CI matrix is DERIVED from the confs (`TAC_HOST_CI_BOX`/`ENABLED`), not written as a literal `[ARM64, X64]` list. A change to shared code is not done until it has run on both boxes; a test that needs the local box must declare or skip, never assume.
+
+14.11
+🔍 Record the box with the measurement
+`.venv/bin/python3 -m tools.box detect` in the same shell as any probe; cite the id in the audit row
+A FAIL recorded on one box is a fact about that box until re-measured on the other. Two of the six measured box-literal sites above are ASUS-only tooling; calling them defects without naming the box would be the same mistake this section exists to prevent.
 
 15. AI Agent Access — High
 
@@ -3104,11 +3251,13 @@ Commands produce expected output; no errors on stderr
 
 16.5
 
-🔍 Watchdog timer fires correctly
+🔍 Watchdog timer fires correctly (on the active box)
 
-systemctl --user status llama-watchdog.timer
+`systemctl --user list-timers '*watchdog*' --no-pager`
 
-Timer is active and last trigger time is recent
+The active box's watchdog unit is active and its last trigger is recent. Check the BOX
+first (§14.1): a timer that exists on one box is not evidence for the other, and a box
+with no resident CUDA lane has nothing for the CUDA watchdog to watch.
 
 16.6
 
@@ -3140,7 +3289,23 @@ ls scripts/[0-9][0-9]-*.sh | wc -l
 
 Review audit todo list
 
-All findings from this inspection documented with severity, location, and remediation plan
+All findings from this inspection documented with severity, location, and remediation plan. Each measurement names the box it was taken on (`python -m tools.box detect`); a finding without one is a fact about the box that last ran the probe.
+
+16.10
+
+🔍 Both boxes can run the changed path
+
+`.venv/bin/python3 -m tools.box detect`; `tools/ci-boxes.sh`; `.venv/bin/python3 -m pytest -W error tests/test_box_awareness.py -q`
+
+The active profile id and CI arm are printed, the parity suite passes for both declared profiles, and a shared-code change has been run on BOTH boxes (or the hand-back says plainly which box it was not run on). A test that reads the local GPU/arch must declare or skip, never assume.
+
+16.11
+
+🔍 The full gates, not only the new test
+
+`tools/lint.sh`; `.venv/bin/python3 -m pytest -W error -m "not bats" --ignore=tests/e2e -q`; `.venv/bin/python3 tests/e2e/runner.py -q`
+
+A new case passing says nothing about the cross-cutting guards it interacts with. Run the repo's own gates, and report which ran and which did not.
 
 17. New Insights & Standards (2026-09-12)
 
@@ -3158,23 +3323,24 @@ Expected
 
 `grep -rnE '# *noqa|# *type: *ignore|shellcheck disable=SC' scripts/ bin/ tools/ tests/ tactical-console.bashrc env.sh`
 
-No new suppressions — fix the cause instead. A suppression is only acceptable for genuinely third-party, unpatchable output: one narrowly scoped filter, owned, with a comment naming the emitting package and `file:line` plus the tracking path. Never for our own code — with ONE standing exception: an E402 where a directly-executable tool must put the repo root on `sys.path` before importing its own package, and the directive states that reason. The seven such sites at 2026-10-25 are the whole exception. Residue cleared (2026-09-12): the `scripts/` path insert now lives in `tests/_paths.py`, and the three `# noqa: E402` suppressions in `tests/test_kgraph.py`, `tests/test_kgraph_wiring.py` and `tests/test_untested_modules.py` are gone (standalone `python tests/x.py` runs still work).
+No new suppressions — fix the cause instead. A suppression is only acceptable for genuinely third-party, unpatchable output: one narrowly scoped filter, owned, with a comment naming the emitting package and `file:line` plus the tracking path. Never for our own code.
 
-Re-derived 2026-10-25 with this item's own command: **20 `shellcheck disable=` lines
-across 14 files**, and **8 directive lines across 8 files** in the `noqa` /
-`type: ignore` class (7 E402 path-bootstrap imports, 1 S310 bandit exception), plus one
-prose mention.  The 2026-09-18 figure of **0** in the noqa class had drifted: 28
-directives accumulated between 2026-09-27 and 2026-10-17, every one in Python added
-after that date.  The 2026-10-25 pass removed 19 `type: ignore[attr-defined]`
-directives (replaced by `setattr`), one `F401` (replaced by
-`importlib.import_module`), and gave the 7 E402 sites their reason.  Every remaining
-line's code is structural rather than noise — SC1090/SC1091 (computed source paths:
+Re-derived 2026-11-21 with this item's own command: **24 `shellcheck disable=` lines
+across 17 files** (every one carrying an inline or immediately preceding explanation;
+see §18.6 bullet 11.5), **0 `# noqa` directive lines** (all 7 former E402 `sys.path.insert`
+path-bootstrap directives were eliminated on 2026-11-21 by `.venv` `.pth` and
+`PYTHONPATH` configuration), and **2 `# type: ignore[arg-type]` directive lines** in
+`tests/test_heavy_job_gate.py:328,347` (for passing `_FakeSession` to a
+`pytest.Session`-typed helper; all 8 frozen-model/monkeypatch `type: ignore` lines
+across `tests/` and `tests/e2e/` were replaced by `setattr`), plus 2 prose comments in
+`tests/tactical-console.bats:486` and `tests/unit/16-swallow-audit.bats:68`.  Every remaining
+shellcheck line's code is structural rather than noise — SC1090/SC1091 (computed source paths:
 the loaders' own module loop, the optional files they source, the tests' run-time
 generated copies), SC2016 (single-quoted pwsh payloads that must reach Windows
 unexpanded), SC2317/SC2329 (functions referenced only from quoted trap strings;
 quoting the trap instead changes when bash expands it, so that fix is not available),
 SC2034 (version headers read by people and by `tools/check-module-versions.sh`),
-SC2086/SC2188/SC2221/SC2222. Two causes were FIXED rather than suppressed on
+SC2086/SC2154/SC2221/SC2222. Two causes were FIXED rather than suppressed on
 2026-09-18: `__bench_cleanup`'s `return $_exit_code` is now quoted (SC2086), and the
 bench status line's `$(<file || echo unknown)` — which never ran its fallback, because
 bash's `$(<file)` takes no trailing command — became a plain assignment (SC2188). Both
@@ -3298,9 +3464,9 @@ A bench stops after 2 consecutive case *errors* (exception, timeout, empty gener
 
 🔍 Graph and wiring health
 
-PYTHONPATH=scripts python3 -m kgraph update --repo .; PYTHONPATH=scripts python3 -m kgraph wiring --repo .
+`.venv/bin/python3 -m kgraph update --repo .; .venv/bin/python3 -m kgraph wiring --repo .`
 
-The update completes with a node/edge count, and wiring reports 0 orphans, 0 broken internal imports, 0 weak-wiring-only-from-tests, 0 unused facades, 0 cross-file call gaps.
+The update completes with a node/edge count, and wiring reports 0 orphans, 0 broken internal imports, 0 unused facades (verified 2026-11-21 after aligning `DEFAULT_ENTRY_DIRS` in `scripts/kgraph/wiring.py` with `pytest.ini`'s `pythonpath`: `scripts`, `tools`, `nas/butler/scripts`, `nas/butler/openclaw/salus-it500`). Note: `weak_wiring` reports test-only helpers (`tests/_paths.py`, `tests/_kgraph_fixtures.py`, `tests/_bats_suites.py`, `tools/vscode-pytest-log/vscode_pytest_log.py`) and `cross_file_call_gaps` reports dynamic/cross-module name collisions across unconnected scripts.
 
 18. Field Notes — the 2026-09-16 pass
 
@@ -3720,5 +3886,275 @@ not evidence.
 One genuine finding is left open rather than carded silently: §6.2's third hit, the
 `cat … | awk` at `scripts/cache-ram-probe-watch.sh:118`, is a real UUOC. It is recorded
 in §6.2 with its replacement and was deliberately not folded into this document commit.
+
+18.8 Field Notes — the 2026-11-21 pass
+
+Re-derived against `docs/inspection.md` and the 2026-11-11 audit record (since removed
+from the tree; it remains readable at `git show df5fb8aa:docs/inspection-audit-2026-11-11.md`):
+
+- **§1.6 & §1.11 (`tools/hooks/` shellcheck & EOF sentinels)**: Added `# shellcheck shell=bash` and `# end of file` to `tools/hooks/_kgraph-auto-rebuild`, and `# end of file` to `tools/hooks/pre-push` (preserving its `GATE_TOTAL=2` structure).
+- **§8.2.1 (per-file function-declaration consistency)**: Normalised `scripts/01-constants.sh` (Module Version 60), `scripts/11b-llm-autotune.sh` (Module Version 49), and `scripts/11d-llm-gpu.sh` (Module Version 58) so 100% of functions in each use `function name() {`. Normalised `tests/tactical-console.bats` (VERSION 1.8), `tests/unit/{01-refresh-keys,17-startup-notice-hold,22-contracts-state,25-claimed-success-witness}.bats`, and `tests/integration/{01-maintenance,05-refresh-keys}.bats` so 100% of shell helpers in each use `name() {`. Zero files in the repo now mix the two forms.
+- **§11.8, §11.12 & §11.13 (Python ruff, `BLE001`/`S110`, `.venv` & `sys.path` hygiene)**: Eliminated all `sys.path.insert` / `sys.path.append` hacks across `tools/` and `scripts/` (removing all 7 `# noqa: E402` directives), narrowed all remaining blind `except Exception` handlers across `tools/` and `scripts/` to specific exception tuples (`.venv/bin/python3 -m ruff check --select BLE001,S110,S112 tools/ scripts/ bin/` now passes with 0 violations), and fixed the hardcoded `#!/opt/bin/python3` shebang in `nas/butler/scripts/mi-scale-subscriber.py`.
+- **§11.10 (Pydantic v2 runtime wiring)**: Wired previously disconnected Pydantic v2 models (`ChatCompletionRequest`, `ChatCompletionResponse`, `UsageInfo`, `ProjectedGraph`, `LifeIndexRecord`, `JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`, `WorkloadSpec`, `ManifestWorkloadSpec`, `WorkloadResultRow`) directly into their runtime validation boundaries, and consolidated atomic file persistence on `tools.fsutil.atomic_write_text`.
+- **§17.1 (suppression directive reduction)**: Replaced 8 `# type: ignore` attribute mutations in `tests/` and `tests/e2e/` with `setattr(...)`, leaving 0 `# noqa` lines and only 2 `# type: ignore[arg-type]` lines (`tests/test_heavy_job_gate.py:328,347`) across the repository.
+- **§17.2 & §17.16 (docs-sync & kgraph wiring)**: Updated `scripts/kgraph/wiring.py` (`DEFAULT_ENTRY_DIRS`) to support multi-segment `pythonpath` roots (`scripts`, `tools`, `nas/butler/scripts`, `nas/butler/openclaw/salus-it500`), eliminating the 3 false-positive orphans and 1 false-positive unused facade (`nas/butler/scripts/lib/__init__.py`). Re-synced `README.md` test counts via `tools/docs-sync-check.sh --fix`.
+
+18.9 Field Notes — the 2026-11-28 end-of-project pass
+
+Box: **`asus-n1n-rtx-spark`** (`.venv/bin/python3 -m tools.box detect`), aarch64, one
+128 GiB unified-memory GPU. HEAD `df5fb8aa`. The repo's own gates were the instrument;
+every count below was re-derived on this tree.
+
+- **NEW §14 (Box Awareness) and the edits it forced.** Added eleven items covering profile
+  resolution, the two device sets, VRAM/thread/batch shape, per-box CUDA arch, lane
+  declarations, box-local measurements and two-box validation. Scope now names
+  `tools/box/**`, `tools/host-profile.sh`, `config/hosts.d/*.conf`,
+  `tests/test_box_awareness.py` and the two gitignored measurement files; §12.1.2
+  (AVX is x86_64-only), §12.2.4 (999 vs 24 layers), §16.5 (watchdog on the active box)
+  and §16.9–16.11 were corrected to match. **Known gap, recorded not hidden:** six
+  uncommented box literals remain (`LLM_SERVICE_PORT`'s 18081 fallback in four files and
+  `CHAT_PORT:=18087` in `bin/llm-rebuild-monthly.sh`); §14.2 names each one.
+- **CI was red at HEAD, and both causes are fixed.** `Python Lint & Tests` failed on four
+  mypy errors (`scripts/kgraph/diff_report.py:106,113` reused `n` as `int` then `str`;
+  `scripts/kgraph/analysis.py:323` and `:355` read an optional node). `Behavioral BATS
+  (ARM64)` failed four cases: three sqlite3 cases in `tests/unit/09c-purge-scope.bats`
+  lacked the `command -v sqlite3 || skip` guard every sibling case has, and test 164 in
+  `tests/unit/10-clean-orphans.bats` waited for `/proc` to be READABLE (the forked bash's
+  cmdline is readable before `exec -a /init` lands) and raced on the loaded runner. Both
+  fixed and the two suites pass locally.
+- **§13.4.3 recurred; normalised and the guard widened.** `11d-llm-gpu.sh` carried 2
+  `# Module Version:` markers, `11e-llm-model.sh` 5, `autotune-model.sh` 13. Versions
+  bumped (63 / 151 / 169). `tests/unit/11-module-versions.bats` now sweeps every
+  `scripts/*.sh` with a marker, not only the canonical 16.
+- **§1.11 coverage gap closed.** Four shipped shell files had no `# end of file`
+  (`.agents/hooks/agent-quality-gate.sh`, `bin/heavy-job`, `bin/llm-pull`,
+  `bin/markdownlint`); `tests/tactical-console.bats` now checks extensionless `bin/`
+  entries whose shebang is bash/sh, so the former `bin/*.sh` blind spot cannot reopen.
+  `tests/*.bats` (80 files) remain outside the item's stated scope, as §1.11 records.
+- **§5.2 one real gap fixed.** `bin/llm-rebuild-monthly.sh`'s two loopback health curls
+  carried no timeout; they now carry `--connect-timeout 2 -m 5` (Module Version 2).
+- **§18.3 stale record fixed.** `tools/contracts-swallows-baseline.tsv` still carried
+  `scripts/09c-oc-core.sh 8` after that file reached zero unclassified swallows (the gate
+  printed `STALE`). Row removed; header re-measured to 781 sites / 40 files.
+- **Retired graph tool removed.** Its cache directory, the stale `GRAPH_REPORT.md`, the
+  `.gitignore` block, the `.gitleaks.toml` allowlist entry, four `*-mcp-*` drop-in
+  declarations in `systemd/cpu-affinity-0-7.conf`, the two
+  `71-systemd-dropin-install.bats` assertions and every source/docstring mention were
+  removed. The retired drop-in symlinks in `~/.config/systemd/user/*-mcp-*.service.d/`
+  were deleted too. kgraph is the graph.
+- **kgraph: a class constructor is now a call.** `Foo(...)` created
+  `ast_call:python:Foo` with no edge to `ast_class:python:Foo`, so every instantiated
+  class read as isolated and its call as unresolved. `_link_call_defs` now resolves to
+  the class when no function of that name exists; `unresolved_calls` accepts a class as
+  a known target. Rebuilt graph: **9,636 nodes / 39,876 edges**, isolated symbols
+  **826 → 812** (zero classes; the residual 7 classes are TypedDicts used only as
+  annotations and two HTTP handler classes used as values), unresolved calls
+  **802 → 688**. Two regression tests pin the class path and function precedence.
+- **Stale audit record removed.** `docs/inspection-audit-2026-11-11.md` was a point-in-time
+  record at superseded commits; its two references now cite the git object
+  (`git show df5fb8aa:docs/...`) instead of a path that no longer exists.
+- **Measured, holding:** `gitleaks git` (2,394 commits, 115.9 MB) found no leaks; 0 BOM,
+  0 CR, 0 missing final newlines, 0 `set -x`, 0 absolute-interpreter shebangs, 0
+  trailing whitespace, 0 tab indentation, 4 TODO-shaped strings all inside data/config
+  (no shipped TODO tag), no `chmod 777` code site (one regex literal in the post-edit
+  hook), and the one unscoped `pkill` is `-P "$GATE_PID"` (its own children).
+- **Gates run:** `ruff` PASS (all checks); `mypy` PASS (159 files); `check-contracts.sh`
+  PASS; `count-ratchet.sh` PASS (10 counters); `check-repo-boundaries.sh` PASS;
+  `check-module-versions.sh` PASS; `docs-sync-check.sh` PASS after `--fix`;
+  `pytest -W error -m "not bats"` PASS (1,048 tests, 27 subtests); e2e PASS (333);
+  the two edited BATS suites and the hygiene/module-version cases PASS. **Not run in
+  this pass:** the full 252-item sweep (§5.4/5.11/6.x/8.1.1/10.x remain sampled or
+  reported, not re-derived) and the full 402-test BATS suite. `tools/lint.sh` passes
+  every gate except the CI verdict, which is red on remote `df5fb8aa` until this
+  change-set is pushed and CI re-runs.
+
+18.10 Field Notes — the six graph anomalies, addressed (2026-11-28, later)
+
+The first end-of-project pass measured six structural anomalies on the new graph and
+left them as recommendations. This pass fixes them. The dead-code bar is unchanged:
+`tools/kgraph_deadcode_audit.py --check tools/kgraph-deadcode-sample.tsv` reads
+**197/200, 0 false-unused, PASS**.
+
+1. **Name-only ids merged symbols.** `ast_func:<lang>:<name>` carried no file, so
+   `setup` was ONE node with 121 definitions, `teardown` 64, `main` 46 (`warn` 22), and
+   211 function nodes and 21 class nodes collided. Ids now carry the file
+   (`ast_func:<lang>:<file-slug>::<name>`), and CALL nodes do too for any name the repo
+   defines, so a call resolves against its own file's definition first. After: **0
+   collisions**; a call in `tests/unit/a.bats` no longer credits `setup` in 120 others.
+   A method/attribute call links only to a same-file definition or a UNIQUE name, and a
+   shell/Python builtin is never linked to another file's override — the rules that stop
+   `obj.get()` and `cd` from collecting hundreds of false callers.
+2. **God nodes were unresolved call names.** `get` 459, `main` 329, `len`, `join`,
+   `str`, `printf`, `dirname`. The table now ranks **production modules** over a
+   projected call graph (test files excluded, degree ≥ 2, per-component eigenvector
+   scaled by component share). After: `scripts/kgraph/__init__.py`,
+   `scripts/11e-llm-model.sh`, `tools/vscode-companion-state/…trim.py`, …
+3. **Communities collapsed.** Top 3 of 121 held 7,694 of 9,636 nodes (80%). Detection now
+   runs over the function/class/file projection with calls projected through call nodes,
+   so an unresolved call hub is not a bridge. After: **30 communities**, top 3 hold
+   **26.7%**.
+4. **Coverage was a 83.6% lower bound.** The 326 uncovered concentrated in dispatch.
+   Coverage now seeds from a test file's direct calls, module-level calls and `registers`
+   edges in a test-imported file, and a covered function makes its file import-reachable.
+   After: **94.7% (2,053/2,168)**, 115 remaining, still reported as a lower bound.
+5. **TypedDicts and value-passed classes read isolated.** Classes now join the
+   known-name set, and a bare identifier is recorded as a reference unless it is an
+   attribute's OBJECT or a bound target. After: **0 isolated classes**; the only
+   isolated callable is `redirect_request`, a `urllib` override the stdlib invokes (known
+   residual — keep).
+6. **The headline counted docstrings.** 803 of the 812 "defined but never referenced"
+   symbols were documentation. `format_report` now prints callable symbols and
+   documentation-only separately (`--deadcode-all` lists the docstrings). After:
+   **1 callable, 808 documentation-only** — the same tree, read at the right scale.
+
+Costs, stated: the graph grew to **15,497 nodes / 50,097 edges** (from 9,636 / 39,876)
+because call nodes are per-file for known names and type-annotation references are
+recorded; unresolved call sites rose to **1,427** (from 688) because a method name with
+no type information is now honestly unresolved instead of falsely linked. `recall_by_depth`
+stays as the sample's known-dead control; it is no longer in the isolated list because it
+has an outgoing call (degree 2), which is the analysis's degree rule, not a change of
+verdict — the sample still certifies it as unused.
+
+18.11 Field Notes — working the uncovered set (2026-11-28, later still)
+
+Coverage **2,095 / 2,169 (96.6%)**, uncovered **74** (from 115). **Zero isolated
+callables**: the isolated list is 810 docstrings and nothing else.
+
+- **What closed the gap.** A test importing the Salus tool registry (17 functions, the
+  module-level table is the registration), the VS Code Testing recorder imported with its
+  pure helpers exercised (13), the box quant helpers and `list_profiles` (3), `fsutil`'s
+  byte writer (1), `llm_client.stream_chat` (1), `check_ci_status.as_line` (1), the WSL2
+  GPU-process probe (1), the scheduler's `cancel_task`/`cleanup_old_tasks` (2), and the
+  outcome log's JSON/text adapter (1). `pytest.ini` gained the two module roots rather
+  than a `sys.path` hack.
+- **A REAL defect the probe test found.** `discover_wsl2_gpu_processes` applied its
+  `executable_filter` to the `/proc` fallback only; the nvidia-smi PIDs were added
+  unfiltered, so a caller asking for `llama-server` received EVERY GPU process (measured:
+  a python bench row returned for a filter that matched nothing on the box). Fixed in
+  `prober.py` v2 — one predicate serves both paths — and the test asserts a filter no
+  process can match returns `[]`.
+- **`redirect_request` is no longer a wiring gap.** urllib dispatches handler overrides
+  by protocol, so `redirect_request` / `http_error_*` are runtime-name registrations like
+  `pytest_*` and `do_POST`. It is still not "covered" (no test imports that NAS script),
+  which is the honest split between wiring and coverage.
+- **`recall_by_depth` now says what it is**: a docstring names it the certification
+  sample's hand-verified known-dead control, so a future tidy pass does not delete a true
+  positive.
+- **What is left, and why:**
+  - **69 bash functions in 26 scripts** that a test or hook runs as a PROCESS
+    (`bash tools/qwen-hooks/post-edit-check.sh`). The call graph sees `bash`, not the
+    script's functions. The structural fix is a `runs_script` edge from the invoker to
+    the script's own module-level call chain — not a blanket per-file credit, which would
+    mark a dead helper covered because its sibling ran.
+  - **`wait_and_execute`** (async plus subprocess), **`_get_bearer_token`** and
+    **`_get_fresh_otp`** (live Okta OAuth), **`to_dict`** in `scripts/kgraph/models.py`
+    (a method name also defined in `salus_scheduler.py`, so receiver type is needed), and
+    **`recall_by_depth`** (the control).
+- **Unresolved calls: 1,429 — 698 method, 25 attribute, 706 bare.** The report now prints
+  that split, because a method name with no receiver type is a different fact from a
+  missing function, and one number for both was the misreading this pass set out to end.
+
+18.12 Field Notes — the `runs_script` edge (2026-11-28, later still)
+
+Coverage **2,132 / 2,172 (98.2%)**, uncovered **40** (from 74; bash 69 → 35). The
+graph carries **265 `runs_script` edges**.
+
+- **What the edge is.** A bash command that executes a repo script — `bash tools/x.sh`,
+  `source scripts/lib.sh`, `./bin/x`, `exec "$REPO_ROOT/bin/x"`, or a file variable
+  (`HOOK="$REPO_ROOT/tools/x.sh"` then `"$HOOK"`) — emits `runs_script` from the
+  invoking file to the script's file node. Coverage then treats the target's module
+  level as executed, so its `main` and everything `main` calls is reached.
+- **What it does NOT do.** It never credits every function in the script. A helper no
+  executed path calls stays uncovered, and the unit case asserts exactly that:
+  `main` and `helper` covered, `dead` uncovered.
+- **The BATS syntax gap.** tree-sitter-bash parses `@test "name" { ... }` as ONE
+  command whose arguments are the whole body, so the pass resolves every path-like
+  argument of `@test`. A path in a `printf` string can therefore add a tolerated
+  false-used edge; it cannot make a dead helper reachable.
+- **Result.** `memory-markdownlint.sh` (11 functions) and `bench-spec-ab.sh` (10) moved
+  to covered through their suites' `HOOK=` / `SCRIPT=` variables.
+- **Remaining 40.** **35 bash functions in 18 scripts that NO test executes**
+  (`post-edit-check.sh` 8, `gpu-passthrough-check.sh` 6, `13-init.sh` 3,
+  `retune-band-chunk.sh` 3, …) — the honest limit of a test-reachability metric, not a
+  missing edge. Plus the same 5 Python: `wait_and_execute` (async + subprocess),
+  `_get_bearer_token` / `_get_fresh_otp` (live OAuth), `to_dict` (receiver type), and
+  `recall_by_depth` (the control).
+
+18.13 Field Notes — receiver-type inference (2026-11-28, last)
+
+Coverage **2,143 / 2,179 (98.3%)**, uncovered **36** = 35 bash + the
+`recall_by_depth` control. **Python uncovered: 1** (from 5).
+
+- **What is inferred.** A parameter annotation (`x: Foo`), an annotated local
+  (`x: Foo = …`), a constructor (`x = Foo()`), and `self.attr = Foo()` /
+  `self.attr: Foo` (class-wide). A method/attribute call then resolves to the
+  receiver class's OWN member, and the class's bases are followed via `inherits`
+  edges — so `SourceLineage.bound_sources` is reached through `GraphNode` and
+  `GraphEdge`, which no name-based pass could do.
+- **Effect.** 709 typed call nodes, **292 resolved** to a repository member.
+  `Graph.to_dict()` now resolves to `scripts/kgraph/models.py`, not to
+  `salus_scheduler.to_dict`; `bound_sources` moved from uncovered to covered.
+- **The unresolved count rose 1,429 → 1,835** (method 702 → 1,082). That is the
+  precision effect: a typed call to a Pydantic, stdlib or externally-inherited
+  method has NO repository definition, so it is reported unresolved instead of
+  being guessed onto a same-named function. It is a measure of the dispatch
+  surface, not of broken code.
+- **Two sample truths corrected, and that is a finding.** `ServingParameters.max_ctx_size`
+  and `.default_ctx_size` were marked "used" because the e2e suite's OWN class
+  defines the same property names; the typed pass attributes those reads to that
+  class, so the production properties have **no in-repo caller**. They are public
+  API; leaving them is a deliberate choice, not a missed deletion.
+- **The last Python gap is the control.** `wait_and_execute`, `_get_fresh_otp` and
+  `_get_bearer_token` gained tests. The OAuth pair are called by name from a test
+  that loads the hyphen-named script by path, which is enough for coverage (the
+  names are unique) even though kGraph cannot record an import edge for a file it
+  cannot name as a module.
+- **Remaining 35 bash** functions belong to 17 scripts no test executes
+  (`post-edit-check` 8, `gpu-passthrough-check` 6, …): the honest limit of a
+  test-reachability metric.
+
+18.14 Field Notes — the last bash gap, and what was NOT invented (2026-11-28, final)
+
+**One** of the 35 was a pure function with a silent failure mode, so it gained a
+suite: `_tac_cuda_lane_units` in `bin/_tac-bin-lib.sh` — primary lane first,
+de-duplicated, non-CUDA tier filtered, and an absent profile printing the primary
+alone. `tests/unit/101-uncovered-pure-helpers.bats`, named in `ci.yml`.
+
+The other **34 stay uncovered on purpose**, in four classes:
+
+- **Side-effecting probes**: `gpu-passthrough-check` (6), `gateway-quiesce` (2),
+  `retune-band-chunk` (3), `qwen-guard-selfheal`, `nas-temp-logger`, `import-windows-env`.
+  Calling them in the test suite would make CI depend on one box's live state.
+- **Interactive-shell-only**: `_direnv_hook`, `ocstat`, `_openclaw_completion`,
+  `__tac_oc_completion_stub`.
+- **Self-unsets on success**: `scripts/load-vault-env.sh` deletes `_lve_cleanup` at the
+  end of its own body, so no caller can reach it — that is by design and no test can
+  observe it from outside.
+- **Process-output helpers**: `collected`, `aggregate_throughput`, `smart_field`,
+  `backup_one`, and the `check_*`/`scan_patterns` set in `post-edit-check` — each needs a
+  fixture of command output rather than an input/output function.
+
+Writing tests that merely execute these would be **coverage inflation**: the metric
+would rise and the code would be no better proved. Measured after the addition: coverage
+**2,144 / 2,179 (98.4%)**, uncovered **35** = 34 bash + the control, and the reason for
+each of the 34 is named below.
+
+One measurement worth keeping, **and it corrects the note written earlier in this pass**:
+the first explanation here said "the profile applier repopulates `LLAMA_LANE_SPECS` when
+the lib is sourced". That is FALSE — grep shows `bin/_tac-bin-lib.sh` only READS the
+variable (lines 856 and 870), and with `env -u LLAMA_LANE_SPECS` the lib leaves it unset.
+The real mechanism has two independent halves:
+
+- **The interactive shell exports it.** `scripts/01-constants.sh:783` runs
+  `export LLAMA_LANE_SPECS="${LLAMA_LANE_SPECS:-}"`, so every descendant — an agent shell, a
+  bats runner — starts with the box's lane list already set. A test that assigns `""`
+  must therefore *unset* it to get the empty case; assigning empty is not the same thing.
+- **`LLAMA_CUDA_LANE_UNIT` is populated by the same constants.** So even with an empty
+  spec list the function legitimately prints ONE unit — the primary — which is why the
+  case asserts "the primary alone", not "nothing".
+
+A `tests/unit/*.bats` trap found while writing this: under bats, `${BASH_SOURCE[0]}`
+inside `setup()` is **bats's own runner**, so `dirname "${BASH_SOURCE[0]}"/../..`
+resolves to `/` and a `source` silently no-ops. The repo idiom is `BATS_TEST_FILENAME`.
 
 <!-- end of file -->

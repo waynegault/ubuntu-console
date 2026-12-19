@@ -44,7 +44,7 @@
 [38;5;30m║  [96moc stop[37m                Delete agent by ID                                   [38;5;30m║[0m
 [38;5;30m║  [96moc mem-index[37m           Rebuild vector memory index                          [38;5;30m║[0m
 [38;5;30m║  [96moc memory-search[37m       Semantic memory search                               [38;5;30m║[0m
-[38;5;30m║  [96moc purge[37m               Reset sessions (mains/cron kept); empty hal main     [38;5;30m║[0m
+[38;5;30m║  [96moc purge[37m               Reset sessions; names its driving lane, skips it     [38;5;30m║[0m
 [38;5;30m║  [96mocchat [sessionKey][37m    Open chat page for a session in browser              [38;5;30m║[0m
 [38;5;30m╠══════════════════════════════════════════════════════════════════════════════╣[0m
 [38;5;30m║[0m[33m                           OPENCLAW — CONFIG & LOGS                           [0m[38;5;30m║[0m

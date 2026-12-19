@@ -2,8 +2,17 @@
 set -u
 
 COLLECTOR="${MI_SCALE_COLLECTOR:-/mnt/HD/HD_a2/butler/scripts/mi-scale-2-collector.py}"
-# swallow-ok: a missing python3 falls back to /usr/bin/python3 on this same line
-PYTHON_BIN="${MI_SCALE_PYTHON_BIN:-$(command -v python3 2>/dev/null || echo /usr/bin/python3)}"
+# No silent fallback to /usr/bin/python3: the previous form answered a missing interpreter
+# with whatever `/usr/bin/python3` happened to be, so a collector that grew an import the
+# system Python lacks (the NAS runs `/opt/bin/python3`) failed inside cron with nobody
+# reading it, and the failure looked like bad data rather than a missing dependency.
+# swallow-ok: `command -v` is silent when it finds nothing and the empty test below reports it
+PYTHON_BIN="${MI_SCALE_PYTHON_BIN:-$(command -v python3 2>/dev/null || true)}"
+if [[ -z "$PYTHON_BIN" ]]; then
+  # exit 78 = EX_CONFIG (sysexits.h): an operator must set MI_SCALE_PYTHON_BIN, not fix data.
+  echo "mi-scale-autocollect: no python3 on PATH and MI_SCALE_PYTHON_BIN is unset" >&2
+  exit 78  # EX_CONFIG: MI_SCALE_PYTHON_BIN must be set by the operator, not by data
+fi
 TARGET_MAC="${MI_SCALE_TARGET_MAC:-D8:E7:2F:08:7C:5D}"
 RUNTIME="${MI_SCALE_RUNTIME:-auto}"
 SLEEP_SECONDS="${MI_SCALE_SLEEP_SECONDS:-15}"

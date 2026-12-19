@@ -126,7 +126,7 @@ SEMANTIC_EDGE_OVERRIDE_THRESHOLD = 0.88
 class ProjectedGraph(BaseModel):
     """Pydantic schema for a projected knowledge graph view."""
 
-    model_config = ConfigDict(extra="allow", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     nodes: list[dict[str, Any]] = Field(default_factory=list)
     edges: list[dict[str, Any]] = Field(default_factory=list)
@@ -194,7 +194,7 @@ def _is_curated_edge(edge: dict, effective_threshold: float) -> bool:
             return False
         try:
             return float(score) >= effective_threshold
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             return False
     return False
 
@@ -341,6 +341,7 @@ def _enrich_graph_payload(projected: dict, current_mode: str) -> dict:
     out["_meta"]["edgeCount"] = len(out["edges"])
     if cluster_suggestions:
         out["_meta"]["clusterSuggestions"] = [suggestion.model_dump(mode="json") for suggestion in cluster_suggestions]
+    ProjectedGraph.model_validate(out)
     return out
 
 
@@ -431,11 +432,11 @@ def _projected_edge_dict(edge) -> dict:
 def _edge_strength_value(edge: dict) -> float:
     try:
         semantic_score = float(edge.get("semantic_score", 0) or 0)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         semantic_score = 0.0
     try:
         cooccurrence = int(edge.get("cooccurrence_count", 0) or 0)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         cooccurrence = 0
     label = str(edge.get("label", "") or "").strip().lower()
     base = semantic_score
@@ -649,11 +650,11 @@ def _build_cluster_suggestions(out: dict) -> list[ClusterSuggestion]:
         label = str(edge.get("label", "") or "").strip().lower()
         try:
             semantic_score = float(edge.get("semantic_score", 0) or 0)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             semantic_score = 0.0
         try:
             cooccurrence = int(edge.get("cooccurrence_count", 0) or 0)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             cooccurrence = 0
         edge_strength = semantic_score
         if label in strong_relation_labels:
@@ -1033,7 +1034,7 @@ def _collect_concept_links(
             if edge.get("semantic_score") is not None:
                 try:
                     payload["semantic_score"] = round(float(edge.get("semantic_score") or 0), 3)
-                except TypeError, ValueError:
+                except (TypeError, ValueError):
                     pass
             label = str(edge.get("label", "") or "").strip().lower()
             if is_curated_edge(edge, effective_threshold) or label in CANONICAL_RELATION_LABELS:

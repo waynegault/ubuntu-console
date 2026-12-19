@@ -227,6 +227,47 @@ _detach() {
     [[ "$output" == "HELD" ]]
 }
 
+# ANOTHER TENANT'S LOCK IS NOT OURS TO STAND DOWN FOR (measured 2026-12-03
+# 10:48-10:50 in ubuntu-console).  `model autotune 10 11` read a 6016 MiB hold under a
+# 6144 MiB census cap, so the baseline gate PASSED while an investigator ingest had held
+# gpu.lock since 00:13; the clean-room then stopped both census tenants, three CI
+# runners, the watchdog timers and the chat lane, switched the fleet model, and the batch
+# halted at its per-row gate (exit 5) having measured nothing.  The census judges BYTES —
+# a holder that has not allocated yet is invisible to it — so the clean-room must ask the
+# lock itself, BEFORE the fleet switch and BEFORE the first stop.
+#
+# The assertion is by OUTCOME: rc=5 and an EMPTY stop journal.  A clean-room that printed
+# the refusal and stood the box down anyway would pass a message-only check.
+@test "gpu-exclusivity: a foreign GPU lock refuses the clean-room before any stop" {
+    command -v flock >/dev/null || skip "flock unavailable"
+    local _journal="$TAC_TEST_TMPDIR/stops.log"
+    : > "$_journal"
+    export SYS_LOG="$_journal"
+    _hold_lock || skip "could not take the lock in this environment"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() { printf "%s\n" "$*" >> "$SYS_LOG"; return 0; }
+        _tac_cleanroom_switch_fleet() { printf "SWITCHED\n" >> "$SYS_LOG"; }
+        LLM_AUTOTUNE_CENSUS="llama-cuda-qwen3embedding-embed.service"
+        _tac_cleanroom_enter "$1" "llama-cuda-qwen3coder-30b-chat.service" "" --quiet
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 5 ]
+    [ ! -s "$_journal" ] || {
+        echo "a refused clean-room stopped or switched something: $(cat "$_journal")"
+        return 1
+    }
+    [[ "$output" == *"REFUSING"* ]] || {
+        echo "the refusal was not said (--quiet must not silence it): $output"
+        return 1
+    }
+    [[ "$output" == *"nothing was stood down"* ]] || {
+        echo "the refusal did not say nothing was stood down: $output"
+        return 1
+    }
+}
+
 # --- drift guards: the two copies of the path rule must stay identical -------
 @test "gpu-exclusivity: both copies resolve the lock path identically" {
     local _expr='${INVESTIGATOR_GPU_LOCK:-${INVESTIGATOR_PRODUCTION_OUTPUT:-$HOME/investigator/production}/runtime/gpu.lock}'
@@ -609,6 +650,93 @@ EOS
         || { echo "FAIL: a box built at build/ must keep LLAMA_SERVER_BIN there, got '$output'"; return 1; }
 }
 
+# A rebuild RENAMES its tree to <tree>.prev-<commit> for the whole compile (measured
+# 2026-11-14: build-cuda -> build-cuda.prev-2cbe0ec42 while both lanes kept executing from
+# it), so for 40-60 minutes there is no build-cuda/ on disk.  A shell started in that
+# window probed build-cuda/, then build/ (absent on this box), and computed
+# "Native llama-server binary not found" — 11e:1781 refuses a launch on that value — from
+# a box whose serving build was intact at the .prev path.  The moved-aside tree IS the
+# serving build, so it is named.  Criterion: a mid-rebuild shell resolves to the build
+# that was serving.
+@test "gpu-exclusivity: 01-constants names the moved-aside tree while a rebuild runs" {
+    local root="$TAC_TEST_TMPDIR/home-rebuild"
+    mkdir -p "$root/llama.cpp/build-cuda.prev-2cbe0ec42/bin"
+    : > "$root/llama.cpp/build-cuda.prev-2cbe0ec42/bin/llama-server"
+    chmod +x "$root/llama.cpp/build-cuda.prev-2cbe0ec42/bin/llama-server"
+
+    run env -i HOME="$root" PATH="$PATH" bash -c \
+        'source "$1"; printf "%s" "$LLAMA_SERVER_BIN"' _ "$REPO_ROOT/scripts/01-constants.sh"
+
+    [ "$status" -eq 0 ]
+    [ "$output" = "$root/llama.cpp/build-cuda.prev-2cbe0ec42/bin/llama-server" ] \
+        || { echo "FAIL: mid-rebuild LLAMA_SERVER_BIN is '$output', not the moved-aside tree"; return 1; }
+}
+
+# Control: `.failed-<ts>` is a tree whose build DID NOT succeed (11e's OpenCL restore keeps
+# it), so it must never be named as the serving binary — a stale failed tree is not a build.
+@test "gpu-exclusivity: 01-constants never names a .failed tree" {
+    local root="$TAC_TEST_TMPDIR/home-failed"
+    mkdir -p "$root/llama.cpp/build-cuda.failed-20261118T120000Z/bin"
+    : > "$root/llama.cpp/build-cuda.failed-20261118T120000Z/bin/llama-server"
+    chmod +x "$root/llama.cpp/build-cuda.failed-20261118T120000Z/bin/llama-server"
+
+    run env -i HOME="$root" PATH="$PATH" bash -c \
+        'source "$1"; printf "%s" "$LLAMA_SERVER_BIN"' _ "$REPO_ROOT/scripts/01-constants.sh"
+
+    [ "$status" -eq 0 ]
+    # What matters is the EXCLUSION: with no serving tree anywhere the name may be empty
+    # or the checkout's own default, but it must never be a tree that did not build.
+    [[ "$output" != *".failed"* ]] \
+        || { echo "FAIL: a .failed tree was named as the serving build ('$output')"; return 1; }
+}
+
+# The tree the builder writes wins.  The profile declares LLAMA_BUILD_DIR to keep a
+# rebuild out of a tree no launcher reads; the reverse leak is the same fault, so a shell
+# that inherits a declared tree must not be redirected by a leftover build-cuda/.  An
+# inherited LLAMA_BUILD_DIR here is standalone scripting state (external input), which the
+# profile applier would clear and re-derive when the full env is loaded.
+# The profile's declaration is the tree; an INHERITED LLAMA_BUILD_DIR cannot redirect it.
+# Two facts make this the right contract: the profile applier clears LLAMA_BUILD_DIR before
+# sourcing the conf (tools/host-profile.sh v19), and a build path that disagrees with the
+# builder is how a rebuild landed in a tree no launcher reads.  Catches both a regression
+# that lets a parent shell's path win and one that probes a leftover tree instead.
+# LLAMA_ROOT is pinned for the same reason as the cases around it: this profile declares an
+# absolute tree, so a fixture must supply its own root.
+@test "gpu-exclusivity: 01-constants resolves the PROFILE's build tree, not an inherited one" {
+    local root="$TAC_TEST_TMPDIR/home-declared"
+    # WHICH tree the profile declares is a PER-BOX fact, so the expectation is read from
+    # the profile rather than written here (measured 2026-12-01 on the XPS 15).  This case
+    # used to assert `build-cuda` outright: the arm64 box's tree.  The XPS's CUDA build is
+    # `build/`, so intel-xe-cuda leaves LLAMA_BUILD_DIR UNSET and the assertion failed on
+    # that box while passing on the other — a red describing the box, not the code.  The
+    # property under test is that an INHERITED tree never wins; the tree's name is the
+    # profile's business.
+    local declared
+    declared=$(env -i HOME="$root" PATH="$PATH" LLAMA_ROOT="$root/llama.cpp" bash -c \
+        'source "$1" >/dev/null 2>&1; tac_host_profile_apply >/dev/null 2>&1; printf "%s" "${LLAMA_BUILD_DIR:-}"' \
+        _ "$REPO_ROOT/tools/host-profile.sh")
+    local tree="${declared:-$root/llama.cpp/build}"
+    local expected_dir="${tree/#\$HOME/$root}"
+
+    mkdir -p "$(dirname "$expected_dir")/bin" "$root/tree-inherited/bin"
+    mkdir -p "$expected_dir/bin"
+    : > "$expected_dir/bin/llama-server"
+    chmod +x "$expected_dir/bin/llama-server"
+    : > "$root/tree-inherited/bin/llama-server"
+    chmod +x "$root/tree-inherited/bin/llama-server"
+
+    run env -i HOME="$root" PATH="$PATH" LLAMA_ROOT="$root/llama.cpp" \
+        LLAMA_BUILD_DIR="$root/tree-inherited" bash -c \
+        'source "$1"; printf "%s|%s" "$LLAMA_SERVER_BIN" "$LLAMA_BUILD_DIR"' \
+        _ "$REPO_ROOT/scripts/01-constants.sh"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"tree-inherited"* ]] \
+        || { echo "FAIL: an inherited LLAMA_BUILD_DIR redirected the serving binary ('$output')"; return 1; }
+    [ "$output" = "$expected_dir/bin/llama-server|$expected_dir" ] \
+        || { echo "FAIL: expected the profile's '${declared}' tree, got '$output'"; return 1; }
+}
+
 # A lane that named a historical forwarding shim (or the other card's launcher)
 # would still start, and the card map would then describe something other than what
 # runs — which is how "which build serves this card?" became unanswerable before.
@@ -620,9 +748,9 @@ EOS
         llama-cuda-llama32-3b-chat.service
         llama-cuda-qwen25-3b-measure.service
         llama-cuda-qwen35-4b-pipeline.service
+        llama-cuda-qwen4-35b-a3b-chat.service
         llama-cuda-qwen3coder-30b-chat.service
         llama-cuda-qwen3embedding-embed.service
-        llama-cpu-qwen25-3b-chat.service
         llama-cpu-qwen3coder-30b-chat.service
         llama-cpu-heartbeat-qwen25-3b-chat.service
     )
@@ -943,6 +1071,7 @@ EOS
     cat > "$TAC_TEST_TMPDIR/footer-probe.sh" <<'EOS'
 set -uo pipefail
 source "$1"
+export TAC_RESUME_PLAN="$4"
 case "$2" in
     failures) MODEL_ARRAY=(5 7 18 27); COUNT=2; TOTAL=4; TUNED_COUNT=0; FAILED_ROWS=(5 7) ;;
     clean)    MODEL_ARRAY=(1 5);       COUNT=1; TOTAL=2; TUNED_COUNT=1; FAILED_ROWS=() ;;
@@ -950,23 +1079,23 @@ case "$2" in
     budget)   MODEL_ARRAY=(5 7);       COUNT=1; TOTAL=2; TUNED_COUNT=0; FAILED_ROWS=(5); HALT_EXIT=4 ;;
     stall)    MODEL_ARRAY=(5 7);       COUNT=1; TOTAL=2; TUNED_COUNT=0; FAILED_ROWS=(5); HALT_EXIT=3 ;;
 esac
-__rab_footer "halt" 0
+__rab_footer "halt" "${3:-0}"
 echo "RC=$?"
 echo "REMAINING=${REMAINING[*]:-}"
 EOS
 
     # Both failed rows are owed a run, and they must come back in the resume list.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" failures
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" failures 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"REMAINING=5 7 18 27"* ]]
     [[ "$output" == *"RC=1"* ]]
 
     # A chunk-cap halt after one good row is a clean exit.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" clean
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" clean 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"REMAINING=5"* ]]
     [[ "$output" == *"RC=0"* ]]
 
     # Every row failed: non-zero, and nothing is dropped from the resume list.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" allfail
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" allfail 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"REMAINING=5 7"* ]]
     [[ "$output" == *"RC=1"* ]]
 
@@ -976,12 +1105,27 @@ EOS
     # states both as a contract shared with autotune-model.sh.  They were ONE code
     # until 2026-10-15, which is why the boot re-arm could not tell "carry on" from
     # "stop and look", and read the designed halt as a failure.
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" budget
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" budget 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"RC=4"* ]]
     [[ "$output" == *"REMAINING=5 7"* ]]
-    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" stall
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" stall 0 "$TAC_TEST_TMPDIR/resume.rows"
     [[ "$output" == *"RC=3"* ]]
     [[ "$output" == *"REMAINING=5 7"* ]]
+
+    # A halt that ARMS A RESTART must leave the boot something to claim.  Until v37 the footer
+    # only printed the resume line, and the armed restart woke the resume service with no plan
+    # ("nothing to resume"), so the halted row left the campaign silently (measured 2026-11-30).
+    rm -f "$TAC_TEST_TMPDIR/resume.rows"
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" budget 1 "$TAC_TEST_TMPDIR/resume.rows"
+    [[ "$output" == *"resume plan: $TAC_TEST_TMPDIR/resume.rows"* ]]
+    [ -f "$TAC_TEST_TMPDIR/resume.rows" ]
+    [ "$(cat "$TAC_TEST_TMPDIR/resume.rows")" = $'5\n7' ]
+
+    # A halt that does NOT restart leaves no plan: an adapter stall wants a person to look, and
+    # a plan here would make the next boot replay a row nobody asked it to re-run.
+    rm -f "$TAC_TEST_TMPDIR/resume.rows"
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" stall 0 "$TAC_TEST_TMPDIR/resume.rows"
+    [ ! -e "$TAC_TEST_TMPDIR/resume.rows" ]
 }
 
 # The two codes above only mean something if the batch ASSIGNS them where it can, so
@@ -1463,6 +1607,7 @@ __llm_stand_down_cuda_lanes
 EOS
 
     run env PATH="$sb/bin:$PATH" STOP_LOG="$sb/stopped" \
+        TAC_ALLOW_TEST_STANDDOWN=1 \
         LLAMA_LANE_SPECS=$'llama-cuda-qwen3coder-30b-chat.service|18087\nllama-xe-embeddinggemma-embed.service|18080' \
         bash "$sb/probe.sh" "$sb/lane.sh"
     [[ "$status" -eq 0 ]] || { echo "status=$status out=$output"; return 1; }

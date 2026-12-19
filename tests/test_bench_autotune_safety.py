@@ -179,6 +179,9 @@ def test_model_bench_unwritable_state_dir_reports_error_not_saved(tmp_path: Path
                 "LLM_WINDOW_MISMATCH_CACHE": str(tmp_path / "win.cache"),
                 "LLM_LOG_FILE": str(tmp_path / "llama.log"),
                 "UIWidth": "80",
+                # Stubbed probes + sandboxed state: this run cannot contend, and inside a
+                # CI job the box check can only see the job itself as "CI in flight".
+                "TAC_BENCH_HERMETIC": "1",
             }
         )
         script = f"""
@@ -208,7 +211,11 @@ __model_bench 1
             text=True,
             encoding="utf-8",
             errors="strict",
-            timeout=20,
+            # The snippet sources 11e and runs __model_bench under stubs. 20s held on the
+            # ASUS and timed out on the XPS (measured 2026-12-02, nightly on XPS15-9520),
+            # which is a slower shell for this path; 90s is headroom, not a changed bar --
+            # the assertion is the exit status and the message, not the clock.
+            timeout=90,
             env=env,
             check=False,
         )
@@ -230,13 +237,27 @@ def test_worktree_wrappers_use_their_own_checkout(tmp_path: Path) -> None:
 
     shutil.copy2(REPO_ROOT / "bin" / "autotune-rows.sh", wt / "bin" / "autotune-rows.sh")
     shutil.copy2(REPO_ROOT / "bin" / "bench-rows.sh", wt / "bin" / "bench-rows.sh")
-    shutil.copy2(REPO_ROOT / "bin" / "_tac-bin-lib.sh", wt / "bin" / "_tac-bin-lib.sh")
+    for lib_name in (
+        "_tac-bin-lib.sh",
+        "_tac-lib-gpu.sh",
+        "_tac-lib-ci.sh",
+        "_tac-lib-cleanroom.sh",
+        # The wrapper sources this BEFORE anything else to snapshot itself
+        # (`__tac_freeze_reexec`).  Without it the sandbox aborted with
+        # "No such file or directory" and the case read as a wrapper fault.
+        "_tac-freeze.sh",
+    ):
+        shutil.copy2(REPO_ROOT / "bin" / lib_name, wt / "bin" / lib_name)
 
     # Minimal stub 01-constants.sh inside the worktree to prove it is sourced from wt, not canonical REPO.
     (wt / "scripts" / "01-constants.sh").write_text(
         f'export LLM_STATE_DIR="{state_dir}"\n'
         'export LLAMA_CUDA_LANE_UNIT="test-lane.service"\n'
         'export TAC_HOST_PRIMARY_LANE="test-lane.service"\n'
+        # A stubbed run contends with nothing; on the CI runner the gate's box check can
+        # only answer "in flight" (the job itself is the CI), so the suite declares the
+        # hermetic seam rather than reading the machine it runs on.
+        'export TAC_BENCH_HERMETIC="1"\n'
         'export _WT_CONSTANTS_LOADED="yes"\n',
         encoding="utf-8",
     )
@@ -285,7 +306,18 @@ def test_worktree_wrappers_use_their_own_checkout(tmp_path: Path) -> None:
             "AUTOTUNE_QUIET_GATE": str(gate),
             "CUDA_CYCLE_FILE": str(tmp_path / "ledger"),
             "LLAMA_WATCHDOG_CUDA_SUSPEND_FILE": str(tmp_path / "suspend"),
+            # THE FOREIGN-OWNER SEAM (2026-12-03).  bin/autotune-rows.sh now refuses BEFORE
+            # its clean-room when another agent's run holds the investigator GPU lock, and
+            # an unset path resolves to the PRODUCTION one — so this case measured the box,
+            # not the wrapper, and exited 5 on a live ingest.  A nonexistent sandbox path is
+            # the same hermeticity 12/58/68/82/88/92 already use: absence is "free".
+            "INVESTIGATOR_GPU_LOCK": str(tmp_path / "nonexistent-gpu.lock"),
             "BENCH_RESUME_PLAN": str(tmp_path / "bench-resume.rows"),
+            # The hermetic seam is an ENVIRONMENT declaration, not a repo constant: the
+            # wrapper sources _tac-freeze.sh and calls __tac_freeze_reexec BEFORE it loads
+            # 01-constants.sh, so a value written only into the stub constants was invisible
+            # to the freeze, which re-exec'd into /tmp and changed PWD (measured 2026-12-11).
+            "TAC_BENCH_HERMETIC": "1",
         }
     )
 

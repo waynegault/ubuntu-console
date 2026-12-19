@@ -93,15 +93,15 @@ __prepend_model() {
 
 @test "registry-identity: a numeric save writes the row whose NUMBER was given" {
     __llm_autotune_profile_save "2" "native" "16384" "1024" "256" "1" "256" "30.0"
-    run awk -F'|' '$3 == "beta.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "beta.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "16384 30" ]]
-    run awk -F'|' '$3 == "alpha.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "alpha.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "4096 11.0" ]]
 }
 
 @test "registry-identity: a filename save writes THAT file row" {
     __llm_autotune_profile_save "gamma.gguf" "native" "32768" "2048" "512" "1" "256" "40.0"
-    run awk -F'|' '$3 == "gamma.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "gamma.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "32768 40" ]]
 }
 
@@ -114,12 +114,12 @@ __prepend_model() {
     # Fails if: the caller's verdict is ignored (always "yes"), or the state lands on a
     # different row.
     AUTOTUNE_SAVE_STATE=slow __llm_autotune_profile_save "gamma.gguf" "native" "4608" "1024" "256" "1" "256" "5.7"
-    run awk -F'|' '$3 == "gamma.gguf" {print $17, $18}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "gamma.gguf" {print $18, $19}' "$LLM_REGISTRY"
     [[ "$output" == "5.7 slow" ]]
 
     # Control: the default path still certifies, so "slow" cannot become the only outcome.
     __llm_autotune_profile_save "gamma.gguf" "native" "4608" "1024" "256" "1" "256" "30.1"
-    run awk -F'|' '$3 == "gamma.gguf" {print $18}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "gamma.gguf" {print $19}' "$LLM_REGISTRY"
     [[ "$output" == "yes" ]]
 }
 
@@ -133,12 +133,12 @@ __prepend_model() {
     [[ "$(__llm_registry_row_for_file "$target")" != "3" ]]
 
     __llm_autotune_profile_save "$target" "native" "49152" "2048" "512" "1" "256" "33.0"
-    run awk -F'|' -v f="$target" '$3 == f {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' -v f="$target" '$3 == f {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "49152 33" ]]
     # ...and nobody else was touched.
-    run awk -F'|' '$3 == "alpha.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "alpha.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "4096 11.0" ]]
-    run awk -F'|' '$3 == "beta.gguf" {print $8, $17}' "$LLM_REGISTRY"
+    run awk -F'|' '$3 == "beta.gguf" {print $9, $18}' "$LLM_REGISTRY"
     [[ "$output" == "8192 12.0" ]]
 }
 
@@ -428,12 +428,12 @@ __row39() {  # <num> <file> <ctx> <tps> <workload> <ttft> <repeat_last_n>
     # derived check below cannot pass vacuously on a future narrow schema.
     [ "$ncols" -gt 39 ]
     [ "$(awk -F'|' '{print NF}' <<< "$row")" -eq "$ncols" ]
-    [[ "$(cut -d'|' -f8 <<< "$row")" == "4096" ]]
-    [[ "$(cut -d'|' -f17 <<< "$row")" == "11.5" ]]
+    [[ "$(cut -d'|' -f9 <<< "$row")" == "4096" ]]
+    [[ "$(cut -d'|' -f18 <<< "$row")" == "11.5" ]]
     # The columns the old 32-column remap dropped:
-    [[ "$(cut -d'|' -f33 <<< "$row")" == "chat" ]]
-    [[ "$(cut -d'|' -f34 <<< "$row")" == "1234" ]]
-    [[ "$(cut -d'|' -f39 <<< "$row")" == "64" ]]
+    [[ "$(cut -d'|' -f34 <<< "$row")" == "chat" ]]
+    [[ "$(cut -d'|' -f35 <<< "$row")" == "1234" ]]
+    [[ "$(cut -d'|' -f40 <<< "$row")" == "64" ]]
     # Header == the ONE definition, not a stale copy.
     [[ "$(head -1 "$new")" == "$LLM_REGISTRY_HEADER" ]]
 }
@@ -542,6 +542,65 @@ __row39() {  # <num> <file> <ctx> <tps> <workload> <ttft> <repeat_last_n>
     [ "$status" -eq 1 ]
 }
 
+@test "model scan: a dspark- draft head is recognised and skipped" {
+    # Criterion: moeru-ai/Verre-26B-A3B-Preview-1129-GGUF's card lists
+    # `dspark-Verre-26B-A3B-Preview-1129-Q8_0.gguf` as a "Recommended draft — DSpark
+    # speculative decoding" and passes it with `-md`, beside the model — it is not a model.
+    # Its arch is the TARGET's (`inkling2_loop`) and its name carries neither `mtp-` nor
+    # `dflash`, so neither existing arm sees it; without this arm the scan registers a
+    # 0.38 GiB draft as a second chat row for the same weights.
+    run __model_is_draft_head "dspark-Verre-26B-A3B-Preview-1129-Q8_0.gguf"
+    [ "$status" -eq 0 ]
+    run __model_is_draft_head "/store/active/dspark-Verre-26B-A3B-Preview-1129-BF16.gguf"
+    [ "$status" -eq 0 ]
+    # Controls, from the same card: the weights its Selection section names as THE model
+    # (text-only -> MXFP4_MOE, or the Q4_K_M fallback) are models, and their arch is not a
+    # draft arch.
+    run __model_is_draft_head "Verre-26B-A3B-Preview-1129-MXFP4_MOE.gguf" "inkling2_loop"
+    [ "$status" -eq 1 ]
+    run __model_is_draft_head "Verre-26B-A3B-Preview-1129-Q4_K_M.gguf" "inkling2_loop"
+    [ "$status" -eq 1 ]
+}
+
+@test "model scan: a draft head whose NAME says nothing is caught by its ARCH" {
+    # Measured 2026-11-23: NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf is a
+    # 1.26 GiB `dflash` draft whose basename carries neither `mtp-` nor `dflash`, so the
+    # name-only predicate let it register as row 7 — a chat row that can never load, and one
+    # `--all-but-done` would have swept.  The second argument is what catches it.
+    run __model_is_draft_head "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf" "dflash"
+    [ "$status" -eq 0 ]
+    # EAGLE-3 drafts are a draft architecture too, and their basename need not say so either.
+    run __model_is_draft_head "Qwen3-4B-4bit.gguf" "eagle3"
+    [ "$status" -eq 0 ]
+    # Controls: a chat model's arch is not a draft arch, and an EMPTY arch must not match.
+    run __model_is_draft_head "Qwen3.8-27B-UD-Q4_K_M.gguf" "qwen35"
+    [ "$status" -eq 1 ]
+    run __model_is_draft_head "Qwen3.8-27B-UD-Q4_K_M.gguf" ""
+    [ "$status" -eq 1 ]
+}
+
+@test "model scan: a draft head recognised only by its ARCH does not become a row" {
+    # The call-site half of the case above.  `__model_is_draft_head` gaining an arch arm is a
+    # claim until the scan passes the arch through, which is why this drives `__model_scan`.
+    truncate -s 400M "$LLAMA_MODEL_DIR/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf"
+    truncate -s 400M "$LLAMA_MODEL_DIR/Qwen3.8-27B-UD-Q4_K_M.gguf"
+    __gguf_metadata() {
+        case "$1" in
+            *LiLiCorr*) printf 'NVIDIA Nemotron 3.5 Super VL 120B A12B NVFP4 LiLiCorr|dflash|1|4096|32\n' ;;
+            *)          printf 'Qwen3.8-27B|qwen35|65|262144|32\n' ;;
+        esac
+    }
+
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+
+    # Exactly one row: the chat model.  The draft head is not a model.
+    [ "$(awk -F'|' '$1 ~ /^[0-9]+$/ {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
+        || { echo "expected one row, got:"; grep -v '^#' "$LLM_REGISTRY"; return 1; }
+    [ "$(awk -F'|' '$3 ~ /LiLiCorr/ {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 0 ] \
+        || { echo "the draft head registered as a model:"; grep -F 'LiLiCorr' "$LLM_REGISTRY"; return 1; }
+}
+
 @test "model scan: a projector beside its weights does not become a row" {
     truncate -s 400M "$LLAMA_MODEL_DIR/Qwen3.8-27B-BF16-00001-of-00002.gguf"
     truncate -s 400M "$LLAMA_MODEL_DIR/Qwen3.8-27B-BF16-00002-of-00002.gguf"
@@ -585,19 +644,19 @@ __row39() {  # <num> <file> <ctx> <tps> <workload> <ttft> <repeat_last_n>
     __llm_autotune_profile_save "${_args[@]}" "0.9.0-dev (build 166, commit 3ed7284f2)"
     local row
     row=$(awk -F'|' '$3 == "beta.gguf" {print; exit}' "$LLM_REGISTRY")
-    [ "$(cut -d'|' -f46 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
-    [ -z "$(cut -d'|' -f47 <<< "$row")" ]
+    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
+    [ -z "$(cut -d'|' -f48 <<< "$row")" ]
 
     # A re-bench under a DIFFERENT build: col 46 moves, col 47 remembers what it replaced.
     __llm_autotune_profile_save "${_args[@]}" "0.9.1-dev (build 170, commit aaaaaaa)"
     row=$(awk -F'|' '$3 == "beta.gguf" {print; exit}' "$LLM_REGISTRY")
-    [ "$(cut -d'|' -f46 <<< "$row")" = "0.9.1-dev (build 170, commit aaaaaaa)" ]
-    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
+    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.1-dev (build 170, commit aaaaaaa)" ]
+    [ "$(cut -d'|' -f48 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
 
     # The same build again: col 47 must NOT be rewritten to the current value.
     __llm_autotune_profile_save "${_args[@]}" "0.9.1-dev (build 170, commit aaaaaaa)"
     row=$(awk -F'|' '$3 == "beta.gguf" {print; exit}' "$LLM_REGISTRY")
-    [ "$(cut -d'|' -f47 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
+    [ "$(cut -d'|' -f48 <<< "$row")" = "0.9.0-dev (build 166, commit 3ed7284f2)" ]
 }
 
 @test "sharded lifecycle: __model_row_files resolves all shards of a split row, and single files unchanged" {
@@ -659,9 +718,10 @@ exit 0
 STUB
     cat > "$TMPDIR_BATS/bin/llm-pull" <<'STUB'
 #!/usr/bin/env bash
-printf '%s|%s\n' "$1" "$2" > "$LLM_MODELS_DIR/.pull-recorded"
-truncate -s 400M "$LLM_MODELS_DIR/Split-New-00001-of-00002.gguf"
-truncate -s 400M "$LLM_MODELS_DIR/Split-New-00002-of-00002.gguf"
+printf '%s|%s|%s\n' "$1" "$2" "${LLM_PULL_TARGET:-}" > "$LLM_MODELS_DIR/.pull-recorded"
+mkdir -p "$LLM_MODELS_DIR/${LLM_PULL_TARGET:-.}"
+truncate -s 400M "$LLM_MODELS_DIR/${LLM_PULL_TARGET:-.}/Split-New-00001-of-00002.gguf"
+truncate -s 400M "$LLM_MODELS_DIR/${LLM_PULL_TARGET:-.}/Split-New-00002-of-00002.gguf"
 STUB
     chmod +x "$TMPDIR_BATS/bin/hf" "$TMPDIR_BATS/bin/llm-pull"
     PATH="$TMPDIR_BATS/bin:$PATH"
@@ -669,10 +729,11 @@ STUB
 
     run __model_download "unsloth/Split-New-GGUF:Q8_0/Split-New-00001-of-00002.gguf"
     [ "$status" -eq 0 ]
-    [ "$(cat "$LLAMA_MODEL_DIR/.pull-recorded")" = "unsloth/Split-New-GGUF|Q8_0/Split-New-*-of-00002.gguf" ]
-    [ -f "$LLAMA_MODEL_DIR/Split-New-00001-of-00002.gguf" ]
-    [ -f "$LLAMA_MODEL_DIR/Split-New-00002-of-00002.gguf" ]
-    [ "$(awk -F'|' '$3 == "Split-New-00001-of-00002.gguf" {print $4}' "$LLM_REGISTRY")" = "0.8G" ]
+    # <model>/<QUANT> is derived once and handed to llm-pull; the file lands inside it.
+    [ "$(cat "$LLAMA_MODEL_DIR/.pull-recorded")" = "unsloth/Split-New-GGUF|Q8_0/Split-New-*-of-00002.gguf|Split-New/Q8_0" ]
+    [ -f "$LLAMA_MODEL_DIR/Split-New/Q8_0/Split-New-00001-of-00002.gguf" ]
+    [ -f "$LLAMA_MODEL_DIR/Split-New/Q8_0/Split-New-00002-of-00002.gguf" ]
+    [ "$(awk -F'|' '$3 == "Split-New/Q8_0/Split-New-00001-of-00002.gguf" {print $4}' "$LLM_REGISTRY")" = "0.8G" ]
 }
 
 # ---------------------------------------------------------------------------
@@ -772,4 +833,125 @@ HARNESS
     # The surviving row takes the deleted row's number, and the untouched fixture rows keep theirs.
     [ "$(awk -F'|' '$3 == "dup.gguf" {print $1}' "$LLM_REGISTRY")" = "4" ]
     [ "$(awk -F'|' '$3 == "gamma.gguf" {print $1}' "$LLM_REGISTRY")" = "3" ]
+}
+
+@test "model scan: an in-flight download is skipped, an old file is not" {
+    # LLM_SCAN_WRITE_GUARD_SEC (11e v173): a *.gguf whose mtime is inside the window is
+    # probably an `hf download --local-dir` still writing — registering it produces a
+    # row for a file that keeps changing under the registry (measured need 2026-12-08:
+    # a 4-shard Qwen3-Coder-Next download was live in active/ during a scan).  BATS
+    # forces the knob to 0 at the 01-constants chokepoint, so this test sets it itself.
+    # A second, aged file keeps the scan non-empty: with every candidate skipped the
+    # scan refuses on "No models found" before the guard's own verdict can be read.
+    truncate -s 400M "$LLAMA_MODEL_DIR/steady.gguf"
+    touch -d '2 hours ago' "$LLAMA_MODEL_DIR/steady.gguf"
+    truncate -s 400M "$LLAMA_MODEL_DIR/fresh.gguf"
+    __gguf_metadata() { printf 'Meta|qwen2|40|8192|8\n'; }
+
+    LLM_SCAN_WRITE_GUARD_SEC=3600
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [[ "$output" == *"possibly in-flight fresh.gguf"* ]] \
+        || { echo "the in-flight skip was not logged: $output"; return 1; }
+    [ "$(awk -F'|' '$3 == "fresh.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 0 ] \
+        || { echo "an in-flight file was registered"; return 1; }
+    [ "$(awk -F'|' '$3 == "steady.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
+        || { echo "the aged control was not registered"; return 1; }
+
+    # The same file once its mtime ages out registers normally — the guard is a window,
+    # not a blacklist.
+    touch -d '2 hours ago' "$LLAMA_MODEL_DIR/fresh.gguf"
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [ "$(awk -F'|' '$3 == "fresh.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
+        || { echo "an aged file was still skipped"; return 1; }
+}
+
+@test "model scan: routine skips are ONE counted line, not a line per file" {
+    # Measured 2026-12-11: a HuggingFace snapshot tree produced 46 "Skipping" lines —
+    # one per tokenizer/floor/projector/draft file — and buried the 3 models found.
+    # What this case would catch: a skip that silently vanishes (the count must still
+    # appear) and a per-file line coming back with it.
+    truncate -s 1M "$LLAMA_MODEL_DIR/tiny-a.gguf"
+    truncate -s 1M "$LLAMA_MODEL_DIR/tiny-b.gguf"
+    truncate -s 400M "$LLAMA_MODEL_DIR/mmproj-BF16.gguf"
+    truncate -s 400M "$LLAMA_MODEL_DIR/keeper.gguf"
+    __gguf_metadata() { printf 'Keeper|qwen2|40|8192|8\n'; }
+
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    [[ "$output" == *"3 non-model files — 2 under the 300 MB floor, 1 projector"* ]] \
+        || { echo "the grouped skip line was not printed: $output"; return 1; }
+    [[ "$output" != *"tiny-a.gguf"* ]] \
+        || { echo "a per-file skip line came back: $output"; return 1; }
+    # The summary must never turn into "skipped silently": the model itself still registers.
+    [ "$(awk -F'|' '$3 == "keeper.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
+        || { echo "the keeper did not register"; return 1; }
+}
+
+@test "model scan --dry-run reports the diff and writes nothing" {
+    # The dry-run builds the would-be registry, diffs it against the live one on the
+    # `file` column, and returns before the backup/write/archive steps.
+    truncate -s 400M "$LLAMA_MODEL_DIR/newcomer.gguf"
+    __gguf_metadata() { printf 'Newcomer|qwen2|40|8192|8\n'; }
+    local before
+    before=$(cksum "$LLM_REGISTRY")
+
+    run __model_scan --dry-run
+    [ "$status" -eq 0 ] || { echo "dry-run failed: $output"; return 1; }
+    [[ "$output" == *"+1 new"* && "$output" == *"nothing written"* ]] \
+        || { echo "the diff summary was not printed: $output"; return 1; }
+    [[ "$output" == *"newcomer.gguf"* ]] \
+        || { echo "the addition was not named: $output"; return 1; }
+    [ "$(cksum "$LLM_REGISTRY")" = "$before" ] \
+        || { echo "the registry changed under --dry-run"; return 1; }
+    # ...and the registry still lacks the row a real scan would have added.
+    [ "$(awk -F'|' '$3 == "newcomer.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 0 ] \
+        || { echo "--dry-run registered the model anyway"; return 1; }
+}
+
+@test "model scan: a rescan carries columns 41-51 (meas_*, engram) from the previous row" {
+    # The prev-row read used to stop at col 40 and rely on the remap pass to restore
+    # 41-51; it now binds them explicitly so a failed remap cannot silently drop the
+    # verdict and engram columns.  Sentinel values pin the carry, not the values.
+    local gguf="$LLAMA_MODEL_DIR/carry.gguf"
+    truncate -s 400M "$gguf"
+    __gguf_metadata() { printf 'Carry|qwen2|40|8192|8\n'; }
+    # A 51-field row for carry.gguf: cols 41-51 are meas_load|meas_n|meas_spread|
+    # meas_drift|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|
+    # moe_placement|engram — sentinels MARKER41..MARKER51 make a dropped column visible.
+    awk -F'|' -v OFS='|' 'BEGIN {
+        print "#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_n_max|spec_ngl|spec_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread|meas_drift|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram"
+        n=split("1|Carry|carry.gguf|2.0G|Q4_K_M/q8_0|qwen2|24|131072|65536|10|1024|256|1|256|llama_server|auto|on|50.0|yes|no|no|900.0|4096|512|128|55.0|950.0|ngram||8|||0|chat|1000|4096|8|1200|1.1|256", a, "|")
+        row=a[1]
+        for (i=2;i<=n;i++) row=row "|" a[i]
+        for (i=41;i<=50;i++) row=row "|MARKER" i
+        print row "|ENGRAM-SENTINEL"
+    }' > "$LLM_REGISTRY"
+
+    run __model_scan
+    [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
+    local carried
+    carried=$(awk -F'|' '$3 == "carry.gguf" {print $41"|"$45"|"$51}' "$LLM_REGISTRY")
+    [ "$carried" = "MARKER41|MARKER45|ENGRAM-SENTINEL" ] \
+        || { echo "cols 41-51 did not carry: got '$carried'"; grep 'carry.gguf' "$LLM_REGISTRY"; return 1; }
+}
+
+@test "the embedding classifier survives pipefail (tac-exec's shell option)" {
+    # Measured 2026-12-11: `dd if=… | grep -qa pooling_type` under `set -o pipefail`
+    # returned dd's 141 when grep exited at the first match (SIGPIPE), so EVERY embedding
+    # export read as "not an embedding" — tac-exec's scan registered harrier-oss-v1-0.6b as
+    # a chat row while the same scan from a plain shell skipped it.  What this case would
+    # catch: the classifier reading "chat" for a file that declares the pooling key.
+    local src
+    src="$(sed -n '/^function __model_is_embedding()/,/^}/p' "$REPO_ROOT/scripts/11e-llm-model.sh")"
+    local emb="$BATS_TEST_TMPDIR/emb.gguf" chat="$BATS_TEST_TMPDIR/chat.gguf"
+    printf 'GGUF\0pooling_type\0last' > "$emb"
+    printf 'GGUF\0qwen3\0chat' > "$chat"
+
+    run bash -c "set -o pipefail; $src; __model_is_embedding '$emb' qwen3"
+    [ "$status" -eq 0 ] || { echo "an embedding export read as chat under pipefail"; return 1; }
+
+    run bash -c "set -o pipefail; $src; __model_is_embedding '$chat' qwen3"
+    [ "$status" -eq 1 ] || { echo "a chat model was misread as an embedding"; return 1; }
 }

@@ -125,21 +125,24 @@ RETRY_EOF
     _row() {
         local n="$1" f="$2" tps="$3" cert="$4" p2="$5" i out=""
         out="$n|m|$f"
-        for i in 4 5 6 7 8 9 10 11 12 13 14 15 16; do out+="|0"; done
-        out+="|$tps|$cert"
-        for i in 19 20 21 22 23 24; do out+="|0"; done
-        out+="|$p2"
+        # 4-8 = size_gb, quant_cache, arch, gpu_layers, gguf_ctx
+        for i in 4 5 6 7 8; do out+="|0"; done
+        # 9-17 = ctx, threads, batch, ubatch, parallel, fit, backend, mmap, flash
+        for i in 9 10 11 12 13 14 15 16 17; do out+="|0"; done
+        out+="|$tps|$cert"   # 18 tps, 19 autotuned
+        for i in 20 21 22 23 24 25; do out+="|0"; done
+        out+="|$p2"          # 26 p2_tps
         printf '%s\n' "$out"
     }
-    # _row stops at column 25, i.e. the PRE-PROVENANCE shape, whose meas_state is EMPTY —
-    # and an empty state is NOT owed on its own (v21).  This variant fills columns 26-43
-    # and pins meas_state (column 44), for the v21 criterion that selects an INDICATIVE row.
+    # _row stops at column 26, i.e. the PRE-PROVENANCE shape, whose meas_state is EMPTY —
+    # and an empty state is NOT owed on its own (v21).  This variant fills columns 27-44
+    # and pins meas_state (column 45), for the v21 criterion that selects an INDICATIVE row.
     _row_state() {
         local state="$1"
         shift
         _row "$@" | awk -F'|' -v s="$state" '
             BEGIN { OFS = "|" }
-            { for (i = NF + 1; i <= 43; i++) $i = "0"; $44 = s; print }
+            { for (i = NF + 1; i <= 44; i++) $i = "0"; $45 = s; print }
         '
     }
     {
@@ -157,6 +160,40 @@ RETRY_EOF
 
 teardown() {
     [[ -n "${SANDBOX:-}" ]] && rm -rf "$SANDBOX"
+}
+
+@test "autotune-resume: a stored plan naming a row that has since certified is narrowed, not replayed" {
+    # Measured 2026-12-16: row 4 was in the plan as untuned when a run started; it certified
+    # during that run; the stored plan still named it, so the replay re-ran the same model for
+    # 15 more cycles and failed.  `derive_rows` would never have selected it — the replay path
+    # never asked.
+    # Fails if: run_plan hands a completed row to the entry point again, or narrows away the row
+    # that is still owed (a filter that dropped everything would otherwise pass).
+    printf '%s\n' 'certified.gguf' 'uncertified.gguf' > "$TAC_RESUME_PLAN"
+
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 0 ]
+
+    # The completed row is named as dropped, so a skip cannot read as a silent loss.
+    [[ "$output" == *"plan row certified.gguf"*"already done"* ]]
+    # It reached the entry point exactly once, with the OWED row only.
+    [ "$(wc -l < "$ARGV_LOG")" -eq 1 ]
+    grep -qx 'uncertified.gguf' "$ARGV_LOG"
+    ! grep -qx 'certified.gguf' "$ARGV_LOG"
+}
+
+@test "autotune-resume: a stored plan that names only completed rows reports the campaign complete" {
+    # The other half of the same rule: when nothing owed remains, the plan is REMOVED and the run
+    # says so — it does not hand an empty list to the entry point and fail as "nothing runnable".
+    # Fails if: the narrowing leaves the plan in place, or the entry point is called with no rows.
+    printf '%s\n' 'certified.gguf' > "$TAC_RESUME_PLAN"
+
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 0 ]
+
+    [[ "$output" == *"only completed rows"*"nothing to resume"* ]]
+    [ ! -f "$TAC_RESUME_PLAN" ]
+    [ ! -s "$ARGV_LOG" ] || { echo "the entry point ran with: $(cat "$ARGV_LOG")"; return 1; }
 }
 
 @test "autotune-resume: with no plan a boot does nothing, says so, and calls nothing" {
@@ -261,15 +298,18 @@ teardown() {
     : > "$TAC_RESUME_MODEL_DIR/scope-owed.gguf"
     : > "$TAC_RESUME_MODEL_DIR/scope-done.gguf"
 
-    # A 44-column row, so the meas_state axis the v6 rule reads actually exists.  The shared `_row`
-    # helper builds 25 fields, which is why the older fixture could not exercise that branch.
+    # A 50-column row, so the meas_state axis the v6 rule reads actually exists.  The shared
+    # `_row` helper builds 26 fields, which is why the older fixture could not exercise that branch.
     _row44() { # <n> <file> <cert> <meas_state>
         local n="$1" f="$2" c="$3" m="$4" i out=""
         out="$n|m|$f"
-        for i in 4 5 6 7 8 9 10 11 12 13 14 15 16; do out+="|0"; done
-        out+="|4.00|$c"
-        for i in 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43; do out+="|0"; done
-        out+="|$m"
+        # 4-8 = size_gb, quant_cache, arch, gpu_layers, gguf_ctx
+        for i in 4 5 6 7 8; do out+="|0"; done
+        # 9-17 = ctx, threads, batch, ubatch, parallel, fit, backend, mmap, flash
+        for i in 9 10 11 12 13 14 15 16 17; do out+="|0"; done
+        out+="|4.00|$c"      # 18 tps, 19 autotuned
+        for i in 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44; do out+="|0"; done
+        out+="|$m"           # 45 meas_state
         printf '%s\n' "$out"
     }
     {
@@ -331,6 +371,26 @@ teardown() {
     [[ "$output" == *"resuming 1 row(s)"* ]]
     [ "$(wc -l < "$ARGV_LOG")" -eq 1 ]
     grep -q '^uncertified.gguf$' "$ARGV_LOG"
+}
+
+@test "autotune-resume: a plan row given as a NUMBER resolves to its file and RUNS" {
+    # Measured 2026-12-04 00:11Z: the unit failed with "nothing runnable" while a live chunk
+    # measured row 1 at 3.49 tps.  The plan held NUMBERS (`1 5 13 15 16 17`) -- which
+    # autotune-model.sh's caller contract accepts and the batch was launched with -- and the
+    # reader tested `-f $MODEL_DIR/$_row` on a number, so all six read "no such model file"
+    # and dropped.  The models were present the whole time.  The other arms above write
+    # FILENAMES into the plan, so none of them could see this: a fixture that only ever
+    # holds the shape the reader already handles proves nothing about the shape it does not.
+    printf '1\n2\n' > "$TAC_RESUME_PLAN"
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 0 ]
+    # The number resolves to its file NAME, and the model is handed to the entry point.
+    [[ "$output" == *"resuming 2 row(s)"* ]]
+    [ "$(wc -l < "$ARGV_LOG")" -eq 2 ]
+    grep -q '^uncertified.gguf$' "$ARGV_LOG"
+    grep -q '^flagged.gguf$' "$ARGV_LOG"
+    # The number the registry still names is NOT reported as a gone file.
+    [[ "$output" != *"no such model file"* ]]
 }
 
 @test "autotune-resume: nothing runnable fails, names the count, and KEEPS the plan" {
@@ -592,9 +652,13 @@ EOS
 
 @test "autotune-resume: a CI job on this box PAUSES the loop rather than being cancelled" {
     printf 'uncertified.gguf\nflagged.gguf\n' > "$TAC_RESUME_PLAN"
+    # These rows are OWED BY STATE, not merely by name: `_row` stops before the provenance
+    # columns, so meas_state is EMPTY and `autotuned=yes` would make both terminal — and since
+    # v38 a stored plan is narrowed to what is still owed, which would empty it before the PAUSE
+    # could be observed.  `indicative` is the state the plan's own derivation keeps (v21).
     {
-        _row 1 uncertified.gguf 2.00 yes 1.00
-        _row 2 flagged.gguf     1.00 yes 5.00
+        _row_state indicative 1 uncertified.gguf 2.00 yes 1.00
+        _row_state indicative 2 flagged.gguf     1.00 yes 5.00
     } > "$TAC_RESUME_REGISTRY"
     printf '4\n' > "$ENTRY_RC_FILE"
     _write_ci_workers 2
@@ -768,7 +832,7 @@ EOS
     [[ "$output" == *"meas_state=unacceptable"* ]]
     # Terminal: the row leaves the plan, so the remainder is EMPTY and nothing is armed.
     [[ "$output" == *"remainder is EMPTY"* ]]
-    [ "$(awk -F'|' '$1==1{print $44}' "$TAC_RESUME_REGISTRY")" = "unacceptable" ]
+    [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "unacceptable" ]
     ! grep -q '^capped.gguf$' "$TAC_RESUME_PLAN" 2>/dev/null
     [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 3 ]
     [ ! -e "$RESTART_ARGV" ] || ! grep -q '^--restart$' "$RESTART_ARGV"
@@ -786,7 +850,7 @@ EOS
     run "$SCRIPT" 2>&1
     [ "$status" -eq 0 ]
     [[ "$output" == *"still owed: 1 row(s)"* ]]
-    [ "$(awk -F'|' '$1==1{print $44}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
+    [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
     [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 2 ]
     grep -q '^--restart$' "$RESTART_ARGV"
 }
@@ -833,6 +897,30 @@ EOS
     [ "$status" -eq 0 ]
     [[ "$output" == *"nothing to plan"* ]]
     [ ! -e "$TAC_RESUME_PLAN" ]
+}
+
+@test "autotune-resume: rc 7 and rc 5 pause without charging apply_indicative_cap (F13)" {
+    { _row_state indicative 1 one.gguf 25.00 yes 25.00; } > "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/one.gguf"
+    printf 'one.gguf\n' > "$TAC_RESUME_PLAN"
+    printf 'one.gguf 1\n' > "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak"
+
+    printf '7\n' > "$ENTRY_RC_FILE"
+    : > "$RETRY_ARGV"
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 4 ]
+    grep -qx 'one.gguf' "$TAC_RESUME_PLAN"
+    [ -s "$RETRY_ARGV" ]
+    [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 1 ]
+    [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
+
+    printf '5\n' > "$ENTRY_RC_FILE"
+    : > "$RETRY_ARGV"
+    run "$SCRIPT" 2>&1
+    [ "$status" -eq 4 ]
+    grep -qx 'one.gguf' "$TAC_RESUME_PLAN"
+    [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 1 ]
+    [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
 }
 
 # end of file

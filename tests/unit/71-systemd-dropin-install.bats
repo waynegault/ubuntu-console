@@ -28,6 +28,12 @@ setup() {
     FAKE_HOME="$BATS_TEST_TMPDIR/home"
     STUB_DIR="$BATS_TEST_TMPDIR/stubs"
     mkdir -p "$FAKE_HOME" "$STUB_DIR"
+    # A runner drop-in is installed only where its unit is (install.sh v1.23), so the search
+    # path is pinned to an EMPTY directory here: without that the answer would be this box's
+    # own /etc/systemd/system, and the cases below would assert the machine they run on.
+    UNIT_DIR="$BATS_TEST_TMPDIR/units"
+    mkdir -p "$UNIT_DIR"
+    export TAC_UNIT_DIRS="$UNIT_DIR"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB_DIR/systemctl"
     printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_DIR/sudo"
     chmod +x "$STUB_DIR/systemctl" "$STUB_DIR/sudo"
@@ -101,20 +107,83 @@ run_installer() {
     done
     [ "$found" -eq 0 ]
 
-    # The fix: the declared destinations exist, as links into this repo.
-    [ -L "$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf" ]
-    [ "$(readlink -f "$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf")" \
-        = "$REPO_ROOT/systemd/openclaw-node-stop-budget.conf" ]
-    [ -L "$FAKE_HOME/.config/systemd/user/graphify-mcp-investigator.service.d/90-cpu-affinity.conf" ]
-    [ -L "$FAKE_HOME/.config/systemd/user/autotune-resume.service.d/quiet-fleet.conf" ]
+    # The fix: the declared destinations exist, as REAL COPIES of the source.
+    # Not links — OpenClaw's service installer refuses to rewrite a service
+    # definition it finds behind one (SERVICE_DEFINITION_UNKNOWN: [symlink],
+    # measured 2026-11-22 on openclaw-gateway.service.d/50-oom-score.conf), so
+    # `openclaw gateway install --force` cannot proceed while a drop-in is a link.
+    [ -f "$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf" ]
+    [ ! -L "$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf" ]
+    cmp -s "$REPO_ROOT/systemd/openclaw-node-stop-budget.conf" \
+        "$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf"
+    [ -f "$FAKE_HOME/.config/systemd/user/autotune-resume.service.d/quiet-fleet.conf" ]
+    [ ! -L "$FAKE_HOME/.config/systemd/user/autotune-resume.service.d/quiet-fleet.conf" ]
 
     # Units are still linked — the skip must not have swallowed the unit loop.
     [ -L "$FAKE_HOME/.config/systemd/user/openclaw-refresh-keys.service" ]
 
-    # Root-owned destinations are NOT written when sudo cannot be had, and the exact
-    # command is printed instead — a silent skip would leave the runners unpinned.
-    [ ! -e "$FAKE_HOME/.config/systemd/user/actions.runner.waynegault-ubuntu-console.wsl-console-1.service.d" ]
-    [[ "$output" == *"/etc/systemd/system/actions.runner.waynegault-ubuntu-console.wsl-console-1.service.d/90-cpu-isolation.conf"* ]]
+    # Root-owned destinations are NOT written when sudo cannot be had.  The main output no
+    # longer dumps the commands — they moved behind `--print-sudo` on 2026-12-07, because a
+    # wall of `sudo install` lines is paste-hostile in an interactive run — so the omission
+    # is named here and the exact command is asserted on THAT output.
+    #
+    # The runner drop-ins are NOT in that output any more (v1.23): no runner unit exists in
+    # the pinned search path, and a drop-in is only installed where its unit is. The skip is
+    # named in the main output, with the unit, so a box that loses its runner drop-in can see
+    # why. `user@1000.service` is not a runner declaration, so it stays listed unconditionally.
+    [ ! -e "$FAKE_HOME/.config/systemd/user/actions.runner.waynegault-ubuntu-console.wsl-console-x64.service.d" ]
+    [[ "$output" == *"system drop-ins NOT installed"* ]]
+    [[ "$output" == *"actions.runner.waynegault-ubuntu-console.wsl-console-x64.service - unit not on this box"* ]]
+    run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="intel-xe-cuda" \
+        bash "$REPO_ROOT/install.sh" --print-sudo
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"/etc/systemd/system/actions.runner."* ]]
+    [[ "$output" == *"/etc/systemd/system/user@1000.service.d/zz-openclaw-stop-timeout.conf"* ]]
+}
+
+@test "a runner drop-in is installed on the box that has the unit, and only for that unit" {
+    # The Dell carries the X64 runners; this box has none. Point the search path at a
+    # directory holding exactly one of the three declared runner units: that drop-in is
+    # announced, the other two are not, and the skip names them.
+    touch "$UNIT_DIR/actions.runner.waynegault-investigator.wsl-nightly.service"
+    run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="intel-xe-cuda" \
+        bash "$REPO_ROOT/install.sh" --print-sudo
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"/etc/systemd/system/actions.runner.waynegault-investigator.wsl-nightly.service.d/90-cpu-isolation.conf"* ]]
+    [[ "$output" != *"wsl-console-x64.service.d"* ]]
+    [[ "$output" != *"wsl-investigator.service.d"* ]]
+}
+
+# Measured 2026-12-11 on asus-n1n-rtx-spark: llama-cuda-qwen3coder-30b-chat was
+# still ENABLED and took the card at login beside Qwen4, though the host conf has
+# kept it out of LLAMA_LANE_SPECS since 2026-12-09 ("start it by hand only after
+# stopping Qwen4").  Linking a unit is not a start decision; the enabled set has
+# to follow the box profile.  What this case would catch: an installer that arms
+# the primary lane but leaves a stale lane armed beside it.
+@test "lane autostart: a profile lane outside the table is disabled, table lanes are not" {
+    local _log="$BATS_TEST_TMPDIR/systemctl.log"
+    : > "$_log"
+    cat > "$STUB_DIR/systemctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$_log"
+exit 0
+STUB
+    chmod +x "$STUB_DIR/systemctl"
+
+    run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
+        bash "$REPO_ROOT/install.sh"
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+
+    grep -q 'disable llama-cuda-qwen3coder-30b-chat.service' "$_log" \
+        || { echo "the unlisted lane was not disabled"; return 1; }
+    [[ "$output" == *"llama-cuda-qwen3coder-30b-chat.service - disabled"* ]] \
+        || { echo "out: $output"; return 1; }
+    # A lane the profile DOES name keeps its boot state: the primary and the
+    # always-on embedding lane are never disabled by this pass.
+    ! grep -q 'disable llama-cuda-qwen4-35b-a3b-chat.service' "$_log" \
+        || { echo "the primary lane was disabled"; return 1; }
+    ! grep -q 'disable llama-cuda-qwen3embedding-embed.service' "$_log" \
+        || { echo "the always-on embedding lane was disabled"; return 1; }
 }
 
 @test "drop-in install: a stray an older install created is removed, an operator's file is not" {
@@ -130,4 +199,24 @@ run_installer() {
     [ ! -L "$FAKE_HOME/.config/systemd/user/cpu-affinity-0-7.conf" ]
     [[ "$output" == *"removed stray"* ]]
     [ -f "$FAKE_HOME/.config/systemd/user/mine.conf" ]
+}
+
+# The defect this case names (measured 2026-11-22): every earlier install left the
+# gateway's drop-ins as links, and OpenClaw's own installer then refused to proceed
+# at all — so the box could not be re-installed while that link stood. A re-run has
+# to REPLACE a link at the destination with a real file, and must not write through
+# the link into the repo source on the way.
+@test "drop-in install: an existing link at the destination is replaced, not written through" {
+    local dest="$FAKE_HOME/.config/systemd/user/openclaw-node.service.d/10-stop-budget.conf"
+    mkdir -p "$(dirname "$dest")"
+    ln -sfn "$REPO_ROOT/systemd/openclaw-node-stop-budget.conf" "$dest"
+
+    run_installer
+    [ "$status" -eq 0 ]
+
+    # Still a link means the installer wrote THROUGH it: openclaw would refuse the
+    # service definition, and the "copy" would in fact be the repo source.
+    [ ! -L "$dest" ]
+    [ -f "$dest" ]
+    cmp -s "$REPO_ROOT/systemd/openclaw-node-stop-budget.conf" "$dest"
 }

@@ -155,7 +155,7 @@ stub_uname() {
     ! grep -q '^ConditionArchitecture=' "$REPO_ROOT/systemd/llama-cpu-qwen25-3b-chat.service"
 }
 
-@test "the lane table for intel-xe-cuda keeps all five lanes" {
+@test "the lane table for intel-xe-cuda keeps its own three lanes" {
     # Control for the profile below: on intel-xe-cuda the table must be unchanged,
     # because `model lanes` and the cache sampler read it.
     #
@@ -170,13 +170,24 @@ stub_uname() {
     run env -u LLAMA_LANE_SPECS bash -c 'LLM_HOST_PROFILE=intel-xe-cuda source "$1"; printf "%s\n" "$LLAMA_LANE_SPECS"' \
         _ "$REPO_ROOT/scripts/01-constants.sh"
     [ "$status" -eq 0 ]
-    [ "$(printf '%s\n' "$output" | grep -c .)" -eq 5 ]
-    [[ "$output" == *"18084"* ]]
+    # NAMED, NOT COUNTED (2026-12-15).  The duplicate Xe lane retired in 5d9e27ed (the primary
+    # moved to the CUDA card, the same model's Xe copy left), and this pin still asserted a
+    # four-lane table — a correct retirement reported as a defect.  The sibling arm64 case
+    # already names its lanes for this reason; the newline count is kept only as a floor so an
+    # empty table cannot satisfy the names below.
+    [ "$(printf '%s\n' "$output" | grep -c .)" -ge 3 ]
+    [[ "$output" == *"llama-cuda-llama32-3b-chat.service|18081"* ]]
+    [[ "$output" == *"llama-xe-embeddinggemma-embed.service|18080"* ]]
+    [[ "$output" == *"llama-xe-minicpm5-1b-chat.service|18083"* ]]
+    [[ "$output" != *"llama-xe-"*"18085"* ]]
+    # The CPU tier was retired on 2026-12-04.  Catches: the dead lane reappearing in the
+    # table, which would put it back under the watchdog's 5-minute restart loop.
+    [[ "$output" != *"18084"* ]]
 }
 
 @test "the arm64 box's profile declares its own lanes, not this box's" {
     # Criterion: each box's lane table is its own.  The arm64 box serves only CUDA lanes
-    # (Qwen3-Coder-30B chat, embeddinggemma embeddings, and the 3B measurement lane added
+    # (Qwen4-35B-A3B chat, embeddinggemma embeddings, and the 3B measurement lane added
     # 2026-11-13); it must not claim this box's Xe/CPU units, whose model files do not
     # exist there.
     #
@@ -186,13 +197,24 @@ stub_uname() {
     # that key outranks the arch/CUDA/render facts, so without it this case passes only
     # on a box whose CPU string matches the profile (measured 2026-11-11: the CI runner
     # read a generic CPU and detection reported "no profile matches").
+    #
+    # THE RECORDED OVERRIDE FILE IS BYPASSED, or this case judges the RUNNER instead of the
+    # profile (measured 2026-12-02 on the XPS 15).  `tac_host_profile_selected` asks
+    # `~/.llm/host-profile` BEFORE detection, and this box records `intel-xe-cuda` there — so
+    # the simulated aarch64 facts were never read and the case compared the XPS's five-lane
+    # table against the arm64 one.  It passed on the ASUS only because that box's record
+    # happens to name the profile under test, which is the definition of a case that passes on
+    # one box: the assertion was about the arm64 PROFILE, and the ambient record answered it.
+    # 2026-12-02 before this line: "PROFILE=intel-xe-cuda" and five llama-xe-/cuda/cpu lanes;
+    # with it: "PROFILE=asus-n1n-rtx-spark" and the three CUDA lanes asserted below.
     run env -u LLAMA_LANE_SPECS -u TAC_HOST_PROFILE -u LLM_HOST_PROFILE \
         TAC_HOST_CPU_OVERRIDE="Cortex-X925" \
         TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        TAC_HOST_PROFILE_FILE="$BATS_TEST_TMPDIR/no-recorded-profile" \
         bash -c 'source "$1"; printf "%s\n" "$LLAMA_LANE_SPECS"' \
         _ "$REPO_ROOT/scripts/01-constants.sh"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"llama-cuda-qwen3coder-30b-chat.service|18087"* ]]
+    [[ "$output" == *"llama-cuda-qwen4-35b-a3b-chat.service|18091"* ]]
     [[ "$output" == *"llama-cuda-qwen3embedding-embed.service|18080"* ]]
     [[ "$output" != *"llama-xe-"* ]]
     [[ "$output" != *"llama-cpu-"* ]]

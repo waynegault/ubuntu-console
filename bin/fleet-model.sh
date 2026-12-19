@@ -1,6 +1,48 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 15
+#   v15 (2026-12-10): resolve SWEEP_PRIMARY AFTER tac_host_profile_apply (preserving any
+#     caller-supplied TAC_SWEEP_PRIMARY).  Previously SWEEP_PRIMARY bound before the profile
+#     loaded, so boot-time `fleet-model-reconcile.service` (which has no env.sh) saw the repo
+#     default `cheaper-inference/...` instead of the host profile's `TAC_SWEEP_PRIMARY` and
+#     missed a RED state on asus-n1n-rtx-spark.
+#   v14 (2026-12-10): `reconcile` DEFERS while a heavy job holds the card.  A live sweep
+#     holds a slot and sits on the sweep model by design, so reconciling it would restore
+#     the fleet underneath the measurement.  bin/heavy-job is the same question
+#     bin/llama-lane-retry.sh asks, in the same order.  Measured the same day: a finished
+#     `autotune-rows.sh` left that slot behind with the primary still on the sweep model,
+#     and `reconcile` restored it — so both sides of the boundary are real, and only the
+#     heavy-job flag separates them.
+#   v13 (2026-12-10): `reconcile` — the RED state, recovered at boot.  A reboot was found
+#     THREE times in one day with the fleet on the sweep model and the slot EMPTY (05:45,
+#     06:10, 15:51): the slot is written before the switch, so a restore that never
+#     completed leaves nothing to restore, `restore` refuses it, and only `status` named the
+#     recovery line for a human.  `reconcile` runs that line — the slot when there is one,
+#     the ruled baseline otherwise — and systemd/fleet-model-reconcile.service runs it at
+#     boot, enabled by install.sh beside this box's primary lane.
+#   v12 (2026-12-09): the fallback baseline moves to this box's new CUDA row,
+#     cuda-qwen4-35b-a3b/qwen4-35b-a3b.  The host profile declares it and this literal
+#     answers only when that profile cannot be read, so the two must not disagree; the
+#     serving lane moved to the Qwen4 unit in the same change-set.
+#   v11 (2026-12-08): a failed switch says WHY.  _set_primary discarded the writer's stderr
+#     (`>/dev/null 2>&1`), so on this box every sweep printed only "FAILED to set
+#     cheaper-inference/deepseek-v4.1-flash-1017 — the fleet will keep being denied the lane"
+#     while `openclaw` was answering "Unknown model provider cheaper-inference … Config was not
+#     changed": the provider id here is `cheaperinference-deepseek-flash`, and the fleet was
+#     already on that hosted lane, so the warning was a false alarm over a stale constant.  The
+#     id is now per box through the existing TAC_SWEEP_PRIMARY override (config/hosts.d), and
+#     the writer's own message reaches stderr.  No change to which lane is chosen.
+#   v10 (2026-12-07): _current_primary reads BOTH shapes of agents.defaults.model.
+#     The config may hold the compact string form ("provider/model@profile") or the
+#     object form ({primary: ..., fallbacks: [...]}).  The dict-only read crashed with
+#     AttributeError: 'str' object has no attribute 'get' on the string form, so
+#     `fleet-model sweep` refused blind and the clean-room warned "fleet model NOT
+#     switched".  A string value is itself the primary reference; it is returned
+#     verbatim (models set accepts and normalises it).
+#   v9 (2026-12-03): the empty restore slot no longer says "no saved primary — nothing to
+#     restore".  Read beneath this batch's own "nothing to save" it claimed the fleet had no
+#     primary, when all it means is that no switch is left un-restored.  Behaviour unchanged;
+#     the sentence now states that the fleet is unchanged.
 #   v8 (2026-11-16): the baseline the recovery message names is PER HOST, not one literal.
 #       BASELINE_PRIMARY was `cuda-qwen3coder-30b/qwen3-coder-30b-gpu`, the arm64 box's CUDA
 #       row.  Measured 2026-11-16 on the x64 box: `status` read RED and told the operator to
@@ -29,8 +71,8 @@
 #       still exits 2 while usage still exits 64.
 # fleet-model.sh — keep the FLEET off a lane that a measurement run is about to deny.
 #
-# WHY. A clean-room sweep stops llama-cuda-qwen3coder-30b-chat.service to free ~20 GB, and that
-# service is the fleet's PRIMARY model (agents.defaults.model.primary).  Measured 2026-11-06
+# WHY. A clean-room sweep stops the CUDA chat lane to free ~20 GB, and that service is the
+# fleet's PRIMARY model (agents.defaults.model.primary).  Measured 2026-11-06
 # 23:41-23:42: the gateway then logged ECONNREFUSED for cuda-qwen3coder-30b on every subagent
 # run and failover fired each time - a denied lane tried, failed, and only then fell back to
 # the hosted API.  Wayne's ruling 2026-11-07: during a sweep the fleet USES a hosted
@@ -54,7 +96,7 @@ FLEET_PYTHON="$(_tac_python_path "$_FLEET_REPO_ROOT")"
 
 STATE_DIR="${TAC_STATE_DIR:-$HOME/.local/state/tactical-console}"
 STATE="$STATE_DIR/fleet-model.saved"
-SWEEP_PRIMARY="${TAC_SWEEP_PRIMARY:-cheaper-inference/deepseek-v4.1-flash-1017}"
+_caller_sweep_primary="${TAC_SWEEP_PRIMARY:-}"
 # The baseline the fleet must RETURN to (Wayne's policy, heartbeat-policy.md:32): the model
 # a human is told to set when a sweep's slot cannot answer.
 #
@@ -75,7 +117,10 @@ if source "$_FLEET_REPO_ROOT/tools/host-profile.sh" >/dev/null 2>&1; then
 fi
 # The arm64 value answers only when the profile could not: the message this feeds must
 # print something actionable rather than an empty name.
-BASELINE_PRIMARY="${TAC_HOST_BASELINE_MODEL:-cuda-qwen3coder-30b/qwen3-coder-30b-gpu}"
+BASELINE_PRIMARY="${TAC_HOST_BASELINE_MODEL:-cuda-qwen4-35b-a3b/qwen4-35b-a3b}"
+# Resolved AFTER tac_host_profile_apply so systemd/fleet-model-reconcile.service (no env.sh)
+# sees the host profile's TAC_SWEEP_PRIMARY, while an explicit caller override still wins.
+SWEEP_PRIMARY="${_caller_sweep_primary:-${TAC_SWEEP_PRIMARY:-cheaper-inference/deepseek-v4.1-flash-1017}}"
 CONFIG="${OPENCLAW_CONFIG:-$HOME/.openclaw/openclaw.json}"
 
 # warn - the tool's ONE stderr path, so every refusal has the same shape (10.7).
@@ -94,15 +139,28 @@ except Exception:
     print("")
     raise SystemExit(0)
 m = (d.get("agents", {}).get("defaults", {}) or {}).get("model") or {}
-print(m.get("primary") or "")
+if isinstance(m, dict):
+    print(m.get("primary") or "")
+elif isinstance(m, str):
+    print(m)
+else:
+    print("")
 PY
 }
 
 # _set_primary <model-id> - write the global default through the documented writer; the
-# caller reports the failure, so this stays quiet and returns the writer's status.
+# caller reports the failure, so this stays quiet on success and returns the writer's status.
+# The writer's OWN message is KEPT (v11): `openclaw` answers "Unknown model provider x" when a
+# box's provider id has moved, and discarding that turned an exact diagnosis into a sweep that
+# said only "FAILED to set ... the fleet will keep being denied the lane" (2026-12-08).
 _set_primary() {
-    # swallow-ok: the failure is reported by the caller on the next line, which names the model
-    openclaw models set "$1" >/dev/null 2>&1
+    local _err=""
+    # 2>&1 >/dev/null: capture STDERR only; stdout is the writer's own chatter.
+    if _err=$(openclaw models set "$1" 2>&1 >/dev/null); then
+        return 0
+    fi
+    warn "${_err:-openclaw models set $1 failed with no message}"
+    return 1
 }
 
 # _save_primary <model-id> - persist the previous primary atomically, then READ IT BACK.
@@ -155,7 +213,8 @@ case "${1:-status}" in
         ;;
     restore)
         if [[ ! -f "$STATE" ]]; then
-            echo 'fleet-model: no saved primary — nothing to restore'
+            # "no saved primary" read as "the fleet has no primary" — the state file is only
+            echo 'fleet-model: nothing to restore — the fleet is unchanged (no switch is left un-restored)'
             exit 0
         fi
         _saved="$(cat -- "$STATE")"
@@ -170,6 +229,53 @@ case "${1:-status}" in
         fi
         rm -f "$STATE"
         echo "fleet-model: fleet primary restored to $_saved"
+        ;;
+    reconcile)
+        # THE RED STATE, RECOVERED (v13).  `status` names the recovery line for a human; this
+        # runs it, so a boot leaves the fleet on a lane that answers rather than waiting for
+        # someone to notice.  Two shapes, and the slot decides which:
+        #   * a slot holds the previous primary -> restore it (the ordinary return);
+        #   * no slot, and the fleet is ON the sweep model -> the RED state, whose only
+        #     recovery is the ruled baseline.  Every other primary is left alone: the fleet
+        #     may be on a different deliberate row (an autotuned lane, say), and overwriting
+        #     that would be this tool inventing an opinion it was never given.
+        _cur="$(_current_primary)"
+        if [[ -z "$_cur" ]]; then
+            die "cannot read the current primary from $CONFIG — refusing to reconcile blind"
+        fi
+        # A MEASUREMENT IN PROGRESS IS NOT A LOST SWITCH (v14).  A live sweep holds a slot
+        # and sits on the sweep model BY DESIGN, so reconciling it would restore the fleet
+        # underneath the run and corrupt what it is measuring.  bin/heavy-job names the
+        # holder for a bench or a clean-room, so a busy card defers — the same question, asked
+        # in the same order, as bin/llama-lane-retry.sh.  Measured 2026-12-10: a finished
+        # autotune left this exact slot behind with the primary still on the sweep model, so
+        # the case is real on both sides of the boundary.
+        _heavy="${TAC_HEAVY_JOB_BIN:-$_FLEET_REPO_ROOT/bin/heavy-job}"
+        if _status="$("$_heavy" --status 2>&1)" && [[ "$_status" == *BUSY* ]]
+        then
+            warn "fleet-model: DEFERRED — a heavy job holds the card (${_status#heavy-job: })"
+            warn "fleet-model: a switch it is measuring is not a lost one; the run's own restore returns the fleet"
+            exit 2   # 2 = refused/deferred, nothing changed
+        fi
+        _saved=""
+        # swallow-ok: an absent slot IS the answer here - reconciliation falls to the baseline arm
+        _saved="$(cat -- "$STATE" 2>/dev/null)"
+        if [[ -n "$_saved" ]]; then
+            if ! _set_primary "$_saved"; then
+                die "FAILED to restore $_saved — set it by hand: openclaw models set $_saved"
+            fi
+            rm -f "$STATE"
+            echo "fleet-model: reconciled — fleet primary $_cur -> $_saved (the saved slot)"
+            exit 0
+        fi
+        if [[ "$_cur" != "$SWEEP_PRIMARY" ]]; then
+            echo "fleet-model: nothing to reconcile — the fleet is on $_cur, and no switch is pending"
+            exit 0
+        fi
+        if ! _set_primary "$BASELINE_PRIMARY"; then
+            die "FAILED to set the baseline $BASELINE_PRIMARY — set it by hand"
+        fi
+        echo "fleet-model: reconciled — RED state cleared, fleet primary $_cur -> $BASELINE_PRIMARY"
         ;;
     status)
         _cur="$(_current_primary)"
@@ -199,7 +305,7 @@ case "${1:-status}" in
         fi
         ;;
     *)
-        warn "usage: fleet-model.sh sweep|restore|status"
+        warn "usage: fleet-model.sh sweep|restore|status|reconcile"
         # 64 = usage (sysexits EX_USAGE), distinct from a refusal's 2.
         exit 64
         ;;

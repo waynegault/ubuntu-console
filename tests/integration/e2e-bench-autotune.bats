@@ -9,6 +9,32 @@
 
 REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
 
+# NAME THE POPULATION THIS FILE CAN SEE, or refuse. REPO_ROOT is derived from where THIS file
+# lies, so a copy in a directory without the tree reports each case's absence as a failure of
+# its own: measured 2026-12-09, a session's attachment copy at
+# `tmp/<hash>/attachments/session-<uuid>/e2e-bench-autotune.bats` returned 29 reds at 12-16 ms
+# each — env.sh, scripts/autotune-model.sh and bin/heavy-job all absent there — while the same
+# bytes run from `tests/integration/` were 29/29 green. A run like that is indistinguishable
+# from a broken checkout. A failing setup_file reports ONE `setup_file failed` naming the cause
+# instead of one red per case, so nobody debugs 29 code defects that do not exist.
+setup_file() {
+    export REPO_ROOT
+    local missing=()
+    local member
+    for member in env.sh scripts/autotune-model.sh bin/heavy-job
+    do
+        [[ -e "$REPO_ROOT/$member" ]] || missing+=("$member")
+    done
+    if (( ${#missing[@]} > 0 ))
+    then
+        echo "cannot verify: this suite is running outside its repo" >&2
+        echo "  REPO_ROOT=$REPO_ROOT" >&2
+        echo "  absent: ${missing[*]}" >&2
+        echo "  run it from the checkout: bats tests/integration/e2e-bench-autotune.bats" >&2
+        return 1
+    fi
+}
+
 setup() {
     export TAC_TEST_TMPDIR="$(mktemp -d)/tac_bench_e2e"
     export HOME="$TAC_TEST_TMPDIR"
@@ -449,31 +475,65 @@ EOS
     : > "$calls"
     printf '%s\n' '#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram' > "$TAC_TEST_TMPDIR/.empty_registry"
 
+    # DRIVE THE SHIPPED FUNCTION, not the whole bench.  The 2026-12-11 library split
+    # (0dd7ef3b) put the "No on-disk models" exit AHEAD of the timer block, so an
+    # empty-registry __model_bench now returns before it ever asks systemctl (verified:
+    # zero calls), and this case's premise became unreachable.  The contract is the
+    # FUNCTION's: it takes the caller's resolved override and STOPs only.  A stub
+    # systemctl makes that observable with no registry, model or GPU.
     run env PATH="$bin:$PATH" SYSTEMCTL_LOG="$calls" bash -c "source '$REPO_ROOT/env.sh' >/dev/null || exit 125; \
-        LLM_REGISTRY='$TAC_TEST_TMPDIR/.empty_registry' \
-        LLM_BENCH_LOCK_FILE='$LLM_BENCH_LOCK_FILE' \
-        LLM_BENCH_PID_FILE='$LLM_BENCH_PID_FILE' \
         LLM_BENCH_WATCHDOG_TIMER='$LLM_BENCH_WATCHDOG_TIMER' \
-        __model_bench >/dev/null 2>&1 || true"
+        was_active=0; __bench_watchdog_hold was_active \"\$LLM_BENCH_WATCHDOG_TIMER\"; \
+        printf 'active=%s\n' \"\$was_active\""
 
     [[ "$status" -ne 125 ]]
+    [[ "$output" == *"active=1"* ]] || {
+        printf 'output:\n%s\n' "$output"
+        echo "FAIL: an ACTIVE stub timer was not recorded by the hold"
+        return 1
+    }
     # A stub that answered nothing would prove nothing about which name is used.
     local seen; seen=$(cat "$calls" 2>/dev/null || true)
-    # 1. The bench's OWN timer handling goes through the override.
+    # 1. The timer handling goes through the override.
     [[ "$seen" == *fake-watchdog.timer* ]] || {
-        printf 'systemctl calls the bench made:\n%s\n' "${seen:-<none>}"
+        printf 'systemctl calls the hold made:\n%s\n' "${seen:-<none>}"
         echo "FAIL: the bench never addressed LLM_BENCH_WATCHDOG_TIMER"
         return 1
     }
-    # 2. It never STARTS or RESTARTS the real watchdog — the 2026-09-18 hazard.  A stop
-    #    is clean-room holding the unit, which v128 made deliberate; a start would revive
+    # 2. It never names the REAL timer literally.
+    [[ "$seen" != *"llama-watchdog.timer"* ]] || {
+        printf 'systemctl calls the hold made:\n%s\n' "$seen"
+        echo "FAIL: the hold addressed the literal llama-watchdog.timer"
+        return 1
+    }
+    # 3. It never STARTS or RESTARTS a watchdog — the 2026-09-18 hazard.  A stop is
+    #    clean-room holding the unit, which v128 made deliberate; a start would revive
     #    a tenant mid-measurement, which is the thing that must not happen.
-    if grep -E -- '--user (start|restart|try-restart|reload-or-restart) .*llama-watchdog' <<< "$seen" >/dev/null
+    if grep -E -- '--user (start|restart|try-restart|reload-or-restart) ' <<< "$seen" >/dev/null
     then
-        printf 'systemctl calls the bench made:\n%s\n' "$seen"
-        echo "FAIL: the bench STARTS a real watchdog unit — that revives a tenant mid-run"
+        printf 'systemctl calls the hold made:\n%s\n' "$seen"
+        echo "FAIL: the bench STARTS a watchdog unit — that revives a tenant mid-run"
         return 1
     fi
+
+    # 4. And the property the reorder gives us: with nothing to measure, the bench
+    #    touches NO timer at all.  A stopped timer is a change to the box; an empty
+    #    registry should make none.
+    : > "$calls"
+    run env PATH="$bin:$PATH" SYSTEMCTL_LOG="$calls" TAC_BENCH_HERMETIC=1 \
+        bash -c "source '$REPO_ROOT/env.sh' >/dev/null || exit 125; \
+            LLM_REGISTRY='$TAC_TEST_TMPDIR/.empty_registry' \
+            LLM_BENCH_LOCK_FILE='$LLM_BENCH_LOCK_FILE' \
+            LLM_BENCH_PID_FILE='$LLM_BENCH_PID_FILE' \
+            LLM_BENCH_WATCHDOG_TIMER='$LLM_BENCH_WATCHDOG_TIMER' \
+            __model_bench >/dev/null 2>&1 || true"
+
+    [[ "$status" -ne 125 ]]
+    [[ ! -s "$calls" ]] || {
+        printf 'systemctl calls an empty-registry bench made:\n%s\n' "$(cat "$calls")"
+        echo "FAIL: a bench with nothing to measure changed a timer"
+        return 1
+    }
 }
 
 # ===== G) REGRESSION: EXISTING SUITE ALIGNMENT ===============================
@@ -498,4 +558,30 @@ EOS
 
 @test "[G4] Regression: __tac_cleanup_stale_locks function exists" {
     declare -f __tac_cleanup_stale_locks >/dev/null
+}
+
+# ===== H) SUITE SELF-CHECK ===================================================
+
+@test "[H1] Guard: a copy outside its repo reports ONE cause, not one red per case" {
+    # The precondition in setup_file is only worth having if it fires, so build the 2026-12-09
+    # shape here: this file alone, in a directory with no tree beside it.  The failure this
+    # catches is a guard that is present but never reached — a copy that still reports one red
+    # per case, which is what made 29 absences read as 29 defects.
+    #
+    # The marker stops this case recursing into itself: with the guard REMOVED the copy gets
+    # past setup_file and would copy itself again for ever.
+    if [[ -n "${QWEN_SUITE_GUARD_PROBE:-}" ]]; then
+        skip "inside the guard probe"
+    fi
+
+    local isolated="$BATS_TEST_TMPDIR/isolated"
+    mkdir -p "$isolated/tests/integration"
+    cp "$BATS_TEST_FILENAME" "$isolated/tests/integration/"
+
+    run timeout 60 env QWEN_SUITE_GUARD_PROBE=1 \
+        bats "$isolated/tests/integration/e2e-bench-autotune.bats"
+    [ "$status" -ne 0 ]
+    grep -q 'cannot verify: this suite is running outside its repo' <<<"$output"
+    # ONE failing line: the setup_file, not one per case.
+    [ "$(grep -c '^not ok' <<<"$output")" -eq 1 ]
 }

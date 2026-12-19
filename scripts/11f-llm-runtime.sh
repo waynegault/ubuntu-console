@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11f-llm-runtime ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-04): the burn-row read binds gguf_ctx (8) beside gpu_layers so ctx
+#     (now 9), threads (10), batch (11) and ubatch (12) keep their positions.
 #   v17 (2026-11-09): `serve --idle-timeout S` passes the release window through to
 #     `model use` (11e v104).  A lane started by `serve` holds the card exactly like
 #     one started by `model use`, so it needs the same opt-in release rather than a
@@ -379,12 +381,12 @@ function __burn_resolve_timeout() {
         if [[ -n "$_burn_entry" ]]
         then
             # Field POSITIONS matter: 1=#, 2=name, 3=file, 4=size_gb, 5=quant_cache,
-            # 6=arch, 7=gpu_layers, 8=ctx, 9=threads.  This read used to name 11 variables
-            # for fields 4-11, so from the fifth onward every one was off by one: the
-            # timeout helper was handed ctx as gpu_layers and quant_cache as arch, which
-            # silently disabled its CPU-only and qwen35 branches (fixed 2026-09-17).
+            # 6=arch, 7=gpu_layers, 8=gguf_ctx, 9=ctx, 10=threads.  This read used to name
+            # 11 variables for fields 4-11, so from the fifth onward every one was off by
+            # one: the timeout helper was handed ctx as gpu_layers and quant_cache as arch,
+            # which silently disabled its CPU-only and qwen35 branches (fixed 2026-09-17).
             local _name _file _qc _arch _threads _batch _ubatch
-            IFS='|' read -r _burn_num _name _file _burn_size _qc _arch _burn_gpu _ctx _threads _batch _ubatch <<< "$_burn_entry"
+            IFS='|' read -r _burn_num _name _file _burn_size _qc _arch _burn_gpu _gguf_ctx _ctx _threads _batch _ubatch <<< "$_burn_entry"
             request_timeout=$(__llm_burn_request_timeout "${_burn_size:-0G}" "${_burn_gpu:-0}" "${_arch:-}" "${__BENCH_MODE:-}")
         fi
     fi

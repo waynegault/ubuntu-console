@@ -22,28 +22,31 @@ import json
 
 from tools.llm_selection_report import (
     OUTCOME_COLUMNS,
+    Dimension,
     agreement,
     best_measured,
+    eval_for,
+    load_evals,
     load_outcomes,
+    outcome_for,
     parse_registry,
     render_markdown,
-    Dimension,
 )
 
 _REGISTRY = "\n".join(
     [
-        "#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|"
+        "#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|"
         "fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|"
         "p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|"
         "spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|"
         "bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|"
         "meas_n|meas_spread|meas_drift|meas_state",
-        # a full 44-column certified row
-        "1|Alpha Coder|alpha.gguf|2.3G|Q4|phi3|999|24064|6|512|128|1|256|native|auto|on|"
+        # a full 45-column certified row
+        "1|Alpha Coder|alpha.gguf|2.3G|Q4|phi3|999|32768|24064|6|512|128|1|256|native|auto|on|"
         "41.5|yes|no|no|137.3|21504|1024|256|12.6|851.0|ngram||4|||0|"
         "chat|1200|8192|4|700|1.1|256|1.0|3|0.1|0.0|certified",
         # the same shape, indicative
-        "2|Beta|beta.gguf|3.1G|Q4|llama|999|12288|6|1024|128|1|256|native|auto|on|"
+        "2|Beta|beta.gguf|3.1G|Q4|llama|999|262144|12288|6|1024|128|1|256|native|auto|on|"
         "12.0|yes|no|no|99.0|12288|1024|128|11.0|700.0|||||||"
         "chat|2000|8192|4|700|1.1|256|1.0|3|0.1|0.0|indicative",
         # a LEGACY 20-column row: no workload, no meas_state
@@ -246,3 +249,186 @@ def test_the_recommendation_check_admits_when_it_has_no_evidence(tmp_path):
     unknown = agreement("99", outcomes, rows)
     assert unknown["available"] is False
     assert "not in the registry" in unknown["reason"]
+
+
+def _bench_evals_dir(tmp_path):
+    """A `model bench` evals/latest directory: one model's three artefact types."""
+    directory = tmp_path / "evals"
+    directory.mkdir()
+    safe = "alpha.gguf"
+    _artefact(
+        directory / f"{safe}.outcomes.json",
+        safe,
+        [_result("chat", "correct"), _result("chat", "incorrect")],
+    )
+    (directory / f"{safe}.contract.json").write_text(
+        json.dumps(
+            {
+                "model": safe,
+                "policy": "strict",
+                "legal": {"workload": "legal", "policy": "strict", "probes": 3, "passed": 3, "failed": 0},
+                "agentic": {"workload": "agentic", "policy": "strict", "probes": 3, "passed": 2, "failed": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (directory / f"{safe}.perf.json").write_text(
+        json.dumps(
+            {
+                "manifest": {"model_id": safe},
+                "status": "complete",
+                "workloads": [
+                    {
+                        "id": "chat-reasoning",
+                        "summary": {
+                            "decode_tokens_per_second": {"median": 50.0},
+                            "ttft_ms": {"p90": 1200.0},
+                        },
+                    },
+                    {
+                        "id": "math-word",
+                        "summary": {
+                            "decode_tokens_per_second": {"median": 52.0},
+                            "ttft_ms": {"p90": 900.0},
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(directory)
+
+
+def test_load_evals_reads_all_three_bench_artefact_families(tmp_path):
+    outcomes, contracts, perfs, dims = load_evals(_bench_evals_dir(tmp_path))
+    assert set(outcomes) == {"alpha"}
+    assert set(contracts) == {"alpha"}
+    assert set(perfs) == {"alpha"}
+    assert contracts["alpha"]["workloads"]["legal"]["passed"] == 3
+    assert perfs["alpha"]["decode_median"] == 52.0  # upper-middle of the sorted medians
+    assert perfs["alpha"]["ttft_p90_max"] == 1200.0
+    assert all(d.present for d in dims)
+
+
+def test_load_evals_on_a_missing_path_reports_absent_not_crash(tmp_path):
+    outcomes, contracts, perfs, dims = load_evals(str(tmp_path / "nope"))
+    assert outcomes == {} and contracts == {} and perfs == {}
+    assert all(not d.present for d in dims)
+
+
+def test_render_markdown_adds_contract_and_perf_columns_only_when_present(tmp_path):
+    rows = parse_registry(_write_registry(tmp_path))
+    outcomes, contracts, perfs, dims = load_evals(_bench_evals_dir(tmp_path))
+    markdown = render_markdown(
+        rows,
+        outcomes,
+        {},
+        dims,
+        agreement("", outcomes, rows),
+        contracts=contracts,
+        perfs=perfs,
+    )
+    row = next(line for line in markdown.splitlines() if line.startswith("| 1 |"))
+    assert "contract" in markdown
+    assert "perf tps" in markdown
+    assert "legal 3/3" in row
+    assert "agentic 2/3" in row
+    assert "52.0" in row
+    # a row with no eval artefact still renders, with dashes
+    gamma = next(line for line in markdown.splitlines() if line.startswith("| 3 |"))
+    assert "no observation" in gamma
+
+
+def test_render_markdown_hides_eval_columns_when_no_evals_were_supplied(tmp_path):
+    rows = parse_registry(_write_registry(tmp_path))
+    outcomes, _ = load_outcomes(_artefact(tmp_path / "a.json", "Alpha Coder", [_result("chat", "correct")]))
+    markdown = render_markdown(
+        rows, outcomes, {}, [Dimension(source="correctness", detail="")], agreement("", {}, rows)
+    )
+    assert "contract" not in markdown.splitlines()[3]
+    assert "perf tps" not in markdown
+
+
+def test_render_markdown_header_has_single_trailing_pipe(tmp_path):
+    rows = parse_registry(_write_registry(tmp_path))
+    outcomes, contracts, perfs, dims = load_evals(_bench_evals_dir(tmp_path))
+    md_plain = render_markdown(
+        rows, outcomes, {}, [Dimension(source="correctness", detail="")], agreement("", {}, rows)
+    )
+    md_eval = render_markdown(rows, outcomes, {}, dims, agreement("", outcomes, rows), contracts=contracts, perfs=perfs)
+    for md in (md_plain, md_eval):
+        header = next(line for line in md.splitlines() if line.startswith("| # |"))
+        assert header.endswith(" |")
+        assert not header.endswith("||")
+
+
+def test_load_evals_joins_alias_server_id_by_artefact_filename_without_duplicating(tmp_path):
+    """Server reporting an alias id ('local-alias') still joins to `sub/alpha.gguf` via stem."""
+    reg_path = tmp_path / "models.conf"
+    reg_path.write_text(
+        "\n".join(
+            [
+                "#|name|file|size_gb|tps|workload|ttft_ms|meas_state",
+                "1|Alpha Coder|sub/alpha.gguf|2.3G|Q4|chat|999|32768|24064|6|512|128|1|256|native|auto|on|"
+                "41.5|yes|no|no|137.3|21504|1024|256|12.6|851.0|ngram||4|||0|"
+                "chat|1200|8192|4|700|1.1|256|1.0|3|0.1|0.0|certified",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = parse_registry(str(reg_path))
+    eval_dir = tmp_path / "evals"
+    eval_dir.mkdir()
+    safe = "sub_alpha.gguf"
+    _artefact(eval_dir / f"{safe}.outcomes.json", "local-alias", [_result("chat", "correct")])
+    (eval_dir / f"{safe}.contract.json").write_text(
+        json.dumps({"model": "local-alias", "policy": "strict", "legal": {"probes": 3, "passed": 3, "failed": 0}}),
+        encoding="utf-8",
+    )
+    (eval_dir / f"{safe}.perf.json").write_text(
+        json.dumps(
+            {
+                "manifest": {"model_id": "local-alias"},
+                "status": "complete",
+                "workloads": [{"summary": {"decode_tokens_per_second": {"median": 48.0}, "ttft_ms": {"p90": 800.0}}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    outcomes, contracts, perfs, dims = load_evals(str(eval_dir))
+    assert len(outcomes) == 1
+    assert len(contracts) == 1
+    assert len(perfs) == 1
+    assert outcome_for(rows[0], outcomes) is not None
+    assert eval_for(rows[0], contracts) is not None
+    assert eval_for(rows[0], perfs) is not None
+    md = render_markdown(rows, outcomes, {}, dims, agreement("1", outcomes, rows), contracts=contracts, perfs=perfs)
+    row_line = next(line for line in md.splitlines() if line.startswith("| 1 |"))
+    assert "no observation" not in row_line
+    assert "legal 3/3" in row_line
+    assert "48.0" in row_line
+
+
+def test_load_evals_joins_renamed_artefact_by_recorded_model_id(tmp_path):
+    """An artefact renamed by a rescan still joins via its recorded model id."""
+    reg_path = tmp_path / "models.conf"
+    reg_path.write_text(
+        "\n".join(
+            [
+                "#|name|file|size_gb",
+                "1|Alpha Coder|new_dir/alpha.gguf|2.3G|Q4|phi3|999|32768|24064|6|512|128|1|256|native|auto|on|"
+                "41.5|yes|no|no|137.3|21504|1024|256|12.6|851.0|ngram||4|||0|"
+                "chat|1200|8192|4|700|1.1|256|1.0|3|0.1|0.0|certified",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = parse_registry(str(reg_path))
+    eval_dir = tmp_path / "evals"
+    eval_dir.mkdir()
+    _artefact(eval_dir / "old_dir_alpha.gguf.outcomes.json", "/models/alpha.gguf", [_result("chat", "correct")])
+    outcomes, _, _, _ = load_evals(str(eval_dir))
+    assert outcome_for(rows[0], outcomes) is not None

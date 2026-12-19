@@ -58,6 +58,28 @@ selected_with() {
     [ "$status" -eq 0 ]
 }
 
+@test "the arm64 profile identifies this box under EITHER core name its SoC is masked as" {
+    # Criterion: the GB10 superchip holds 10x Cortex-X925 + 10x Cortex-A725 and the
+    # hypervisor presents all 20 vCPUs as one of them, so either name IS this box.
+    # Catches: a single-name pin.  Measured 2026-12-15 — a WSL restart moved the
+    # reported part from 0xd85 (lscpu "Cortex-X925") to 0xd87 ("Cortex-A725"), the pin
+    # matched nothing, the box fell back to generic defaults and every model lookup
+    # pointed at a registry file that does not exist ("no models available").
+    # Each name must also still refuse a box that is neither.
+    run env TAC_HOST_PROFILE_DIR="$PROFILE_DIR" TAC_HOST_CPU_OVERRIDE="Cortex-A725" \
+        bash -c 'source "$1"; tac_host_profile_match asus-n1n-rtx-spark aarch64 1 1' _ "$LIB"
+    [ "$status" -eq 0 ]
+
+    run env TAC_HOST_PROFILE_DIR="$PROFILE_DIR" TAC_HOST_CPU_OVERRIDE="Cortex-X925" \
+        bash -c 'source "$1"; tac_host_profile_match asus-n1n-rtx-spark aarch64 1 1' _ "$LIB"
+    [ "$status" -eq 0 ]
+
+    run env TAC_HOST_PROFILE_DIR="$PROFILE_DIR" \
+        TAC_HOST_CPU_OVERRIDE="Intel(R) Core(TM) i9-12900HK" \
+        bash -c 'source "$1"; tac_host_profile_match asus-n1n-rtx-spark aarch64 1 1' _ "$LIB"
+    [ "$status" -ne 0 ]
+}
+
 @test "detection selects exactly one profile per box and refuses an unknown machine" {
     # Catches: a silent fall-through that picks a neighbour profile (or none) where
     # the caller expects a decision.
@@ -166,7 +188,9 @@ selected_with() {
             "$TAC_HOST_PROFILE" "$(printf "%s\n" "$LLAMA_LANE_SPECS" | grep -c .)" \
             "$VRAM_TOTAL_BYTES_FALLBACK" "${QUANT_GUIDE##*/}"' _ "$LIB"
     [ "$status" -eq 0 ]
-    [ "$output" = "intel-xe-cuda|5|4294967296|quant-guide.conf" ]
+    # THREE lanes since 2026-12-15, not four: the duplicate Xe lane retired in 5d9e27ed.  The
+    # figure is the profile's own census, so it follows the table rather than pinning it.
+    [ "$output" = "intel-xe-cuda|3|4294967296|quant-guide.conf" ]
 }
 
 @test "applying the arm64 profile claims its own CUDA lanes and its OWN quant guide" {
@@ -190,7 +214,11 @@ selected_with() {
     [ "$status" -eq 0 ]
     [[ "$output" == "asus-n1n-rtx-spark|"*"|asus-rtx-spark-quant-guide.conf|0" ]]
     [[ "$output" != *"|quant-guide.conf|"* ]]
-    [[ "$output" == *"llama-cuda-qwen3coder-30b-chat.service|18087"* ]]
+    [[ "$output" == *"llama-cuda-qwen4-35b-a3b-chat.service|18091"* ]]
+    [[ "$output" == *"llama-cuda-qwen25-3b-measure.service|18089"* ]]
+    # The Coder lane is NOT expected here since 2026-12-09: it cannot be resident beside
+    # Qwen4 (77,064 MiB needed vs a 77,264 MiB fresh pool), so the watchdog must not revive it.
+    [[ "$output" != *"llama-cuda-qwen3coder-30b-chat.service"* ]]
     [[ "$output" == *"llama-cuda-qwen3embedding-embed.service|18080"* ]]
     [[ "$output" != *"llama-xe-"* ]]
     [[ "$output" != *"llama-cpu-"* ]]
@@ -205,7 +233,7 @@ selected_with() {
         bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s\n" \
             "$LLM_SERVICE_PORT" "$TAC_HOST_PRIMARY_LANE"' _ "$LIB"
     [ "$status" -eq 0 ]
-    [ "$output" = "18087|llama-cuda-qwen3coder-30b-chat.service" ]
+    [ "$output" = "18091|llama-cuda-qwen4-35b-a3b-chat.service" ]
 }
 
 @test "each profile declares the thread ceiling its CPU needs and exports it" {
@@ -233,7 +261,7 @@ selected_with() {
     # this assertion pinned that string, which is why the fault survived two fixes -- the
     # test was holding the wrong answer in place.  The comment above it said "both non-kept
     # lanes" while listing a kept one, so the prose agreed with the bug.
-    [ "$output" = "0|llama-cuda-qwen3coder-30b-chat.service llama-cuda-qwen25-3b-measure.service|6144|16" ]
+    [ "$output" = "0|llama-cuda-qwen4-35b-a3b-chat.service llama-cuda-qwen25-3b-measure.service|6144|16" ]
 }
 
 @test "an unmatched host keeps generic defaults and says so once" {
@@ -644,7 +672,7 @@ PROFILE
     [[ "$output" != *"4GB"* ]]
 }
 
-@test "the installer links all five lanes on this box's own profile" {
+@test "the installer links all four lanes on this box's own profile" {
     # Control for the case above: the filter must not drop this box's lanes, or the
     # next fresh install here comes up with no resident model at all.
     install_stub_env
@@ -656,7 +684,9 @@ PROFILE
     [ -e "$unit_dir/llama-xe-embeddinggemma-embed.service" ]
     [ -e "$unit_dir/llama-xe-llama32-3b-chat.service" ]
     [ -e "$unit_dir/llama-cuda-llama32-3b-chat.service" ]
-    [ -e "$unit_dir/llama-cpu-qwen25-3b-chat.service" ]
+    # The CPU tier was retired on 2026-12-04 (weights gone, and no CPU serving on this
+    # box).  Catches: a reinstated template being linked back without the decision.
+    [ ! -e "$unit_dir/llama-cpu-qwen25-3b-chat.service" ]
 }
 
 @test "the autotune census names exactly LLAMA_LANE_SPECS minus LLAMA_LANE_KEEP_UNITS" {
@@ -729,4 +759,36 @@ PROFILE
             return 1
         fi
     done
+}
+
+@test "each profile exports its own LLAMA_MAX_PROBE_CTX and clears any inherited value" {
+    run env LLM_HOST_PROFILE="asus-n1n-rtx-spark" LLAMA_MAX_PROBE_CTX="999999" \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "1048576" ]
+
+    run env LLM_HOST_PROFILE="intel-xe-cuda" LLAMA_MAX_PROBE_CTX="262144" \
+        TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "65536" ]
+}
+
+@test "each profile exports its own LLAMA_CTX_WINDOW and LLAMA_MAX_CTX_SIZE and clears inherited values" {
+    # Catches: a serving-window fact left out of the cleared/exported set, so a parent
+    # shell's window (or the other box's) silently wins over the profile's own.
+    run env LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
+        LLAMA_CTX_WINDOW="4096" LLAMA_MAX_CTX_SIZE="8192" \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s|%s\" \"\${LLAMA_CTX_WINDOW:-}\" \"\${LLAMA_MAX_CTX_SIZE:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "131072|1048576" ]
+
+    run env LLM_HOST_PROFILE="intel-xe-cuda" \
+        LLAMA_CTX_WINDOW="131072" LLAMA_MAX_CTX_SIZE="262144" \
+        TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s|%s\" \"\${LLAMA_CTX_WINDOW:-}\" \"\${LLAMA_MAX_CTX_SIZE:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "20480|65536" ]
 }

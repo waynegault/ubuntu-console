@@ -1,7 +1,25 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 23
+# Module Version: 27
+#   v26 (2026-12-18): sync_state flags a .basalt active row in_vram=yes from the
+#     Basalt lane's own /health (BASALT_PORT, loaded:true), not from the llama
+#     server probe — a Basalt pack serves through bin/basalt-lane.sh and never
+#     binds LLM_PORT, so the old probe read a serving pack as idle in `model list`.
+#   v25 (2026-12-08): the gguf_ctx insert-at-8 now fires only on PRE-gguf_ctx rows
+#     (NF <= 49 — the schema was 49 fields wide before the column).  Every writer
+#     keyed it on NF < ncols, so the day the engram column made the header 51 wide,
+#     each live 50-field row — post-gguf_ctx, missing only a TRAILING column —
+#     would have had fields 8..50 shifted right and gguf_ctx blanked by the next
+#     sync_state / set_field.  Post-gguf_ctx short rows now pad at the end, and
+#     sync_state's width list names 49 again so pre-gguf_ctx rows are not skipped
+#     as "unexpected width".
+#   v24 (2026-12-04): sync_state follows gguf_ctx (8), inserted left of ctx.  is_default/
+#     in_vram move 19/20 -> 20/21 and mmap/flash_attn 15/16 -> 16/17; a pre-gguf_ctx row
+#     (ncols-1) gets the blank inserted AT 8 rather than padded at the end, so ctx keeps
+#     its position instead of shifting under the reader.  __llm_registry_set_field does
+#     the same insert for the MATCHED row before applying the caller's field index, and
+#     __save_model_ctx now writes ctx at 9.
 #   v23 (2026-11-10): every registry rewrite uses a per-writer mktemp file, not
 #     a shared "${LLM_REGISTRY}.tmp".  Two writers could interleave or replace
 #     each other's half-written file.
@@ -77,8 +95,27 @@ function __llm_registry_set_field() {
     # half-written file.
     local _reg_tmp
     _reg_tmp=$(mktemp "${LLM_REGISTRY}.tmp.XXXXXX") || return 1
-    awk -F'|' -v f="$row_file" -v i="$field_index" -v v="$value" \
-        'BEGIN{OFS="|"} $3 == f {$i = v} {print}' \
+    # A row written before gguf_ctx (col 8) existed is one field SHORT: its ctx still
+    # sits AT 8, so a field-indexed write would land on the wrong column.  Normalise it
+    # to the CURRENT header width first (insert the blank at 8, then pad the tail), so
+    # the caller's field index means the same column in every row.
+    local _set_ncols
+    _set_ncols=$(awk -F'|' '{print NF; exit}' <<< "$LLM_REGISTRY_HEADER")
+    awk -F'|' -v f="$row_file" -v i="$field_index" -v v="$value" -v n="$_set_ncols" \
+        'BEGIN{OFS="|"}
+         $3 == f {
+             # Only a PRE-gguf_ctx row (at most 49 fields — the schema width before
+             # the column existed) still has ctx AT 8 and needs the insert.  A
+             # post-gguf_ctx row short of the header is missing TRAILING columns only:
+             # an insert at 8 would shift every field right and blank gguf_ctx.
+             if (NF <= 49) {
+                 for (j = n; j > 8; j--) $j = $(j - 1)
+                 $8 = ""
+             }
+             for (j = NF + 1; j <= n; j++) $j = ""
+             $i = v
+         }
+         {print}' \
         "$LLM_REGISTRY" > "$_reg_tmp"
     if [[ -s "$_reg_tmp" ]] && [[ "$(wc -l < "$_reg_tmp")" -ge 2 ]]
     then
@@ -106,7 +143,7 @@ function __save_model_ctx() {
         __tac_info "Registry" "[FAILED to sync the registry before saving ctx]" "$C_Error"
         return 1
     fi
-    if ! __llm_registry_set_field "$model_ref" 8 "$ctx_val"
+    if ! __llm_registry_set_field "$model_ref" 9 "$ctx_val"
     then
         __tac_info "Registry" "[FAILED to record ctx $ctx_val for $model_ref]" "$C_Error"
         return 1
@@ -321,6 +358,21 @@ function __llm_default_number() {
     printf '%s\n' "${entry%%|*}"
 }
 
+# __llm_basalt_lane_loaded — true when the active row is a .basalt pack and
+# its lane reports loaded on BASALT_PORT (it never binds LLM_PORT).
+function __llm_basalt_lane_loaded() {
+    [[ -f "$ACTIVE_LLM_FILE" ]] || return 1
+    local _active=""
+    _active=$(< "$ACTIVE_LLM_FILE")
+    [[ "${_active,,}" == *.basalt ]] || return 1
+    local _health=""
+    # swallow-ok: no answer within a second is the not-serving answer
+    _health=$(curl -s --max-time 1 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
+    # json.dumps shape: '"loaded": true' (space after colon), not compact.
+    [[ "$_health" =~ \"loaded\"[[:space:]]*:[[:space:]]*true ]] \
+        && ! [[ "$_health" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
+}
+
 # ---------------------------------------------------------------------------
 # __llm_registry_sync_state — Persist default and active flags into registry.
 # Keeps models.conf as canonical state for default selection and in-VRAM model.
@@ -341,6 +393,7 @@ function __llm_registry_sync_state() {
     then
         running=1
     fi
+    __llm_basalt_lane_loaded && running=1
 
     # The pointer holds the model FILE name — the row's identity — so the default/in-VRAM
     # flags below land on the right row whatever the numbering does.  It used to hold a row
@@ -368,13 +421,23 @@ function __llm_registry_sync_state() {
         # Preserve rows of unexpected width verbatim rather than dropping
         # them: a stray pipe character in a value (or a partially-written
         # row) must not make a model silently vanish from the registry.
-        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != ncols) { print; next }
+        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != 49 && NF != ncols-1 && NF != ncols) { print; next }
         {
+            # A row written before gguf_ctx (col 8) existed has ctx AT 8.  Insert the
+            # blank window there — shifting every old field from 8 up by one — instead
+            # of appending at the end, which would leave ctx at 8 and blank the last
+            # column.  This holds for every pre-gguf_ctx width (20/26/32/37/49), which
+            # is exactly NF <= 49: the post-gguf_ctx schema has never been narrower
+            # than 50 fields, so a 50+-field row short of the header is missing only
+            # TRAILING columns and the pad below is the whole fix — an insert here
+            # would shift every field right and blank gguf_ctx (the engram column
+            # arrival made every live 50-field row this case).
+            if (NF <= 49) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
             d = ($3 == def ? "yes" : "no")
             a = (run == 1 && af != "" && $3 == af ? "yes" : "no")
-            $19=d; $20=a
-            if ($15 == "") $15="auto"
-            if ($16 == "") $16="on"
+            $20=d; $21=a
+            if ($16 == "") $16="auto"
+            if ($17 == "") $17="on"
             # Pad legacy 20/26/32/37-column rows to the CURRENT schema so the registry
             # converges on the extended header (AUTOTUNE-001/003/005, then the
             # BENCH-SAMPLER-001 sampler columns).  The width list above must name every

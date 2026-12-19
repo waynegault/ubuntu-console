@@ -5,7 +5,7 @@ Documentation=file:%h/github-wsl/ubuntu-console/systemd/autotune-resume.README.m
 # 2026-10-17: this unit used to be `WantedBy=default.target`. It is a Type=oneshot with a
 # 6-hour start budget, so while a campaign ran the whole default.target transaction stayed
 # open — and every unit ordered `After=default.target` was starved for hours (measured that
-# morning: the graphify reload timer fired and its job sat `waiting`; the stray-root-entry
+# morning: the graph-index reload timer fired and its job sat `waiting`; the stray-root-entry
 # net never started at all). Boot-time work that can run for hours belongs on a timer.
 
 [Service]

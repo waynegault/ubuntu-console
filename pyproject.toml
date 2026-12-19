@@ -1,4 +1,4 @@
-# Repository-wide tool configuration for mypy and pyright.
+# Repository-wide tool configuration for mypy and pyright, and the `kgraph` distribution.
 # Checked Python sources are the ones the `files` list below names: the kgraph package
 # and helpers under scripts/, the gates' own checkers and box tools under tools/, the
 # suite under tests/ and the NAS/butler collectors under nas/.  bin/ is absent because
@@ -7,6 +7,58 @@
 # Type-check everything with:
 #   .venv/bin/python3 -m mypy            (or: mypy)
 #   .venv/bin/pyright
+
+# WHY A [project] TABLE EXISTS AT ALL (2026-12-13). This file carried only `[tool.*]` tables, so
+# this repo was NOT a distribution: no name, no version, no package mapping for a consumer to
+# resolve. Anything outside that wanted `kgraph` had to reach into `scripts/` with a sys.path insert
+# — measured in `~/.openclaw`, whose kgraph probes could not import the package that reads the file.
+# The metadata below is taken from `kgraph-pyproject.toml`, a lane's draft of the same manifest,
+# including both traps it measured: `kgraph` imports `tools.fsutil` (repo root, not under scripts/),
+# and `kgraph.constants` loads `config/concept-aliases.json` at import time and RAISES when it is
+# absent, so a wheel without the package data imports `kgraph` and then dies on `kgraph.cli`.
+#
+# Consumers declare it the ordinary way — no PYTHONPATH, no sys.path surgery:
+#   [dependency-groups] dev = ["kgraph-linux @ file:///home/wayne/github-wsl/ubuntu-console"]
+#   uv pip install -e /home/wayne/github-wsl/ubuntu-console      (live checkout)
+#
+# The wheel ships TWO packages on purpose: `kgraph` from scripts/ and `tools` from the repo root,
+# because the first imports the second.
+[project]
+name = "kgraph-linux"
+version = "2.0.0"
+description = "Knowledge graph — AST extraction, community detection, wiring and dead-code analysis"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.0.0",
+    "tree_sitter>=0.21",
+    "tree_sitter_bash>=0.21",
+    "tree_sitter_python>=0.21",
+    # networkx — added 2026-12-13, and it is the SILENT kind of missing dependency. community.py
+    # calls it "optional" and its absence only logs a warning:
+    #   `networkx is unavailable (No module named 'networkx') — community detection and centrality
+    #    will return the graph unchanged / an empty mapping`
+    # so every caller still gets a result, and the result is the input. `kgraph communities` on a
+    # fresh install therefore reported one community per node and nothing failed. A distribution
+    # declares what the code needs to do its job, not what it can survive without, so this is a
+    # requirement: the module's own docstring calls it "the graph engine under the hood".
+    "networkx>=3.0",
+]
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "" = "scripts", "tools" = "tools" }
+packages = ["kgraph", "tools"]
+
+[tool.setuptools.package-data]
+# `config/concept-aliases.json` is NOT optional data: kgraph.constants loads it at import time and
+# raises ConceptConfigError when it is absent. Measured 2026-12-13 in a clean venv: a wheel built
+# without it imported `kgraph`, then failed on `import kgraph.cli`.
+# `templates/kgraph.html` is the same shape one step later: without it the viewer logs "missing or
+# unreadable" and `kgraph html` cannot work, so it is package data, not source-tree convenience.
+kgraph = ["*.md", "config/*.json", "templates/*.html"]
 
 [tool.mypy]
 python_version = "3.14"
@@ -28,8 +80,12 @@ files = [
 ]
 # nas collectors import the shared lib as `lib.butler_common` (card 974f99ff); tests and
 # tools import `kgraph` from `scripts/kgraph` via pytest's pythonpath, so mirror both
-# on mypy_path for standalone and IDE mypy runs.
-mypy_path = ["scripts", "stubs", "nas/butler/scripts"]
+# on mypy_path for standalone and IDE mypy runs.  `tests/test_salus_scheduler.py` imports
+# `salus_scheduler`, which lives beside the salus-it500 deployment and is on pytest.ini's
+# pythonpath for the same reason: nothing puts it on a plain interpreter's path, so a
+# standalone mypy (and the IDE's) reported import-not-found for a module both the suite and
+# the deployment use.  Mirroring the path is the fix; an import ignore would hide the import.
+mypy_path = ["scripts", "stubs", "nas/butler/scripts", "nas/butler/openclaw/salus-it500"]
 warn_unused_configs = true
 show_error_codes = true
 # Check the bodies of functions that carry no annotations.  Left off by default,
@@ -56,7 +112,11 @@ check_untyped_defs = true
 # ARE installed and ship py.typed, so this override only changes their CI
 # resolution — it does not stop checking them where they exist.
 [[tool.mypy.overrides]]
-module = ["torch", "transformers", "yaml"]
+# huggingface_hub (2026-12-11): tools/hf_local.py imports it INSIDE the function that
+# needs it, and the real download path is the `hf` CLI (`bin/llm-pull` refuses when `hf`
+# is absent).  CI installs neither the package nor a stub, so mypy read import-not-found
+# and failed the Python job on ea88eb2f; the import is optional by design, not a gap.
+module = ["torch", "transformers", "yaml", "huggingface_hub"]
 ignore_missing_imports = true
 
 # NOTE (2026-10-09): pyright has no per-module import override, so the deps genuinely
@@ -113,9 +173,19 @@ stubPath = "stubs"
 # here does NOT change what `ruff check` reports; it gives `ruff format` the repo's
 # real limit instead of ruff's 88 default.
 line-length = 120
-# mypy and pyright both target 3.14 (python_version / pythonVersion above); ruff formats
-# and upgrades toward the same interpreter.
-target-version = "py314"
+# mypy and pyright target 3.14 (python_version / pythonVersion above), and the venv and CI
+# RUN 3.14 — but the FORMAT target stays py313, deliberately (measured 2026-12-01).
+#
+# At py314, `ruff format` rewrites `except (A, B):` into PEP 758's `except A, B:`, which
+# only 3.14 can parse.  Every `#!/usr/bin/env python3` script in this repo therefore became
+# 3.14-only the moment it was formatted, and on a box whose PATH `python3` is the system
+# 3.12 they died with "SyntaxError: multiple exception types must be parenthesized" before
+# running a line — `bin/autotune-resume-quiet-gate.py` refused a live autotune sweep that
+# way, reporting it as a busy fleet.  py313 reproduces every other 3.14 formatting rule and
+# leaves the parens alone, so the corpus parses on 3.12 AND 3.14 and no longer depends on
+# which interpreter wins PATH.  Drop this to py314 only once every entry point reaches its
+# interpreter through tools/python-runtime.sh / TAC_PYTHON rather than a bare shebang.
+target-version = "py313"
 
 [tool.ruff.format]
 # A WHOLE-REPO `ruff format --check .` is deliberately NOT a CI gate: most of the repo's

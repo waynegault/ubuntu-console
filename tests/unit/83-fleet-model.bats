@@ -43,19 +43,35 @@ SWEEP_MODEL="cheaper-inference/deepseek-v4.1-flash-1017"
 # It is now a HOST PROFILE fact (TAC_HOST_BASELINE_MODEL) because the two boxes serve
 # different CUDA rows, so the fixture STATES it instead of reading whatever this box
 # happens to declare — and the last case proves the script follows the profile.
-BASELINE_MODEL="cuda-qwen3coder-30b/qwen3-coder-30b-gpu"
+BASELINE_MODEL="cuda-qwen4-35b-a3b/qwen4-35b-a3b"
 
 setup() {
     TMP="$(mktemp -d)"
     export TAC_STATE_DIR="$TMP/state"
     export OPENCLAW_CONFIG="$TMP/openclaw.json"
+    # The reconcile guard asks bin/heavy-job, and a suite must not read the BOX's live lock
+    # (measured 2026-12-11: the three reconcile cases went red at rc 2 because a CI job held
+    # it).  Default to FREE; the defer case overrides with its own BUSY stub.
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: free (last holder: none)\\n"\n' > "$TMP/heavy-job-free"
+    chmod +x "$TMP/heavy-job-free"
+    export TAC_HEAVY_JOB_BIN="$TMP/heavy-job-free"
     # The profile applier is what fleet-model.sh resolves the baseline through.  This
     # suite narrows PATH to a stub bin, so the real profile must not be read here: state
     # the fact in the sandbox, exactly as a profile would.
     export TAC_HOST_BASELINE_MODEL="$BASELINE_MODEL"
+    # Isolate repo-default tests from the host's config/hosts.d/*.conf while allowing
+    # boot-time tests to opt back in explicitly by unsetting TAC_HOST_PROFILE_DIR.
+    mkdir -p "$TMP/empty-profiles"
+    export TAC_HOST_PROFILE_DIR="$TMP/empty-profiles"
+    unset LLM_HOST_PROFILE
+    # TAC_SWEEP_PRIMARY is EXPORTED by a box's host profile (asus-n1n-rtx-spark.conf), so
+    # an interactive shell hands it to BATS.  Left inherited, the default-path cases below
+    # assert the box's provider id instead of the repo default they exist to pin; the case
+    # that proves the override sets it explicitly.
+    unset TAC_SWEEP_PRIMARY
     mkdir -p "$TMP/bin"
     cat > "$OPENCLAW_CONFIG" <<'JSON'
-{"agents":{"defaults":{"model":{"primary":"cuda-qwen3coder-30b/qwen3-coder-30b-gpu","fallbacks":["cheaper-inference/deepseek-v4.1-flash-1017"]}}}}
+{"agents":{"defaults":{"model":{"primary":"cuda-qwen4-35b-a3b/qwen4-35b-a3b","fallbacks":["cheaper-inference/deepseek-v4.1-flash-1017"]}}}}
 JSON
     # The stub performs the same write the real CLI performs, and records the call.
     cat > "$TMP/bin/openclaw" <<'STUB'
@@ -100,7 +116,7 @@ primary() {
     run bash "$SRC" sweep
     [ "$status" -eq 0 ]
     [ "$(primary)" = "$SWEEP_MODEL" ]
-    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     grep -qF "models set $SWEEP_MODEL" "$STUB_LOG"
 }
 
@@ -115,15 +131,37 @@ primary() {
     run bash "$SRC" sweep
     [ "$status" -eq 0 ]
     [[ "$output" == *"nothing to save"* ]]
-    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(cat "$TAC_STATE_DIR/fleet-model.saved")" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     [ "$(wc -l < "$STUB_LOG")" -eq 1 ]
+}
+
+@test "the sweep lane follows the box's TAC_SWEEP_PRIMARY, not the repo default" {
+    # The provider ID is a fact of each box's openclaw config (measured 2026-12-08: this box
+    # declares `cheaperinference-deepseek-flash`, and the repo default answers "Unknown model
+    # provider").  A sweep must use the id its host conf supplies.
+    export TAC_SWEEP_PRIMARY="cheaperinference-deepseek-flash/deepseek-v4.1-flash-1017"
+    run bash "$SRC" sweep
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$TAC_SWEEP_PRIMARY" ]
+    grep -qF "models set $TAC_SWEEP_PRIMARY" "$STUB_LOG"
+}
+
+@test "a failed switch reports the writer's own reason, not only the model name" {
+    # v11: `_set_primary` used to discard stderr, so a wrong provider ID read as a bare
+    # "FAILED to set … the fleet will keep being denied the lane".  The writer's message is
+    # the diagnosis, so it must survive to the caller's stderr.
+    export STUB_SET_FAILS=1
+    run bash "$SRC" sweep
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"stub: refusing to write config"* ]]
+    [ ! -f "$TAC_STATE_DIR/fleet-model.saved" ]
 }
 
 @test "restore puts back the saved primary and consumes the state file" {
     bash "$SRC" sweep
     run bash "$SRC" restore
     [ "$status" -eq 0 ]
-    [ "$(primary)" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     [ ! -f "$TAC_STATE_DIR/fleet-model.saved" ]
 }
 
@@ -144,7 +182,7 @@ primary() {
     run bash "$SRC" restore
     [ "$status" -eq 2 ]
     [[ "$output" == *"leaving the fleet on the sweep model"* ]]
-    [ "$(primary)" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
     [ ! -s "$STUB_LOG" ] || [ ! -f "$STUB_LOG" ]
 }
 
@@ -153,7 +191,7 @@ primary() {
     [ "$status" -eq 2 ]
     [[ "$output" == *"FAILED to set"* ]]
     [ ! -f "$TAC_STATE_DIR/fleet-model.saved" ]
-    [ "$(primary)" = "cuda-qwen3coder-30b/qwen3-coder-30b-gpu" ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
 }
 
 @test "sweep refuses to switch blind when the current primary is unreadable" {
@@ -168,12 +206,12 @@ primary() {
 @test "status reports both sides, and 'none' when no switch is pending" {
     run bash "$SRC" status
     [ "$status" -eq 0 ]
-    [[ "$output" == *"primary=cuda-qwen3coder-30b/qwen3-coder-30b-gpu"* ]]
+    [[ "$output" == *"primary=cuda-qwen4-35b-a3b/qwen4-35b-a3b"* ]]
     [[ "$output" == *"saved=none"* ]]
     bash "$SRC" sweep
     run bash "$SRC" status
     [[ "$output" == *"primary=$SWEEP_MODEL"* ]]
-    [[ "$output" == *"saved=cuda-qwen3coder-30b/qwen3-coder-30b-gpu"* ]]
+    [[ "$output" == *"saved=cuda-qwen4-35b-a3b/qwen4-35b-a3b"* ]]
 }
 
 # ── the slot itself: durable, atomic, verified (card FLEET-MODEL-SAVED-SLOT-EMPTY-001) ──
@@ -256,4 +294,106 @@ primary() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"openclaw models set $x64_baseline"* ]]
     [[ "$output" != *"cuda-qwen3coder-30b"* ]]
+}
+
+@test "reconcile: a pending slot is restored, exactly as restore would" {
+    # Measured 2026-12-10: a reboot was found with the fleet on the sweep model and the slot
+    # EMPTY (three times in one day), so `restore` refused and the recovery was a human
+    # typing the line `status` printed.  `reconcile` is that line in code: with a slot
+    # holding the previous primary, it must put it back and clear the slot.
+    # What this case would catch: a reconcile that clears the slot without switching, or
+    # that leaves the fleet on the sweep model with the slot consumed.
+    bash "$SRC" sweep
+    [ "$(primary)" = "$SWEEP_MODEL" ]
+    run bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "cuda-qwen4-35b-a3b/qwen4-35b-a3b" ]
+    [ ! -e "$TAC_STATE_DIR/fleet-model.saved" ]
+}
+
+@test "reconcile: the RED state (sweep model, no slot) is cleared to the ruled baseline" {
+    # The state `status` exits 1 on: the fleet is on the sweep model and nothing records what
+    # to restore, because the restore never completed.  The recovery is the RULED baseline,
+    # which the fixture states rather than reads from this box.
+    python3 - "$OPENCLAW_CONFIG" "$SWEEP_MODEL" <<'PY'
+import json, sys
+path, model = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+doc["agents"]["defaults"]["model"]["primary"] = model
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+PY
+    rm -f "$TAC_STATE_DIR/fleet-model.saved"
+    run bash "$SRC" status
+    [ "$status" -eq 1 ]
+    run bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$BASELINE_MODEL" ]
+    run bash "$SRC" status
+    [ "$status" -eq 0 ]
+}
+
+@test "reconcile: a healthy fleet is left COMPLETELY alone" {
+    # The scope that keeps this safe to run unattended at boot: any primary that is not the
+    # sweep model, with no slot, is a deliberate choice (an autotuned lane, a row Wayne set
+    # by hand) and reconcile must not have an opinion about it.
+    # What this case would catch: a reconcile that always writes the baseline, which would
+    # undo a human's choice on every boot.
+    before="$(primary)"
+    run bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$before" ]
+    [ ! -s "$STUB_LOG" ]
+    [[ "$output" == *"nothing to reconcile"* ]]
+}
+
+@test "reconcile: a heavy job holding the card DEFERS — a live switch is not a lost one" {
+    # Measured 2026-12-10: a finished `autotune-rows.sh` left its slot behind with the
+    # primary still on the sweep model, and reconcile correctly restored it.  A run that is
+    # STILL measuring holds the same slot on purpose, so the same restore would undo the
+    # measurement.  bin/heavy-job is the only thing that separates the two, and this case
+    # pins that it is asked BEFORE anything is written.
+    # What this case would catch: a reconcile that restores over a live bench.
+    bash "$SRC" sweep
+    [ "$(primary)" = "$SWEEP_MODEL" ]
+    [ -f "$TAC_STATE_DIR/fleet-model.saved" ]
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: BUSY (holder pid=99, an autotune row)\\n"\n' \
+        > "$TMP/bin/heavy-job-busy"
+    chmod +x "$TMP/bin/heavy-job-busy"
+    export TAC_HEAVY_JOB_BIN="$TMP/bin/heavy-job-busy"
+    run bash "$SRC" reconcile
+    [ "$status" -eq 2 ]
+    [ "$(primary)" = "$SWEEP_MODEL" ]
+    [ -f "$TAC_STATE_DIR/fleet-model.saved" ]
+    [[ "$output" == *"DEFERRED"* ]]
+}
+
+@test "reconcile: boot-time env without TAC_SWEEP_PRIMARY loads host profile sweep model (F3)" {
+    local asus_sweep="cheaperinference-deepseek-flash/deepseek-v4.1-flash-1017"
+    python3 - "$OPENCLAW_CONFIG" "$asus_sweep" <<'PY'
+import json, sys
+path, model = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    doc = json.load(fh)
+doc["agents"]["defaults"]["model"]["primary"] = model
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh)
+PY
+    rm -f "$TAC_STATE_DIR/fleet-model.saved"
+    printf '#!/usr/bin/env bash\nprintf "heavy-job: FREE\n"\nexit 0\n' > "$TMP/bin/heavy-job-free"
+    chmod +x "$TMP/bin/heavy-job-free"
+
+    run env -i PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP" \
+        TAC_STATE_DIR="$TAC_STATE_DIR" OPENCLAW_CONFIG="$OPENCLAW_CONFIG" STUB_LOG="$STUB_LOG" \
+        LLM_HOST_PROFILE="asus-n1n-rtx-spark" bash "$SRC" status
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"RED"* ]]
+
+    run env -i PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP" \
+        TAC_STATE_DIR="$TAC_STATE_DIR" OPENCLAW_CONFIG="$OPENCLAW_CONFIG" STUB_LOG="$STUB_LOG" \
+        TAC_HEAVY_JOB_BIN="$TMP/bin/heavy-job-free" \
+        LLM_HOST_PROFILE="asus-n1n-rtx-spark" bash "$SRC" reconcile
+    [ "$status" -eq 0 ]
+    [ "$(primary)" = "$BASELINE_MODEL" ]
 }

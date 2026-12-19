@@ -1,0 +1,19 @@
+[Unit]
+# install-profile: any
+# One attempt, per timer tick, to start THIS box's primary serving lane when the card
+# is free.  See bin/llama-lane-retry.sh for why systemd cannot do this itself: a start
+# skipped by ExecCondition is never retried by Restart=.
+#
+# The unit names no lane: the script resolves TAC_HOST_PRIMARY_LANE from the host
+# profile, so both boxes share this file and neither carries the other's literal.
+Description=Retry this box's primary serving lane when the card is free
+Documentation=file:%h/github-wsl/ubuntu-console/bin/llama-lane-retry.sh
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/llama-lane-retry.sh
+# 2 is the script's "refused or deferred" — a heavy job owns the card, or the arbiter
+# named a live tenant.  It is NOT a failure: nothing was changed, and the next tick
+# asks again.  Only 1 (a failed start) should read red.
+SuccessExitStatus=0 2
+TimeoutStartSec=120

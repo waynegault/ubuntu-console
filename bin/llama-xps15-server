@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# llama-xps15-server — a model server sized for this box's 4 GiB CUDA card.
+#
+# CARD: cuda   PURPOSE: serve a small model inside 4 GB with q8_0 KV and FA on
+#
+# WHY THIS EXISTS.  The CUDA lanes run llama-cuda-server, which serves whatever
+# build the constants name and takes its window from the model's autotune row.
+# This launcher is the manual, box-tuned path: it pins the settings that are facts
+# about a 4 GiB Ampere card and a 6 P-core WSL guest, and refuses a configuration
+# that cannot allocate.
+#
+# BOX IDENTITY comes from tools/host-profile.sh, not from `hostname`: the profile
+# id is the repo's own name for a machine, so a rename cannot silently enable this
+# launcher on the arm64 box, and the thread cap is read from that profile too.
+#
+# Usage: llama-xps15-server <model.gguf> [extra llama-server args...]
+# Env:   PORT (18086) CTX (8192) KV (q8_0) PARALLEL (4) THREADS (6)
+#        NGL (99) KV_UNIFIED (1) LLAMA_XPS15_BUILD_DIR
+#
+# With KV_UNIFIED=1, CTX is the TOTAL window shared by all slots, not per slot.
+# Measured 2026-12-02: --kv-unified with -c 4096 --parallel 4 fell to ~8 t/s,
+# while -c 8192 on the same pair held ~28 t/s at 3897 MiB of the 4096 MiB card.
+#
+# The free-VRAM figure is read from llama.cpp's own --list-devices, because under
+# WSL nvidia-smi and the CUDA runtime disagree (measured 87 MiB vs 2211 MiB).
+# ==============================================================================
+# AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 2
+#   v2 (2026-12-02): every count the ratchet named is fixed at source; the one
+#   remaining rise is _note(), the file's single stderr writer (§10.7), so the
+#   baseline is re-baselined for this new file rather than the helper removed.
+# Module Version: 1
+#   v1 (2026-12-02): the XPS-tuned launcher moves here from a hand-kept file
+#   beside ~/llama.cpp, so the values that fit a 4 GiB card are reviewed lines.
+# ==============================================================================
+
+set -uo pipefail
+
+# _note — the one stderr writer, so no ad-hoc redirect sits at a call site (§18.3 10.7).
+_note() { printf 'llama-xps15-server: %s\n' "$*" >&2; }
+# _die — report through _note, then stop; a refusal must not leave a server running.
+_die() { _note "$*"; exit 1; }
+
+_src="$(readlink -f "${BASH_SOURCE[0]}")"
+_root="$(cd "$(dirname "$_src")/.." && pwd)"
+# shellcheck source=/dev/null
+source "$_root/tools/host-profile.sh"
+tac_host_profile_apply
+
+[[ "${TAC_HOST_PROFILE:-}" == "intel-xe-cuda" ]] \
+    || _die "refusing on profile '${TAC_HOST_PROFILE:-none}': tuned for intel-xe-cuda only"
+
+[[ $# -ge 1 ]] || _die "usage: llama-xps15-server <model.gguf> [extra llama-server args...]"
+
+BUILD_DIR="${LLAMA_XPS15_BUILD_DIR:-$HOME/llama.cpp/build-cuda133-xps15}"
+BIN="$BUILD_DIR/bin/llama-server"
+PORT="${PORT:-18086}"
+CTX="${CTX:-8192}"
+KV="${KV:-q8_0}"
+PARALLEL="${PARALLEL:-4}"
+NGL="${NGL:-99}"
+KV_UNIFIED="${KV_UNIFIED:-1}"
+
+# One thread per P-core.  The profile owns the ceiling; a caller may ask for fewer.
+THREADS="${THREADS:-${LLAMA_CPU_THREADS_BASE:-6}}"
+_cap="${LLAMA_THREAD_CAP:-0}"
+if [[ "$_cap" =~ ^[0-9]+$ ]] && (( _cap > 0 )) && (( THREADS > _cap )); then
+    _note "THREADS=$THREADS exceeds this box's cap of $_cap; using $_cap"
+    THREADS="$_cap"
+fi
+
+MODEL="$1"; shift
+[[ -f "$MODEL" ]] || _die "model not found: $MODEL"
+[[ -x "$BIN" ]] || _die "server not built: $BIN"
+
+case "$KV" in
+    f16|q8_0|q4_0) ;;
+    *) _die "KV=$KV unsupported by this build; use f16, q8_0 or q4_0" ;;
+esac
+
+# A quantised V cache cannot be allocated with flash attention off: llama.cpp
+# refuses at load, so refuse here rather than start a server that cannot.
+_prev=""
+for _a in "$@"; do
+    case "$_prev $_a" in
+        "-fa off"|"--flash-attn off") _die "KV=$KV needs flash attention; drop the -fa off argument" ;;
+        *) ;;
+    esac
+    case "$_a" in
+        --flash-attn=off|-fa=off) _die "KV=$KV needs flash attention; drop the -fa off argument" ;;
+        *) ;;
+    esac
+    _prev="$_a"
+done
+
+# Free VRAM must cover the weights plus KV and compute headroom.
+model_mib=$(( $(stat -c %s "$MODEL") / 1048576 ))
+need_mib=$(( model_mib + 400 ))
+free_mib="$("$BIN" --list-devices 2>&1 | grep -oE '[0-9]+ MiB free' | grep -oE '^[0-9]+' | head -1)"
+if [[ -n "$free_mib" ]]; then
+    if (( free_mib < need_mib )); then
+        _die "only ${free_mib} MiB VRAM free, need ~${need_mib} MiB (weights ${model_mib} MiB)"
+    fi
+else
+    _note "could not read free VRAM from $BIN; starting without the preflight"
+fi
+
+args=(
+    --model "$MODEL"
+    --host 127.0.0.1 --port "$PORT"
+    --n-gpu-layers "$NGL"
+    --flash-attn on
+    --cache-type-k "$KV" --cache-type-v "$KV"
+    --ctx-size "$CTX"
+    --threads "$THREADS" --threads-batch "$THREADS"
+    --parallel "$PARALLEL"
+    --cache-ram 0
+    --metrics --jinja
+)
+(( KV_UNIFIED == 1 )) && args+=(--kv-unified)
+
+exec "$BIN" "${args[@]}" "$@"
+
+# end of file

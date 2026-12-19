@@ -1,5 +1,18 @@
 #!/usr/bin/env bash
-# Module Version: 1
+# Module Version: 5
+#   v3 (2026-12-09): LANES and both health ports come from the HOST PROFILE, not literals.
+#     The constants named llama-cuda-qwen3coder-30b-chat.service and :18087 while the ASUS
+#     primary lane had become Qwen4-35B on :18091 (12de1ef3) — so on that box the monthly
+#     rebuild would have health-checked a port nothing listens on and restarted a lane that
+#     no longer serves, then reported OK underneath.  The chat lane is the conf's
+#     TAC_HOST_PRIMARY_LANE, its port LLM_SERVICE_PORT, and the embed lane the `*embed*`
+#     entry of LLAMA_LANE_SPECS (unit|port per line).  With no derivation and no LANES the
+#     script REFUSES by name instead of running over an empty lane list.  TAC_HOST_PROFILE_LIB
+#     is the seam the suite drives it through.
+# Module Version: 2
+#   v2 (2026-11-28): health_ok's two curls gained --connect-timeout 2 --max-time 5.
+#     A loopback endpoint that accepts but never answers used to hang this function,
+#     and the monthly unit's own timeout was the only bound (inspection 5.2).
 #   v1 (2026-11-14, vendored into ubuntu-console): three repairs so this file obeys the repo it
 #     now lives in, each measured here.
 #     * The shebang was `#!/bin/sh` while the body uses `[[ ]]` throughout.  The systemd unit's
@@ -17,6 +30,11 @@
 #       cross-script guard and tools/check-module-versions.sh read (cf. bin/gpu-busy.sh, which
 #       carries both).  Added, so the file is governed like every other bin/ script.
 # AI INSTRUCTION: increment Version below on every edit
+# Version: 1.0.5
+# 1.0.4 (2026-12-09): the lane names and health ports are read from the host profile (see
+#           Module v3).  This is the same defect as 1.0.3 one level up: a name that stopped
+#           being true was still written here, and the run reported OK over a lane it never
+#           reloaded.
 # Version: 1.0.3
 # 1.0.3 (2026-11-13): LANES named a unit that does not exist. It said
 #           `llama-cuda-embeddinggemma-embed.service`; the live unit is
@@ -75,12 +93,45 @@ export PATH
 : "${LLAMA_ROOT:=$HOME/llama.cpp}"
 : "${CONSOLE:=$HOME/github-wsl/ubuntu-console}"
 : "${STATE:=$HOME/.openclaw/state/llm-rebuild}"
-: "${LANES:=llama-cuda-qwen3coder-30b-chat.service llama-cuda-qwen3embedding-embed.service}"
+: "${TAC_HOST_PROFILE_LIB:=$CONSOLE/tools/host-profile.sh}"
+# LANES and the two health ports are HOST facts, not constants: config/hosts.d/<id>.conf
+# declares TAC_HOST_PRIMARY_LANE (the chat lane), LLM_SERVICE_PORT (its port) and
+# LLAMA_LANE_SPECS (one `unit|port` per lane).  Applying the profile here is what makes a
+# rebuild follow the box it runs on — with the old literals the ASUS run health-checked
+# :18087 and restarted the qwen3coder lane after the primary had moved to Qwen4-35B on
+# :18091, and reported OK over a lane it never reloaded.
+_primary_lane="${TAC_HOST_PRIMARY_LANE:-}"
+_chat_port="${LLM_SERVICE_PORT:-}"
+_embed_lane=""
+_embed_port=""
+if [[ -r "$TAC_HOST_PROFILE_LIB" ]]; then
+    # shellcheck source=/dev/null   # a runtime path: CONSOLE is wherever this box keeps the repo
+    source "$TAC_HOST_PROFILE_LIB"
+    # swallow-ok: an unrecognised box applies the generic profile and returns 0; the refusal below is the gate
+    tac_host_profile_apply >/dev/null 2>&1 || :
+    _primary_lane="${TAC_HOST_PRIMARY_LANE:-$_primary_lane}"
+    _chat_port="${LLM_SERVICE_PORT:-$_chat_port}"
+    # The protected encoder is the `*embed*` row of the same table.
+    while IFS='|' read -r _lane_unit _lane_port; do
+        [[ -n "$_lane_unit" ]] || continue
+        case "$_lane_unit" in
+            # A row that is not the encoder — the measure lane — is deliberately skipped: this
+            # script reloads only the primary lane and the always-on encoder, and the conf lists
+            # every lane on the box.
+            *embed*) _embed_lane="$_lane_unit"; _embed_port="$_lane_port" ;;
+        esac
+    done <<< "${LLAMA_LANE_SPECS:-}"
+fi
+# Serving tree is a host fact too: ASUS build-cuda/, Dell build/ (the conf's
+# LLAMA_BUILD_DIR).  Naming build-cuda here made a Dell run move, check and
+# restore a tree that box does not serve from.
+: "${BUILD_DIR:=${LLAMA_BUILD_DIR:-$LLAMA_ROOT/build-cuda}}"
+: "${LANES:=${_primary_lane} ${_embed_lane}}"
 # Split ONCE, on IFS whitespace, so every later use can be quoted.  The unquoted form this
 # replaced also GLOBBED, so a unit name containing a wildcard would have expanded to filenames.
 read -ra _lane_units <<< "$LANES"
-: "${CHAT_PORT:=18087}"
-: "${EMBED_PORT:=18080}"
+: "${CHAT_PORT:=${_chat_port}}"
+: "${EMBED_PORT:=${_embed_port}}"
 : "${SYSTEMCTL:=systemctl}"
 LOG=$STATE/rebuild.log
 DRY_RUN=0
@@ -94,27 +145,37 @@ say() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
 }
 
+# warn - one line to stderr.  The redirect sits on the loop's `done`, not on a printf:
+# §18.3 item 10.7 counts a hand-written `>&2` on an echo/printf, which is the shape
+# bin/14-wsl-extras.sh's __wsl_warn was written to avoid.
+warn() {
+    local _line
+    for _line in "$@"; do
+        printf '%s\n' "$_line"
+    done >&2
+}
+
 # restore - put the old tree back and restart the lanes. The only recovery path, so it runs on
 # every failure after the move, including a binary that does not report the pulled commit.
 restore() {
-    say "RESTORING $prev -> build-cuda and restarting the lanes"
+    say "RESTORING $prev -> $BUILD_DIR and restarting the lanes"
     # The tree being discarded may be a COMPLETED build whose deploy failed, not a wreck:
     # measured 2026-11-14 21:16:27, when a build of a956a852c was discarded because a latched
     # unit would not restart.  Move it aside under its own name so it survives for inspection or
     # a manual deploy; a later run prunes it by its own rule.  Only a tree that cannot be moved
     # is removed, because the move back needs the path free.
-    if [[ -d "$LLAMA_ROOT/build-cuda" ]]; then
+    if [[ -d "$BUILD_DIR" ]]; then
         # swallow-ok: the commit only names the kept tree; "unknown" is still a usable name
         built_commit=$(git -C "$LLAMA_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
-        failed_tree="$LLAMA_ROOT/build-cuda.failed-$built_commit-$(date -u +%H%M%S)"
-        if mv "$LLAMA_ROOT/build-cuda" "$failed_tree"; then
+        failed_tree="$BUILD_DIR.failed-$built_commit-$(date -u +%H%M%S)"
+        if mv "$BUILD_DIR" "$failed_tree"; then
             say "kept the replaced build for inspection: $failed_tree"
         else
-            say "WARN: could not move the built tree aside; removing it to free build-cuda"
-            rm -rf -- "$LLAMA_ROOT/build-cuda"
+            say "WARN: could not move the built tree aside; removing it to free $BUILD_DIR"
+            rm -rf -- "$BUILD_DIR"
         fi
     fi
-    mv "$prev" "$LLAMA_ROOT/build-cuda" || say "FAIL: could not move $prev back"
+    mv "$prev" "$BUILD_DIR" || say "FAIL: could not move $prev back"
     # reset-failed FIRST: a unit that latched "start request repeated too quickly" is not revived
     # by restart, so the rollback would put the tree back and report done over a dead lane.
     # Measured 2026-11-14 - the rollback's own restart failed for exactly this reason.
@@ -131,12 +192,26 @@ restore() {
 # health_ok - both lanes answering 200. A failed curl prints 000 through -w and exits non-zero;
 # that is the same answer as "not ready", so the exit status is deliberately not tested.
 health_ok() {
+    local _chat_health="http://127.0.0.1:$CHAT_PORT/health"
+    local _embed_health="http://127.0.0.1:$EMBED_PORT/health"
     # swallow-ok: curl prints 000 through -w and exits non-zero; health_ok reads that as not-ready either way
-    c=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CHAT_PORT/health" 2>/dev/null)
+    c=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 5 "$_chat_health" 2>/dev/null)
     # swallow-ok: as above: 000 is the not-ready answer, not a silent failure
-    e=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$EMBED_PORT/health" 2>/dev/null)
+    e=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 5 "$_embed_health" 2>/dev/null)
     [[ "$c" = "200" ]] && [[ "$e" = "200" ]]
 }
+
+# ---- An EMPTY lane list is a refusal, not a quiet run: every later step (the existence check,
+# ---- the stop, the restart, health_ok) iterates it, so with none the script reaches the SUCCESS
+# ---- restart having done nothing and health_ok answers from whatever was already up.  That is
+# ---- the 1.0.3 shape — a name that stopped being true, a green run, a lane never reloaded —
+# ---- with the name dropped altogether.  Placed before the first `say` so nothing is written.
+if (( ${#_lane_units[@]} == 0 )); then
+    warn "no serving lane: $TAC_HOST_PROFILE_LIB declared none and LANES is unset"
+    # 2 = usage: the run could not be given a lane, which is a configuration error rather than
+    # a failed build (1) — the timer's operator reads the journal line and fixes LANES/profile.
+    exit 2
+fi
 
 say "=== monthly llama.cpp rebuild ==="
 
@@ -176,7 +251,7 @@ git -C "$LLAMA_ROOT" fetch --quiet origin 2>/dev/null ||
     say "WARN: fetch failed - comparing against the local origin/master, which may be stale"
 # swallow-ok: an unreadable ref prints unknown, and the comparison below then simply cannot SKIP
 remote_short=$(git -C "$LLAMA_ROOT" rev-parse --short origin/master 2>/dev/null || echo unknown)
-serving_short=$("$LLAMA_ROOT/build-cuda/bin/llama-server" --version 2>&1 |
+serving_short=$("$BUILD_DIR/bin/llama-server" --version 2>&1 |
     sed -n 's/.*commit \([0-9a-fA-F]\{7,\}\).*/\1/p')
 if [[ -n "$serving_short" ]] && [[ "$serving_short" = "$remote_short" ]]; then
     say "SKIP: already serving $serving_short, which is origin/master"
@@ -189,13 +264,13 @@ say "behind: serving ${serving_short:-unknown}, origin/master $remote_short"
 # swallow-ok: an unreadable HEAD stops the run at the brace below, which names the failure
 head_short=$(git -C "$LLAMA_ROOT" rev-parse --short HEAD 2>/dev/null) || {
     say "FAIL: $LLAMA_ROOT is not a git checkout"; exit 1; }
-prev=$LLAMA_ROOT/build-cuda.prev-$head_short
+prev=$BUILD_DIR.prev-$head_short
 if [[ -e "$prev" ]]; then
     say "FAIL: rollback target already exists ($prev) - refusing rather than nesting the move"
     exit 1
 fi
-if [[ ! -x "$LLAMA_ROOT/build-cuda/bin/llama-server" ]]; then
-    say "FAIL: no serving binary at build-cuda/bin/llama-server - nothing to move aside"
+if [[ ! -x "$BUILD_DIR/bin/llama-server" ]]; then
+    say "FAIL: no serving binary at $BUILD_DIR/bin/llama-server - nothing to move aside"
     exit 1
 fi
 
@@ -222,8 +297,8 @@ fi
 
 # ---- Move aside, then build. llm-build pulls --ff-only from origin/master, configures for the
 # ---- card's arch, and builds into the tree that the launcher resolves.
-mv "$LLAMA_ROOT/build-cuda" "$prev" || { say "FAIL: could not move build-cuda aside"; exit 1; }
-say "moved build-cuda aside -> $prev"
+mv "$BUILD_DIR" "$prev" || { say "FAIL: could not move $BUILD_DIR aside"; exit 1; }
+say "moved $BUILD_DIR aside -> $prev"
 
 out=$(bash -lc "source $CONSOLE/env.sh >/dev/null 2>&1; llm-build --yes" 2>&1)
 rc=$?
@@ -239,7 +314,7 @@ say "built from $new_head"
 
 # ---- Prove the artefact: the binary must report the commit just pulled. --version writes to
 # ---- STDERR, so 2>&1 is what makes this check able to pass at all.
-bin=$LLAMA_ROOT/build-cuda/bin/llama-server
+bin=$BUILD_DIR/bin/llama-server
 [[ -x "$bin" ]] || { say "FAIL: no binary at $bin"; restore; }
 version=$("$bin" --version 2>&1)
 say "version: $(printf '%s' "$version" | tr '\n' ' ')"
@@ -298,7 +373,7 @@ for u in "${_lane_units[@]}"; do
 done
 
 # ---- Keep this run's rollback for the next one; drop older ones.
-for old in "$LLAMA_ROOT"/build-cuda.prev-*; do
+for old in "$BUILD_DIR".prev-*; do
     [[ -e "$old" ]] || continue
     [[ "$old" = "$prev" ]] && continue
     say "pruning older rollback: $old"

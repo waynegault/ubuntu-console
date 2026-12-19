@@ -32,7 +32,7 @@ class TestReport(unittest.TestCase):
         self.assertIn("## Summary", text)
         self.assertIn("- **Nodes:** 3", text)
         self.assertIn("- **Edges:** 2", text)
-        self.assertIn("## God Nodes (Most Central)", text)
+        self.assertIn("## God Nodes (Most Central Production Modules)", text)
         self.assertIn("## Edge Type Distribution", text)
         self.assertIn("## Node Type Distribution", text)
 

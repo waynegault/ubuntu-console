@@ -66,7 +66,10 @@ make_gate() { printf '#!/bin/sh\nexit %s\n' "$1" > "$GATE"; chmod +x "$GATE"; }
     local root="$BATS_TEST_TMPDIR/tree" marker="$BATS_TEST_TMPDIR/released"
     mkdir -p "$root/bin"
     cp "$ENTRY" "$root/bin/autotune-rows.sh"
-    cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$root/bin/_tac-bin-lib.sh"
+    # Every _tac helper the copy sources travels with it — including _tac-freeze.sh,
+    # which the old two-line copy missed (measured 48875917505: "__tac_freeze_reexec:
+    # command not found" in the sandbox, so the wrapper aborted at line 225).
+    cp "$REPO_ROOT/bin/_tac-"*.sh "$root/bin/"
     # The baseline probe is REFUSED so the run aborts at the `_baseline_rc != 0` exit (1),
     # which is BEFORE the batch is launched.  Nothing here may reach the GPU or a lane:
     # measured 2026-11-17, an earlier draft of this case let the real batch run against the
@@ -77,6 +80,7 @@ make_gate() { printf '#!/bin/sh\nexit %s\n' "$1" > "$GATE"; chmod +x "$GATE"; }
 _tac_suspend_release() { printf 'release %s\n' "\$1" >> "$marker"; return 0; }
 _tac_cleanroom_restore() { printf 'restore\n' >> "$marker"; return 0; }
 _tac_cleanroom_enter() { return 0; }
+_tac_gpu_foreign_owner() { return 1; }   # a FREE card: the foreign-lock pre-flight is its own case
 _tac_gpu_wait_baseline() { printf 'reason=test-refused\n'; return 1; }
 _tac_gpu_used_mib() { return 0; }
 _tac_adapter_health_check() { return 0; }
@@ -94,7 +98,10 @@ EOF
     _logdir="$(bash -c 'source '"$REPO_ROOT"'/tools/host-profile.sh 2>/dev/null; tac_host_profile_apply 2>/dev/null; printf %s "${LLM_STATE_DIR:-$HOME/.llm}"' 2>/dev/null)/autotune-logs"
     _before=$(ls -t "$_logdir" 2>/dev/null | head -1)
 
-    run env REPO="$REPO_ROOT" HEAVY_JOB_HELD=1 AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
+    # Hermetic: the fixture stubs the fleet and the ledger, so the CI gate must not read
+    # this box and refuse with rc=7 before the baseline abort (measured under CI=1).
+    run env REPO="$REPO_ROOT" HEAVY_JOB_HELD=1 TAC_BENCH_HERMETIC=1 \
+        AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
         CUDA_CYCLE_FILE="$BATS_TEST_TMPDIR/ledger" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/suspend" \
         "$root/bin/autotune-rows.sh" some-model.gguf
@@ -157,4 +164,125 @@ $(awk -v f="$callee" '$0 ~ "^[[:space:]]*"f"\\(\\)" {on=1} on {print} on && /^}/
         grep -nE "^[[:space:]]*trap - EXIT" "$ENTRY"
         return 1
     }
+}
+
+# A FOREIGN GPU LOCK IS REFUSED BEFORE THE CLEAN-ROOM (measured 2026-12-03
+# 10:48-10:50).  `model autotune 10 11` read a 6016 MiB hold under a 6144 MiB census
+# cap, so the baseline passed while an investigator ingest had held gpu.lock since
+# 00:13; the clean-room stopped both census tenants, three CI runners, the watchdog
+# timers and the chat lane, switched the fleet model, and the batch then halted at its
+# own per-row gate (exit 5) having measured nothing.  The baseline judges BYTES and a
+# holder that has not allocated is invisible to it, so the question is asked HERE.
+#
+# Asserted by OUTCOME: exit 5, the refusal line, and a clean-room that was never
+# entered (the marker the stub would write is absent).  A pre-flight that printed the
+# refusal and tore the box down anyway would pass a message-only check.
+@test "pre-flight: a foreign GPU lock exits 5 before the clean-room is entered" {
+    local root="$BATS_TEST_TMPDIR/tree" marker="$BATS_TEST_TMPDIR/entered"
+    mkdir -p "$root/bin"
+    cp "$ENTRY" "$root/bin/autotune-rows.sh"
+    # Every _tac helper the copy sources travels with it — including _tac-freeze.sh,
+    # which the old two-line copy missed (measured 48875917505: "__tac_freeze_reexec:
+    # command not found" in the sandbox, so the wrapper aborted at line 225).
+    cp "$REPO_ROOT/bin/_tac-"*.sh "$root/bin/"
+    cat >> "$root/bin/_tac-bin-lib.sh" <<EOF
+
+_tac_gpu_foreign_owner() { return 0; }
+_tac_gpu_lock_holder() { printf '4242\\n'; }
+_tac_cleanroom_enter() { printf 'entered\\n' >> "$marker"; return 0; }
+_tac_cleanroom_restore() { return 0; }
+_tac_suspend_release() { return 0; }
+_tac_gpu_wait_baseline() { printf 'reason=must-not-run\\n'; return 1; }
+_tac_gpu_used_mib() { return 0; }
+_tac_adapter_health_check() { return 0; }
+EOF
+    chmod +x "$root/bin/autotune-rows.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$BATS_TEST_TMPDIR/gate-ok"
+    chmod +x "$BATS_TEST_TMPDIR/gate-ok"
+
+    # The profile reassigns LLM_STATE_DIR, so the log lands in the real log tree (the
+    # same trap the trap case above documents).  Resolve it and remove this run's file.
+    local _logdir _before _after
+    _logdir="$(bash -c 'source '"$REPO_ROOT"'/tools/host-profile.sh 2>/dev/null; tac_host_profile_apply 2>/dev/null; printf %s "${LLM_STATE_DIR:-$HOME/.llm}"' 2>/dev/null)/autotune-logs"
+    _before=$(ls -t "$_logdir" 2>/dev/null | head -1)
+
+    # Hermetic: the fixture stubs the fleet and the ledger, so the CI gate must not read
+    # this box and refuse with rc=7 before the baseline abort (measured under CI=1).
+    run env REPO="$REPO_ROOT" HEAVY_JOB_HELD=1 TAC_BENCH_HERMETIC=1 \
+        AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
+        CUDA_CYCLE_FILE="$BATS_TEST_TMPDIR/ledger" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/suspend" \
+        "$root/bin/autotune-rows.sh" some-model.gguf
+
+    _after=$(ls -t "$_logdir" 2>/dev/null | head -1)
+    if [ -n "$_after" ] && [ "$_after" != "$_before" ] && [ -f "$_logdir/$_after" ]; then
+        rm -f "$_logdir/$_after"
+    fi
+
+    [ "$status" -eq 5 ] || {
+        echo "expected exit 5 (another tenant), got status=$status"
+        echo "output=$output"
+        return 1
+    }
+    [[ "$output" == *"PRE-FLIGHT: GPU owned by another agent's run"* ]] || {
+        echo "the pre-flight refusal did not run; output=$output"
+        return 1
+    }
+    [[ "$output" == *"nothing was stood down"* ]] || {
+        echo "the refusal did not say nothing was stood down; output=$output"
+        return 1
+    }
+    [ ! -e "$marker" ] || {
+        echo "the clean-room was entered for a run that cannot measure"
+        return 1
+    }
+}
+
+# THE LANE IS THE PROFILE'S, NEVER A LITERAL (measured 2026-12-03).  The two boxes name
+# different lanes — asus: the 30B coder lane, intel: the Xe lane — so a case that pins one
+# name passes on one box only, and a fallback in code names the wrong machine's unit on any
+# shell whose profile did not load (v28's defect).  Asserted by OUTCOME: the log's own
+# "lane to hold down" line equals the lane the profile resolves, read FROM the profile
+# rather than re-typed here.  A profile that names no lane is a failure of the suite, not
+# a skip: the package this check exists in is shared by both boxes.
+@test "lane: the log names the lane its own profile declares, under both boxes' profiles" {
+    local root="$BATS_TEST_TMPDIR/tree"
+    mkdir -p "$root/bin"
+    cp "$ENTRY" "$root/bin/autotune-rows.sh"
+    # Every _tac helper the copy sources travels with it — including _tac-freeze.sh,
+    # which the old two-line copy missed (measured 48875917505: "__tac_freeze_reexec:
+    # command not found" in the sandbox, so the wrapper aborted at line 225).
+    cp "$REPO_ROOT/bin/_tac-"*.sh "$root/bin/"
+    cat >> "$root/bin/_tac-bin-lib.sh" <<EOF
+
+_tac_cleanroom_restore() { return 0; }
+_tac_cleanroom_enter() { return 0; }
+_tac_gpu_foreign_owner() { return 1; }
+_tac_gpu_wait_baseline() { printf 'reason=test-refused\n'; return 1; }
+_tac_gpu_used_mib() { return 0; }
+_tac_adapter_health_check() { return 0; }
+EOF
+    chmod +x "$root/bin/autotune-rows.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$BATS_TEST_TMPDIR/gate-ok"
+    chmod +x "$BATS_TEST_TMPDIR/gate-ok"
+
+    local prof want
+    for prof in asus-n1n-rtx-spark intel-xe-cuda; do
+        want="$(LLM_HOST_PROFILE="$prof" bash --noprofile --norc -c \
+            "source '$REPO_ROOT/tools/host-profile.sh' 2>/dev/null; tac_host_profile_apply 2>/dev/null; printf '%s' \"\${LLAMA_CUDA_LANE_UNIT:-}\"" 2>/dev/null)" || want=""
+        [ -n "$want" ] || {
+            echo "profile $prof names no CUDA lane; the two boxes must declare one each"
+            return 1
+        }
+        run env REPO="$REPO_ROOT" LLM_HOST_PROFILE="$prof" HEAVY_JOB_HELD=1 \
+            AUTOTUNE_QUIET_GATE="$BATS_TEST_TMPDIR/gate-ok" \
+            CUDA_CYCLE_FILE="$BATS_TEST_TMPDIR/ledger" \
+            LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/suspend" \
+            "$root/bin/autotune-rows.sh" some-model.gguf
+        [[ "$output" == *"lane to hold down: $want"* ]] || {
+            echo "profile $prof: the log did not name its own lane '$want'"
+            echo "output=$output"
+            return 1
+        }
+    done
 }

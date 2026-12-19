@@ -2,7 +2,12 @@
 # ─── Module: 11-llm-manager ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 100
+# Module Version: 102
+#   v102 (2026-12-11): ONE header per file.  The module's history was being kept as
+#     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
+#     version drifted from the canonical total; tests/unit/11-module-versions.bats
+#     refuses it.  Each duplicate header is now its `#   vNN (date):` entry, unchanged.
+#   v101 (2026-12-10): register sub-module 11g-llm-bench (extracted from 11e-llm-model).
 # ==============================================================================
 # 11. LLM MODEL MANAGER & OPENCLAW INTEROP (THIN LOADER)
 # ==============================================================================
@@ -33,7 +38,8 @@ then
         11c-llm-server \
         11d-llm-gpu \
         11e-llm-model \
-        11f-llm-runtime
+        11f-llm-runtime \
+        11g-llm-bench
 else
     printf '%s\n' "[tac] 11-llm-manager: __tac_source_submodules unavailable (startup fragment not loaded)" >&2
 fi

@@ -47,14 +47,44 @@ teardown() {
     [[ "$output" != *"--draft-model"* ]]
 }
 
+@test "spec-dec-004: the row's columns can be passed positionally, and env still wins" {
+    # Catches: SPEC-DEC-004 going quiet again.  `model use` handed the row to this
+    # builder through caller-locals that nothing read in its own body, so a change to
+    # that handoff was invisible — shellcheck called the five locals unused and was
+    # right to.  Passing them positionally makes the handoff textual; the flags must
+    # appear with NO row_spec_*/LLM_SPEC_* in the environment.
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        unset LLM_SPEC_TYPE LLM_SPEC_DRAFT_MODEL LLM_SPEC_DRAFT_N_MAX LLM_SPEC_DRAFT_NGL LLM_SPEC_DRAFT_DEVICE
+        __spec_launch_flags draft-mtp "" 2 "" ""
+    ' _ "$REPO_ROOT"
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"--spec-type"* ]] && [[ "$output" == *"draft-mtp"* ]]
+    [[ "$output" == *"--spec-draft-n-max"* ]]
+
+    # An operator override outranks the row: env > positional > defaults.
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        LLM_SPEC_TYPE=ngram LLM_SPEC_DRAFT_N_MAX=8 __spec_launch_flags draft-mtp "" 2 "" ""
+    ' _ "$REPO_ROOT"
+    [[ "$output" == *"ngram-mod"* ]]
+    [[ "$output" != *"draft-mtp"* ]]
+}
+
 @test "spec-dec-004: __spec_launch_flags CPU-places a draft model by default" {
     run bash -c '
         source "$1/scripts/11d-llm-gpu.sh"
-        LLM_SPEC_DRAFT_MODEL=/models/draft.gguf __spec_launch_flags
+        TAC_HOST_PROFILE_SHARED_MEMORY=0 LLM_SPEC_DRAFT_MODEL=/models/draft.gguf __spec_launch_flags
     ' _ "$REPO_ROOT"
     [[ "$output" == *"--spec-draft-model"* ]]
     [[ "$output" == *"--spec-draft-device"* ]]
     [[ "$output" == *"none"* ]]
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        TAC_HOST_PROFILE_SHARED_MEMORY=1 LLM_SPEC_DRAFT_MODEL=/models/draft.gguf __spec_launch_flags
+    ' _ "$REPO_ROOT"
+    [[ "$output" == *"--spec-draft-ngl"* ]]
+    [[ "$output" != *"--spec-draft-device"* ]]
 }
 
 @test "spec-dec-004: __spec_launch_flags honours ngl and disabled knobs" {
@@ -91,9 +121,9 @@ EOF
     # pinned below, so nothing about the ordering is lost.
     [[ "$(echo "$row" | awk -F'|' '{print NF}')" == "$(awk -F'|' 'NR==1{print NF}' "$LLM_REGISTRY")" ]]
     # spec_type(27), spec_draft_n_max(29), spec_accept_len(32).
-    [[ "$(echo "$row" | cut -d'|' -f27)" == "ngram" ]]
-    [[ "$(echo "$row" | cut -d'|' -f29)" == "16" ]]
-    [[ "$(echo "$row" | cut -d'|' -f32)" == "6.67" ]]
+    [[ "$(echo "$row" | cut -d'|' -f28)" == "ngram" ]]
+    [[ "$(echo "$row" | cut -d'|' -f30)" == "16" ]]
+    [[ "$(echo "$row" | cut -d'|' -f33)" == "6.67" ]]
     # The header is the schema, so pin its TAIL BY NAME rather than by field count - names
     # are the spec, the count is arithmetic that a schema change moves.
     local header
@@ -112,9 +142,9 @@ EOF
     __llm_autotune_profiles_remap_by_registry "$TMPDIR_BATS/old.conf" "$TMPDIR_BATS/new.conf"
     local row
     row=$(grep "^1|" "$TMPDIR_BATS/new.conf")
-    [[ "$(echo "$row" | cut -d'|' -f27)" == "ngram" ]]
-    [[ "$(echo "$row" | cut -d'|' -f29)" == "16" ]]
-    [[ "$(echo "$row" | cut -d'|' -f32)" == "6.67" ]]
+    [[ "$(echo "$row" | cut -d'|' -f28)" == "ngram" ]]
+    [[ "$(echo "$row" | cut -d'|' -f30)" == "16" ]]
+    [[ "$(echo "$row" | cut -d'|' -f33)" == "6.67" ]]
 }
 
 @test "spec-dec-004: __spec_launch_flags reads the registry winner" {

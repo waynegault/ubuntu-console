@@ -13,7 +13,8 @@ Accepts ``Graph`` models or legacy dicts.
 from __future__ import annotations
 
 import logging
-import os
+
+from tools.fsutil import atomic_write_text
 
 from .community import compute_centrality, detect_communities, find_god_nodes
 from .models import Graph, as_graph
@@ -58,9 +59,18 @@ def generate_report(graph: Graph | dict, **kwargs) -> str:
         edge_labels[lbl] = edge_labels.get(lbl, 0) + 1
 
     # ── Centrality / god nodes ──
-    god_nodes = find_god_nodes(graph, top_n=15)
-    centralities = compute_centrality(graph)
-
+    # Over the SYMBOL projection: on the full graph the top nodes are unresolved
+    # external call names (`get`, `len`, `printf`), not the code's architecture.
+    # The ANALYSER is excluded: `scripts/kgraph/` is the tool reading the graph, so its
+    # own modules rank first by construction (measured 2026-12-11: ranks 1, 7 and 8 were
+    # kgraph's `__init__`, `__main__` and `models`).  A ranking that names its instrument
+    # as the most central production module answers a question nobody asked.
+    centralities = compute_centrality(graph, symbol_only=True)
+    _god_pool = find_god_nodes(graph, top_n=40, centralities=centralities)
+    god_nodes = [gn for gn in _god_pool if not str(gn.get("label", "")).startswith("scripts/kgraph/")][:15]
+    analyser_excluded = len(_god_pool) - len(
+        [gn for gn in _god_pool if not str(gn.get("label", "")).startswith("scripts/kgraph/")]
+    )
     # ── Communities ──
     # Prefer the digest cached with the graph (written by `kgraph update`) and
     # only detect when there is none: the community report is meant to be a READ.
@@ -90,11 +100,23 @@ def generate_report(graph: Graph | dict, **kwargs) -> str:
     lines.append(f"- **Concepts (non-file):** {concept_count}")
     lines.append(f"- **Node types:** {len(node_types)} types")
     lines.append(f"- **Communities detected:** {len(communities)}")
+    lines.append(
+        "- **Rankings:** god nodes rank PRODUCTION modules (files), with calls "
+        "projected through call nodes; communities are computed over the "
+        "function/class/file projection. Unresolved external call names are "
+        "vertices in neither view"
+    )
     lines.append("")
 
     # ── God nodes ──
-    lines.append("## God Nodes (Most Central)")
+    lines.append("## God Nodes (Most Central Production Modules)")
     lines.append("")
+    if analyser_excluded:
+        lines.append(
+            f"_{analyser_excluded} node(s) under `scripts/kgraph/` are excluded: that is the "
+            "analyser reading the graph, not the code it describes._"
+        )
+        lines.append("")
     lines.append("| Rank | Node | Composite | Degree | Betweenness | Eigenvector |")
     lines.append("|------|------|-----------|--------|-------------|-------------|")
     for idx, gn in enumerate(god_nodes[:10], 1):
@@ -166,9 +188,7 @@ def generate_report(graph: Graph | dict, **kwargs) -> str:
 
     # ── Export ──
     if outpath:
-        os.makedirs(os.path.dirname(os.path.abspath(outpath)), exist_ok=True)
-        with open(outpath, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
+        atomic_write_text(outpath, "\n".join(lines))
         # The caller prints the user-facing "Wrote …" line (cli.cmd_report); this
         # module returns data and never prints.
         logger.info("Wrote %s", outpath)

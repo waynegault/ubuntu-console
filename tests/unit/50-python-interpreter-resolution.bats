@@ -205,3 +205,96 @@ STUB
     [ "$status" -eq 0 ]
     [ -s "$SHIM_LOG" ]
 }
+
+@test "install writes the repo import shim, and leaves an identical one alone" {
+    # docs/inspection.md names `.venv/.../ubuntu_console.pth` as the mechanism that gives
+    # `import tools` its resolution outside pytest, and nothing wrote it: the file existed
+    # only as a hand-made artefact per box.  A fresh venv therefore had no shim, and every
+    # SPAWNED python failed the way CI did on 2026-11-22 (`No module named 'tools'`, four
+    # consumer suites).  The shim must carry pytest.ini's four paths, and a re-install must
+    # not churn the file (the copy is compared by inode, so a rewrite is visible).
+    eval "$(sed -n '/^pythonpath_pth()/,/^}/p' "$REPO_ROOT/install.sh")"
+    declare -f pythonpath_pth >/dev/null
+
+    local repo="$TAC_TEST_TMPDIR/repo" sp="$TAC_TEST_TMPDIR/repo/.venv/lib/python3.14/site-packages"
+    mkdir -p "$sp"
+
+    run pythonpath_pth "$repo"
+    [ "$status" -eq 0 ]
+    [ -f "$sp/ubuntu_console.pth" ]
+    diff -u <(printf '%s\n' "$repo" "$repo/scripts" "$repo/tools" "$repo/nas/butler/scripts") \
+        "$sp/ubuntu_console.pth"
+
+    local inode_before inode_after
+    inode_before="$(stat -c %i "$sp/ubuntu_console.pth")"
+    run pythonpath_pth "$repo"
+    inode_after="$(stat -c %i "$sp/ubuntu_console.pth")"
+    [ "$inode_before" = "$inode_after" ] || { echo "an identical shim was rewritten"; return 1; }
+    [[ "$output" == *"already current (skipped)"* ]]
+
+    # A STALE shim is corrected, not skipped: the comparison is on content.
+    printf '/somewhere/else\n' > "$sp/ubuntu_console.pth"
+    run pythonpath_pth "$repo"
+    grep -qx "$repo/tools" "$sp/ubuntu_console.pth"
+    grep -qx "$repo/nas/butler/scripts" "$sp/ubuntu_console.pth"
+
+    # No venv at all: said out loud rather than skipped in silence.
+    run pythonpath_pth "$TAC_TEST_TMPDIR/nowhere"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"the repo import shim is skipped"* ]]
+}
+
+@test "install puts the pinned pre-commit runner in the venv, and skips it at the pin" {
+    # tools/hooks/pre-commit runs `.venv/bin/pre-commit run`; a fresh venv had none, so
+    # the hook printed "not found — Python gates skipped" and called a commit that had
+    # run only the shell gates green (measured 2026-12-09).  The pin is read from
+    # install.sh rather than restated, and a re-install at the pin must not invoke uv.
+    eval "$(sed -n '/^precommit_install()/,/^}/p' "$REPO_ROOT/install.sh")"
+    declare -f precommit_install >/dev/null
+    warn() { printf '%s\n' "$@" >&2; }
+    local pc_version
+    pc_version="$(sed -n 's/^PRE_COMMIT_VERSION="\(.*\)"/\1/p' "$REPO_ROOT/install.sh")"
+    [ -n "$pc_version" ]
+    PRE_COMMIT_VERSION="$pc_version"
+
+    # No venv: said out loud rather than skipped in silence.
+    run precommit_install "$TAC_TEST_TMPDIR/nowhere"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"pre-commit is skipped"* ]]
+
+    # A uv-created venv carries no pip, so uv is the installer the function must use.
+    local repo="$TAC_TEST_TMPDIR/repo-pc" bin="$TAC_TEST_TMPDIR/bin-pc"
+    mkdir -p "$repo/.venv/bin" "$bin"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$repo/.venv/bin/python3"
+    chmod +x "$repo/.venv/bin/python3"
+    cat > "$bin/uv" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$UV_LOG"
+spec="${!#}"
+while (( $# )); do
+    if [[ "$1" == "--python" ]]; then
+        py="$2"
+        break
+    fi
+    shift
+done
+pc="$(dirname "$py")/pre-commit"
+printf '#!/usr/bin/env bash\necho "pre-commit %s"\n' "${spec##*==}" > "$pc"
+chmod +x "$pc"
+STUB
+    chmod +x "$bin/uv"
+    export UV_LOG="$TAC_TEST_TMPDIR/uv.calls"
+    PATH="$bin:$PATH"
+
+    run precommit_install "$repo"
+    [ "$status" -eq 0 ]
+    grep -qF "pre-commit==$pc_version" "$UV_LOG"
+    [[ "$output" == *"pre-commit $pc_version via uv"* ]]
+
+    # Already at the pin: no second install call.
+    : > "$UV_LOG"
+    run precommit_install "$repo"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already at pre-commit $pc_version (skipped)"* ]]
+    [ ! -s "$UV_LOG" ]
+}

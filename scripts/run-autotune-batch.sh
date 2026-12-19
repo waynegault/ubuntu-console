@@ -1,6 +1,75 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 34
+# Module Version: 49
+#   v47 (2026-12-19): heavy-job entry is class-aware — pass through only
+#     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
+#     inside batch/serve it re-execs through `heavy-job --class measure`,
+#     which takes the missing lock or refuses measure-inside-serve (exit 4).
+#   v46 (2026-12-16): a row that cannot finish is refused BEFORE it spends the remainder.
+#     Measured 14:03, `model autotune 4`: the batch started at ledger 56 of 60 — four cycles
+#     against a row that costs 13-18 — and spent them on preflight, two Phase-1 probes (45.48
+#     and 45.87 tps at 30,720) and two beam combos (45.72, 44.41) before the budget halted it
+#     with nothing certified.  The halt gate answered "is the budget spent" and was correct;
+#     the missing question was "can this row finish", and its absence turns the last few
+#     cycles into no data at all.
+#     AUTOTUNE_ROW_CYCLES_MIN (default 13 — the smallest complete row measured, from 13, 13,
+#     16 and 17 across this session's four attempts) is compared against the remaining budget
+#     before each row.  Short budget halts with the same exit 4 and the same restart arming
+#     the spent-budget halt would produce, minus the waste; 0 disables it.
+#   v45 (2026-12-15): a tps-collapse halt reads the CAUSE the row recorded, not the exit code.
+#     A collapse used to mean "restart WSL" whatever produced it.  Measured 2026-12-14 22:30:
+#     the row's >=2x ratios came from the card moving between its idle clock (P8, 663-780 MHz,
+#     3.3 W) and its boost (P0, 2587 MHz, 48 W), with no dxgkrnl line and 42 C; the halt still
+#     told the operator to restart WSL, which cannot help.  The row now ends its detail with
+#     `cause: clock|degraded|unattributable`; `clock` halts WITHOUT the restart advice (re-run
+#     on a boosting card), `degraded` and anything unread keep it.  Exit stays 3 for every
+#     cause — v44's note still holds: a collapse is not a reboot, it is a re-measure.
+#   v44 (2026-12-12): a VRAM-drift halt exits EXIT_BUDGET (4), so the restart arms.  The branch
+#     already said "restart WSL" (HALT_NEEDS_WSL_RESTART=1) and returned EXIT_ADAPTER (3), which
+#     `bin/autotune-rows.sh` never arms on — so post-boot dxgkrnl drift, whose only remedy is the
+#     next boot, could never reach the restart machinery built for it.  Measured 19:47: 1104 MiB
+#     unattributable drift of 4096 MiB, 2684 MiB model, 108 MiB KV budget, nothing armed.
+#     Wayne's ruling: "the drift arm should be able to restart by itself. i can always click
+#     cancel on the dialogue box if needed."  A tps collapse keeps exit 3 (same flag, different
+#     fact: three collapses that day, zero dxg lines, row 4 certified 49.16 tps minutes later).
+#   v43 (2026-12-08): freeze the harness before the batch — see bin/_tac-freeze.sh.  Bash
+#     reads this script and the per-row autotune-model.sh lazily for hours, so a peer
+#     lane's in-place edit mid-run shifts the byte offsets (measured 2026-12-08, filed
+#     against the model as "unclassified"); the snapshot makes the run immune.
+#   v42 (2026-12-04): fix __rab_footer meas_state tally (_rab_row_meas_state reads col 45
+#     from __llm_registry_entry_by_num / __llm_registry_entry_by_file and falls back to
+#     per-row result meas_state rather than passing a row number to awk -F'|' $45).
+#   v41 (2026-12-04): the owed-row selector reads autotuned at 19 and meas_state at 45
+#     (gguf_ctx 8 was inserted left of ctx).
+#   v40 (2026-12-03): the batch reports what a row COST, and the tally distinguishes a
+#     certified row from an indicative one.  "ledger before/after" only printed across the
+#     whole run, so a 1-row run showed 34 -> 53 with no per-row figure; each row now prints
+#     "cycles: X -> Y (this row spent N; M of BUDGET remain)".  The finished line read
+#     "1/1 tuned, 0 failed" whether the row certified or was stamped INDICATIVE, so two runs
+#     could not be compared; it now reads meas_state (col 44) per row and names `N certified,
+#     M indicative, U unverified` — an unreadable row is UNVERIFIED, never folded into
+#     certified.
+#   v39 (2026-12-03): deleted the stray second module-version header, numbered 37 — the case
+#   v39 (2026-12-03): deleted the stray second module-version header, numbered 37 — the case
+#       refused the file for carrying two, and the version gate SUMS them, so it double-counted
+#       this module.  The v37 changelog entry below it is unchanged.
+#   v38 (2026-12-03): the banner names the SCOPE it was asked for, and the resume hint names
+#       this checkout.  `model autotune 10 11` printed `model autotune all` / `models: 2
+#       untuned` while the wrapper above it printed `=== autotune 2 row(s): 10 11` (measured
+#       10:50:06) — a false scope in the log a reader quotes afterwards.  An explicit list now
+#       prints the list and "rows: N requested"; only the no-argument default says "all".  The
+#       resume line also printed `~/github-wsl/ubuntu-console/bin/autotune-rows.sh`, which
+#       contradicts v30's own rule that this batch runs the tree it was invoked from.
+#   v37 (2026-12-01): a halt that arms a restart now WRITES the resume plan, not only prints it.
+#       The footer computed REMAINING and the arm path rebooted, so autotune-resume.service woke
+#       with no plan and answered "nothing to resume" — the halted row left the campaign silently
+#       (measured 2026-11-30: Flint NVFP4, cycle budget spent one test in, nothing written).
+#       The plan carries the same REMAINING the footer prints, FAILED rows first.
+#   v36 (2026-11-24): read classification= from LLM_AUTOTUNE_RESULT_FILE on any non-zero exit so
+#       deterministic per-model incompatibilities (loader_vintage, unsupported_arch, host RAM/staging)
+#       do not increment CONSECUTIVE_FAILURES or falsely halt a batch for "adapter degradation".
+#   v35 (2026-11-23): filter LLM_DRAFT_ARCHS and keep indicative slow rows eligible in default
+#       scope; inspect per-row exit3_reason/detail to distinguish budget, stall, collapse, and drift.
 #   v34 (2026-11-19): the per-row header shows a bare row NUMBER as itself and '?' for an
 #       empty lookup; "(row , cyc 33/60)" was printed for `autotune-rows.sh 8 9`.
 #   v33 (2026-11-18): classify all remaining swallow sites so run-autotune-batch.sh has zero
@@ -103,20 +172,47 @@
 
 set -uo pipefail
 
+# __rab_collapse_policy <exit3 detail> — set HALT_NEEDS_WSL_RESTART from the CAUSE the row
+# recorded, for a tps-collapse halt (v45, defect (d) of 2026-12-15).
+#
+# A collapse used to mean "restart WSL" for every cause.  Measured 2026-12-14 22:30: the row's
+# >=2x ratios came from the card moving between its idle clock (P8, 663-780 MHz, 3.3 W) and its
+# boost (P0, 2587 MHz, 48 W) — no dxgkrnl line, die at 42 C — and the halt still told the
+# operator to restart WSL, which cannot lift an idle clock.  autotune-model.sh now ends the
+# detail with `cause: clock|degraded|unattributable`; only a degraded card justifies the
+# restart, and an unread cause keeps the conservative reading.  Exit stays 3 for every cause:
+# a collapse is a re-measure, not a reboot (v44).
+__rab_collapse_policy() {
+    local _detail="${1:-}"
+    case "$_detail" in
+        *"cause: clock"*) printf '0\n' ;;
+        *)                printf '1\n' ;;
+    esac
+}
+
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
 # At most ONE heavy job runs on this box at a time: two of them oversubscribe all
 # 16 cores and starve every interactive turn (bin/heavy-job records the
-# measurement).  Re-entrant — an enclosing heavy-job exports HEAVY_JOB_HELD, so a
-# nested call (the batch calling the per-model autotuner, say) passes through
-# instead of deadlocking on the lock its own parent holds.  The path is resolved
+# measurement).  Class-aware re-entrancy: only a measure session passes through; a
+# batch/serve ancestor re-execs through heavy-job --class measure (below).  The path is resolved
 # from this script's own location so the guard does not depend on ~/.local/bin
 # being on PATH (a CI runner's PATH is not the box's).
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" \
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; then
+    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/heavy-job" --class measure \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
 
+# Freeze the harness before the batch: bash reads this script (and the per-row
+# autotune-model.sh it spawns) lazily for hours, so a peer lane's in-place edit mid-run
+# shifts the byte offsets — measured 2026-12-08, filed against the model as
+# "unclassified".  Re-execs into a ~7 MB snapshot; nested scripts see
+# TAC_HARNESS_SNAPSHOT and return.  "$@" is still the caller's original list here.
+# shellcheck source=../bin/_tac-freeze.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../bin/_tac-freeze.sh"
+__tac_freeze_reexec "$@"
+
 _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_BATCH_ROOT="$(cd "$_SELF_DIR/.." && pwd)"
 cd "$_SELF_DIR/.." || exit 1
 # swallow-ok: env.sh failure is handled by the explicit exit 1 and TAC_LOAD_DEGRADED check below
 source env.sh 2>/dev/null || { echo "Failed to source env.sh"; exit 1; }
@@ -137,12 +233,15 @@ source "$_SELF_DIR/../bin/_tac-bin-lib.sh"
 # different model by the time its turn comes (2026-09-16: one new model moved every row
 # after it).  Numbers are still accepted from the caller — autotune-model.sh resolves
 # them once and then works from the file name throughout.
+_scope_explicit=0
 if [ $# -eq 0 ]; then
     # "slow" is TERMINAL (a row measured below the floor at every ctx) and the
     # tombstone retires a row by name — the same two rules autotune-rows.sh applies.
     # Without them this default re-selected the archived 70B and the 88 GiB artefact.
-    mapfile -t MODEL_ARRAY < <(awk -F'|' '
-        $1 ~ /^[0-9]+$/ && $18 != "yes" && $18 != "slow" && tolower($6) !~ /embedding/ {print $3}
+    mapfile -t MODEL_ARRAY < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
+        $1 ~ /^[0-9]+$/ && $19 != "yes" && !($19 == "slow" && $45 != "indicative") \
+            && tolower($6) !~ /embedding/ \
+            && index(" " draft_archs " ", " " tolower($6) " ") == 0 {print $3}
     ' "$LLM_REGISTRY" | sort)
     if [[ "${TAC_RESUME_INCLUDE_RETIRED:-0}" != "1" ]]; then
         _kept=()
@@ -153,6 +252,7 @@ if [ $# -eq 0 ]; then
     fi
     MODELS="${MODEL_ARRAY[*]:-}"
 else
+    _scope_explicit=1
     MODELS="$*"
     read -r -a MODEL_ARRAY <<< "$MODELS"
 fi
@@ -170,6 +270,7 @@ HALT_NEEDS_WSL_RESTART=0
 FAILED_ROWS=()
 TUNED_COUNT=0
 CONSECUTIVE_FAILURES=0
+declare -A _ROW_STATES=()
 # Fail-fast (Wayne, 2026-09-10): after this many consecutive row failures, stop and
 # fix the cause instead of grinding on — consecutive failures mean something is
 # broken, and every further row spends GPU time reproducing it.  Chunk 2 is the
@@ -211,6 +312,13 @@ CUDA_CYCLE_BUDGET="${CUDA_CYCLE_BUDGET:-60}"        # CUDA context create/destro
 # ~2x less VA, so ~60 is a safe margin below the ~70-100-cycle threshold at
 # that ctx. Override via env for a different GPU / WSL build.
 MAX_MODELS_PER_CHUNK="${MAX_MODELS_PER_CHUNK:-0}"   # 0 = unlimited; else halt after this many models
+# A ROW MUST BE ABLE TO FINISH (v46).  Measured 2026-12-16 14:03: the batch started row 4 at
+# ledger 56 of 60 — four cycles against a row that costs 13-18 — and spent them on preflight,
+# two Phase-1 probes and two beam combos before the budget halted it with nothing certified.
+# The halt gate below answers "is the budget spent"; this one answers "can this row finish",
+# which is the question that avoids burning the remainder for no data.  13 is the smallest
+# complete row measured (13, 13, 16, 17 across this session's four attempts); 0 disables it.
+ROW_CYCLES_MIN="${AUTOTUNE_ROW_CYCLES_MIN:-13}"
 export CUDA_CYCLE_FILE
 
 cuda_cycles() {
@@ -260,8 +368,17 @@ keep_lane_down() {
     systemctl --user stop "$_lane_unit" >/dev/null
 }
 
-echo "model autotune all"
-echo "  models: ${TOTAL} untuned"
+# The banner names the SCOPE it was actually asked for (v38).  It printed "model autotune
+# all" unconditionally, so a wrapper run for two named rows (`model autotune 10 11`) logged
+# a claim about all 39 — measured 2026-12-03 10:50:06, the log read `model autotune all` /
+# `models: 2 untuned` directly under the wrapper's own `=== autotune 2 row(s): 10 11`.
+if (( _scope_explicit == 1 )); then
+    echo "model autotune ${MODELS}"
+    echo "  rows: ${TOTAL} requested"
+else
+    echo "model autotune all"
+    echo "  models: ${TOTAL} untuned"
+fi
 echo "  cycle budget: ${CUDA_CYCLE_BUDGET} (current $(cuda_cycles))"
 echo "  start:  $(date '+%H:%M')"
 echo ""
@@ -378,6 +495,22 @@ for ((i = 0; i < TOTAL; i++)); do
         HALT_REASON="chunk size reached (${MAX_MODELS_PER_CHUNK} models this WSL session)"
         break
     fi
+    # CAN THIS ROW FINISH?  (v46)  A row that cannot reach its verdict spends the remainder for
+    # nothing — measured 2026-12-16 14:03, four cycles spent on preflight plus two probes and
+    # two beam combos, no certification.  Halting here instead is the same outcome the budget
+    # halt would produce, minus the waste, and it arms the same restart.
+    if [[ "$ROW_CYCLES_MIN" =~ ^[0-9]+$ ]] && (( ROW_CYCLES_MIN > 0 )) \
+        && [[ "$_cyc" =~ ^[0-9]+$ ]]; then
+        _left=$(( CUDA_CYCLE_BUDGET - _cyc ))
+        if (( _left < ROW_CYCLES_MIN )); then
+            HALT_REASON="only ${_left} cycle(s) left of ${CUDA_CYCLE_BUDGET} and a row"
+            HALT_REASON+=" costs ~${ROW_CYCLES_MIN} — not starting model #${m} to spend"
+            HALT_REASON+=" them for nothing"
+            HALT_EXIT="$EXIT_BUDGET"
+            HALT_NEEDS_WSL_RESTART=1
+            break
+        fi
+    fi
     # Exclusivity bridge (BENCH-GPU-EXCLUSIVITY-001): another agent can own the
     # card through the investigator's flock.  The cleanup helper honours that
     # lock, so nothing would be killed — but with the card still held every row
@@ -428,41 +561,111 @@ for ((i = 0; i < TOTAL; i++)); do
         _contended=(--allow-contended)
         printf "CONTENDED RUN: measuring %s while CI is live - the row is stamped indicative\n" "$m"
     fi
-    bash "$_SELF_DIR/autotune-model.sh" "$m" "${_contended[@]}" 2>&1 || _row_rc=$?
+    _row_res="$(mktemp "${TMPDIR:-/tmp}/autotune-row-result.XXXXXX")"
+    _row_cyc_before=$(cuda_cycles)
+    LLM_AUTOTUNE_RESULT_FILE="$_row_res" bash "$_SELF_DIR/autotune-model.sh" "$m" "${_contended[@]}" 2>&1 || _row_rc=$?
+    _e3_reason=""; _e3_detail=""; _row_cls=""; _row_state=""
+    if (( _row_rc == 0 )) && [[ -r "$_row_res" ]]; then
+        # The write path records the state it just stamped, so the row header can name it
+        # without a second registry read that a peer's row edit could already have moved.
+        # swallow-ok: an absent write path leaves the header bare, which is the old behaviour
+        _row_state=$(sed -n 's/^meas_state=//p' "$_row_res" 2>/dev/null | head -1) || _row_state=""
+        [[ "$_row_state" =~ ^(certified|indicative|refused|slow)$ ]] || _row_state=""
+        [[ -n "$_row_state" ]] && _ROW_STATES["$m"]="$_row_state"
+    fi
+    if (( _row_rc != 0 )) && [[ -r "$_row_res" ]]; then
+        if (( _row_rc == 3 )); then
+            # swallow-ok: an absent or partial result file leaves _e3_reason empty and uses the ledger check below
+            _e3_reason=$(sed -n 's/^exit3_reason=//p' "$_row_res" 2>/dev/null | head -1) || _e3_reason=""
+            # swallow-ok: missing detail line simply falls back to a generic description
+            _e3_detail=$(sed -n 's/^detail=//p' "$_row_res" 2>/dev/null | head -1) || _e3_detail=""
+        fi
+        # swallow-ok: missing classification falls back to systemic failure accounting below
+        _row_cls=$(sed -n 's/^classification=//p' "$_row_res" 2>/dev/null | head -1) || _row_cls=""
+    fi
+    # swallow-ok: best-effort cleanup of per-row temp result file
+    rm -f "$_row_res" 2>/dev/null || true
     if (( _row_rc == 0 )); then
-        printf 'done\n'
+        # Name the state beside the verdict: an INDICATIVE row and a certified one both
+        # printed "done", so the log could not tell them apart (measured 2026-12-03).
+        printf 'done%s\n' "${_row_state:+ (${_row_state})}"
         TUNED_COUNT=$((TUNED_COUNT + 1))
         CONSECUTIVE_FAILURES=0
     else
-        printf 'failed (exit %s)\n' "$_row_rc"
         FAILED_ROWS+=("$m")
-        CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
-        # autotune-model.sh exits 3 for the ADAPTER backstops (the cycle budget, or
-        # CUDA_DEGRADE_CONSECUTIVE_STALLS launches alive but never healthy).  One row
-        # carrying that signature is enough to stop — it names the adapter, not the
-        # model, and a WSL restart is the only fix.  docs/llm.md states this as a
-        # contract ("both ... halt (exit 3)"); the batch used to swallow the code and
-        # count the row as an ordinary failure.
+        case "${_row_rc}:${_row_cls}" in
+            1:loader_vintage|1:unsupported_arch|1:insufficient_host_ram|1:insufficient_host_staging)
+                printf 'failed (exit %s, %s — per-model, continuing)\n' "$_row_rc" "$_row_cls" ;;
+            *)
+                printf 'failed (exit %s)\n' "$_row_rc"
+                CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1)) ;;
+        esac
+        # autotune-model.sh exits 3 for the ADAPTER backstops (the cycle budget,
+        # consecutive stalls, tps collapse, or VRAM drift). Read the actual exit3_reason
+        # before blaming the adapter or telling the operator to reboot.
         if (( _row_rc == 3 )); then
-            # WHICH adapter backstop?  Ask the LEDGER rather than guess: a row that
-            # spent the budget and a row that stalled both exit 3, and the two want
-            # opposite handling — the first resumes after a restart, the second
-            # needs a person to look at the adapter.
             _cyc_now=$(cuda_cycles)
-            if [[ "$_cyc_now" =~ ^[0-9]+$ ]] && (( _cyc_now >= CUDA_CYCLE_BUDGET )); then
+            if [[ "$_e3_reason" == "cycle_budget" ]] || \
+               { [[ "$_cyc_now" =~ ^[0-9]+$ ]] && (( _cyc_now >= CUDA_CYCLE_BUDGET )); }; then
                 HALT_REASON="model #${m} exited 3 with the cycle budget spent"
-                HALT_REASON+=" (${_cyc_now} >= ${CUDA_CYCLE_BUDGET}) — one boot's measuring is done"
+                HALT_REASON+=" (${_cyc_now:-?} >= ${CUDA_CYCLE_BUDGET}) — one boot's measuring is done"
                 HALT_EXIT="$EXIT_BUDGET"
-            else
-                HALT_REASON="model #${m} exited 3 with the budget UNSPENT"
-                HALT_REASON+=" (${_cyc_now:-?}/${CUDA_CYCLE_BUDGET}) — the adapter stalled"
+                HALT_NEEDS_WSL_RESTART=1
+            elif [[ "$_e3_reason" == "readiness_stall" ]]; then
+                HALT_REASON="model #${m} halted (exit 3) at ${_cyc_now:-?}/${CUDA_CYCLE_BUDGET}"
+                HALT_REASON+=": readiness stall${_e3_detail:+ — $_e3_detail}"
                 HALT_EXIT="$EXIT_ADAPTER"
+                HALT_NEEDS_WSL_RESTART=0
+            elif [[ "$_e3_reason" == "tps_collapse" ]]; then
+                HALT_REASON="model #${m} halted (exit 3) at ${_cyc_now:-?}/${CUDA_CYCLE_BUDGET}"
+                HALT_REASON+=": tps collapse${_e3_detail:+ — $_e3_detail}"
+                # The row's own cause decides the next step (v45): see __rab_collapse_policy.
+                HALT_NEEDS_WSL_RESTART=$(__rab_collapse_policy "${_e3_detail:-}")
+                # Anything but a clean 0 keeps the restart advice: an unreadable policy must not
+                # silently drop it.
+                [[ "$HALT_NEEDS_WSL_RESTART" =~ ^[01]$ ]] || HALT_NEEDS_WSL_RESTART=1
+                HALT_EXIT="$EXIT_ADAPTER"
+                if [[ "$HALT_NEEDS_WSL_RESTART" == "0" ]]; then
+                    HALT_REASON+=" — the card's clock changed mid-row, not a GPU fault;" \
+                        "re-run when it is boosting"
+                fi
+            elif [[ "$_e3_reason" == "vram_drift" ]]; then
+                HALT_REASON="model #${m} halted (exit 3) at ${_cyc_now:-?}/${CUDA_CYCLE_BUDGET}"
+                HALT_REASON+=": VRAM drift${_e3_detail:+ — $_e3_detail}"
+                # DRIFT EXITS THE BUDGET CODE, SO THE RESTART ARMS (v44, Wayne 2026-12-12).
+                # This branch already set HALT_NEEDS_WSL_RESTART=1 — the batch printed
+                # "resume: wsl --shutdown" — and then returned EXIT_ADAPTER (3), the code that
+                # means "look, do NOT reboot", while `bin/autotune-rows.sh` arms on 4 alone.  So
+                # the one condition a reboot provably clears (measured 2026-12-10/12: a fresh
+                # boot returns the card's free MiB) could never reach the machinery built for
+                # it.  Wayne, 2026-12-12: "the drift arm should be able to restart by itself. i
+                # can always click cancel on the dialogue box if needed."  Measured 19:47 on
+                # this box: 1104 MiB unattributable drift of a 4096 MiB card, and a 2684 MiB
+                # model left a 108 MiB KV budget.
+                #
+                # A COLLAPSE STAYS AT 3 ON PURPOSE.  It is the same flag but not the same fact:
+                # on 2026-12-12 three collapses produced zero critical dxg lines, VRAM held
+                # steady at 3422-3462 MiB, and row 4 certified 49.16 tps minutes later.
+                HALT_EXIT="$EXIT_BUDGET"
+                HALT_NEEDS_WSL_RESTART=1
+            else
+                HALT_REASON="model #${m} exited 3 with budget UNSPENT"
+                HALT_REASON+=" (${_cyc_now:-?}/${CUDA_CYCLE_BUDGET})${_e3_detail:+: $_e3_detail}"
+                HALT_EXIT="$EXIT_ADAPTER"
+                HALT_NEEDS_WSL_RESTART=0
             fi
-            HALT_NEEDS_WSL_RESTART=1
             break
         fi
     fi
     drain_vram
+    # The CUDA cycle ledger is the batch's SCARCEST resource: a halt comes from spending it,
+    # and "ledger before/after" only printed across the whole run.  Name this row's cost so a
+    # 1-row run still says what it consumed and what is left.
+    _row_cyc_after=$(cuda_cycles)
+    _row_cyc_spent=$(( _row_cyc_after - _row_cyc_before ))
+    printf '  cycles:  %s \u2192 %s  (this row spent %s; %s of %s remain)\n' \
+        "$_row_cyc_before" "$_row_cyc_after" "$_row_cyc_spent" \
+        "$(( CUDA_CYCLE_BUDGET - _row_cyc_after ))" "$CUDA_CYCLE_BUDGET"
     # WARN, do not halt: see the header.  Said once per batch, loudly.
     if (( _GPU_HEALTH_WARNED == 0 )) && wsl_gpu_health_suspect; then
         echo "WARN: the WSL2 GPU health probe reports a high dxg EOVERFLOW count." >&2
@@ -493,15 +696,54 @@ echo ""
 # It reads global state rather than arguments for the row bookkeeping, so the
 # contract can be exercised without a GPU (see tests/unit/12-gpu-exclusivity.bats).
 # ---------------------------------------------------------------------------
+# _rab_row_meas_state <row_or_file> — resolve col 45 (meas_state) from registry or per-row result.
+_rab_row_meas_state() {
+    local _ref="${1:-}" _tr="" _ts=""
+    if [[ "$_ref" =~ ^[0-9]+$ ]] && declare -f __llm_registry_entry_by_num &>/dev/null; then
+        # swallow-ok: an unreadable row falls back to _ROW_STATES or empty (unverified)
+        _tr=$(__llm_registry_entry_by_num "$_ref" 2>/dev/null) || _tr=""
+    elif declare -f __llm_registry_entry_by_file &>/dev/null; then
+        # swallow-ok: an unreadable row falls back to _ROW_STATES or empty (unverified)
+        _tr=$(__llm_registry_entry_by_file "$_ref" 2>/dev/null) || _tr=""
+    fi
+    [[ -n "$_tr" ]] && _ts=$(awk -F'|' '{print $45}' <<< "$_tr")
+    if [[ -z "$_ts" ]] && declare -p _ROW_STATES &>/dev/null; then
+        _ts="${_ROW_STATES[$_ref]:-}"
+    fi
+    printf '%s' "$_ts"
+}
+
 __rab_footer() {
-    local _halt_reason="$1" _needs_restart="$2"
+    local _halt_reason="$1" _needs_restart="$2" _plan="" _resume_root=""
     # Failed rows FIRST: they are owed a run.
     REMAINING=("${FAILED_ROWS[@]}" "${MODEL_ARRAY[@]:COUNT}")
+
+    # STATE OF THIS RUN'S TUNED ROWS — a tally that counts an INDICATIVE row as "tuned"
+    # cannot be compared with another run: "1/1 tuned, 0 failed" read the same on a certified
+    # row and on one the box could not certify (measured 2026-12-03).  Read each row's own
+    # meas_state (col 45) rather than infer it, and name an unreadable row UNVERIFIED — never
+    # fold it into certified.
+    local _tf _ts _state_tally="" _n_cert=0 _n_ind=0 _n_unv=0
+    for _tf in "${MODEL_ARRAY[@]:0:COUNT}"; do
+        [[ " ${FAILED_ROWS[*]:-} " == *" $_tf "* ]] && continue
+        _ts=""
+        if declare -F _rab_row_meas_state >/dev/null 2>&1; then
+            _ts=$(_rab_row_meas_state "$_tf")
+        fi
+        case "$_ts" in
+            certified)  _n_cert=$(( _n_cert + 1 )) ;;
+            indicative) _n_ind=$(( _n_ind + 1 )) ;;
+            *)          _n_unv=$(( _n_unv + 1 )) ;;
+        esac
+    done
+    _state_tally="${_n_cert} certified"
+    (( _n_ind > 0 )) && _state_tally+=", ${_n_ind} indicative"
+    (( _n_unv > 0 )) && _state_tally+=", ${_n_unv} unverified"
 
     if [[ -n "$_halt_reason" ]]; then
         echo "=== HALTED: ${_halt_reason} ==="
     else
-        echo "=== finished: ${TUNED_COUNT}/${TOTAL} tuned, ${#FAILED_ROWS[@]} failed ==="
+        echo "=== finished: ${TUNED_COUNT}/${TOTAL} tuned (${_state_tally}), ${#FAILED_ROWS[@]} failed ==="
     fi
     if [[ ${#FAILED_ROWS[@]} -gt 0 ]]; then
         echo "  FAILED (still untuned, and NOT counted as done): ${FAILED_ROWS[*]}"
@@ -513,12 +755,42 @@ __rab_footer() {
         else
             echo "  resume:"
         fi
-        echo "    bash ~/github-wsl/ubuntu-console/bin/autotune-rows.sh ${REMAINING[*]}"
+        # The batch's OWN tree, never the main clone's path: v30 made this script run the
+        # tree it was invoked from (worktrees, secondary clones), so a printed resume that
+        # hardcoded ~/github-wsl/ubuntu-console would hand the next run to a different
+        # checkout than the one that just measured.  Resolved without depending on the
+        # top-level _BATCH_ROOT, so a harness that extracts this function and sets only the
+        # row bookkeeping still runs (the extraction contract in tests/unit/12).
+        _resume_root="${_BATCH_ROOT:-}"
+        if [[ -z "$_resume_root" ]]; then
+            # swallow-ok: a failed resolve leaves the printed path wrong, never the run; the
+            # caller is a human who can read the log's own name
+            _resume_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || _resume_root=""
+        fi
+        echo "    bash ${_resume_root:-.}/bin/autotune-rows.sh ${REMAINING[*]}"
         echo "  (through the WRAPPER, never this batch alone: only the wrapper takes the"
         echo "   box lock and holds the CUDA lane down, so the card is free enough for a"
         echo "   row to pass its VRAM baseline; a bare batch launch refuses on VRAM)"
-        echo "  (after a restart autotune-resume.service re-derives the remainder and"
-        echo "   arms the next restart by itself when a budget halt made progress)"
+        echo "  (after a restart autotune-resume.service claims the resume plan written"
+        echo "   below, and arms the next restart when a budget halt made progress)"
+    fi
+
+    # A restart is a REBOOT, and a reboot forgets the remainder.  Until v37 this footer only
+    # PRINTED the resume line, so the armed restart woke autotune-resume.service with no plan
+    # and it answered "no plan … nothing to resume" while the halted row dropped out of the
+    # campaign silently (measured 2026-11-30: Flint NVFP4 halted on the cycle budget, one test
+    # in, and nothing was written for the next boot to claim).  The row a halt cut off is
+    # already in FAILED_ROWS, so writing the same REMAINING the footer prints carries it too.
+    # A batch that ends cleanly leaves any existing plan alone: deleting the campaign's plan
+    # from here could discard rows this batch was never asked to run.
+    _plan="${TAC_RESUME_PLAN:-${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}/autotune-resume.rows}"
+    if [[ "$_needs_restart" == 1 && ${#REMAINING[@]} -gt 0 ]]; then
+        # swallow-ok: an unwritable state dir is reported by the WARN below, not hidden
+        if mkdir -p "$(dirname "$_plan")" 2>/dev/null && printf '%s\n' "${REMAINING[@]}" > "$_plan"; then
+            echo "  resume plan: ${_plan} (${#REMAINING[@]} row(s) for the next boot)"
+        else
+            echo "  WARN: could not write the resume plan ${_plan} — the next boot has nothing to claim"
+        fi
     fi
 
     if [[ "${HALT_EXIT:-0}" != "0" ]]; then

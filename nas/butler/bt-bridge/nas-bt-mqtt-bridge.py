@@ -159,7 +159,7 @@ def _extract_ad_fields(adv_data: bytes) -> tuple[list[int], dict[int, bytes], di
         elif ad_type in (0x08, 0x09):
             try:
                 local_name = payload.decode("utf-8", errors="ignore").strip() or None
-            except UnicodeDecodeError, AttributeError:
+            except (UnicodeDecodeError, AttributeError):
                 # payload is bytes and errors="ignore" makes the decode total, so this
                 # guards a malformed buffer rather than a routine path.  A different
                 # exception is a bug and must surface.
@@ -269,7 +269,7 @@ def _parse_govee_frame(mfg_data: bytes) -> tuple[float | None, float | None]:
 
         if -50.0 <= temp_c <= 60.0 and 0.0 <= humidity_pct <= 100.0:
             return round(temp_c, 2), round(humidity_pct, 2)
-    except ValueError, TypeError, IndexError:
+    except (ValueError, TypeError, IndexError):
         # A malformed advertisement is not a parse result: the caller reads
         # (None, None) as "not parseable".  Only the shape errors the slicing and
         # arithmetic can raise are caught; anything else is a bug and must surface.
@@ -433,7 +433,7 @@ class USBHciScanner:
                 self.dev.attach_kernel_driver(intf.bInterfaceNumber)
             except usb.core.USBError:
                 pass
-        except usb.core.USBError, ValueError, KeyError, IndexError:
+        except (usb.core.USBError, ValueError, KeyError, IndexError):
             # Teardown must not mask the USB failure that brought us here: libusb
             # errors and the configuration/interface container lookups above are the
             # expected ones.  Anything else is a bug and must surface.
@@ -782,7 +782,7 @@ def scan_and_publish(client: mqtt.Client, scan_seconds: int, target_mac: str, vi
     finally:
         try:
             scanner.set_scan_enable(False)
-        except usb.core.USBError, RuntimeError:
+        except (usb.core.USBError, RuntimeError):
             # The scanner is being torn down; a USB error or a closed device
             # (RuntimeError "device not open") is expected here and must not hide the
             # scan's own outcome.  Anything else is a bug and must surface.

@@ -1,4 +1,14 @@
-# install-profile: asus-n1n-rtx-spark
+# install-profile: intel-xe-cuda
+#
+# WHY THE MARKER IS intel-xe-cuda AND NOT THIS BOX (Wayne, 2026-12-16, m:6095): the CPU
+# lane is BOX-SENSITIVE — "on dell we need a cpu lane on asus we dont want a cpu lane."
+# A marker naming the ASUS shipped this lane here and the ASUS must not have one; a
+# markerless unit means `any` and would link it on every host, which is worse.  Naming
+# the Dell is the only value that expresses "this lane belongs to that box".  It is a
+# CPU-only tier, so intel-xe-cuda's card rules do not apply to it — the marker is doing
+# DUTY AS A BOX FLAG here, not as a GPU declaration.  Do not "correct" it back to this
+# host's profile.  Locally the ASUS enforces this with a mask (symlink to /dev/null), so
+# a stray link cannot start the unit even if one is created.
 # This box's artefact, and NOT a resident lane: config/hosts.d/asus-n1n-rtx-spark.conf
 # keeps it out of the lane table on purpose ("the CPU tier … is DELIBERATELY not
 # listed — that unit is disabled here, so the watchdog must not try to start it"),

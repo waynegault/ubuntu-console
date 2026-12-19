@@ -1,5 +1,39 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 25
+#   v23 (2026-12-19): heavy-job entry is class-aware — pass through only
+#     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
+#     inside batch/serve it re-execs through `heavy-job --class measure`,
+#     which takes the missing lock or refuses measure-inside-serve (exit 4).
+#   v22 (2026-12-10): delegate suspend hold, CI gate, clean-room entry/restore, and
+#     VRAM baseline wait to shared _tac_measurement_window_enter / _exit helpers in
+#     bin/_tac-lib-cleanroom.sh.
+# Module Version: 21
+#   v21 (2026-12-10): handle `--help`/`-h` before acquiring `heavy-job` or snapshotting,
+#     sanitise `/` and length-cap `_bench_first`/`_bench_last` before constructing LOG path,
+#     and add TERM/INT traps so signal exits run the EXIT restore trap.
+#   v20 (2026-12-10): the CI gate runs BEFORE the clean-room and can CANCEL or WAIT
+#     on request (Wayne: "I never want bench or autotune to run whilst something like
+#     ci is running").  A refusal is still the default and still exits 7.
+#   v19 (2026-12-10): NOTE, no code change — `model bench` now runs the
+#     capability-eval stage BY DEFAULT (11e v187), so a validation sweep through
+#     this wrapper pays the eval cost per row unless the caller exports
+#     LLM_BENCH_EVAL=0 (or passes --no-eval where the callee accepts it).  The
+#     env knob passes through tac-exec unchanged.
+#   v18 (2026-12-10): the clean-room's new rc 7 (a CI job IN FLIGHT) passes through as the
+#     wrapper's own exit status.  It was mapped onto 5 — "another tenant owns the card" — which
+#     would have told the operator the wrong thing about why nothing was measured.
+#   v17 (2026-12-08): freeze the harness before the sweep — see bin/_tac-freeze.sh.  A
+#     peer lane's in-place edit mid-run shifts bash's byte offsets (measured
+#     2026-12-08); the snapshot makes the whole run immune for its duration.
+#   v16 (2026-12-03): the pre-flight line says "card at start", not "card free before start" —
+#     it prints a USED figure, so the old label inverted its own direction.
+#   v15 (2026-12-03): refuse BEFORE the clean-room when another agent holds the investigator
+#     GPU lock, and honour the clean-room's own refusal (rc=5) as a backstop.  A holder that
+#     has not allocated yet is invisible to the census baseline, so the old order stopped the
+#     fleet, the watchdog timers, the census tenants and the CI runners for a bench that would
+#     then abort on VRAM.  Same shared predicate (bin/_tac-bin-lib.sh::_tac_gpu_foreign_owner)
+#     and same exit 5 as the autotune batch's tenancy gate.
 # Module Version: 14
 #   v14 (2026-11-19): derive REPO, bin/heavy-job, and bin/tac-exec from this script's realpath
 #   instead of hardcoding /home/wayne/github-wsl/ubuntu-console or ~/.local/bin/tac-exec, so
@@ -38,7 +72,8 @@
 #
 # bench-rows.sh — re-measure registry rows at their RECORDED settings (validation).
 #
-# Usage: bench-rows.sh <row> [<row> ...]      # e.g. bench-rows.sh 4 6 8
+# Usage: bench-rows.sh [--eval-only|--no-eval] <row> [<row> ...]
+#        e.g. bench-rows.sh 4 6 8 | bench-rows.sh --eval-only 4 6 8
 #
 # WHAT THIS PROVES, AND WHAT IT DOES NOT
 #   It proves the recorded ctx/batch still LOADS and still performs comparably — the
@@ -58,6 +93,19 @@
 #   autotune-model.sh), and that distinction is deliberate until it is fixed.
 set -uo pipefail
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    printf 'usage: %s [--eval-only|--no-eval] <row> [<row> ...]\n' "$(basename "$0")"
+    exit 0
+fi
+
+# Freeze the harness BEFORE the sweep: bash reads this script (and the model bench it
+# drives) lazily, so a peer lane's in-place edit mid-run corrupts the byte offsets —
+# measured 2026-12-08.  Re-execs into a ~7 MB snapshot; nested scripts see
+# TAC_HARNESS_SNAPSHOT and return.
+# shellcheck source=_tac-freeze.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_tac-freeze.sh"
+__tac_freeze_reexec "$@"
+
 # Shared helpers (_tac_suspend_*, _tac_gpu_wait_used_below) — see bin/_tac-bin-lib.sh.
 # Sourced by realpath so the ~/.local/bin symlink, worktrees, and secondary clones all resolve.
 _SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -68,12 +116,11 @@ source "$_SCRIPT_DIR/_tac-bin-lib.sh"
 # ── Box-wide heavy-job serialisation (bin/heavy-job) ─────────────────────────
 # At most ONE heavy job runs on this box at a time: two of them oversubscribe all
 # 16 cores and starve every interactive turn (bin/heavy-job records the
-# measurement).  Re-entrant — an enclosing heavy-job exports HEAVY_JOB_HELD, so a
-# bench invoked from inside another heavy flow passes through instead of
-# deadlocking on the lock its own parent holds.  Resolved from this script's own
+# measurement).  Class-aware re-entrancy: only a measure session passes through; a
+# batch/serve ancestor re-execs through heavy-job --class measure (below).  Resolved from this script's own
 # location so the guard does not depend on ~/.local/bin being on PATH.
-if [[ -z "${HEAVY_JOB_HELD:-}" ]]; then
-    exec "$_SCRIPT_REPO/bin/heavy-job" \
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; then
+    exec "$_SCRIPT_REPO/bin/heavy-job" --class measure \
         "${BASH:-bash}" "${BASH_SOURCE[0]}" "$@"
 fi
 
@@ -103,7 +150,7 @@ LOGDIR="${LLM_STATE_DIR:-$HOME/.llm}/autotune-logs"
 mkdir -p "$LOGDIR"
 
 if (( $# == 0 )); then
-    echo "usage: $(basename "$0") <row> [<row> ...]" >&2
+    echo "usage: $(basename "$0") [--eval-only|--no-eval] <row> [<row> ...]" >&2
     exit 2
 fi
 
@@ -120,8 +167,15 @@ printf '%s\n' "$@" > "$BENCH_RESUME_PLAN" 2>/dev/null || true
 # validation overflowed NAME_MAX and `tee` refused the path before a single bench ran —
 # measured 2026-09-17: bench exited 1 with "File name too long" at line 68.  Row NUMBERS hid
 # this, because ~20 of them fit comfortably.  Same convention as autotune-rows.sh.
-_bench_first="$1"
+_bench_first="${1#"${1%%[!-]*}"}"
 _bench_last="${!#}"
+_bench_last="${_bench_last#"${_bench_last%%[!-]*}"}"
+_bench_first="${_bench_first//\//_}"
+_bench_last="${_bench_last//\//_}"
+_bench_first="${_bench_first:0:100}"
+_bench_last="${_bench_last:0:100}"
+[[ -n "$_bench_first" ]] || _bench_first="all"
+[[ -n "$_bench_last" ]] || _bench_last="all"
 if (( $# == 1 )); then
     LOG="$LOGDIR/bench-$(date +%Y%m%d-%H%M%S)-rows-${_bench_first}.log"
 else
@@ -140,6 +194,20 @@ cd "$REPO" || exit 1
     echo "=== log: $LOG"
 } | tee -a "$LOG"
 
+# ── PRE-FLIGHT: another tenant's lock is not ours to stand down for (v15) ───
+# Same rule and same measured shape as bin/autotune-rows.sh v33: a foreign holder of the
+# investigator GPU lock makes every row refuse its VRAM baseline, so a clean-room entered
+# for that run only stops the fleet, the watchdogs and CI runners for nothing.  The
+# predicate is the shared bin-side reader (bin/_tac-bin-lib.sh), never a second copy.
+if _tac_gpu_foreign_owner; then
+    _foreign_holder=""
+    # swallow-ok: the recorded pid is diagnostic detail; the refusal below does not depend on it
+    _foreign_holder="$(_tac_gpu_lock_holder 2>/dev/null || true)"
+    echo "bench-rows: REFUSING — the GPU belongs to another agent's run" \
+        "(investigator GPU lock, pid ${_foreign_holder:-unknown}) — nothing was stood down" >&2
+    exit 5   # 5 = another tenant owns the card: not ours to take, and not a restart's to fix
+fi
+
 # Measure the configuration the row was CERTIFIED with.  Bench mode otherwise fits by
 # default (--fit on), which shrinks the served window on the 4 GB card — measured
 # 2026-09-16: advertised 8192, served 2048, tps 9.9 against the autotune's 29.13.  With
@@ -147,39 +215,13 @@ cd "$REPO" || exit 1
 # being silently measured at a different size, which is the behaviour a validation wants.
 export TAC_BENCH_FIT="${TAC_BENCH_FIT:-off}"
 
-if ! _tac_suspend_acquire "$SUSPEND"; then
-    _owner_pid="$(_tac_suspend_pid "$SUSPEND")"
-    echo "bench-rows: REFUSING — $SUSPEND is held by a live run (owner pid ${_owner_pid:-unknown})" >&2
-    exit 1
-fi
-# Release only when THIS run owns the hold (card 7d3e7b95): the old trap removed a
-# hold it may not have set, releasing another run's hold mid-sweep.
-trap '_tac_suspend_release "$SUSPEND"; _tac_cleanroom_restore' EXIT
-_tac_cleanroom_enter "$REPO" "$LANE" "$LOG"
-
-# Require a TRUSTWORTHY baseline before launching the bench — through the SHARED
-# verdict (bin/_tac-bin-lib.sh), never a hand-rolled free-VRAM threshold.  The byte
-# bound this replaces could not express this box: the guard deliberately spares the
-# embedding lane, whose 4094 MiB (driver included) exceeds the 3500 MiB threshold, so
-# every bench aborted before its first row (measured 2026-11-05 15:10:18).  Census
-# mode names the tenants that may be resident and caps the whole-card hold; with no
-# census configured it is the exclusive bound it always was.  An unreadable card
-# still fails CLOSED.
-_baseline_rc=0
-_baseline_out="$(_tac_gpu_wait_baseline 90 2)" || _baseline_rc=$?
-printf '%s\n' "$_baseline_out" | tee -a "$LOG"
-if (( _baseline_rc != 0 )); then
-    _baseline_reason=$(sed -n 's/^reason=//p' <<< "$_baseline_out" | head -1)
-    if (( _baseline_rc == 2 )); then
-        echo "=== ABORT: LLM_AUTOTUNE_CENSUS is set but LLM_AUTOTUNE_CENSUS_MAX_MIB is not" \
-             "a positive integer — a census with no bound is not a gate" | tee -a "$LOG"
-    else
-        echo "=== ABORT: the VRAM baseline is not clear (${_baseline_reason:-unknown})" \
-             "— NOT launching the bench" | tee -a "$LOG"
-    fi
-    exit 1
-fi
-echo "=== card free before start: $(_tac_gpu_used_mib) MiB used" >> "$LOG"
+trap '_tac_measurement_window_exit' EXIT
+trap 'exit 143' TERM  # 143 = 128 + SIGTERM: run EXIT restore trap before dying
+trap 'exit 130' INT   # 130 = 128 + SIGINT: run EXIT restore trap before dying
+_win_rc=0
+_tac_measurement_window_enter "bench-rows" "$SUSPEND" "$REPO" "$LANE" "$LOG" 90 2 || _win_rc=$?
+(( _win_rc == 0 )) || exit "$_win_rc"
+echo "=== card at start: $(_tac_gpu_used_mib) MiB used" >> "$LOG"
 
 # The repo's own non-interactive function runner; `model bench` accepts several rows.
 "$REPO/bin/tac-exec" model bench "$@" >> "$LOG" 2>&1

@@ -38,7 +38,9 @@ setup() {
     # LLAMA_BUILD_DIR/LLAMA_CUDA_ARCH.  The fixture must drive those instead, or every
     # case targets the real serving tree (measured: build-cuda/ was configured into a case
     # whose LLAMA_ROOT was a temp dir; llm-build now refuses that mismatch outright).
-    unset LLAMA_BUILD_DIR LLAMA_CUDA_ARCH
+    # LLAMA_SRC is the same hazard from the source side: the arm64 profile names the real
+    # checkout, so leaving it set would have every case pull and compile THAT.
+    unset LLAMA_BUILD_DIR LLAMA_CUDA_ARCH LLAMA_SRC
     # The OpenCL lane is the same hazard, newly wired (2026-11-18): llm-build now ends by
     # building the Xe tree, switched by the host profile.  On the XPS that switch is ON and
     # points at the REAL build-opencl, so a build case that did not override it moved the
@@ -908,4 +910,71 @@ _prev_trees() {
     run nvidia-smi --query-gpu=compute_cap --format=csv,noheader
     [ "$status" -eq 0 ]
     [ "$output" = "12.1" ]
+}
+
+# ---- v202 (2026-12-12): the source checkout is its own root --------------------------------
+# Measured 2026-12-09: this box's checkout is ~/github-wsl/llama.cpp while the served tree is
+# ~/llama.cpp/build-cuda, and there is no checkout under ~/llama.cpp at all - so one root could
+# not be both.  LLAMA_SRC names the checkout and LLAMA_ROOT stays the tree's parent.
+
+@test "llm-build: LLAMA_SRC builds from that checkout while LLAMA_ROOT stays the tree parent (v202)" {
+    # Catches: a regression that ignores LLAMA_SRC and configures LLAMA_ROOT instead, or one
+    # that treats LLAMA_SRC as the tree parent and litters the checkout.  The recipe configures
+    # from the cwd, so the tree argument is the whole witness - and the source row names the
+    # checkout that was cd'd into.
+    local src="$BATS_TEST_TMPDIR/src-checkout"
+    git init -q "$src"
+    git -C "$src" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m fixture
+    export LLAMA_SRC="$src"
+    CMAKE_LOG="$BATS_TEST_TMPDIR/cmake.log"
+    : > "$CMAKE_LOG"
+
+    local result rc out
+    result="$(_run_build --no-pull --yes)"
+    rc="${result%%$'\n'*}"
+    out="${result#*$'\n'}"
+    [ "$rc" -eq 0 ]
+    [[ "$out" == *"source:   $src"* ]]
+    grep -qF -- "-B $LLAMA_ROOT/build" "$CMAKE_LOG"
+    [ -x "$LLAMA_ROOT/build/bin/llama-server" ]
+    [ ! -e "$src/build" ]
+}
+
+@test "llm-build: a build tree inside the source checkout is refused (v202)" {
+    # Catches: the two roots collapsing into one, which litters the checkout with objects and
+    # defeats the reason the pair exists.  Must refuse before cmake runs.
+    # The tree sits inside BOTH roots on purpose: outside LLAMA_ROOT the older "outside the
+    # checkout" refusal answers first, which would make this case pass for the wrong reason.
+    local src="$LLAMA_ROOT/cuda-checkout"
+    mkdir -p "$src"
+    export LLAMA_SRC="$src"
+    export LLAMA_BUILD_DIR="$src/build"
+    CMAKE_LOG="$BATS_TEST_TMPDIR/cmake.log"
+    : > "$CMAKE_LOG"
+
+    local result rc out
+    result="$(_run_build --no-pull --yes)"
+    rc="${result%%$'\n'*}"
+    out="${result#*$'\n'}"
+    [ "$rc" -ne 0 ]
+    [[ "$out" == *"inside the source checkout"* ]]
+    [ ! -s "$CMAKE_LOG" ]
+}
+
+@test "llm-build: unset LLAMA_SRC builds in the LLAMA_ROOT checkout (control, v202)" {
+    # The control for both cases above: a box that keeps the checkout at LLAMA_ROOT must be
+    # unaffected, so unset LLAMA_SRC has to mean "same tree as LLAMA_ROOT", never "refuse".
+    unset LLAMA_SRC
+    git -C "$LLAMA_ROOT" init -q
+    git -C "$LLAMA_ROOT" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m fixture
+    CMAKE_LOG="$BATS_TEST_TMPDIR/cmake.log"
+    : > "$CMAKE_LOG"
+
+    local result rc out
+    result="$(_run_build --no-pull --fresh --yes)"
+    rc="${result%%$'\n'*}"
+    out="${result#*$'\n'}"
+    [ "$rc" -eq 0 ]
+    [[ "$out" == *"source:   $LLAMA_ROOT"* ]]
+    grep -qF -- "-B $LLAMA_ROOT/build" "$CMAKE_LOG"
 }

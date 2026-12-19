@@ -2,7 +2,20 @@
 # ─── Module: 12-dashboard-help ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 36
+# Module Version: 40
+#   v40 (2026-12-12): the help lists llama-box, which places this box's llama.cpp setup into its
+#     checkout from tools/llama-box/ - the checkout is a pure upstream mirror this box cannot push.
+#   v39 (2026-12-04): the active row's tps is field 18 (was 17) - gguf_ctx (8) now sits
+#     left of ctx, shifting every measurement column by one.
+#   v38 (2026-12-01): the `oc purge` row stops claiming it empties `hal`.  It has reset EVERY
+#   agent's main by default since v35 (2026-10-24) and skips the lane the shell is driving
+#   since v54, so the row named a default that no longer exists.  It now says what the command
+#   does: resets sessions, names its driving lane, and skips it.
+#   v37 (2026-11-22): the GPU row labels a shared-memory host's figure "Mb carved".
+#   nvidia-smi's memory.total is a per-boot CARVE of one pool there, not the model
+#   budget (measured: 5495 / 8192 MiB beside a 102401 MiB pool), so the unlabelled
+#   figure read as a nearly full card.  gpu-check and gpu-status already word it that
+#   way; a discrete card keeps the plain "Mb".
 #   v36 (2026-11-01): `oc ms` lists provider endpoints and keys (it no longer runs the
 #   OpenRouter scan), and `oc sync-models` refreshes the hosted model catalog.
 #   v35 (2026-11-01): oc-plugin-update's help line says the path-installed plugins
@@ -184,7 +197,13 @@ function __dashboard_gpu_rows() {
         then
             g_name="$TAC_HOST_GPU_LABEL"
         fi
-        gpu_display="${g_name} | ${g_util// /}% Load | ${g_temp// /}°C | ${g_mem_u// /} / ${g_mem_t// /} Mb"
+        # On a SHARED-MEMORY host memory.total is a CARVE of one pool, not the budget a
+        # model is sized against: "5495 / 8192 Mb" beside an 88 GiB budget reads as a
+        # nearly full card.  gpu-check (11d v56) and gpu-status (v59) already word it
+        # that way; the row now does too, in the one word that fits.
+        local g_mem_label="Mb"
+        [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] && g_mem_label="Mb carved"
+        gpu_display="${g_name} | ${g_util// /}% Load | ${g_temp// /}°C | ${g_mem_u// /} / ${g_mem_t// /} ${g_mem_label}"
     fi
     # GPU colour: <75% load=green, 75-90%=yellow, >90%=red
     local gpu_color=$C_Highlight
@@ -250,10 +269,10 @@ function __dashboard_gpu_llm() {
             tps_age=$(__cache_age_suffix "$LLM_TPS_CACHE" 3600)
         fi
         if [[ -z "$tps" && -n "$_entry" ]]; then
-            # Field 17 is tps; field 15 is mmap_mode (see the registry header
+            # Field 18 is tps; field 16 is mmap_mode (see the registry header
             # in 11e-llm-model.sh). Reading $15 printed "auto tps" whenever the
             # TPS cache was cold.
-            tps=$(awk -F'|' '{print $17}' <<< "$_entry")
+            tps=$(awk -F'|' '{print $18}' <<< "$_entry")
             [[ -n "$tps" && "$tps" != "0" ]] && tps="${tps} tps"
         fi
         __fRow "LOCAL LLM" "ACTIVE $act_mod | ${tps:-$LAST_TPS}" "$C_Success"
@@ -714,7 +733,7 @@ function tactical_help() {
         __hRow "oc stop" "Delete agent by ID"
         __hRow "oc mem-index" "Rebuild vector memory index"
         __hRow "oc memory-search" "Semantic memory search"
-        __hRow "oc purge" "Reset sessions (mains/cron kept); empty hal main"
+        __hRow "oc purge" "Reset sessions; names its driving lane, skips it"
         __hRow "occhat [sessionKey]" "Open chat page for a session in browser"
 
         __hSection "OPENCLAW — CONFIG & LOGS"
@@ -778,6 +797,7 @@ function tactical_help() {
     __hSection "LLM — MODEL MANAGEMENT"
     __hRow "wake" "Lock GPU persistence mode"
     __hRow "llm-build [--quick] [--no-pull]" "Build/rebuild llama-server with CUDA from source (see docs/llm.md)"
+    __hRow "llama-box [--check]" "Place this box's llama.cpp setup into its checkout (tools/llama-box)"
     __hRow "gpu-status" "NVIDIA GPU: util, VRAM, temp"
     __hRow "gpu-check" "Quick CUDA verification"
     __hRow "llmconf" "Open models.conf in VS Code"

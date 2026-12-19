@@ -111,15 +111,45 @@ profile() {
     [ "$output" = "ARM64" ]
 }
 
-@test "the repo's own literary matrix is gone: both per-box jobs consume the derived output" {
+@test "every job consumes the derived matrix; only the producer is bare-label" {
     local ci="$REPO_ROOT/.github/workflows/ci.yml"
     # The producer exists and publishes `boxes`.
     grep -q '^  boxes:$' "$ci"
     grep -q 'boxes: ${{ steps.derive.outputs.boxes }}' "$ci"
     grep -q 'tools/ci-boxes.sh --json' "$ci"
-    # Both consumers take the matrix from it and depend on it.
-    [ "$(grep -c 'box: ${{ fromJSON(needs.boxes.outputs.boxes) }}' "$ci")" -eq 2 ]
-    [ "$(grep -c '^    needs: boxes$' "$ci")" -eq 2 ]
+    # Every consumer takes the matrix from it and depends on it: `behavioral` and
+    # `python-unit` plus the five gates that used to take whichever box was free.
+    [ "$(grep -c 'box: ${{ fromJSON(needs.boxes.outputs.boxes) }}' "$ci")" -eq 7 ]
+    [ "$(grep -c '^    needs: boxes$' "$ci")" -eq 7 ]
+    # The ONE bare-label job is the producer; any other is a job that can land on the
+    # wrong box, which is the defect this case exists to catch.
+    [ "$(grep -c 'runs-on: \[self-hosted, wsl-console\]' "$ci")" -eq 1 ]
+    # A PULL-REQUEST push supersedes its run, so a stale per-box job cannot hold the runner;
+    # on MAIN a queued run waits, because cancelling cost four BATS verdicts in one evening
+    # (2026-12-12).  The literal `true` must not come back.
+    grep -q '^concurrency:$' "$ci"
+    grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci"
+    # The group is keyed by PR NUMBER: a merged PR's closed event carries
+    # refs/heads/main, so a ref-only key would cancel main's run, not the PR's
+    # (2026-12-18 queue).  `closed` must be a listed type and every job gated
+    # off it, or the cancelling run would take runner time itself: seven plain
+    # gates plus python-unit's combined one.
+    grep -qF 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}' "$ci"
+    grep -qF 'types: [opened, synchronize, reopened, closed]' "$ci"
+    [ "$(grep -c "^    if: github.event.action != 'closed'$" "$ci")" -eq 7 ]
+    grep -qF "if: github.event_name != 'push' && github.event.action != 'closed'" "$ci"
+    # Secret scan drops superseded full-history scans (a newer tip covers an
+    # older one) with the same PR-number key and closed gate; nightly can
+    # never stack a dispatch on the schedule.
+    local ss="$REPO_ROOT/.github/workflows/secret-scan.yml"
+    grep -q '^concurrency:$' "$ss"
+    grep -qF 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}' "$ss"
+    grep -qF 'types: [opened, synchronize, reopened, closed]' "$ss"
+    grep -qF "if: github.event.action != 'closed'" "$ss"
+    local nt="$REPO_ROOT/.github/workflows/nightly.yml"
+    grep -q '^concurrency:$' "$nt"
+    grep -qF 'group: ${{ github.workflow }}' "$nt"
+    grep -qF 'cancel-in-progress: false' "$nt"
     # The literal must not come back.
     run grep -n 'box: \[ARM64, X64\]' "$ci"
     [ "$status" -ne 0 ]

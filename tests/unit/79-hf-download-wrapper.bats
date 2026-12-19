@@ -2,15 +2,15 @@
 # ==============================================================================
 # Unit — the console's `hf` wrapper (scripts/04-aliases.sh)
 # ==============================================================================
-# Requirement (Wayne, 2026-11-05): a new LLM model must land in the active model
-# store whether it is pulled with `hf` or with `model download`, so a serving lane
-# can be pointed at it.  The expected destination comes from docs/llm.md "Where a
-# download lands" — $LLAMA_MODEL_DIR, flat — not from the wrapper's own output.
+# Requirement (Wayne, 2026-12-11): a model download lands at the store's own
+# convention `$LLAMA_MODEL_DIR/<model>/<QUANT>/`, passed as --local-dir — never the
+# hub-cache tree (blobs + symlinked snapshots), which llama.cpp does not follow.
+# The target is derived by tools/hf_local.py and REFUSED when it cannot be named.
 #
 # Each case catches one concrete wrong outcome:
-#   - a single-file download left nested in the hub cache (the pre-wrapper behaviour)
-#   - an --include download bypassing llm-pull's stage-and-move
-#   - a bare repo download silently filling the store with models--* trees
+#   - a single-file download left in the hub cache or at the store root
+#   - an --include download bypassing llm-pull's staged move
+#   - a bare repo download writing several quants into one directory
 #   - a caller's explicit --local-dir being rewritten (llm-pull's own staged pull)
 #   - a non-GGUF or non-model download being dragged into the model store
 #
@@ -47,26 +47,26 @@ setup() {
 STUB
     cat > "$STUB_DIR/llm-pull" <<'STUB'
 #!/usr/bin/env bash
-{ printf 'dir=%s' "${LLM_MODELS_DIR:-}"; printf ' %s' "$@"; printf '\n'; } >> "$PULL_CALL_LOG"
+{ printf 'dir=%s target=%s' "${LLM_MODELS_DIR:-}" "${LLM_PULL_TARGET:-}"; printf ' %s' "$@"; printf '\n'; } >> "$PULL_CALL_LOG"
 STUB
     chmod +x "$STUB_DIR/hf" "$STUB_DIR/llm-pull"
     export PATH="$STUB_DIR:$PATH"
 }
 
-@test "hf download <repo> <file.gguf> lands flat in the model store" {
+@test "hf download <repo> <file.gguf> lands in <model>/<QUANT>" {
     run hf download Qwen/Qwen3-8B-GGUF Qwen3-8B-Q4_K_M.gguf
     [ "$status" -eq 0 ]
 
-    run grep -qF -- "--local-dir $MODEL_DIR" "$HF_CALL_LOG"
+    run grep -qF -- "--local-dir $MODEL_DIR/Qwen3-8B/Q4_K_M" "$HF_CALL_LOG"
     [ "$status" -eq 0 ]
 }
 
-@test "hf download --include is routed through llm-pull, flat into the store" {
+@test "hf download --include is routed through llm-pull into <model>/<QUANT>" {
     run hf download unsloth/GLM-4.5-Air-GGUF \
         --include '*UD-Q4_K_XL-0000*-of-00002.gguf' --revision main
     [ "$status" -eq 0 ]
 
-    run grep -qF -- "dir=$MODEL_DIR unsloth/GLM-4.5-Air-GGUF *UD-Q4_K_XL-0000*-of-00002.gguf --revision main" \
+    run grep -qF -- "dir=$MODEL_DIR target=GLM-4.5-Air/UD-Q4_K_XL unsloth/GLM-4.5-Air-GGUF *UD-Q4_K_XL-0000*-of-00002.gguf --revision main" \
         "$PULL_CALL_LOG"
     [ "$status" -eq 0 ]
 
@@ -74,42 +74,54 @@ STUB
     [ ! -s "$HF_CALL_LOG" ]
 }
 
-@test "a repo-relative GGUF path is routed through llm-pull, not nested" {
+@test "a repo-relative GGUF path is moved into <model>/<QUANT>" {
     run hf download ISTA-DASLab/GSQ-RCO-GGUF Q2_0/model-00002-of-00002.gguf
     [ "$status" -eq 0 ]
 
-    run grep -qF -- "dir=$MODEL_DIR ISTA-DASLab/GSQ-RCO-GGUF Q2_0/model-00002-of-00002.gguf" \
+    run grep -qF -- "dir=$MODEL_DIR target=GSQ-RCO/Q2_0 ISTA-DASLab/GSQ-RCO-GGUF Q2_0/model-00002-of-00002.gguf" \
         "$PULL_CALL_LOG"
     [ "$status" -eq 0 ]
     [ ! -s "$HF_CALL_LOG" ]
 }
 
-@test "two repo-relative GGUF paths each go through llm-pull" {
+@test "two repo-relative GGUF paths each go through llm-pull, same target" {
     run hf download owner/repo Q2_0/a-00001-of-00002.gguf Q2_0/a-00002-of-00002.gguf
     [ "$status" -eq 0 ]
 
-    run grep -c '^dir=' "$PULL_CALL_LOG"
+    run grep -c '^dir=.*target=repo/Q2_0' "$PULL_CALL_LOG"
     [ "$output" -eq 2 ]
     [ ! -s "$HF_CALL_LOG" ]
 }
 
-@test "a bare repo download warns that it nests and adds no --local-dir" {
+@test "a bare repo download is REFUSED: several quants cannot share one directory" {
     run hf download Qwen/Qwen3-8B-GGUF
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"NESTED under $MODEL_DIR"* ]]
-
-    run grep -qF -- "--local-dir" "$HF_CALL_LOG"
     [ "$status" -ne 0 ]
+    [[ "$output" == *"bare repo download"* ]]
+
+    [ ! -s "$HF_CALL_LOG" ]
 }
 
-@test "two --include flags are not flattened through llm-pull" {
+@test "two --include flags are refused, not flattened" {
     run hf download owner/repo --include '*.gguf' --include '*.json'
-    [ "$status" -eq 0 ]
+    [ "$status" -ne 0 ]
 
     # llm-pull takes one glob; delegating would silently drop the first.
     [ ! -s "$PULL_CALL_LOG" ]
-    run grep -qF -- "--include" "$HF_CALL_LOG"
-    [ "$status" -eq 0 ]
+    [ ! -s "$HF_CALL_LOG" ]
+}
+
+@test "a mixed-quant file list is refused" {
+    run hf download owner/repo m-Q4_K_M.gguf m-Q8_0.gguf
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"mixed quants"* ]]
+    [ ! -s "$HF_CALL_LOG" ]
+}
+
+@test "a GGUF with no quant token is refused" {
+    run hf download owner/repo model.gguf
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"no quant token"* ]]
+    [ ! -s "$HF_CALL_LOG" ]
 }
 
 @test "an explicit --local-dir is passed through untouched" {

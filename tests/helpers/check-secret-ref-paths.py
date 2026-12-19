@@ -60,7 +60,7 @@ import subprocess
 import sys
 import tempfile
 
-DEFAULT_SCRIPT = "scripts/09d-oc-agents.sh"
+DEFAULT_SCRIPT = "tools/oc_agents/secret_refs.py"
 
 
 def extract_rows(script_path):

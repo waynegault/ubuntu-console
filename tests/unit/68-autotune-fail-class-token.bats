@@ -85,6 +85,41 @@ classify_with() {
     [ "$output" = "unclassified" ]
 }
 
+@test "a reset with no probe behind it is a state, not a crash (v223)" {
+    # Measured 2026-12-13 21:0x at ctx 38,912: `bench_ctx` resets /tmp/at-metrics-$$ before every
+    # probe, and that reset wrote an EMPTY line.  A caller reading the class before any probe
+    # wrote one therefore saw "" and printed "unclassified crash (no failure token recorded)" on
+    # a launch that never reached a request.  Catches: a reset that leaves no name, or a label
+    # that maps the named state back to a crash.
+    run bash -c 'source "$1"; _last_fail_label probe_not_run' _ "$HARNESS"
+    [ "$output" = "probe did not run (the launch never reached a request)" ]
+
+    # The reset itself must write that token — a shape guard on purpose, because the state only
+    # exists between two lines and no behaviour can observe it without launching a server.
+    run grep -c 'echo "0|0|probe_not_run" > "/tmp/at-metrics-\$\$"' "$SCRIPT"
+    [ "$output" -ge 1 ]
+}
+
+@test "the transport classes name themselves instead of reading as a crash (v218)" {
+    # Measured 2026-12-13 at ctx 40,960: the server completed the sample (eval time 71813.99 ms
+    # / 256 tokens) and the harness printed "unclassified crash (no failure token recorded)",
+    # because the probe died on an exception the handler did not catch and so never wrote a
+    # class.  Criterion: each transport shape gets its OWN label, and the absent-metrics case
+    # is named as a plumbing gap rather than as a model failure.
+    run bash -c 'source "$1"; _last_fail_label request_timeout' _ "$HARNESS"
+    [ "$output" = "request timed out at the client bound" ]
+    run bash -c 'source "$1"; _last_fail_label response_truncated' _ "$HARNESS"
+    [ "$output" = "server closed before the response completed" ]
+    run bash -c 'source "$1"; _last_fail_label probe_error' _ "$HARNESS"
+    [ "$output" = "probe failed on the wire" ]
+    run bash -c 'source "$1"; _last_fail_label probe_no_metrics' _ "$HARNESS"
+    [ "$output" = "probe wrote no metrics (plumbing gap, not the model)" ]
+    # The empty token keeps its old wording: it is still the signature of a class nobody named,
+    # and @test "without the carried class the same empty log still says unclassified" pins it.
+    run bash -c 'source "$1"; _last_fail_label ""' _ "$HARNESS"
+    [[ "$output" == *"unclassified crash (no failure token recorded)"* ]]
+}
+
 @test "load_fail carries no token at all (mapping would manufacture a verdict)" {
     run bash -c 'source "$1"; _bench_class_from_startup load_fail' _ "$HARNESS"
     [ "$status" -eq 0 ]
@@ -416,4 +451,26 @@ report_with() {
     ' _ "$SCRIPT"
     [ "$status" -ne 0 ]
     [ -z "$output" ]
+}
+
+@test "interpreter: a configured path that cannot run falls back to PATH python3" {
+    # Measured 2026-12-13, CI run 49132591299: the runner's checkout carries no .venv, and
+    # the extracted classifiers resolved "${TAC_PYTHON:-<repo>/.venv/bin/python3}" with no
+    # fallback, so twelve cases printed "No such file or directory" instead of a verdict —
+    # green here, red only where a venv is absent.  A case that cannot see that difference
+    # on this box is worthless, so the fallback is exercised directly: TAC_PYTHON names a
+    # path that cannot run, and PATH carries the interpreter the runner would have (a
+    # python3 with the repo's dependencies; on CI that is setup-python, here the venv).
+    local shim="$BATS_TEST_TMPDIR/shim" py="$REPO_ROOT/.venv/bin/python3"
+    [[ -x "$py" ]] || py="$(command -v python3)"
+    mkdir -p "$shim"
+    printf '#!/bin/sh\nexec %s "$@"\n' "$py" > "$shim/python3"
+    chmod +x "$shim/python3"
+    export TAC_PYTHON="$BATS_TEST_TMPDIR/no-such-python"
+    export PATH="$shim:$PATH"
+
+    : > "$LOG"
+    run classify_with "$(bash -c 'source "$1"; _bench_class_from_startup oom' _ "$HARNESS")"
+    [ "$status" -eq 0 ]
+    [ "$output" = "resource_exhausted" ]
 }

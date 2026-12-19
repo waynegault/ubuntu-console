@@ -2,7 +2,25 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 24
+# Module Version: 28
+#   v27 (2026-12-07): the 127.0.0.2 check accepts the 127.0.0.0/8 supernet.  `lo`
+#   carries 127.0.0.1/8 by DEFAULT, and a /8 makes every address in the block local,
+#   so 127.0.0.2 is reachable at ECONNREFUSED (not EADDRNOTAVAIL) while the literal
+#   string "127.0.0.2/" never appears.  Every shell warned "missing" on a healthy box
+#   and pointed at a repair this box cannot run (no passwordless sudo).  Same pattern
+#   as __tac_lo_has_127_0_0_2 in scripts/08-maintenance.sh (this module is excluded from
+#   the library loader, so it carries its own copy rather than calling that one).
+#   The pre-existing `# swallow-ok:` marker moved onto the line directly above the read.
+#   v26 (2026-12-03): the 127.0.0.2 check reads `lo`, not a `loopback0` dummy.  A dummy named
+#   loopback0 collides with the loopback0 WSL mirrored networking creates for itself, which
+#   left the host<->WSL 127.0.0.1 forwarding without its routing rules (measured 2026-12-03:
+#   Windows could not reach any WSL localhost port; the Qwen Code extension showed "Failed to
+#   load workspace").  127.0.0.2/8 is a local address on `lo` and needs no extra interface.
+#   v25 (2026-12-01): carries the qwen lane PATH marker a machine-local installer appended
+#   (bin/install-qwen-lane-marker.sh, which is not in this repo), moved ABOVE the end marker
+#   so the file still ends on "# end of file marker" — the installer had appended it after
+#   that line, which the nightly hygiene case reads as the last line of every script here.
+#   The block is inert where ~/.openclaw/agents/qwen/bin does not exist.
 #   v24 (2026-11-05): the Windows credential bridge is called with `--async` (09d v68), so the
 #   shell start sources the cached values and forks the refresh instead of waiting for pwsh.exe.
 #   The blocking call is what made the FIRST shell after a boot slow — the /dev/shm cache is
@@ -136,14 +154,19 @@ then
     [[ ":$LD_LIBRARY_PATH:" == *":$CUDA_HOME/lib64:"* ]] \
         || export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$LD_LIBRARY_PATH"
 fi
-if [[ -x "$HOME/llama.cpp/build-cuda/bin/llama-cli" ]]
+# Tree name is a host fact (ASUS build-cuda/, Dell build/): alias whichever
+# tree this box actually has, preferring the profile's LLAMA_BUILD_DIR.
+_llama_alias_tree="${LLAMA_BUILD_DIR:-}"
+[[ -x "$_llama_alias_tree/bin/llama-cli" ]] || _llama_alias_tree="$HOME/llama.cpp/build-cuda"
+[[ -x "$_llama_alias_tree/bin/llama-cli" ]] || _llama_alias_tree="$HOME/llama.cpp/build"
+if [[ -x "$_llama_alias_tree/bin/llama-cli" ]]
 then
-    # Single-quoted on purpose: the alias body must expand when the alias is USED,
-    # not once at definition time (SC2139) -- otherwise a later reassignment of
-    # HOME leaves the alias pointing at the old tree.
-    alias llama-cli='$HOME/llama.cpp/build-cuda/bin/llama-cli'
-    alias llama-server='$HOME/llama.cpp/build-cuda/bin/llama-server'
+    # shellcheck disable=SC2139 # expand at definition: the tree was just resolved
+    alias llama-cli="$_llama_alias_tree/bin/llama-cli"
+    # shellcheck disable=SC2139 # expand at definition: the tree was just resolved
+    alias llama-server="$_llama_alias_tree/bin/llama-server"
 fi
+unset _llama_alias_tree
 
 # Homebrew Node@24 — specific Node version (before general Homebrew PATH)
 if [[ -d "/home/linuxbrew/.linuxbrew/opt/node@24/bin" ]] \
@@ -166,9 +189,9 @@ then
     fi
 fi
 
-# Loopback for WSL Mirrored Networking — CHECKED here, REPAIRED on demand.
-# WSL2 mirrored networking mode doesn't create a loopback0 dummy interface, and
-# without it OpenClaw's node-to-node communication on 127.0.0.2 fails.
+# 127.0.0.2 for OpenClaw node-to-node traffic — CHECKED here, REPAIRED on demand.
+# The address lives on `lo`.  Never create an interface named loopback0: WSL mirrored
+# networking owns that name, and a dummy of the same name breaks host<->WSL localhost.
 #
 # This runs at source time in every interactive shell, so it no longer REPAIRS:
 # privileged work does not belong in the startup path (item 2.3.1 of
@@ -177,7 +200,12 @@ fi
 # a path that every shell executes).  The repair is __tac_fix_loopback below; here
 # we only read state and say what is missing.
 # Uses 'command ip' to call /usr/bin/ip directly, avoiding any function shadow.
-if ! command ip link show loopback0 >/dev/null 2>&1
+# Accept 127.0.0.2 itself at any mask, OR a 127.0.0.0/8 assignment anywhere
+# (127.0.0.1/8 is the default on lo and makes the whole block local — see
+# __tac_lo_has_127_0_0_2 in scripts/08-maintenance.sh for the measurement).
+# swallow-ok: an unreadable `ip` is the "address absent" branch, which reports below
+if ! command ip addr show lo 2>/dev/null \
+    | grep -Eq 'inet 127\.0\.0\.(0|1|2)/8( |$)|inet 127\.0\.0\.2/[0-9]+( |$)'
 then
     # A shell can start BEFORE systemd finishes booting, and this box's
     # tac-loopback0.service only runs once sysinit has been reached — measured
@@ -219,14 +247,14 @@ then
     if [[ "$_tac_system_state" == starting || "$_tac_system_state" == initializing ]]
     then
         printf '%s\n' "${C_Info}[Tactical Profile]${C_Reset}" \
-            "loopback0 not created yet — systemd is still booting; it should appear within a few seconds"
+            "127.0.0.2 not configured yet — systemd is still booting; it should appear within a few seconds"
     elif [[ -z "$_tac_system_state" && "$_tac_pid1" == systemd ]]
     then
         printf '%s\n' "${C_Info}[Tactical Profile]${C_Reset}" \
-            "loopback0 not created yet — systemd has not answered yet; run 'up' if it does not appear"
+            "127.0.0.2 not configured yet — systemd has not answered yet; run 'up' if it does not appear"
     else
         printf '%s\n' "${C_Warning}[Tactical Profile]${C_Reset}" \
-            "loopback0 missing — OpenClaw node-to-node traffic may fail; run 'up' or 'tac-exec __tac_fix_loopback' to create it"
+            "127.0.0.2 missing — OpenClaw node-to-node traffic may fail; run 'up' or 'tac-exec __tac_fix_loopback' to add it"
     fi
     # Keep the probe's own words: the 2026-10-24 occurrence could not be explained
     # afterwards because stderr was discarded and no rc/state/PID 1 was recorded.
@@ -240,11 +268,6 @@ then
             >>"${ErrorLogPath:-/dev/null}"
     fi
     unset _tac_system_state _tac_system_probe _tac_system_rc _tac_pid1
-elif ! command ip addr show loopback0 2>/dev/null | grep -q '127\.0\.0\.2/'
-then
-    # Interface exists but the address is missing (e.g. after a network reset)
-    printf '%s\n' "${C_Warning}[Tactical Profile]${C_Reset}" \
-        "loopback0 is up but 127.0.0.2/8 is missing — OpenClaw node-to-node traffic may fail; run 'up' or 'tac-exec __tac_fix_loopback'"
 fi
 # The repair itself (__tac_fix_loopback) lives in scripts/08-maintenance.sh: this
 # module is excluded from the library loader, so a definition here would be
@@ -349,6 +372,17 @@ _tac_prev_exit_trap=$(trap -p EXIT | sed "s/trap -- '//;s/' EXIT//")
 trap '__tac_exit_cleanup; '"${_tac_prev_exit_trap:-}" EXIT
 unset _tac_prev_exit_trap
 
+
+# end of file
+
+# >>> qwen lane marker (bin/install-qwen-lane-marker.sh) >>>
+# Written by a machine-local installer.  Kept ABOVE the end marker: this file, like every
+# script here, must end on "# end of file marker" (the nightly hygiene case reads the last
+# line), and the installer appended the block after that line.
+if [[ -d "/home/wayne/.openclaw/agents/qwen/bin" && ":$PATH:" != *":/home/wayne/.openclaw/agents/qwen/bin:"* ]]; then
+  export PATH="/home/wayne/.openclaw/agents/qwen/bin:$PATH"
+fi
+# <<< qwen lane marker <<<
 
 # end of file
 

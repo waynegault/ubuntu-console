@@ -458,9 +458,9 @@ commands:
 
   - name: oc purge
     family: openclaw
-    summary: Reset every agent — delete every stored non-main, non-cron session, reset the configured main to empty, repair a tombstoned main and prune only the session files no store row names; the gateway is started only when it is not already serving and is never stopped
-    version: 7
-    updated: 2026-10-23
+    summary: Reset every agent — delete every stored non-main, non-cron session, flush and promote memory in bounded day-window chunks (a budget timeout is named as NOT a refusal), reset each main to empty while SKIPPING the lane the calling shell is driving (never guessing it), repair a tombstoned main and prune only the session files no store row names, with the orphan-row repair scoped by the kept-class classifier so an invalid main or cron JOB is never cascaded away, a PARTIAL promote that NAMES each failed agent and its reason (budget vs refusal) instead of claiming it DID NOT RUN, a flush whose 0 staged candidates are proven by the store's backfill provenance rather than a DREAMS.md hash alone, and a flush tally that says "N distilled, M nothing to do" rather than counting the delegate's already-processed verdict as flushed, and a WhatsApp message-store clear beside the agent stores (the message store only, the linked account and its credentials are never touched, and the count is proven by a store read-back), and a promote DEFERRED while an in-flight push CI run holds the state root (the run is named, and the clause is never "below threshold" or "DID NOT RUN"); the gateway is started only when it is not already serving, and is stopped only for the one offline promote window
+    version: 13
+    updated: 2026-12-04
     status: active
     scope: both
     effect: mutate
@@ -522,7 +522,104 @@ commands:
     # and never stops or restarts one that does; `__oc_purge_prune_orphans` removes a session
     # file only when neither archive table names it, never walks cold/, and keeps a file whose
     # store cannot be read.  All journal/stop/kill helpers were deleted with the stop.
+    # v8 (2026-12-01) — the summary named a scope the command has not had since v35
+    #   (2026-10-24), and "never stopped" stopped being true at v46: the reset walks EVERY
+    #   agent's main, the driving lane is skipped (v54, D6), memory is flushed online and
+    #   promoted inside ONE offline window opened for that promote alone (v46, D9), and the
+    #   lane is read from `QWEN_CODE_AGENT_ID` with `OC_PURGE_SELF_AGENT` as a cross-check
+    #   (v58) so an agent-turn shell needs nothing typed -- a caveat stated rather than implied:
+    #   the delete phase runs BEFORE that read, so the driving lane's own MAN is protected but a
+    #   turn working in a non-`main` window of its lane has that window deleted.  The phase-2 gate
+    #   now lives in the helper rather than only in its caller, and an unset `TAC_CACHE_DIR` no
+    #   longer aborts the run at its first cache clear.  The three nodes below were added for the
+    #   new behaviour; every pre-v8 node still holds.
+    # v9 (2026-12-04) — the 2026-12-04 run measured one defect in each destructive phase.
+    #   (1) The ORPHAN-ROW REPAIR issued one `delete from session_nodes where entry_valid = -1`
+    #   with no key-class filter.  The schema cascades from session_nodes to session_windows to
+    #   transcript_events, so an invalid MAIN — or a cron JOB, which purge keeps since v4 — lost
+    #   its history to the repair, outside phase 1's flush gate and phase 3's reset proof.  The
+    #   run kept five mains in the delete phase, reset three, named one failed, and never saw the
+    #   fifth again (nexus: 0 nodes, 0 windows, 0 events).  The repair now derives its delete set
+    #   from the same `__oc_purge_classify_key` the delete arm uses, passes only the deletable
+    #   classes by exact key, and names every row it retires or keeps.
+    #   (2) A 900 s BACKFILL CAP READ AS A REFUSAL.  jarvis (90,945 transcript events) spent the
+    #   cap, `timeout` SIGTERMed the CLI mid-backfill, and the run reported "session-backfill
+    #   FAILED" — the same line a real refusal gets.  The cap is now OC_PURGE_BACKFILL_S (default
+    #   900, per call), the day window OC_PURGE_BACKFILL_DAYS (default 7, `--limit-days`), and
+    #   the loop OC_PURGE_BACKFILL_CHUNKS (default 16); exit 124 is named "BUDGET EXHAUSTED …
+    #   NOT a refusal", the workload and cap are printed before the first call, and a chunk bound
+    #   that stops with days left refuses the reset.  `__oc_purge_flush_all`'s serial fallback
+    #   also flushed the last queued agent once per queued agent (it looped `_k` and read `_fk`);
+    #   it now reads its own loop variable.
+    # v10 (2026-12-04) — the promote half of the same run.  Phase 2 printed "0 written, 3 nothing
+    #   qualified, 1 FAILED of 4 - body+sha" with no agent and no reason, and the banner said
+    #   "PROMOTE DID NOT RUN" although the probe passed and the pass evaluated three agents and
+    #   terminated one.  `_oc_promote_pass` now prefixes every failure with the agent and its
+    #   reason, captures the `timeout` status instead of folding it into `_bad`, and keeps a
+    #   budget (rc 124, "BUDGET EXHAUSTED … NOT a refusal") apart from a CLI refusal; the cap is
+    #   OC_PURGE_PROMOTE_S (default 300, per agent).  The banner's memory clause moved into
+    #   `__oc_purge_memory_clause`, which tells a written count, a named PARTIAL failure ("the
+    #   staged memory survives; re-run offline promote") and the probe-refused "PROMOTE DID NOT
+    #   RUN" apart.  THE DEFERRAL IS UNCHANGED (owner's call, 2026-12-04): a failed promote is
+    #   named and counted, and it does not license a refusal to reset an agent whose flush landed.
+    #   The same run accepted a DREAMS.md hash as provenance: jarvis reported 172 candidate(s)
+    #   with 0 staged while the diary was the only surface the gate read.  memory_entry_origins
+    #   is the table `memory promote` consumes, so `__oc_purge_memory_backfill_origin_rows` reads
+    #   it (missing or unreadable = -1, never 0), `__oc_purge_memory_staging_note` turns "0
+    #   staged" into the provenance count the store holds, and a candidate set with NO provenance
+    #   REFUSES the reset and is named.  A positive count passes without a promote run, so the
+    #   deferral still holds.
+    # v11 (2026-12-04) — the run printed "memory: 4 flushed" while every phase-1 line read "0
+    #   candidates (history already processed)": 0 distilled, 4 nothing to do.  The dispatch kept
+    #   ONE reset-scope list (`_OC_FLUSH_OK`) for rc 0 and rc 2, and the banner printed its length
+    #   as "flushed", so the delegate's own already-processed verdict read as a distillation.
+    #   `_OC_FLUSH_DONE` (rc 0) and `_OC_FLUSH_NONE` (rc 2) are now counted apart and
+    #   `__oc_purge_memory_clause` says "N distilled, M nothing to do"; the reset gate still reads
+    #   the one `_OC_FLUSH_OK` list, so a lane with no history is still reset.  The reset report
+    #   also tells a post-reset count from a leftover: when phase 2's clear proved the session was
+    #   0, the events the reset then writes are "written by the reset", and only a clear that did
+    #   not prove 0 prints "still stored" as a warning.
+    # v12 (2026-12-04) — WHATSAPP CHANNELS ARE IN THE PURGE (the owner's scope 2026-12-04:
+    #   message store only).  The purge never read the channel's store and never cleared it.  The
+    #   `wacli` wrapper's injected ~/.openclaw/store/wacli is absent on this box, so the path is
+    #   resolved the way the CLI resolves it (OC_PURGE_WACLI_STORE, WACLI_STORE_DIR,
+    #   XDG_STATE_HOME, ~/.local/state/wacli, ~/.wacli); the live store measured 2026-12-04 is
+    #   ~/.local/state/wacli/wacli.db (424K, 0 messages, 0 chats).  The clear is the CLI's own
+    #   `store cleanup --days N --confirm` (OC_PURGE_WACLI_DAYS, default 1), and the proof is a
+    #   store read-back: the count must fall, 0 rows is "nothing to clean up" and needs no CLI,
+    #   and a missing CLI, a refusal or a 124 budget is NAMED.  The census counts the channel
+    #   store beside the agent stores, so "Stores [N/N readable]" covers it.  THE LINK IS KEPT:
+    #   ~/.openclaw/credentials/whatsapp is never read or deleted and no `channels logout` runs;
+    #   unlinking is a different, destructive decision the owner did not make.
+    # v13 (2026-12-04) — THE WINDOW OPENED INTO A RUN'S STATE ROOT.  The run stopped the gateway
+    #   while CI run 47330722245 (the previous tip 400fb016) was in flight, claimed "offline window
+    #   open", and finn's promote then refused with "Cannot admit memory.cli ... requires exclusive
+    #   offline state ownership" -- the run's integration tests held the state root, and
+    #   wsl-console-arm64 was the only busy runner.  A CI run is a state-root contender, so
+    #   `__oc_purge_ci_in_flight` reads every non-completed push run (queued and in progress are
+    #   the same contender: measured 2026-12-04, both runs read `queued` for over ten minutes
+    #   while the runner was online but not picking them up) and
+    #   `__oc_purge_memory_promote_all` DEFERS the promote, naming `<id> <sha>`, instead of
+    #   stopping the gateway into a window the run owns; the resets proceed and the staged memory
+    #   survives.  The pass's own ownership refusal is named "WINDOW NOT EXCLUSIVE - the state root
+    #   is still held", apart from a CLI refusal, and `__oc_purge_memory_clause` gains a `deferred`
+    #   arm that says "promote DEFERRED - <reason>", never "below threshold" or "DID NOT RUN".  A gh
+    #   that is absent or unreadable answers empty (no known holder), never a fabricated one; the
+    #   pass's admission check inside the window still refuses and is named.
+    # v14 (2026-12-04) — AN OUTSIDE SIGNAL IS NOT A REFUSAL.  The 17:58 run reported jarvis's
+    #   promote as "CLI refused (rc 143)" while the CLI itself had printed "Command interrupted
+    #   by SIGTERM": GNU `timeout` answers 124 for its own expiry (verified with a child that
+    #   traps TERM and exits 143, and one that exits 0), so 143 is always a signal from OUTSIDE
+    #   the command, and 137 before the cap is an outside SIGKILL.  A push CI run (47385475250)
+    #   was executing this repo's BATS suite on the box at the time, issuing ten daemon-reloads
+    #   inside the window.  `__oc_purge_promote_attempt` retries ONCE inside the same window (the
+    #   promote is idempotent) and `__oc_purge_promote_signalled` / `__oc_purge_promote_budget`
+    #   classify the two, so one kill is contention and a recurring one is named apart from both
+    #   a refusal and a budget.
     verified_by:
+      - "tests/unit/02-so-startup.bats::oc purge: the lane THIS shell exports is the driver, so it is skipped with no declaration"
+      - "tests/unit/02-so-startup.bats::oc purge: a server's lane export is NOT trusted as this shell's driver"
+      - "tests/unit/09c-purge-scope.bats::offline window: inside the gateway's cgroup it REFUSES and never stops the unit"
       - "tests/unit/02-so-startup.bats::oc purge: a gateway that answers RPC only after a cold start is WAITED for, not refused"
       - "tests/unit/02-so-startup.bats::oc purge: ONLINE on the port is not proof the RPC answers — nothing is deleted"
       - "tests/unit/02-so-startup.bats::oc purge: a serving gateway is never stopped or restarted"
@@ -533,6 +630,27 @@ commands:
       - "tests/unit/02-so-startup.bats::oc purge: a failed step is a NON-ZERO exit, not a zero with a FAILED row"
       - "tests/unit/02-so-startup.bats::oc purge: cron sessions are KEPT and the configured main is RESET, not deleted"
       - "tests/unit/02-so-startup.bats::oc purge: a main whose tombstone names a missing successor is REPAIRED"
+      - "tests/unit/09c-purge-scope.bats::orphan store rows: an invalid MAIN or cron JOB is KEPT and named, never cascaded away"
+      - "tests/unit/09c-purge-scope.bats::flush: a TIMEOUT is named as a budget, not reported as a refusal"
+      - "tests/unit/09c-purge-scope.bats::flush: a body that covered a day asks for the next chunk, and stops when none is left"
+      - "tests/unit/09c-purge-scope.bats::flush: a chunk bound that stops with days left REFUSES the reset and says so"
+      - "tests/unit/09c-purge-scope.bats::promote: a TIMEOUT names the agent and is a budget, not a refusal"
+      - "tests/unit/09c-purge-scope.bats::promote: an EXTERNAL SIGTERM is named as contention and retried once, never a refusal"
+      - "tests/unit/09c-purge-scope.bats::promote: a retry that survives an external SIGTERM is not a failure"
+      - "tests/unit/09c-purge-scope.bats::promote: a CLI REFUSAL names the agent, apart from a budget"
+      - "tests/unit/09c-purge-scope.bats::banner: a partial promote names the agent, and an empty failure list is 'DID NOT RUN'"
+      - "tests/unit/09c-purge-scope.bats::flush: 0 staged is PASS when the store holds backfill provenance, and the line names it"
+      - "tests/unit/09c-purge-scope.bats::flush: candidates with 0 staged and NO provenance REFUSE the reset"
+      - "tests/unit/09c-purge-scope.bats::backfill provenance: a missing store reads -1 and an empty table reads 0"
+      - "tests/unit/09c-purge-scope.bats::wacli store: OC_PURGE_WACLI_STORE wins, then WACLI_STORE_DIR, then the XDG default"
+      - "tests/unit/09c-purge-scope.bats::census: the WhatsApp wacli store is counted and named beside the agent stores"
+      - "tests/unit/09c-purge-scope.bats::wacli clear: an EMPTY store says nothing to clean up and never runs the CLI"
+      - "tests/unit/09c-purge-scope.bats::wacli clear: a success drops the count, names N cleared, and keeps the link"
+      - "tests/unit/09c-purge-scope.bats::wacli clear: a missing CLI is a NAMED failure, not a silent pass"
+      - "tests/unit/09c-purge-scope.bats::ci-in-flight: a push run in flight DEFERS the promote and never stops the gateway"
+      - "tests/unit/09c-purge-scope.bats::promote: the ownership refusal is named WINDOW NOT EXCLUSIVE, not CLI refused"
+      - "tests/unit/09c-purge-scope.bats::banner: a deferral names the run, not 'below threshold' or 'DID NOT RUN'"
+      - "tests/unit/09c-purge-scope.bats::ci-in-flight: a clean worker answers empty, and an unreadable gh is no holder"
     read_back:
       - witness: __oc_purge_ensure_serving
         file: scripts/09c-oc-core.sh
@@ -575,18 +693,148 @@ commands:
           archivedAt and mainRestartRecovery gone — a body with ok != true fails even when the
           CLI exits 0.  `__oc_purge_broken_tombstones` feeds the same arm only for a tombstone
           whose recovered successor is absent, so a recoverable cycle is left to the gateway.
+      - witness: __oc_purge_memory_flush
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the ONLINE flush prints the store's event and session counts beside the cap that has
+          to cover them, then drains the history in bounded `--limit-days` chunks
+          (OC_PURGE_BACKFILL_DAYS, default 7; OC_PURGE_BACKFILL_CHUNKS, default 16), each with
+          its own budget (OC_PURGE_BACKFILL_S, default 900).  A `timeout` exit of 124 is named
+          "BUDGET EXHAUSTED … NOT a refusal" and is kept apart from a CLI refusal; a chunk bound
+          that stops with days left refuses the reset and says so; and the gate passes only on a
+          measured index growth, a changed DREAMS.md hash, or a success body reporting zero
+          candidates — never on the exit code alone.
+      - witness: __oc_purge_retire_orphan_rows
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the dead `session_nodes` rows (`entry_valid = -1`) are SELECTED and CLASSIFIED by
+          `__oc_purge_classify_key` — the same definition of "kept" the delete arm uses — and
+          only `cronrun`/`subagent`/`ephemeral` rows are passed to a single `delete … where
+          session_key in (…)` with `PRAGMA foreign_keys = ON`.  A `main` or `cronjob` row is
+          NAMED as kept, never deleted.  The count is re-read over the same key set and
+          `pragma foreign_key_check` must come back empty before the store is called clean, so
+          the schema's cascades are the mechanism verified rather than assumed.
+      - witness: __oc_purge_clear_main_transcripts
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          every window and key of each dirty flushed main is cleared at rest inside the offline
+          window with `PRAGMA foreign_keys = ON` across `transcript_events` (cascading to
+          `transcript_event_identities`, `session_transcript_active_events`, and
+          `session_transcript_active_event_facts`), `session_pending_inputs`, and sibling
+          main-scoped leaf tables (`session_input_completions`, `session_reactions`,
+          `trajectory_runtime_events`, `acp_parent_stream_events`, `session_transcript_fts_rows`,
+          `session_suggestions`, `session_progress_cards`); missing optional tables are skipped,
+          already-clean mains (`__oc_purge_main_is_clean`: at most `session`/`reset` markers,
+          zero pending/auxiliary rows, not archived/tombstoned) are skipped so consecutive runs are
+          idempotent and do not stop the gateway when nothing is dirty, pending/auxiliary rows
+          still trigger clearing when `transcript_events` is already empty, zero remaining rows
+          and empty `pragma foreign_key_check` are verified, other sessions' rows stay untouched,
+          and Phase 3 reads back `session_pending_inputs` to warn if any remain.  A main whose
+          flush was not proven is not passed to this arm at all.
+      - witness: __oc_purge_clear_cron_transcripts
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          kept `cronjob` sessions (across all flushed agents, including cron-only agents with no
+          main) have their historical `transcript_events`, `session_pending_inputs`, sibling leaf
+          tables, `session_transcript_index_state`, and stale `session_windows.row_transcript_json`
+          previews cleared at rest inside the offline window with `PRAGMA foreign_keys = ON` while
+          preserving all `cronjob` `session_nodes` and `session_windows` rows, verified by zero
+          read-back and empty `pragma foreign_key_check`; Phase 1 splits per-agent counts into
+          main vs cron-job events via `__oc_purge_agent_event_summary`.
+      - witness: _oc_promote_pass
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          each agent's `memory promote --apply --json` is bounded by OC_PURGE_PROMOTE_S
+          (default 300, per agent); a `timeout` exit of 124 is named "<agent>: BUDGET EXHAUSTED
+          at Ns (not a refusal)" in both the phase line and the published
+          OC_PURGE_PROMOTE_FAILED, a non-zero exit whose body carries "requires exclusive offline
+          state ownership" is named "<agent>: WINDOW NOT EXCLUSIVE - the state root is still
+          held" (a window fact, not a CLI refusal), any other non-zero exit is named "<agent>:
+          CLI refused (rc N)", and a
+          body that is not a success or names an error is named too.  The aggregate names every
+          failed agent, and the written count remains the MEMORY.md sha change, never a body
+          field.  THE DEFERRAL IS UNCHANGED: a failed promote is named and counted, and it does
+          not gate the reset of an agent whose flush landed.
+      - witness: __oc_purge_memory_clause
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the banner's memory clause is derived from (flushed, resets, promote_ok, written,
+          failed, done, none, deferred): the tally prints "<done> distilled, <none> nothing to
+          do" and a written count adds "N promoted", a zero write adds "0 promoted (below
+          threshold)", a non-empty failed list adds "promote PARTIAL - <agent: reason>" plus "the
+          staged memory survives; re-run offline promote", a non-empty deferred string adds
+          "promote DEFERRED - <reason>" plus "the staged memory survives; re-run offline promote
+          after the runner drains", and ONLY an empty failed list and an empty deferred string
+          with promote_ok 0 add "PROMOTE DID NOT RUN".  The first count is the RESET scope (rc 0
+          and rc 2), never a flush tally: four no-ops print "0 distilled, 4 nothing to do", never
+          "4 flushed".  A partial pass can never read as a pass that never ran, and a deferral
+          can never read as a threshold.
+      - witness: __oc_purge_ci_in_flight
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          a push-triggered CI run in flight is a state-root contender and is named as
+          "<run id> <sha[0:12]>" from `gh run list` -- every non-completed push run, because a
+          QUEUED run starts as soon as the runner frees and is the same contender as an
+          in-progress one (only `.event == "push"` matches, because nightly is
+          schedule/dispatch-driven and produces no push run by design).  A body without
+          `event`/`status` reads as a holder, never as a clean worker: an older stub and a
+          truncated read both lack the fields, and "unknown" must not read as "completed".  No
+          push run, or a gh that is absent or unreadable, answers empty ("no known holder") --
+          never a fabricated holder and never a claim that the state root is free; the pass's own
+          admission check inside the window still refuses and is named.
+      - witness: __oc_purge_memory_backfill_origin_rows
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the flush reads the table `memory promote` actually consumes (memory_entry_origins),
+          counting only `memory:session-backfill:%` rows; a missing store, missing table or
+          unreadable count answers -1, never 0, and an empty table answers 0.  This count is the
+          witness behind "0 staged", not the DREAMS.md hash, so a candidate that lives only in
+          prose cannot pass the gate.
+      - witness: __oc_purge_memory_staging_note
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          when the backfill staged entries the note says "<n> staged"; when it reported
+          candidates and staged none, the note names the provenance count the store holds; and
+          with no provenance it returns 1, so the caller refuses the reset with
+          "[<agent>: N candidate(s) reported, 0 staged and no backfill provenance - refusing its
+          RESET]" instead of passing on the diary alone.
+      - witness: __oc_purge_wacli_store
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the store path is resolved the way the wacli CLI resolves it: OC_PURGE_WACLI_STORE
+          first, then WACLI_STORE_DIR, then $XDG_STATE_HOME/wacli, then ~/.local/state/wacli,
+          then ~/.wacli; a value ending in .db is taken as the database itself, and the printed
+          path is not checked for existence here (the caller uses -f).  The wrapper's injected
+          ~/.openclaw/store/wacli is not assumed, because it is absent on this box.
+      - witness: __oc_purge_wacli_counts
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          a readable store answers "<messages> <chats>"; a missing file or an unreadable
+          messages/chats table answers "-1 -1", never "0 0", so "could not tell" cannot read as
+          an empty store.
+      - witness: __oc_purge_wacli_clear
+        file: scripts/09c-oc-core.sh
+        asserts: >-
+          the owner's scope is enforced: only the message store is cleared, through the wacli
+          CLI's own `store cleanup --days N --confirm` (OC_PURGE_WACLI_DAYS, default 1), and
+          ~/.openclaw/credentials/whatsapp is never touched.  The outcome is proven by a store
+          read-back: the count must fall, 0 rows is "nothing to clean up" and needs no CLI, and
+          a missing CLI, a refusal or a 124 budget is NAMED; a success prints "N message(s), M
+          chat(s) cleared; the link is kept".
     contract:
       args:
         - --dry-run
       side_effects:
-        - starts the gateway when it is not already serving (never stops or restarts one that is)
+        - starts the gateway when it is not already serving, and stops it only for the one offline promote window, which restores it on a trap
         - prunes only ~/.openclaw/agents/*/sessions files that no store row names, keeping cold/
         - deletes every stored non-main, non-cron session through `openclaw sessions delete`
-        - resets the configured main (`OC_PURGE_RESET_MAIN`, default `hal`) to empty through `sessions.patch` and `sessions.reset`
+        - flushes each agent's session history online into durable memory, then promotes it into MEMORY.md
+        - resets every agent's main to empty through `sessions.patch` and `sessions.reset`, skipping the lane the calling shell reports as its driver
         - repairs a main whose recovery tombstone names a successor the store no longer holds
       output_shape:
-        - per-session rows (deleted, kept main, kept cron), a reset/repair row, an orphan-prune row and a summary line
-      exit_code: non-zero when the gateway cannot be made to serve, or a delete, reset, repair or prune failed
+        - per-session rows (deleted, kept main, kept cron), a reset/repair row, an orphan-prune row, the memory outcome and a summary line
+        - a refusal that names the driving-lane status and the three ways to declare it, at exit 1 before any destructive phase
+      exit_code: nonzero when the driving lane is undetermined (1), the gateway cannot be made to serve, or a delete, flush, promote, reset, repair or prune failed
 fixture_priority:
   - m
   - h

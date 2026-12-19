@@ -27,6 +27,6 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=%h/.openclaw/workspace-jarvis/scripts/mi-scale-2-cron.sh
+ExecStart=%h/.openclaw/workspace/Jarvis/scripts/mi-scale-2-cron.sh
 Environment=PATH=%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 TimeoutStartSec=120

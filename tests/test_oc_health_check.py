@@ -751,15 +751,17 @@ def test_build_report_shape_and_ports(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_build_report_follows_the_production_llm_lane(monkeypatch: pytest.MonkeyPatch) -> None:
     # Regression: the row must NOT follow LLM_PORT (8081), the scratch port `so`
-    # loads a duplicate on. The gateway talks to LLM_SERVICE_PORT (18081), so probing
+    # loads a duplicate on. The gateway talks to the production lane's port, so probing
     # the scratch port read a healthy production stack as a warning (2026-10-06).
     monkeypatch.setenv("LLM_PORT", "8081")
     monkeypatch.delenv("LLM_SERVICE_PORT", raising=False)
-    # The profile reaches a pytest process from the shell that started it — TAC_HOST_PROFILE
-    # IS exported, which is exactly what the resolver fix below makes use of — and the
-    # subject HERE is LLM_PORT vs LLM_SERVICE_PORT, so the profile is cleared to exercise
-    # the documented last resort rather than this box's real lane.
-    for _key in ("TAC_HOST_PROFILE", "LLM_HOST_PROFILE", "TAC_HOST_PROFILE_ID"):
+    # The port comes from the BOX PROFILE.  This case used to clear the profile to "exercise the
+    # documented last resort" (a literal 18081); that last resort is gone as of 2026-12-16 —
+    # a shared default naming one box's lane is wrong on the other — so the profile is pinned
+    # instead.  The arm64 box's 18091 is chosen so the assertion cannot pass by coincidence with
+    # either LLM_PORT (8081) or the Dell's 18081.
+    monkeypatch.setenv("TAC_HOST_PROFILE", "asus-n1n-rtx-spark")
+    for _key in ("LLM_HOST_PROFILE", "TAC_HOST_PROFILE_ID"):
         monkeypatch.delenv(_key, raising=False)
     for name in (
         "_check_openclaw_cli",
@@ -776,7 +778,7 @@ def test_build_report_follows_the_production_llm_lane(monkeypatch: pytest.Monkey
 
     report = checker.build_report()
 
-    assert report["ports"]["llm"] == 18081
+    assert report["ports"]["llm"] == 18091
     assert report["summary"] == "ok"
     assert isinstance(report["timestamp"], int)
     assert len(report["checks"]) == 7
@@ -1131,7 +1133,7 @@ def test_the_exported_profile_id_resolves_this_boxs_port(monkeypatch: pytest.Mon
     for key in ("LLM_SERVICE_PORT", "TAC_HOST_PROFILE_ID", "LLM_HOST_PROFILE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("TAC_HOST_PROFILE", "asus-n1n-rtx-spark")
-    assert checker._default_llm_service_port() == 18087
+    assert checker._default_llm_service_port() == 18091
 
 
 def test_an_explicit_selector_still_wins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1140,3 +1142,25 @@ def test_an_explicit_selector_still_wins(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("TAC_HOST_PROFILE", "asus-n1n-rtx-spark")
     monkeypatch.setenv("LLM_HOST_PROFILE", "intel-xe-cuda")
     assert checker._default_llm_service_port() == 18081
+
+
+def test_no_profile_reports_unknown_instead_of_the_other_boxs_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches: a guessed port reported as a verdict.
+
+    The resolver used to answer 18081 (the XPS's lane) whenever no profile could be read, so on
+    the ASUS a healthy box printed "LLM port 18081 not listening" — a false offline.  Measured
+    2026-12-16: that false offline was the visible symptom of an unmatched profile, and it sent
+    the diagnosis to a missing model store.  Criterion: with no profile, no port verdict is
+    given, and the answer says which thing is missing.
+    """
+    for key in ("LLM_SERVICE_PORT", "TAC_HOST_PROFILE", "TAC_HOST_PROFILE_ID", "LLM_HOST_PROFILE"):
+        monkeypatch.delenv(key, raising=False)
+
+    assert checker._default_llm_service_port() is None
+
+    row = checker._check_llm_port(None)
+    assert row["status"] == "unknown"
+    assert "no box profile matched" in str(row["message"])
+    assert row["details"]["listening"] is None

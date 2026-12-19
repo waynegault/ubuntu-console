@@ -13,7 +13,7 @@
 # AI INSTRUCTION: Increment version on significant changes.
 # shellcheck disable=SC2034  # version header, as in tactical-console.bats: read by
 #                             # people and by git history, not by the file.
-VERSION="1.0"
+VERSION="1.3"
 
 # ==============================================================================
 # SETUP — File-level constants only
@@ -23,6 +23,28 @@ setup_file() {
     export REPO_ROOT
     REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
     export PROFILE_PATH="$REPO_ROOT/tactical-console.bashrc"
+
+    # NAME THE POPULATION THIS FILE CAN SEE, or refuse. REPO_ROOT is derived from where THIS
+    # file lies, so a copy of it in a directory without the tree reports every case's absence
+    # with a `command not found` that reads like 47 code defects: measured 2026-11-23, an
+    # attachment scratch dir held this file alone and bash exits 127 for a script it cannot
+    # open, tools/lint.sh was absent so __fast_member_shellcheck returned that same 127, and the
+    # run was indistinguishable from a broken checkout. A failing setup_file reports ONE
+    # `setup_file failed` naming the cause instead.
+    local missing=()
+    local member
+    for member in tactical-console.bashrc tools/lint.sh bin env.sh install.sh
+    do
+        [[ -e "$REPO_ROOT/$member" ]] || missing+=("$member")
+    done
+    if (( ${#missing[@]} > 0 ))
+    then
+        echo "cannot verify: this suite is running outside its repo" >&2
+        echo "  REPO_ROOT=$REPO_ROOT" >&2
+        echo "  absent: ${missing[*]}" >&2
+        echo "  run it from the checkout: bats tests/tactical-console-fast.bats" >&2
+        return 1
+    fi
 }
 
 # __fast_member_shellcheck — the ONE graph pass every member-listing case asserts.
@@ -59,6 +81,53 @@ __fast_member_shellcheck() {
     return "$(cat "$rc_file")"
 }
 
+# __require_population <label> <path...> — fail when a case's population is empty.
+#
+# A glob that matches nothing stays LITERAL, so `[[ -f "$f" ]] || continue` turns a case into
+# zero assertions and a pass. Measured 2026-11-23: a copy of this suite run outside its repo
+# reported 18 cases green, every one of them a loop that never iterated, a grep that could not
+# read its target, or a ceiling-only ratchet reading 0. The guard in setup_file stops the
+# tree-less copy; this stops the same shape when a directory is renamed or emptied while the
+# tree is otherwise present, which is the case a green suite would otherwise hide.
+__require_population() {
+    local label="$1"
+    shift
+    local p
+    for p in "$@"; do
+        [[ -e "$p" ]] && return 0
+    done
+    echo "no population for '$label': none of $* exists" >&3
+    return 1
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 0. SUITE SELF-CHECK
+# ─────────────────────────────────────────────────────────────────────────────
+
+@test "guard: a copy outside its repo reports ONE cause, not one red per case" {
+    # The precondition in setup_file is only worth having if it fires, so build the 2026-11-23
+    # shape here: this file alone, in a directory with no tree beside it. The failure this
+    # catches is a guard that is present but never reached -- a copy that still reports one
+    # `command not found` per case, which is what made 47 absences read as 47 defects.
+    #
+    # The probe marker stops this case from recursing into itself in the recursive run: with the
+    # guard REMOVED the copy gets past setup_file, so without the marker it would copy itself
+    # again for ever and the falsifier arm would hang instead of reporting reds (measured while
+    # building this case, 2026-11-23: 60 s and no verdict).
+    [[ -n "${QWEN_SUITE_GUARD_PROBE:-}" ]] && skip "inside the guard probe"
+
+    local isolated="$BATS_TEST_TMPDIR/isolated"
+    mkdir -p "$isolated/tests"
+    cp "$BATS_TEST_FILENAME" "$isolated/tests/"
+
+    run timeout 120 env QWEN_SUITE_GUARD_PROBE=1 \
+        bats "$isolated/tests/tactical-console-fast.bats"
+    [ "$status" -ne 0 ]
+    grep -q 'cannot verify: this suite is running outside its repo' <<<"$output"
+    # ONE failing line: the setup_file, not one per case.
+    [ "$(grep -c '^not ok' <<<"$output")" -eq 1 ]
+}
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. SYNTAX & STATIC ANALYSIS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -69,6 +138,7 @@ __fast_member_shellcheck() {
 }
 
 @test "bash -n: all bin/*.sh scripts parse without syntax errors" {
+    __require_population "bin scripts" "$REPO_ROOT"/bin/*.sh
     for f in "$REPO_ROOT"/bin/*.sh; do
         [[ -f "$f" ]] || continue
         run bash -n "$f"
@@ -77,6 +147,7 @@ __fast_member_shellcheck() {
 }
 
 @test "bash -n: all scripts/*.sh parse without syntax errors" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$REPO_ROOT"/scripts/*.sh; do
         [[ -f "$f" ]] || continue
         run bash -n "$f"
@@ -194,6 +265,12 @@ __fast_member_shellcheck() {
     # The pattern is bracketed (`disabl[e]=`) ON PURPOSE: written literally, this
     # test's own grep arguments match themselves and inflate every count — which is
     # exactly what the first version did (7 bats, not 4).
+    #
+    # A ceiling alone cannot fail on an empty population: with no tree both counts read 0 and
+    # the ratchet passes, which is how this case was one of the 18 green in a tree-less copy
+    # (measured 2026-11-23). The floors below make the count a measurement of something.
+    __require_population "shell files" "$REPO_ROOT"/scripts/*.sh "$REPO_ROOT"/bin/*.sh
+    __require_population "bats suites" "$REPO_ROOT"/tests/*.bats
     local shell_count bats_count bare
     shell_count=$(grep -r --include='*.sh' --include='*.bashrc' '# shellcheck disabl[e]=' \
         "$REPO_ROOT"/scripts "$REPO_ROOT"/bin "$REPO_ROOT"/tools "$REPO_ROOT"/install.sh 2>/dev/null | wc -l)
@@ -238,9 +315,17 @@ __fast_member_shellcheck() {
     [ "$status" -eq 0 ]
     [[ -n "$output" ]]
 
-    run grep -A14 'saved:   ctx=' "$REPO_ROOT/scripts/autotune-model.sh"
-    [ "$status" -eq 0 ]
+    # Anchor the window on the READ, not on a print: an anchored `saved:   ctx=` window has
+    # now gone stale twice (2026-10-13, and again here — that print sits at line 1659 while
+    # the read is at 5167, so `-A14` looked at a different function entirely).  The claim is
+    # that the load this row stamps is the load fed to the verdict that can print CONTENDED,
+    # so assert exactly that span.
+    local load_line
+    load_line=$(grep -n '_row_load=\$(cut' "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    [ -n "$load_line" ] || { echo "no _row_load read found in autotune-model.sh"; return 1; }
+    run sed -n "${load_line},$((load_line + 25))p" "$REPO_ROOT/scripts/autotune-model.sh"
     [[ "$output" == *"_row_load"* ]]
+    [[ "$output" == *"__autotune_measurement_verdict"* ]]
     [[ "$output" == *"CONTENDED"* ]]
 }
 
@@ -338,6 +423,7 @@ __fast_member_shellcheck() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "hygiene: all scripts end with # end of file marker" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/scripts/[0-9][0-9][a-z]-*.sh \
@@ -348,11 +434,17 @@ __fast_member_shellcheck() {
         [[ -f "$f" ]] || continue
         local last
         last=$(grep -v '^[[:space:]]*$' "$f" | tail -1)
-        echo "$last" | grep -qi 'end of file'
+        # Name the file BEFORE asserting. A loop that ends in a bare `grep` reports only "it
+        # failed" at the last iteration, so 2026-12-01 an operator had to re-run this case's
+        # whole file list by hand to find the one script missing its marker. The assertion's
+        # own message carries the path, so a red names the defect directly.
+        echo "$last" | grep -qi 'end of file' \
+            || { echo "missing '# end of file' marker: ${f#"$REPO_ROOT"/} ends on: $last" >&3; return 1; }
     done
 }
 
 @test "hygiene: no carriage returns in any script" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/scripts/[0-9][0-9][a-z]-*.sh \
@@ -366,6 +458,7 @@ __fast_member_shellcheck() {
 }
 
 @test "hygiene: no tabs in core scripts" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/scripts/[0-9][0-9][a-z]-*.sh \
@@ -379,6 +472,7 @@ __fast_member_shellcheck() {
 }
 
 @test "hygiene: no lines exceed 200 characters in core scripts" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     # Advisory check: reports long lines but deliberately does NOT fail the
     # suite. UI formatting lines (box-drawing, tabular output) and complex jq
     # pipelines are display-oriented and intentionally exceed the limit.
@@ -398,6 +492,7 @@ __fast_member_shellcheck() {
 }
 
 @test "hygiene: no UTF-8 BOM in any script" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$PROFILE_PATH" \
              "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/scripts/[0-9][0-9][a-z]-*.sh \
@@ -411,6 +506,7 @@ __fast_member_shellcheck() {
 }
 
 @test "hygiene: each module has # shellcheck shell=bash at line 1" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh; do
         [[ -f "$f" ]] || continue
         # Utility scripts (16+) are standalone executables with shebangs; skip
@@ -424,19 +520,21 @@ __fast_member_shellcheck() {
 }
 
 @test "hygiene: all modules have a Module Version comment" {
-    local missing=0
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
+    local missing_count=0
     local f
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh "$REPO_ROOT"/scripts/09b-gog.sh; do
         [[ -f "$f" ]] || continue
         if ! grep -q '^# Module Version:' "$f"; then
             echo "MISSING version in $f" >&3
-            missing=$((missing + 1))
+            missing_count=$((missing_count + 1))
         fi
     done
-    [[ "$missing" -eq 0 ]]
+    [[ "$missing_count" -eq 0 ]]
 }
 
 @test "hygiene: module versions follow # Module Version: N pattern" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh; do
         [[ -f "$f" ]] || continue
         grep -qP '^# Module Version: \d+' "$f"
@@ -445,14 +543,18 @@ __fast_member_shellcheck() {
 
 @test "hygiene: no TODO or FIXME in core modules (or explicitly tracked)" {
     # Allow explicit TODO markers that are documented in inspection.md
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     run grep -rn 'TODO\|FIXME' \
         "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
         "$REPO_ROOT"/bin/*.sh \
         "$PROFILE_PATH"
-    [ "$status" -ne 0 ]
+    # 1 is "no match", which is the pass condition. 2 is "could not read a target" and must
+    # NOT read as clean: `-ne 0` accepted both, so a missing tree passed this case.
+    [ "$status" -eq 1 ]
 }
 
 @test "hygiene: no shell scripts use echo -e outside comments" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     for f in "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh \
              "$REPO_ROOT"/bin/*.sh \
              "$PROFILE_PATH"; do
@@ -468,6 +570,7 @@ __fast_member_shellcheck() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "cross-script: all scripts have VERSION variable or Module Version comment" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$REPO_ROOT"/bin/*.sh "$REPO_ROOT"/scripts/*.sh; do
         [[ -f "$f" ]] || continue
         grep -qE 'VERSION=|^# Module Version:' "$f"
@@ -475,17 +578,48 @@ __fast_member_shellcheck() {
 }
 
 @test "cross-script: all scripts have AI INSTRUCTION comment" {
+    __require_population "scripts" "$REPO_ROOT"/scripts/*.sh
     for f in "$REPO_ROOT"/bin/*.sh "$REPO_ROOT"/scripts/*.sh; do
         [[ -f "$f" ]] || continue
         grep -q 'AI INSTRUCTION' "$f"
     done
 }
 
-@test "cross-script: watchdog LLM_SERVICE_PORT default is parseable" {
-    local wd_port
-    wd_port=$(grep -oP 'LLM_SERVICE_PORT="\$\{LLM_SERVICE_PORT:-\K[0-9]+' \
-        "$REPO_ROOT/bin/llama-watchdog.sh" || true)
-    [[ "$wd_port" =~ ^[0-9]+$ ]]
+@test "cross-script: the watchdog takes the production port from the profile, not a literal" {
+    # Catches the revert to a shared literal default.  The watchdog used to carry
+    # LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-18081}" — the XPS's lane, in code both boxes run —
+    # and the case here pinned it.  Measured 2026-12-16: with the profile unmatched that literal
+    # left the Dell's port in place on the ASUS, so `so` reported "Local LLM offline" against a
+    # port nothing served.  The port now comes from the box profile, and a profile that declares
+    # none stops the watchdog rather than supervising a lane nobody serves.
+    ! grep -qE 'LLM_SERVICE_PORT="\$\{LLM_SERVICE_PORT:-[0-9]+\}"' "$REPO_ROOT/bin/llama-watchdog.sh"
+    grep -qF 'LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"' "$REPO_ROOT/bin/llama-watchdog.sh"
+    grep -qF 'declared no LLM_SERVICE_PORT' "$REPO_ROOT/bin/llama-watchdog.sh"
+}
+
+@test "box-literal gate: catches a shared literal, spares a comment, honours the escape" {
+    # The gate exists because AGENTS.md §1 had no enforcement: seven shared lines carried the
+    # Dell's 18081 as LLM_SERVICE_PORT's fallback (measured 2026-12-16).  A gate that cannot fail
+    # would repeat that, so this case drives it against a fixture tree --root can point at.
+    local root="$BATS_TEST_TMPDIR/boxlit"
+    mkdir -p "$root/config/hosts.d" "$root/tools" "$root/bin" "$root/scripts"
+    cp "$REPO_ROOT"/config/hosts.d/*.conf "$root/config/hosts.d/"
+
+    # clean: a comment naming a box is allowed by design
+    printf '# measured on XPS15-9520, port 18081\nP=8081\n' > "$root/tools/clean.sh"
+    run "$REPO_ROOT/tools/check-box-literals.sh" --root "$root"
+    [ "$status" -eq 0 ] || { echo "a comment must not be a violation: $output"; return 1; }
+
+    # a code literal IS the violation, and the report must name the file and line
+    printf 'P=18081\n' > "$root/tools/dirty.sh"
+    run "$REPO_ROOT/tools/check-box-literals.sh" --root "$root"
+    [ "$status" -eq 1 ] || { echo "a code literal must fail the gate (got $status)"; return 1; }
+    [[ "$output" == *"tools/dirty.sh:1"* ]] || { echo "the report must name file:line (got: $output)"; return 1; }
+
+    # the escape marker is explicit and per-line
+    printf 'P=18081  # box-literal-ok: fixture\n' > "$root/tools/dirty.sh"
+    run "$REPO_ROOT/tools/check-box-literals.sh" --root "$root"
+    [ "$status" -eq 0 ] || { echo "the escape marker must be honoured: $output"; return 1; }
 }
 
 @test "cross-script: env.sh loads modules from the shared list" {
@@ -496,6 +630,7 @@ __fast_member_shellcheck() {
 }
 
 @test "loader: shared list covers every numbered module (drift guard)" {
+    __require_population "numbered modules" "$REPO_ROOT"/scripts/[0-9][0-9]-*.sh
     # A numbered module added to scripts/ but missing from _module-list.sh
     # would load in neither the profile nor env.sh — catch that here.
     # 18-lint.sh is a standalone utility, not a profile module.
@@ -567,6 +702,7 @@ __fast_member_shellcheck() {
 }
 
 @test "bin: all oc-* wrappers use tac-exec" {
+    __require_population "oc-* wrappers" "$REPO_ROOT"/bin/oc-*
     for f in "$REPO_ROOT"/bin/oc-*; do
         [[ -f "$f" ]] || continue
         grep -q 'tac-exec' "$f"
@@ -585,6 +721,7 @@ __fast_member_shellcheck() {
 }
 
 @test "bin: all oc-* wrappers resolve tac-exec relative to the wrapper path" {
+    __require_population "oc-* wrappers" "$REPO_ROOT"/bin/oc-*
     local f
     for f in "$REPO_ROOT"/bin/oc-*; do
         [[ -f "$f" ]] || continue
@@ -738,7 +875,10 @@ __fast_member_shellcheck() {
             if (cmd == "") return
             t = cmd; gsub(/\\/, " ", t); sub(/^[[:space:]]+/, "", t)
             n = split(t, a, /[[:space:]]+/)
-            if (n >= 1 && a[1] == "bats")
+            # `tools/run-bats-bounded.sh` runs bats file-by-file (2026-12-12); its suite
+            # arguments are bats ARGUMENTS in every sense this guard cares about, and the
+            # awk already filters to tests/*.bats paths.
+            if (n >= 1 && (a[1] == "bats" || a[1] ~ /run-bats-bounded\.sh$/))
                 for (i = 2; i <= n; i++) if (a[i] ~ /^tests\/.*\.bats$/) print a[i]
             cmd = ""
         }
@@ -756,16 +896,16 @@ __fast_member_shellcheck() {
         }
         END { flush() }
     '
-    local referenced missing="" f rel
+    local referenced unreferenced="" f rel
     referenced="$(awk "$argscan" "$REPO_ROOT"/.github/workflows/*.yml)"
     for f in "$REPO_ROOT"/tests/unit/*.bats "$REPO_ROOT"/tests/integration/*.bats; do
         [[ -f "$f" ]] || continue
         rel="tests/${f#"$REPO_ROOT"/tests/}"
-        printf '%s\n' "$referenced" | grep -qxF "$rel" || missing="$missing $rel"
+        printf '%s\n' "$referenced" | grep -qxF "$rel" || unreferenced="$unreferenced $rel"
     done
-    if [[ -n "$missing" ]]
+    if [[ -n "$unreferenced" ]]
     then
-        echo "these suites are not run by a workflow as a bats ARGUMENT:$missing"
+        echo "these suites are not run by a workflow as a bats ARGUMENT:$unreferenced"
         return 1
     fi
 

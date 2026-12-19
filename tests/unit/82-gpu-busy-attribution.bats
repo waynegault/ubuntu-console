@@ -72,6 +72,7 @@ EOS
     export PATH="$TAC_TEST_TMPDIR/bin:$PATH"
 
     cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$TAC_TEST_TMPDIR/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$TAC_TEST_TMPDIR/"
     _build_probe
     printf '#!/usr/bin/env bash\nwhile :; do sleep 1; done\n' > "$TAC_TEST_TMPDIR/autotune-model.sh"
     chmod +x "$TAC_TEST_TMPDIR/autotune-model.sh"

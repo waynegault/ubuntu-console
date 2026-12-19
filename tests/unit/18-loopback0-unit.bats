@@ -1,10 +1,10 @@
 #!/usr/bin/env bats
 # ==============================================================================
-# Unit — systemd/system/tac-loopback0.service (boot repair for 127.0.0.2)
+# Unit — systemd/system/tac-loopback0.service (boot repair: 127.0.0.2 on lo)
 # ==============================================================================
-# Why this unit is a SYSTEM unit: WSL2 mirrored networking does not create the
-# loopback0 dummy interface, OpenClaw's node-to-node traffic needs 127.0.0.2 on
-# it, and a USER unit cannot create a host interface.  Before it existed the
+# Why this unit is a SYSTEM unit: OpenClaw's node-to-node traffic needs 127.0.0.2
+# on lo, and a USER unit cannot change a host address.  It must never create an
+# interface named loopback0 — WSL mirrored networking owns that name.  Before it existed the
 # repair was on-demand only (__tac_fix_loopback, via `up`), so every restart
 # brought the warning back.
 #
@@ -44,13 +44,15 @@ setup() {
     [ "$status" -eq 0 ]
 }
 
-@test "loopback0 unit: the ip steps tolerate an existing interface, the guard does not" {
-    # Every ExecStart is `-`-prefixed because each fails harmlessly on an
-    # interface that already exists ("File exists" / "Address already
-    # assigned") — and a mid-session `up` or a re-run of install.sh must not
-    # leave a failed unit behind.
-    run grep -c '^ExecStart=-/usr/sbin/ip ' "$UNIT"
-    [ "$output" = "3" ]
+@test "loopback0 unit: adds the address to lo and never creates a loopback0 interface" {
+    # A dummy named loopback0 collides with WSL mirrored networking's own and
+    # breaks Windows<->WSL localhost forwarding (measured 2026-12-03).
+    run grep -c '^ExecStart=-/usr/sbin/ip addr add 127.0.0.2/8 dev lo$' "$UNIT"
+    [ "$output" = "1" ]
+    run grep -E '^ExecStart.*(link add|dev loopback0)' "$UNIT"
+    [ "$status" -ne 0 ]
+    run grep -c '^ExecStart=' "$UNIT"
+    [ "$output" = "1" ]
 
     # The guard is the opposite: it is the only thing that makes those ignored
     # failures safe, so it must be able to fail the unit.
@@ -67,7 +69,11 @@ setup() {
     guard=${guard#ExecStartPost=/bin/sh -c }
     guard=${guard#\'}
     guard=${guard%\'}
-    [[ "$guard" == *"grep -qF 127.0.0.2/"* ]]
+    [[ "$guard" == *"grep -Eq"* ]]
+    # The unit writes `127\\.0\\.0\\.` inside a single-quoted `/bin/sh -c` argument, so
+    # sh hands grep `127\.0\.0\.` (escaped dots).  Assert the alternation on the third
+    # octet is present without pinning the exact backslash count.
+    [[ "$guard" == *"0|1|2)/8"* ]]
     [[ "$guard" == *"/usr/sbin/ip"* ]]
     guard=${guard//\/usr\/sbin\/ip/$STUB_DIR/ip}
 
@@ -79,16 +85,27 @@ STUB
 
     # Absent — the state a fresh boot starts in.  The guard must FAIL, or the
     # unit would report success having created nothing.
-    run env STUB_IP_OUTPUT='Device "loopback0" does not exist.' bash -c "$guard"
+    run env STUB_IP_OUTPUT='Device "lo" does not exist.' bash -c "$guard"
     [ "$status" -ne 0 ]
 
-    # A neighbouring address must not satisfy it: the trailing "/" in the pattern
-    # is what keeps 127.0.0.20 out.
-    run env STUB_IP_OUTPUT='    inet 127.0.0.20/8 scope host loopback0' bash -c "$guard"
+    # A neighbouring address must not satisfy it: the third octet is anchored, so
+    # 127.0.0.20 does not read as 127.0.0.2.
+    run env STUB_IP_OUTPUT='    inet 127.0.0.20/8 scope host lo' bash -c "$guard"
+    [ "$status" -ne 0 ]
+
+    # A /8 supernet rooted at .0 or .1 makes 127.0.0.2 local too — the default lo
+    # state that the old literal-only pattern read as "missing" (2026-12-07).
+    run env STUB_IP_OUTPUT='    inet 127.0.0.1/8 scope host lo' bash -c "$guard"
+    [ "$status" -eq 0 ]
+    run env STUB_IP_OUTPUT='    inet 127.0.0.0/8 scope host lo' bash -c "$guard"
+    [ "$status" -eq 0 ]
+
+    # A /16 does not cover 127.0.0.2 unless it IS that address.
+    run env STUB_IP_OUTPUT='    inet 127.0.0.1/16 scope host lo' bash -c "$guard"
     [ "$status" -ne 0 ]
 
     # Present — the state the ExecStart steps are supposed to reach.
-    run env STUB_IP_OUTPUT='    inet 127.0.0.2/8 scope host loopback0' bash -c "$guard"
+    run env STUB_IP_OUTPUT='    inet 127.0.0.2/8 scope host lo' bash -c "$guard"
     [ "$status" -eq 0 ]
 }
 
@@ -130,7 +147,7 @@ if [[ "${STUB_LINK_PRESENT:-0}" != "1" ]]; then
     exit 1
 fi
 if [[ "${1:-}" == "addr" ]]; then
-    printf '    inet 127.0.0.2/8 scope host loopback0\n'
+    printf '    inet %s scope host lo\n' "${STUB_LO_ADDR:-127.0.0.2/8}"
 fi
 exit 0
 STUB
@@ -169,12 +186,12 @@ _run_init() {
 }
 
 @test "13-init loopback0: a shell that starts before systemd finishes says NOT CREATED YET" {
-    # Catches the pre-fix wording: it called this race "loopback0 missing" and
+    # Catches the pre-fix wording: it called this race "127.0.0.2 missing" and
     # told the reader to run a repair the boot unit was already performing.
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE=starting
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 not created yet"* ]]
-    [[ "$output" != *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 not configured yet"* ]]
+    [[ "$output" != *"127.0.0.2 missing"* ]]
 }
 
 @test "13-init loopback0: once the boot has finished, a genuine absence keeps the ALARM" {
@@ -182,7 +199,7 @@ _run_init() {
     # reporting a real fault on a box that has been up for hours.
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE=running
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 missing"* ]]
     [[ "$output" != *"not created yet"* ]]
 }
 
@@ -193,20 +210,20 @@ _run_init() {
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE= STUB_SYSTEM_EXIT=1 \
         STUB_PID1_COMM=init
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 missing"* ]]
 }
 
 @test "13-init loopback0: an unreadable state on a systemd box is the RACE, not the alarm" {
     # The 2026-10-24 defect, measured: boot 19:02:56, the unit ran 19:03:43,
     # "Startup finished in 53.181s" at 19:03:49, and the shell started 19:03:06 —
     # systemd was mid-start, the probe answered nothing usable, and the banner
-    # claimed "loopback0 missing".  Catches that: "could not ask" must not be
+    # claimed "127.0.0.2 missing".  Catches that: "could not ask" must not be
     # reported as a measured absence while systemd is the init.
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE= STUB_SYSTEM_EXIT=1 \
         STUB_PID1_COMM=systemd
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0 not created yet"* ]]
-    [[ "$output" != *"loopback0 missing"* ]]
+    [[ "$output" == *"127.0.0.2 not configured yet"* ]]
+    [[ "$output" != *"127.0.0.2 missing"* ]]
 }
 
 @test "13-init loopback0: an unreadable state is never reported as FINE" {
@@ -216,7 +233,17 @@ _run_init() {
     run _run_init STUB_LINK_PRESENT=0 STUB_SYSTEM_STATE= STUB_SYSTEM_EXIT=1 \
         STUB_PID1_COMM=systemd
     [ "$status" -eq 0 ]
-    [[ "$output" == *"loopback0"* ]]
+    [[ "$output" == *"127.0.0.2"* ]]
+}
+
+@test "13-init loopback0: the default 127.0.0.1/8 on lo is NOT 'missing' (supernet covers 127.0.0.2)" {
+    # The 2026-12-07 false positive: lo carries 127.0.0.1/8 by default, which makes the
+    # whole block local, so 127.0.0.2 IS reachable while the literal "127.0.0.2/" never
+    # appears.  Every shell warned "missing" on a healthy box and pointed at a repair
+    # this box cannot run (no passwordless sudo).
+    run _run_init STUB_LINK_PRESENT=1 STUB_LO_ADDR=127.0.0.1/8 STUB_SYSTEM_STATE=running
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"127.0.0.2"* ]]
 }
 
 @test "13-init loopback0: an interface that exists says nothing at all" {
@@ -224,7 +251,84 @@ _run_init() {
     # a notice on every shell of a healthy box.
     run _run_init STUB_LINK_PRESENT=1 STUB_SYSTEM_STATE=running
     [ "$status" -eq 0 ]
-    [[ "$output" != *"loopback0"* ]]
+    [[ "$output" != *"127.0.0.2"* ]]
+}
+
+# ==============================================================================
+# __tac_fix_loopback — the MIRRORED half of the repair
+# ==============================================================================
+# The unit above is one box-independent shape; this box runs `networkingMode=nat`,
+# where no loopback0 exists at all, and the mirrored box is where the name is WSL's
+# own.  So the hazard the unit's v83 fixed cannot be reached by inspecting this
+# box — it is pinned here with an `ip`/`sudo` stand-in: `lo` can already carry
+# 127.0.0.2/8 while a leftover DUMMY named loopback0 still owns the name, and in
+# that state the forwarding rules are gone, so a repair that stops at the
+# idempotent return reports success over a broken link.
+#
+# Both cases assert the OUTCOME (rc, the refusal text, and the journal of what the
+# repair asked `ip` to do), never the shape of the source.
+_write_fix_stubs() {
+    cat > "$STUB_DIR/ip" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_IP_JOURNAL:?}"
+case "$*" in
+    "-d link show loopback0")
+        if [[ -z "${STUB_LB_LINK:-}" ]]; then
+            printf 'Device "loopback0" does not exist.\n' >&2
+            exit 1
+        fi
+        printf '%s\n' "$STUB_LB_LINK"
+        ;;
+    "addr show lo")
+        printf '%s\n' "${STUB_LO_ADDR:-}"
+        ;;
+    "addr add 127.0.0.2/8 dev lo")
+        ;;
+esac
+exit 0
+STUB
+    cat > "$STUB_DIR/sudo" <<'STUB'
+#!/usr/bin/env bash
+# `sudo -n true` is the passwordless probe; every other call runs the command.
+if [[ "${1:-}" == "-n" && "${2:-}" == "true" ]]; then
+    exit 0
+fi
+shift
+exec "$@"
+STUB
+    chmod +x "$STUB_DIR/ip" "$STUB_DIR/sudo"
+}
+
+@test "fix loopback: a mirrored box's vmbus loopback0 is left alone, and the repair stays quiet" {
+    _write_fix_stubs
+    local journal="$BATS_TEST_TMPDIR/ip.journal"
+    run env PATH="$STUB_DIR:$PATH" STUB_IP_JOURNAL="$journal" \
+        STUB_LB_LINK='4: loopback0: <BROADCAST,NOARP,UP,LOWER_UP> mtu 1500 link/ether 4e:ef:83:fc:60:0e ... vmbus addrgenmode eui64' \
+        STUB_LO_ADDR='    inet 127.0.0.2/8 scope host lo' \
+        ErrorLogPath="$BATS_TEST_TMPDIR/error.log" \
+        bash --noprofile --norc -c "source '$REPO_ROOT/scripts/08-maintenance.sh'; __tac_fix_loopback"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"DUMMY"* ]]
+    # WSL's own device is not this repair's to remove or re-add.
+    ! grep -qE 'link (del|add) loopback0' "$journal"
+    ! grep -q 'addr add' "$journal"
+}
+
+@test "fix loopback: a DUMMY loopback0 is REFUSED, never reported repaired over a broken link" {
+    _write_fix_stubs
+    local journal="$BATS_TEST_TMPDIR/ip.journal"
+    run env PATH="$STUB_DIR:$PATH" STUB_IP_JOURNAL="$journal" \
+        STUB_LB_LINK='4: loopback0: <BROADCAST,NOARP,UP,LOWER_UP> mtu 1500 link/ether 4e:ef:83:fc:60:0e brd ff:ff:ff:ff:ff:ff dummy addrgenmode eui64' \
+        STUB_LO_ADDR='    inet 127.0.0.2/8 scope host lo' \
+        ErrorLogPath="$BATS_TEST_TMPDIR/error.log" \
+        bash --noprofile --norc -c "source '$REPO_ROOT/scripts/08-maintenance.sh'; __tac_fix_loopback"
+    # `lo` already carries the address, so the pre-fix repair returned 0 here.
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"DUMMY"* ]]
+    [[ "$output" == *"41102"* ]]
+    # It names the removal, and does not perform it: another actor's link is not ours.
+    ! grep -qE 'link (del|add) loopback0' "$journal"
+    grep -q 'LOOPBACK-FAILED' "$BATS_TEST_TMPDIR/error.log"
 }
 
 # end of file

@@ -128,7 +128,7 @@ _live_pid() { printf '%s\n' "$PPID"; }
 
     [ "$status" -eq 0 ]
     # And it now owns the mark itself.
-    [ "$(cat "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
+    [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
 }
 
 @test "no marker at all: the claim proceeds" {
@@ -195,6 +195,14 @@ EOF
         export LLM_BENCH_PID_FILE="$8/bench.pid"
         export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
         export LLM_BENCH_COOLDOWN_SEC=0
+        # The capability-eval stage is opt-in (11e v179) and MUST stay off here: it
+        # would reach 127.0.0.1:$LLM_PORT, and its per-request bound is 300 s, so a
+        # row could wait hours inside a unit test.  Bounded anyway, in case a caller
+        # exports LLM_BENCH_EVAL=1 into the run.
+        export LLM_BENCH_EVAL=0
+        export LLM_BENCH_EVAL_REQUEST_TIMEOUT=5
+        export LLM_BENCH_EVAL_PERF_TIMEOUT=30
+        export LLM_BENCH_EVAL_OUTCOMES_TIMEOUT=30
         export TIMEOUT_LOG="$8/timeouts.log"
         export SUSPEND_SEEN_LOG="$8/suspend_seen.log"
         export RESTORE_LOG="$8/restore.log"
@@ -246,6 +254,9 @@ EOF
             printf "42.0 tps\n" > "$LLM_TPS_CACHE"
             return 0
         }
+        # Hermetic: every probe above is stubbed, so the CI gate and the runner park must not
+        # read this box — on the runner the job itself made the gate refuse (48875917505).
+        export TAC_BENCH_HERMETIC=1
         __model_bench
     ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
         "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
@@ -255,7 +266,9 @@ EOF
     [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ]
     [ "$(grep -c . "$suspend_seen_log")" -eq 2 ]
     [ "$(cat "$restore_log")" = "RELEASED" ]
-    # Model 1 (1.0G) gets health(120) + burn(600) = 720s; Model 2 (73.3G) scales to 876 + 900 = 1776s.
+    # Model 1 (1.0G) gets health(90) + burn(600) = 690s; Model 2 (73.3G) scales to
+    # 876 + 900 = 1776s (measured 2026-12-09 from __llm_health_timeout and
+    # __llm_burn_request_timeout for these two rows).  The floor is 600s.
     [ "$(sed -n '1p' "$timeout_log")" -ge 600 ]
     [ "$(sed -n '2p' "$timeout_log")" -gt "$(sed -n '1p' "$timeout_log")" ]
     [ "$(sed -n '2p' "$timeout_log")" -ge 1500 ]
@@ -278,6 +291,11 @@ EOF
         export LLM_BENCH_PID_FILE="$8/bench.pid"
         export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
         export LLM_BENCH_COOLDOWN_SEC=0
+        # Capability eval off (opt-in since 11e v179): this case asserts clean-room
+        # entry/restore, and the eval stage would reach 127.0.0.1:$LLM_PORT with a
+        # 300 s per-request bound.  Bounded anyway in case a caller exports 1.
+        export LLM_BENCH_EVAL=0
+        export LLM_BENCH_EVAL_REQUEST_TIMEOUT=5
         # NOT exported before env.sh sources the host profile: tac_host_profile_apply
         # unsets LLM_AUTOTUNE_CENSUS and LLAMA_CUDA_LANE_UNIT and re-reads them from the
         # profile, so a value set here is discarded.  This case used to assert the embed
@@ -324,12 +342,21 @@ EOF
             return 0
         }
         __bench_run_with_timeout() { shift; "$@"; }
+        # v51 asks "is CI busy" as a PURE READ before the first stop.  A test must not let
+        # the live CI state on this machine decide the case, so both arms of that census are
+        # stubbed: the process arm below, and the unit-less census here (the unit census is
+        # the systemctl stub above, which keeps the runner-stop assertion meaningful).
+        pgrep() { return 1; }
+        _tac_cleanroom_runner_pids() { :; }
         __model_use() { return 0; }
         burn() {
             printf "BURN_MARKER\n" >> "$SYS_LOG"
             printf "42.0 tps\n" > "$LLM_TPS_CACHE"
             return 0
         }
+        # Hermetic: every probe above is stubbed, so the CI gate and the runner park must not
+        # read this box — on the runner the job itself made the gate refuse (48875917505).
+        export TAC_BENCH_HERMETIC=1
         __model_bench
     ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
         "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
@@ -396,12 +423,18 @@ EOF
         _bench_acquired_heavy=0
         __bench_heavy_lock_acquire _bench_heavy_fd || { echo "acquire failed"; exit 1; }
         [[ -n "$_bench_heavy_fd" ]] || { echo "fd not bound in the caller"; exit 2; }
+        echo "HELD=$HEAVY_JOB_HELD"
+        grep -q "^class=measure " "$HEAVY_JOB_LOCK.serve" && echo SERVE_RECORD
         __bench_heavy_lock_release
         if flock -n "$HEAVY_JOB_LOCK" -c true; then echo RELEASED; else echo STILL_HELD; fi
+        if flock -n "$HEAVY_JOB_LOCK.serve" -c true; then echo SERVE_RELEASED; else echo SERVE_STILL_HELD; fi
     ' _ "$_lock" "$REPO_ROOT"
 
     [ "$status" -eq 0 ]
-    [ "$output" = "RELEASED" ]
+    [ "$output" = "HELD=measure
+SERVE_RECORD
+RELEASED
+SERVE_RELEASED" ]
 }
 
 # end of file
@@ -423,22 +456,58 @@ EOF
 # unit that is spared is whatever LLAMA_LANE_KEEP_UNITS names, and the card is read
 # from that unit's own `# CARD:` line.
 
-@test "card-attr: the spared lane is a CUDA unit serving :18080 (not an Xe lane)" {
-    local unit
+@test "card-attr: the profile's spared lane exists, serves :18080, and declares a card" {
+    local unit card
+    # THE ASSIGNMENT IS GUARDED, and that is a defect this case carried: on a box whose
+    # profile declares no LLAMA_LANE_KEEP_UNITS the pipeline exits non-zero, and under
+    # bats' `set -e` the case ABORTED here — the "fall back to reading the shipped
+    # profile" block below was dead code (measured 2026-12-02 on the XPS 15, x86_64 /
+    # intel-xe-cuda, whose profile declares no keep unit at all).
     unit=$(bash -c 'source "$1"; tac_host_profile_apply >/dev/null 2>&1; printf "%s" "${LLAMA_LANE_KEEP_UNITS:-}"' \
-        _ "$REPO_ROOT/tools/host-profile.sh" 2>/dev/null | tr ' ' '\n' | grep -m1 .)
-    # The profile may need its facts stated; fall back to reading the shipped profile.
-    if [[ -z "$unit" ]]; then
-        unit=$(grep -oE 'LLAMA_LANE_KEEP_UNITS:=[^}]*' "$REPO_ROOT/config/hosts.d/asus-n1n-rtx-spark.conf" \
-            | head -1 | sed 's/.*:=//')
-    fi
-    [[ -n "$unit" ]] || { echo "no keep unit resolved"; return 1; }
+        _ "$REPO_ROOT/tools/host-profile.sh" 2>/dev/null | tr ' ' '\n' | grep -m1 . || true)
+    # No spare lane on this box is a TRUE answer, not a failure: the two profiles differ in
+    # whether anything is kept for memory search (asus-n1n-rtx-spark keeps its CUDA embed
+    # lane; intel-xe-cuda declares none), so a case that demanded one judged the runner.
+    # Skipping with the reason keeps the population honest: the ARM64 (ASUS) lane runs it.
+    [[ -n "$unit" ]] || skip "this box's profile declares no LLAMA_LANE_KEEP_UNITS - nothing is spared here"
     local unit_file="$REPO_ROOT/systemd/$unit"
     [[ -f "$unit_file" ]] || { echo "no unit file at $unit_file"; return 1; }
-    grep -q '^# CARD: CUDA' "$unit_file" \
-        || { echo "$unit is not declared CUDA: $(grep -m1 '^# CARD:' "$unit_file")"; return 1; }
+    # THE CARD IS THE UNIT'S OWN DECLARATION, NOT THIS CASE'S EXPECTATION.  This asserted
+    # `# CARD: CUDA` and :18080 together, which is the ASUS's shape: there the spared lane
+    # is llama-cuda-qwen3embedding-embed.  On the XPS the :18080 lane is
+    # llama-xe-embeddinggemma-embed, an Xe unit on an Intel iGPU, so the same assertion
+    # failed on a correct box.  What must hold on any box: the spared unit declares a card
+    # the repo names, serves the embedding port, and is the unit its profile keeps.
+    card=$(grep -m1 '^# CARD:' "$unit_file" || true)
+    [[ -n "$card" ]] || { echo "$unit declares no # CARD: line"; return 1; }
+    [[ "$card" =~ ^#\ CARD:\ (CUDA|Xe|none) ]] \
+        || { echo "$unit declares a card the repo does not name: $card"; return 1; }
     grep -q 'port 18080' "$unit_file" \
         || { echo "$unit does not serve :18080: $(grep -m1 '^Description=' "$unit_file")"; return 1; }
+}
+
+@test "card-attr: every profile that keeps a lane names a unit that ships, with a card" {
+    # THE BOX-INDEPENDENT HALF.  The case above can only run where a profile keeps a lane;
+    # this one runs everywhere and holds the rule for EVERY profile in the repo, so a
+    # profile that keeps a unit nothing ships cannot reach either box.  Derived from
+    # config/hosts.d/, not from the runner's facts.
+    local conf unit seen=0
+    for conf in "$REPO_ROOT"/config/hosts.d/*.conf
+    do
+        while IFS= read -r unit
+        do
+            [[ -n "$unit" ]] || continue
+            seen=$((seen + 1))
+            [[ -f "$REPO_ROOT/systemd/$unit" ]] \
+                || { echo "$(basename "$conf") keeps $unit, which no unit file ships"; return 1; }
+            grep -q '^# CARD:' "$REPO_ROOT/systemd/$unit" \
+                || { echo "$unit declares no # CARD:"; return 1; }
+        done < <(grep -oE 'LLAMA_LANE_KEEP_UNITS:=[^}"]*' "$conf" 2>/dev/null \
+            | sed 's/.*:=//' | tr ' ' '\n')
+    done
+    # A vacuous pass is the failure this guard exists for: if the declaration's spelling
+    # changes, `seen` stays 0 and every assertion above is skipped silently.
+    [[ "$seen" -ge 1 ]] || { echo "no profile declares LLAMA_LANE_KEEP_UNITS - locator is stale"; return 1; }
 }
 
 @test "card-attr: the doc block names that unit and drops the false Xe claim" {
@@ -584,4 +653,241 @@ _fake_server() {
     run "$REPO_ROOT/bin/llama-card-assert" gpu0 "$BATS_TEST_TMPDIR/assert/build-cuda/bin/llama-server"
     [ "$status" -eq 2 ]
     [[ "$output" == *"unknown declared card"* ]] || { echo "got: $output"; return 1; }
+}
+
+# ---------------------------------------------------------------------------
+# The census (2b): a lane RESIDENT on the card but absent from the lane table.
+# Measured 2026-12-09 11:02-11:37: commit 12de1ef3 removed the Coder lane from
+# LLAMA_LANE_SPECS ("start it by hand only after stopping Qwen4"), and `model use 2`
+# therefore loaded Qwen4 on top of it -> `cudaMalloc failed` at 6.5 s, :18091 down.
+# The table is a DECLARATION; the cgroup of each resident server is the fact.
+# Driven through the shared injection seam (LLM_AUTOTUNE_VRAM_HOLDERS_FILE), so each
+# case asserts the property without a real unit, card or process.
+# ---------------------------------------------------------------------------
+
+@test "a resident CUDA lane the lane table does not name is stopped by the claim" {
+    rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    export LLAMA_LANE_SPECS="llama-cuda-qwen4-35b-a3b-chat.service|18091"
+    export LLAMA_CUDA_LANE_UNIT="llama-cuda-qwen4-35b-a3b-chat.service"
+    export LLAMA_LANE_KEEP_UNITS=""
+    export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$SANDBOX/holders"
+    # pid|unit|exe — the undeclared lane is serving :18087
+    printf '4242|llama-cuda-qwen3coder-30b-chat.service|llama-server\n' > "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE"
+
+    run __model_use_claim_cuda_card
+
+    [ "$status" -eq 0 ]
+    grep -qx 'llama-cuda-qwen3coder-30b-chat.service' "$STOP_LOG"
+}
+
+@test "a resident lane named in LLAMA_LANE_KEEP_UNITS is kept by the census, not stopped" {
+    rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    export LLAMA_LANE_SPECS="llama-cuda-qwen4-35b-a3b-chat.service|18091"
+    export LLAMA_CUDA_LANE_UNIT="llama-cuda-qwen4-35b-a3b-chat.service"
+    export LLAMA_LANE_KEEP_UNITS="llama-cuda-qwen3embedding-embed.service"
+    export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$SANDBOX/holders"
+    printf '4343|llama-cuda-qwen3embedding-embed.service|llama-server\n' > "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE"
+
+    run __model_use_claim_cuda_card
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"keeping llama-cuda-qwen3embedding-embed.service"* ]]
+    [ ! -s "$STOP_LOG" ]
+}
+
+@test "a resident lane that IS in the lane table is stopped once, not twice" {
+    rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    export LLAMA_LANE_SPECS="llama-cuda-qwen25-3b-measure.service|18089"
+    export LLAMA_CUDA_LANE_UNIT="llama-cuda-qwen25-3b-measure.service"
+    export LLAMA_LANE_KEEP_UNITS=""
+    export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$SANDBOX/holders"
+    printf '4444|llama-cuda-qwen25-3b-measure.service|llama-server\n' > "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE"
+
+    # is-active is stubbed to "ACTIVE", so the DECLARED-lane pass stops the unit; the
+    # census must then recognise it as already stopped and NOT stop it a second time.
+    run bash -c '
+        export HOME="$1" TAC_TEST_TMPDIR="$2" TAC_CACHE_DIR="$3"
+        export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$4" STOP_LOG="$5"
+        export LLAMA_LANE_SPECS="$6" LLAMA_CUDA_LANE_UNIT="$7" LLAMA_LANE_KEEP_UNITS=""
+        export LLM_AUTOTUNE_VRAM_HOLDERS_FILE="$8"
+        source "$9/env.sh"
+        __tac_info() { printf "INFO %s\n" "$*"; }
+        systemctl() {
+            if [[ "${1:-}" == "--user" && "${2:-}" == "is-active" ]]; then return 0; fi
+            if [[ "${1:-}" == "--user" && "${2:-}" == "stop" ]]; then
+                printf "%s\n" "${3:-}" >> "$STOP_LOG"; return 0
+            fi
+            return 1
+        }
+        export -f systemctl
+        __model_use_claim_cuda_card
+    ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$STOP_LOG" \
+        "$LLAMA_LANE_SPECS" "$LLAMA_CUDA_LANE_UNIT" "$LLM_AUTOTUNE_VRAM_HOLDERS_FILE" "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    [ "$(grep -cx 'llama-cuda-qwen25-3b-measure.service' "$STOP_LOG")" = "1" ]
+}
+
+@test "__model_bench early exit on missing selector or CI gate rc 7 leaks zero stops or suspend markers (F5)" {
+    touch "$LLAMA_MODEL_DIR/ready.gguf"
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
+1|Ready|ready.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|8192|6|1024|256|1|256|llama_server|auto|on|11.0|yes|no|no
+EOF
+    local sys_log="$SANDBOX/f5-sys.log"
+    : > "$sys_log"
+
+    run bash -c '
+        export HOME="$1" TAC_TEST_TMPDIR="$2" TAC_CACHE_DIR="$3"
+        export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$6"
+        export LLM_BENCH_LOCK_FILE="$8/bench-f5.lock"
+        export LLM_BENCH_PID_FILE="$8/bench-f5.pid"
+        export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
+        export LLM_BENCH_EVAL=0
+        export SYS_LOG="$8/f5-sys.log"
+        source "$9/env.sh" >/dev/null || exit 90
+        export LLM_REGISTRY="$4" LLAMA_MODEL_DIR="$5" ACTIVE_LLM_FILE="$7"
+        export LLM_STATE_DIR="$8/state" LLM_TPS_CACHE="$8/tps"
+        export LLM_WINDOW_MISMATCH_CACHE="$8/win_mismatch"
+        mkdir -p "$LLM_STATE_DIR"
+        __tac_header() { :; }
+        __tac_footer() { :; }
+        __tac_info() { :; }
+        __tac_cleanup_stale_locks() { :; }
+        _tac_adapter_health_check() { return 0; }
+        __bench_heavy_lock_acquire() { return 0; }
+        __bench_heavy_lock_release() { :; }
+        systemctl() { printf "%s\n" "$*" >> "$SYS_LOG"; return 0; }
+
+        __model_bench "nonexistent-model-xyz"
+        rc_miss=$?
+        [ "$rc_miss" -eq 1 ] || exit 91
+        [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ] || exit 92
+        [ ! -e "${LLM_BENCH_LOCK_FILE}" ] || exit 93
+
+        _tac_ci_gate() { return 7; }
+        __model_bench
+        rc_ci=$?
+        [ "$rc_ci" -eq 7 ] || exit 94
+        [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ] || exit 95
+        [ ! -e "${LLM_BENCH_LOCK_FILE}" ] || exit 96
+        printf "F5_OK\n"
+    ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
+        "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$SANDBOX/active_llm" "$SANDBOX" "$REPO_ROOT"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"F5_OK"* ]]
+    [ ! -s "$sys_log" ]
+}
+
+@test "__model_bench keeps b_notes index-aligned when FAIL_AUTOTUNE precedes a passing row (F10)" {
+    touch "$LLAMA_MODEL_DIR/untuned.gguf" "$LLAMA_MODEL_DIR/good.gguf"
+    cat > "$LLM_REGISTRY" <<'EOF'
+#|name|file|size_gb|quant_cache|arch|gpu_layers|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram
+1|Untuned|untuned.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|8192|6|1024|256|1|256|llama_server|auto|on|0|no|no|no
+2|Good|good.gguf|1.0G|Q4_K_M/q8_0|qwen2|24|8192|6|1024|256|1|256|llama_server|auto|on|11.0|yes|no|no
+EOF
+    export ACTIVE_LLM_FILE="$SANDBOX/active_llm"
+    printf '%s\n' "good.gguf" > "$ACTIVE_LLM_FILE"
+    local fake_at="$SANDBOX/fake-autotune.sh"
+    cat > "$fake_at" <<'EOF'
+#!/usr/bin/env bash
+printf 'outcome=failed\nclassification=resource_exhausted\nexit_rc=1\n' > "$LLM_AUTOTUNE_RESULT_FILE"
+exit 1
+EOF
+    chmod +x "$fake_at"
+
+    run bash -c '
+        export HOME="$1" TAC_TEST_TMPDIR="$2" TAC_CACHE_DIR="$3"
+        export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$6"
+        export LLM_BENCH_LOCK_FILE="$8/bench-f10.lock"
+        export LLM_BENCH_PID_FILE="$8/bench-f10.pid"
+        export LLM_BENCH_WATCHDOG_TIMER="nonexistent-bench-test.timer"
+        export LLM_BENCH_COOLDOWN_SEC=0
+        export LLM_BENCH_MAX_CONSECUTIVE_FAILURES=0
+        export LLM_BENCH_EVAL=0
+        export FAKE_AT="$8/fake-autotune.sh"
+        export CLEANROOM_ARG="$8/cleanroom-log-arg"
+        source "$9/env.sh" >/dev/null || exit 90
+        export LLM_REGISTRY="$4" LLAMA_MODEL_DIR="$5" ACTIVE_LLM_FILE="$7"
+        export LLM_STATE_DIR="$8/state" LLM_TPS_CACHE="$8/tps"
+        export LLM_WINDOW_MISMATCH_CACHE="$8/win_mismatch"
+        mkdir -p "$LLM_STATE_DIR"
+        __tac_header() { :; }
+        __tac_footer() { :; }
+        __tac_info() { :; }
+        __tac_cleanup_stale_locks() { :; }
+        __llm_bench_perf_prep() { :; }
+        __llm_autotune_done_for_model() { [[ "$1" == "good.gguf" ]]; }
+        __autotune_script_path() { printf "%s\n" "$FAKE_AT"; }
+        __model_stop() { :; }
+        __gpu_clear_stale_processes() { :; }
+        __resolve_smi() { return 1; }
+        _tac_gpu_used_mib() { return 0; }
+        _tac_adapter_health_check() { return 0; }
+        _tac_ci_gate() { return 0; }
+        _tac_cleanroom_enter() { printf "%s\n" "$3" > "$CLEANROOM_ARG"; return 0; }
+        _tac_cleanroom_restore() { return 0; }
+        __bench_heavy_lock_acquire() { return 0; }
+        __bench_heavy_lock_release() { :; }
+        __bench_run_with_timeout() { shift; "$@"; }
+        __bench_clock_start() { :; }
+        __bench_clock_stop() { :; }
+        __bench_clock_note() { __BENCH_CLK_NOTE=""; }
+        __bench_build_identity() { printf "drv\tcuda\tbld\taarch64\n"; }
+        wake() { :; }
+        sudo() { return 0; }
+        systemctl() { return 1; }
+        __model_use() { return 0; }
+        burn() {
+            printf "42.0 tps\n" > "$LLM_TPS_CACHE"
+            printf "served 4096 != 8192\n" > "$LLM_WINDOW_MISMATCH_CACHE"
+            return 0
+        }
+        __model_bench
+    ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
+        "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
+
+    [ "$status" -eq 0 ] || { echo "status=$status output=$output"; return 1; }
+    # The bench must hand the clean-room a journal path in the directory
+    # ci-runner-guard scans ($LLM_STATE_DIR/autotune-logs), or a long run's runner
+    # hold is invisible and the guard restarts the runners beside it (measured
+    # 2026-12-11 02:04 GMT while row 3 was still evaluating).
+    local _carg
+    _carg=$(cat "$SANDBOX/cleanroom-log-arg" 2>/dev/null)
+    [[ "$_carg" == "$SANDBOX/state/autotune-logs/bench-"*.log ]] \
+        || { echo "the bench journalled runner holds at '$_carg'"; return 1; }
+    local tsv
+    tsv=$(ls -1 "$SANDBOX/state"/bench_*.tsv | head -1)
+    [ -f "$tsv" ]
+    awk -F'\t' '$1=="1"{exit ($4=="FAIL_AUTOTUNE" && $5 ~ /^autotune failed:/ ? 0 : 1)}' "$tsv"
+    awk -F'\t' '$1=="2"{exit ($4=="42.0 tps" && $5 ~ /^window mismatch:/ ? 0 : 1)}' "$tsv"
+}
+
+@test "bench --check names the lock holder it recorded, not 'unknown'" {
+    # Measured 2026-12-11: /tmp/llm-bench.lock carried "304907" while `model bench --check`
+    # printed "lock held by PID unknown".  The read was `$(< "$lock" 2>/dev/null) || owner=""`
+    # — bash's `$(<file)` fast path needs the substitution to be EXACTLY `< file`, so the
+    # redirect made it a null command that substituted EMPTY and exited 0, and the fallback
+    # never ran.  What this case would catch: the recorded PID replaced by `unknown`.
+    local _lock="$SANDBOX/bench-check.lock" _marker="$SANDBOX/bench-check.held"
+    : > "$_lock"
+    printf '4242\n' > "$_lock"
+    ( flock -n 9 || exit 1; : > "$_marker"; exec sleep 10 ) 9>"${_lock}.mutex" &
+    local _hp=$!
+    local _w=0
+    while [[ ! -e "$_marker" ]] && (( _w < 100 )); do sleep 0.05; _w=$((_w + 1)); done
+    [ -e "$_marker" ] || { kill "$_hp" 2>/dev/null || true; echo "the mutex was never held"; return 1; }
+
+    run env HOME="$HOME" TAC_TEST_TMPDIR="$TAC_TEST_TMPDIR" TAC_CACHE_DIR="$TAC_CACHE_DIR" \
+        LLM_BENCH_LOCK_FILE="$_lock" bash -c '
+        source "$1/env.sh" >/dev/null 2>&1
+        __tac_info() { printf "%s %s\n" "$1" "$2"; }
+        model bench --check
+    ' _ "$REPO_ROOT"
+    kill "$_hp" 2>/dev/null || true
+
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"PID 4242"* ]] || { echo "the recorded holder was not named: $output"; return 1; }
+    [[ "$output" != *"unknown"* ]] || { echo "the holder still read unknown: $output"; return 1; }
 }
