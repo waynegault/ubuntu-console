@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-20): the cache reader defaulted to the bare name `ldconfig`, which is NOT on
+#     PATH for this user or under systemd (no /sbin). `"$LDCONFIG" -p` then returned rc=127,
+#     ldc_out was empty, order stayed not-checked, and a genuinely dead channel came back
+#     `unclassified` — the one verdict that prescribes NEITHER remedy, so the discriminator was
+#     mute in exactly the case it exists for. Measured 2026-12-20 17:5xZ: bare `ldconfig` ->
+#     "command not found"; `/sbin/ldconfig -p` -> 1558 libs. The default now resolves an absolute
+#     path; if none is found LDCONFIG stays empty and order is still reported not-checked, so the
+#     "an unreadable order prescribes neither remedy" guard is unchanged.
 #   v5 (2026-12-16): the impact line names no port.  It said "The Xe lane (:18081) is unaffected",
 #     and 18081 is the Dell's lane — on the ASUS this message pointed at a lane that box does not
 #     have (AGENTS.md §1; caught by tools/check-box-literals.sh on its first run).
@@ -71,7 +79,24 @@
 set -uo pipefail
 
 WINDOW_MIN="${GPU_CHECK_WINDOW_MIN:-30}"
-LDCONFIG="${GPU_LDCONFIG:-ldconfig}"
+# A bare `ldconfig` is not on PATH here (rc=127), so the cache winner could never be read and
+# order=not-checked forced `unclassified`. Resolve an absolute path; unresolved stays empty,
+# which keeps the not-checked branch honest rather than inventing a winner.
+LDCONFIG="${GPU_LDCONFIG:-}"
+if [[ -z "$LDCONFIG" ]]; then
+	# No swallow here on purpose: this script runs `set -uo pipefail` without -e, and
+	# `command -v` writes nothing to stderr when the name is absent, so an empty result
+	# is already the failure signal the next test reads.
+	LDCONFIG=$(command -v ldconfig)
+	if [[ -z "$LDCONFIG" ]]; then
+		for _ldconfig_cand in /sbin/ldconfig /usr/sbin/ldconfig; do
+			if [[ -x "$_ldconfig_cand" ]]; then
+				LDCONFIG="$_ldconfig_cand"
+				break
+			fi
+		done
+	fi
+fi
 WSL_LIBCUDA="${GPU_WSL_LIBCUDA:-/usr/lib/wsl/lib/libcuda.so.1}"
 WSL_LIBDIR="${GPU_WSL_LIBDIR:-/usr/lib/wsl/lib}"
 CTX_TIMEOUT="${GPU_CONTEXT_TIMEOUT:-25}"
