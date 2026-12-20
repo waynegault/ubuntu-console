@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 68
+# Module Version: 69
+#   v69 (2026-12-20): remap no longer carries a stale 4096 ctx over the
+#     scan's recalculated ctx for an untuned row whose fresh gguf_ctx
+#     exceeds 4096 (Glimmer scanned GGUF 1.0M but CTX stayed 4k: the remap
+#     overwrote col 9 from the old snapshot for every row).  Tuned rows
+#     keep their measured ctx exactly as before.
 #   v68 (2026-12-20): KV pricing knows sliding-window layers. Glimmer is
 #     39 SWA (window 2048) + 13 global; pricing all 52 at full ctx overstates
 #     KV ~4x at large ctx and clamps MAX_CTX far below the real ceiling.
@@ -1997,9 +2002,14 @@ function __llm_autotune_profiles_remap_by_registry() {
             if (key in oldnf) {
                 # Carry every tuning/measurement column, EXCEPT gguf_ctx (8, the fresh
                 # header read), is_default (20) and in_vram (21), which
-                # __llm_registry_sync_state recomputes.
+                # __llm_registry_sync_state recomputes.  Also except ctx (9) for
+                # an untuned row stuck at the 4096 floor whose fresh gguf_ctx
+                # declares more: that 4096 was a parser cap, and carrying it
+                # undid the scan recalculation (Glimmer, 2026-12-20).  A tuned
+                # row (autotuned 19 == yes) keeps its measured ctx.
                 for (i = 8; i <= ncols; i++) {
                     if (i == 8 || i == 20 || i == 21) continue
+                    if (i == 9 && old[key, 19] != "yes" && old[key, 9] == "4096" && $8 + 0 > 4096) continue
                     if (i <= oldnf[key]) $i = old[key, i]
                 }
             }

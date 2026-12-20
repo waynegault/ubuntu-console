@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 224
+# Module Version: 225
+#   v225 (2026-12-20): scan ctx repair keys on the ROW, not the old gguf_ctx:
+#     an untuned row stuck at the 4096 floor whose header now declares more
+#     (Glimmer: gguf_ctx was 0/unknown, not 4096, so the 4096/4096 repair
+#     never fired) recalculates ctx; a tuned row is never touched.
 #   v224 (2026-12-20): dispatch partitions GGUF/Basalt rows for autotune
 #     and bench (mixed lists dropped rows; autotune all never reached the
 #     Basalt row), eval refuses Basalt instead of autotuning it, model use
@@ -2017,10 +2021,12 @@ function __model_scan() {
         then
             _final_ctx="$_pctx"
         fi
-        # Repair a ctx capped at the old parser's invented 4096 window: prev
-        # gguf_ctx and prev ctx both 4096 while the header now declares more
-        # means the row was capped by the parser, not measured there.
-        if [[ "${_pgguf:-}" == "4096" && "${_pctx:-}" == "4096" ]] \
+        # Repair a ctx stuck at the 4096 floor: an UNTUNED row at 4096 while
+        # the header now declares more was capped by the parser (Glimmer's
+        # prev gguf_ctx was 0/unknown — context_length sits after the
+        # tokenizer arrays — so keying on prev gguf_ctx == 4096 never fired),
+        # not measured there.  A tuned row's ctx is a measurement: untouched.
+        if [[ "$prev_autotuned" != "yes" && "${_pctx:-}" == "4096" ]] \
            && [[ "$mctx" =~ ^[0-9]+$ ]] && (( mctx > 4096 ))
         then
             _final_ctx="$ctx"
