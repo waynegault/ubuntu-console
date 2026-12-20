@@ -211,7 +211,7 @@ def test_exact_tie_names_no_winner() -> None:
 
 def test_non_numeric_probe_values_are_failures_not_crashes() -> None:
     values = {"a": "fast", "b": 100.0}
-    result = confirm_top_k(["a", "b"], lambda name: values[name], rounds=2)  # type: ignore[return-value]
+    result = confirm_top_k(["a", "b"], lambda name: values[name], rounds=2)  # type: ignore[arg-type, return-value]  # deliberate non-numeric probe value
     assert result.winner == "b"
     assert {c.name: c.failures for c in result.candidates} == {"a": 2, "b": 0}
 
@@ -229,9 +229,13 @@ def test_confirmation_invariants_seeded_sweep() -> None:
     for _ in range(200):
         names = [f"c{i}" for i in range(rng.randint(1, 5))]
         truth = {n: rng.uniform(50, 300) for n in names}
+
+        def probe(name: str, t: dict[str, float] = truth) -> float:
+            return t[name] * rng.uniform(0.9, 1.1)
+
         result = confirm_top_k(
             names,
-            lambda name, t=truth: t[name] * rng.uniform(0.9, 1.1),
+            probe,
             rounds=rng.randint(1, 7),
         )
         medians = {c.name: c.median_tps for c in result.candidates if c.median_tps is not None}
