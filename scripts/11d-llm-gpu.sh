@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 72
+# Module Version: 73
+#   v73 (2026-12-20): __gguf_metadata walks the KV section structurally via
+#     gguf_metadata_add.py --metadata (seek-skipping values by type), because
+#     the captured Glimmer header writes muse-glimmer.context_length=1048576
+#     as KV 33/39, after 202048 tokenizer tokens + 439802 merges and beyond
+#     4 MiB — no fixed window reaches it, so v72 still scanned GGUF unknown /
+#     CTX 4k on the ASUS. The 1 MiB awk window remains only as the fallback
+#     when no Python is resolved.
 #   v72 (2026-12-20): __gguf_metadata never invents a 4096 window: unknown ctx
 #     reads 0, exact <arch>.* keys outrank nested candidates (nextn/rope), the
 #     header window grows to 1 MiB, early break requires ctx seen, and fields
@@ -1578,15 +1585,32 @@ function gpu-check() {
 # ---------------------------------------------------------------------------
 # __gguf_metadata — Extract key metadata from a GGUF file header.
 # Outputs: name|arch|blocks|ctx|file_type|kv_heads|head_dim|src|swa_win|swa_layers
-# Uses dd+awk to parse GGUF binary format (pure bash, no python dependency).
-# Reads first 1 MiB (TAC_GGUF_HEADER_BYTES): a chat template or tokenizer
-# string ahead of the arch keys overflowed the old 256 KiB window and every
-# field after it silently read as a default. Unknown ctx is 0, never 4096:
-# a plausible invented window capped scan and autotune alike (Glimmer 4k/4k).
+# Primary reader is the structural KV walk in gguf_metadata_add.py --metadata:
+# it skips each value by type/length (seeking past tokenizer string arrays),
+# so a key written after the tokenizer section is found wherever it sits.
+# Muse Glimmer writes context_length as KV 33/39, beyond 4 MiB, after
+# 202048 tokens + 439802 merges (captured 2026-12-20) — the previous fixed
+# 1 MiB dd+awk window read GGUF unknown and the row kept a stale 4k CTX.
+# The awk window below remains only as the fallback when no Python is
+# resolved (TAC_PYTHON unset); its field semantics are mirrored in Python.
+# Unknown ctx is 0, never 4096: a plausible invented window capped scan and
+# autotune alike (Glimmer 4k/4k).
 # ---------------------------------------------------------------------------
 function __gguf_metadata() {
     local fpath="$1" fname
     fname=$(basename "$fpath" .gguf)
+    local _reader
+    _reader="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gguf_metadata_add.py"
+    if [[ -f "$_reader" && -n "${TAC_PYTHON:-}" ]]
+    then
+        local _meta
+        # swallow-ok: a refused/unreadable header falls through to the awk window, which reports unknown fields
+        if _meta=$("$TAC_PYTHON" "$_reader" --src "$fpath" --metadata 2>/dev/null) && [[ -n "$_meta" ]]
+        then
+            printf '%s\n' "$_meta"
+            return 0
+        fi
+    fi
     # swallow-ok: unreadable GGUF file produces empty stream cleanly
     dd if="$fpath" bs="${TAC_GGUF_HEADER_BYTES:-1048576}" count=1 2>/dev/null | od -A n -t u1 -v | \
     awk -v fname="$fname" '

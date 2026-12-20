@@ -27,6 +27,8 @@ section is streamed through unchanged and hashed on both sides.
 Usage:
     gguf_metadata_add.py --src IN.gguf --dst OUT.gguf --set KEY=TYPE:VALUE [--set ...]
                          [--replace] [--force]
+    gguf_metadata_add.py --src IN.gguf --metadata   (pipe summary for __gguf_metadata)
+    gguf_metadata_add.py --src IN.gguf --has-tensor-prefix SUBSTR
 
 Types: uint8 int8 uint16 int16 uint32 int32 float32 bool uint64 int64 float64 string
 Exit:  0 written and verified, 2 refused (nothing written), 64 usage error.
@@ -102,7 +104,14 @@ def _string(fh) -> str:
 
 
 def _skip_value(fh, vtype: int) -> None:
-    """Advance past one metadata value. Arrays are walked, never materialised."""
+    """Advance past one metadata value by seeking, never materialising it.
+
+    A tokenizer section is hundreds of thousands of strings (Muse Glimmer:
+    202,048 tokens + 439,802 merges, captured 2026-12-20); walking it with a
+    seek per string is the whole point — the values after it
+    (`muse-glimmer.context_length`, `general.name`) sit beyond any fixed
+    header window a substring/window parser could afford.
+    """
     if vtype == TYPE_NAMES["string"]:
         (n,) = struct.unpack("<Q", _exact(fh, 8))
         fh.seek(n, os.SEEK_CUR)
@@ -110,8 +119,19 @@ def _skip_value(fh, vtype: int) -> None:
     if vtype == TYPE_NAMES["array"]:
         (etype,) = struct.unpack("<I", _exact(fh, 4))
         (count,) = struct.unpack("<Q", _exact(fh, 8))
-        for _ in range(count):
-            _skip_value(fh, etype)
+        if etype == TYPE_NAMES["string"]:
+            for _ in range(count):
+                (n,) = struct.unpack("<Q", _exact(fh, 8))
+                fh.seek(n, os.SEEK_CUR)
+            return
+        if etype == TYPE_NAMES["array"]:
+            for _ in range(count):
+                _skip_value(fh, etype)
+            return
+        fmt = _SCALAR.get(etype)
+        if fmt is None:
+            raise GgufError(f"unsupported metadata array element type {etype}")
+        fh.seek(count * struct.calcsize(fmt), os.SEEK_CUR)
         return
     fmt = _SCALAR.get(vtype)
     if fmt is None:
@@ -179,6 +199,142 @@ def read_layout(path: Path) -> Layout:
         kv=kv,
         tensors=tensors,
     )
+
+
+# Strings/arrays larger than these are skipped by seek, not captured: the
+# metadata summary needs names and geometry, never a chat template or the
+# tokenizer vocabulary that precedes the keys it does need.
+_CAPTURE_STRING_MAX = 65536
+_CAPTURE_ARRAY_MAX = 100000
+
+
+def _read_value(fh, vtype: int):
+    """Read one metadata value, capturing small ones and seeking past large ones."""
+    if vtype == TYPE_NAMES["string"]:
+        (n,) = struct.unpack("<Q", _exact(fh, 8))
+        if n > _CAPTURE_STRING_MAX:
+            fh.seek(n, os.SEEK_CUR)
+            return None
+        return _exact(fh, n).decode("utf-8", errors="surrogateescape")
+    if vtype == TYPE_NAMES["array"]:
+        (etype,) = struct.unpack("<I", _exact(fh, 4))
+        (count,) = struct.unpack("<Q", _exact(fh, 8))
+        fmt = _SCALAR.get(etype)
+        if fmt is None or count > _CAPTURE_ARRAY_MAX:
+            # Rewind over the array header and let the seek-skipper walk it.
+            fh.seek(-12, os.SEEK_CUR)
+            _skip_value(fh, vtype)
+            return None
+        raw = _exact(fh, count * struct.calcsize(fmt))
+        return list(struct.unpack(f"<{count}{fmt[1]}", raw))
+    return _read_scalar(fh, vtype)
+
+
+def read_metadata(path: Path) -> dict:
+    """Walk every metadata KV pair structurally; return the captured values.
+
+    This is the reader `__gguf_metadata` (scripts/11d-llm-gpu.sh) uses: keys
+    are found wherever the converter wrote them, because values are skipped
+    by type and length — not by scanning a fixed-size window for substrings.
+    Muse Glimmer writes `muse-glimmer.context_length=1048576` as KV 33 of 39,
+    after the tokenizer token/merge arrays and beyond 4 MiB (captured from
+    Wayne's file 2026-12-20); the old 1 MiB window read it as unknown and the
+    row scanned at a stale 4k.
+    """
+    with open(path, "rb") as fh:
+        if _exact(fh, 4) != GGUF_MAGIC:
+            raise GgufError(f"{path} is not a GGUF file (no GGUF magic)")
+        (version,) = struct.unpack("<I", _exact(fh, 4))
+        if version not in (2, 3):
+            raise GgufError(f"GGUF version {version} is not supported (this tool handles 2 and 3)")
+        _exact(fh, 8)  # tensor_count: the metadata walk does not need it
+        (kv_count,) = struct.unpack("<Q", _exact(fh, 8))
+        if kv_count > 10000:
+            raise GgufError(f"implausible metadata kv count {kv_count}")
+        meta: dict = {}
+        for _ in range(kv_count):
+            key = _string(fh)
+            (vtype,) = struct.unpack("<I", _exact(fh, 4))
+            value = _read_value(fh, vtype)
+            if value is not None:
+                meta[key] = value
+        return meta
+
+
+def _clean(text: str) -> str:
+    """Drop control bytes and the field separator from a metadata string."""
+    return "".join(ch for ch in text if ord(ch) >= 32 and ch != "|")
+
+
+def metadata_pipe(path: Path, fname: str) -> str:
+    """The `__gguf_metadata` pipe format: name|arch|blocks|ctx|file_type|kv_heads|head_dim|src|swa_win|swa_layers.
+
+    Field semantics mirror the awk fallback in scripts/11d-llm-gpu.sh exactly:
+    exact `<arch>.*` keys outrank nested candidates (nextn/rope), unknown ctx
+    is 0 (never an invented 4096), head_dim derives as
+    embedding_length/head_count only on exact division, and a repeating
+    sliding-window pattern scales to the block count.
+    """
+    meta = read_metadata(path)
+    arch = _clean(str(meta.get("general.architecture", "unknown"))) or "unknown"
+    name = _clean(str(meta.get("general.name", fname))) or fname
+
+    def exact(suffix: str):
+        return meta.get(f"{arch}.{suffix}")
+
+    def candidate(suffix: str, exclude: tuple = ()):
+        found = None
+        for key, value in meta.items():
+            if key.endswith(f".{suffix}") and not any(part in key for part in exclude):
+                found = value
+        return found
+
+    def as_int(value) -> int:
+        if isinstance(value, list):
+            value = next((v for v in value if isinstance(v, int) and v > 0), 0)
+        return int(value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    blocks = as_int(exact("block_count")) or as_int(candidate("block_count", ("nextn",)))
+    ctx = as_int(exact("context_length")) or as_int(meta.get("general.context_length"))
+    if not ctx:
+        ctx = as_int(candidate("context_length", ("rope", "original_")))
+    ftype = as_int(meta.get("general.file_type"))
+
+    kv_raw = exact("attention.head_count_kv")
+    if kv_raw is None:
+        kv_raw = candidate("attention.head_count_kv")
+    if isinstance(kv_raw, list) and kv_raw:
+        positives = [v for v in kv_raw if isinstance(v, int) and v > 0]
+        if positives and len(positives) == len(kv_raw):
+            kv_heads = int(kv_raw[0])
+        elif positives:
+            kv_heads = max(1, -(-sum(positives) // len(kv_raw)))
+        else:
+            kv_heads = 0
+    else:
+        kv_heads = as_int(kv_raw)
+
+    head_dim = as_int(exact("attention.key_length")) or as_int(candidate("attention.key_length"))
+    head_dim_src = "explicit" if head_dim else "unknown"
+    if not head_dim:
+        emb = as_int(exact("embedding_length")) or as_int(candidate("embedding_length"))
+        heads = as_int(exact("attention.head_count")) or as_int(candidate("attention.head_count"))
+        if emb > 0 and heads > 0 and emb % heads == 0:
+            head_dim, head_dim_src = emb // heads, "derived"
+
+    swa_win = as_int(exact("attention.sliding_window")) or as_int(candidate("attention.sliding_window"))
+    pattern = exact("attention.sliding_window_pattern")
+    if pattern is None:
+        pattern = candidate("attention.sliding_window_pattern")
+    swa_layers = 0
+    if isinstance(pattern, list) and pattern:
+        swa_layers = sum(1 for v in pattern if isinstance(v, int) and v > 0)
+        if blocks > len(pattern) and blocks % len(pattern) == 0:
+            swa_layers *= blocks // len(pattern)
+    if not swa_win:
+        swa_layers = 0
+
+    return f"{name}|{arch}|{blocks}|{ctx}|{ftype}|{kv_heads}|{head_dim}|{head_dim_src}|{swa_win}|{swa_layers}"
 
 
 def encode_kv(key: str, type_name: str, value: str) -> bytes:
@@ -368,7 +524,22 @@ def _main(argv: list[str]) -> int:
         metavar="SUBSTR",
         help="print tensor names containing SUBSTR (case-insensitive); exit 0 if any, 3 if none",
     )
+    # QUERY MODE (2026-12-20): print the __gguf_metadata pipe summary. The
+    # structural walk finds keys written after the tokenizer arrays, where a
+    # fixed header window cannot (Muse Glimmer context_length, KV 33/39).
+    parser.add_argument(
+        "--metadata",
+        action="store_true",
+        help="print name|arch|blocks|ctx|file_type|kv_heads|head_dim|src|swa_win|swa_layers",
+    )
     args = parser.parse_args(argv)
+    if args.metadata:
+        try:
+            print(metadata_pipe(args.src, args.src.stem))
+        except (GgufError, OSError) as exc:
+            print(f"gguf_metadata_add: refused: {exc}", file=sys.stderr)
+            return 2
+        return 0
     if args.has_tensor_prefix:
         try:
             layout = read_layout(args.src)
@@ -381,7 +552,7 @@ def _main(argv: list[str]) -> int:
             print(name)
         return 0 if hits else 3
     if args.dst is None:
-        print("gguf_metadata_add: --dst is required unless --has-tensor-prefix is used", file=sys.stderr)
+        print("gguf_metadata_add: --dst is required unless a query mode is used", file=sys.stderr)
         return 64
     if not args.sets:
         print("gguf_metadata_add: nothing to do (--set is required)", file=sys.stderr)

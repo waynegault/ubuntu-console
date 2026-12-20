@@ -105,10 +105,17 @@ __meta_field() {
 }
 
 
-@test "gguf-metadata: glimmer shape parses ctx and sliding-window geometry" {
+@test "gguf-metadata: glimmer captured header parses ctx after the tokenizer arrays" {
+    # Captured 2026-12-20 from Wayne's Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf:
+    # context_length is KV 33/39, after 202048 tokens + 439802 merges and
+    # beyond 4 MiB. A fixed-window parser read GGUF unknown / CTX 4k on the
+    # ASUS; the structural KV walk must reach ctx AND general.name (KV 37).
     local f; f="$(__fixture glimmer-like)"
+    [[ "$(__meta_field "$f" 1)" == "Muse Glimmer 1.5 30B INT4 (Q4_K)" ]]
+    [[ "$(__meta_field "$f" 2)" == "muse-glimmer" ]]
     [[ "$(__meta_field "$f" 3)" == "52" ]]
     [[ "$(__meta_field "$f" 4)" == "1048576" ]]
+    [[ "$(__meta_field "$f" 5)" == "14" ]]
     [[ "$(__meta_field "$f" 6)" == "2" ]]
     [[ "$(__meta_field "$f" 7)" == "128" ]]
     [[ "$(__meta_field "$f" 9)" == "2048" ]]
