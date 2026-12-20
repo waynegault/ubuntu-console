@@ -1058,3 +1058,32 @@ EOF
     grep -q '^classification=indicative$' "$res"
     grep -q '^registry_state=kept_certified$' "$res"
 }
+
+@test "clock signal kind survives to the judge (no subshell loss)" {
+    # __autotune_clock_signal set _CLOCK_SIGNAL_KIND, but its only caller captured
+    # it with $( ), so the kind died in the subshell and the judge printed the
+    # "memory bus"/"unreadable" defaults even on the draw arm.  The pair must
+    # travel in variables the caller reads after a direct call.  Both arms are
+    # asserted: bus-readable and draw-fallback.
+    local fn="$SANDBOX/signal.sh"
+    {
+        echo 'AUTOTUNE_PLATEAU_TOL_PCT=10'
+        echo 'AUTOTUNE_CLOCK_FLOOR_PCT=60'
+        echo '__autotune_bus_trend() { printf "%s\n" "${STUB_BUS:-}"; }'
+        echo '__autotune_power_trend() { printf "%s\n" "${STUB_DRAW:-}"; }'
+        echo '__autotune_clamp_evidence() { printf "0\n"; }'
+        echo '__autotune_clock_low_pct() { printf "87\n"; }'
+        echo '__autotune_clock_verdict() { printf "ok\n"; }'
+        echo '__autotune_host_power_evidence() { printf "stub\n"; }'
+        sed -n '/^__autotune_clock_signal()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_judge_clock()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        echo 'STUB_BUS=3 STUB_DRAW= __autotune_judge_clock raw.csv 47 82'
+        echo 'STUB_BUS= STUB_DRAW=4 __autotune_judge_clock raw.csv 47 82'
+    } > "$fn"
+
+    run bash "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"but the bus held within"* ]]
+    [[ "$output" == *"but the draw held within"* ]]
+    [[ "$output" != *"memory bus"* ]]
+}

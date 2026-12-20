@@ -18,7 +18,7 @@ This repository runs in production across two distinct hardware boxes and must n
    - **Architecture**: `x86_64` (`Intel Core i9-12900HK`, 14 cores — 6 P + 8 E — 20 logical), NVIDIA RTX 3050 Ti (`sm_86`) + Intel Iris Xe iGPU (`TAC_HOST_PROFILE_XE=1`).
    - **Memory**: **64 GB system RAM** (63.7 GiB seen by the Windows host) plus the card's own 4 GiB.
    - **Serving model**: 4 GB discrete CUDA VRAM, never shared with system RAM (`TAC_HOST_PROFILE_SHARED_MEMORY=0`, `4096 MiB`). Uses `LLAMA_GPU_LAYERS=24`, `parallel_slots=1`, `threads_base=6`, and hybrid P-core ceiling `LLAMA_THREAD_CAP=6` so decode threads never spill onto E-cores.
-   - **Primary Serving Lane**: `llama-xe-minicpm5-1b-chat.service` on port `18081` (`LLM_SERVICE_PORT=18081`).
+   - **Primary Serving Lane**: `llama-cuda-llama32-3b-chat.service` on port `18081` (`LLM_SERVICE_PORT=18081`, `TAC_HOST_PRIMARY_LANE` in `config/hosts.d/intel-xe-cuda.conf`); the Xe MiniCPM lane is `llama-xe-minicpm5-1b-chat.service` on `18083`.
 
 3. **Single Source of Truth**:
    - Python tools resolve hardware profiles, VRAM headroom, and serving parameters through `tools.box` (`tools/box/models.py`, `tools/box/profiles.py`, `tools/box/prober.py`, `tools/box/cli.py`).

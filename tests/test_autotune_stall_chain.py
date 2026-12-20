@@ -206,3 +206,99 @@ def test_a_spec_sweep_winner_must_survive_the_same_window_recheck(tmp_path: Path
     assert "spec-decode winner confirmed in-window" in output, output[-3000:]
     assert "spec sweep ngram: 4/4 blocks" in output, output[-3000:]
     assert "no block beat the no-spec baseline" not in output
+
+
+def _run_probabilistic_case(tmp_path: Path, extra_env: dict[str, str]) -> str:
+    """Drive the selftest sweep with a dflash sidecar and a stub llama-server.
+
+    The stub's --help carries the flag shape Wayne's ASUS build advertises
+    (--spec-draft-sampling {greedy,probabilistic}); the sweep must probe it
+    rather than assume it.  _SELFTEST_SPEC_GAIN makes the greedy draft arm
+    win; _SELFTEST_PROB_GAIN scales the probabilistic arm per n_max.
+    """
+    (tmp_path / "models" / "active").mkdir(parents=True)
+    (tmp_path / "models" / "active" / "dummy.gguf").write_bytes(b"GGUF" + b"\x00" * 2048)
+    (tmp_path / "models" / "active" / "dflash-dummy.gguf").write_bytes(b"GGUF" + b"\x00" * 2048)
+    registry = tmp_path / "models.conf"
+    registry.write_text(
+        _registry_header()
+        + "\n"
+        + "1|Dummy|dummy.gguf|0.0G|Q4_K_M/q8_0/q8_0|qwen2|999|32768|6|1024|256|1|256"
+        + "|native|auto|on|0|no|no|no\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "stalls").write_text("0\n", encoding="utf-8")
+    (tmp_path / "cycles").write_text("0\n", encoding="utf-8")
+    stub = _stub_side_commands(tmp_path)
+    # LLAMA_CUDA_SERVER_BIN is unset by the host-profile loader, so the stub
+    # binary is placed where constants derive it from: $LLAMA_BUILD_DIR/bin.
+    server = tmp_path / "llama" / "build" / "bin" / "llama-server"
+    server.parent.mkdir(parents=True)
+    server.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *--help*) echo '  --spec-draft-sampling {greedy,probabilistic}' ;;\n"
+        "  *--version*) echo 'version: 0.0.0-stub (build 1, commit stub)' ;;\n"
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    server.chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "TAC_SMI_BIN": str(stub / "nvidia-smi"),
+        "LLAMA_DRIVE_ROOT": str(tmp_path / "models"),
+        "PATH": str(stub) + ":" + os.environ["PATH"],
+        "AUTOTUNE_SELFTEST": "1",
+        "_SELFTEST_SPEC_GAIN": "1.20",
+        "_SELFTEST_SPEC_GAIN_DRAFT": "1.05",
+        "_SELFTEST_FLOOR_ABOVE": "400000",
+        "LLAMA_MAX_PROBE_CTX": "32768",
+        "LLAMA_ROOT": str(tmp_path / "llama"),
+        "LLAMA_BUILD_DIR": str(tmp_path / "llama" / "build"),
+        # A profile-less box leaves this unset and the script's arithmetic
+        # reads it unguarded; pin it so the case is hermetic anywhere.
+        "LLAMA_CPU_THREADS_BASE": "6",
+        "CUDA_STALL_FILE": str(tmp_path / "stalls"),
+        "CUDA_CYCLE_FILE": str(tmp_path / "cycles"),
+        "LLAMA_WATCHDOG_CUDA_SUSPEND_FILE": str(tmp_path / "suspend"),
+        "TAC_TEST_TMPDIR": str(tmp_path),
+        "TAC_DMESG_BIN": "/bin/true",
+        "LLM_REGISTRY": str(registry),
+        "LLM_STATE_DIR": str(tmp_path / ".llm"),
+        "HEAVY_JOB_LOCK": str(tmp_path / "heavy-job.lock"),
+        "TAC_BENCH_HERMETIC": "1",
+        **extra_env,
+    }
+    res = subprocess.run(
+        ["bash", str(SCRIPT), "1"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    output = res.stdout + res.stderr
+    assert res.returncode == 0, output[-3000:]
+    return output
+
+
+def test_probabilistic_sampling_wins_after_greedy_winner(tmp_path: Path) -> None:
+    output = _run_probabilistic_case(
+        tmp_path, {"_SELFTEST_PROB_GAIN": "5:1.10 7:1.25"}
+    )
+    assert "probabilistic block 5" in output, output[-3000:]
+    assert "probabilistic block 7" in output, output[-3000:]
+    assert "spec-decode winner: draft-dflash2 block 7" in output, output[-3000:]
+    assert "sampling probabilistic" in output, output[-3000:]
+
+
+def test_probabilistic_selection_win_that_fails_recheck_keeps_greedy(tmp_path: Path) -> None:
+    output = _run_probabilistic_case(
+        tmp_path,
+        {"_SELFTEST_PROB_GAIN": "5:1.10 7:1.25", "_SELFTEST_PROB_SELECTION_ONLY": "1"},
+    )
+    assert "did not beat" in output and "greedy" in output, output[-3000:]
+    assert "sampling greedy" in output, output[-3000:]
+    assert "sampling probabilistic)" not in output, output[-3000:]

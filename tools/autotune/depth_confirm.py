@@ -128,7 +128,7 @@ def confirm_finalists_at_depth(
     depths: Sequence[int] = DEFAULT_PROBE_DEPTHS,
     reps: int = DEFAULT_REPS,
     rounds: int = 1,
-    ngl: int = 99,
+    ngl: int | None = None,
     executable: str = "llama-bench",
     runner: Runner | None = None,
     measure: Callable[[Finalist], Sequence[DepthProbeRecord]] | None = None,

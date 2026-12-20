@@ -1,10 +1,16 @@
 """Target hardware profile definitions for the repository.
 
-Module Version: 10 (2026-12-09)
+Module Version: 11 (2026-12-20)
 Declares profile definitions for:
 - Asus ProArt P16 / RTX Spark N1X (128GB unified memory)
 - Dell XPS 15 (Intel i9 / 4GB discrete CUDA)
 
+v11 (2026-12-20): the Dell profile reads its build tree, server binary,
+    census and memory thresholds from its own conf like the ASUS one does.
+    It previously omitted them, so the model defaults supplied the ASUS
+    3500 MiB thresholds on a 4 GiB card and no build tree at all (the Dell
+    conf declares build/, and declares no census/thresholds — undeclared
+    reads 0/absent, never the other box's number).
 v10 (2026-12-09): the ASUS baseline_model follows the new serving row,
     cuda-qwen4-35b-a3b/qwen4-35b-a3b.  It mirrors TAC_HOST_BASELINE_MODEL in
     config/hosts.d/asus-n1n-rtx-spark.conf; this default answers only when that
@@ -334,7 +340,19 @@ DELL_XPS_PROFILE = HardwareProfile(
     gpu_label=_txt(_XPS, "TAC_HOST_GPU_LABEL") or "RTX 3050 Ti",
     igpu_label=_txt(_XPS, "TAC_HOST_IGPU_LABEL", "Intel Xe"),
     cuda_arch=_txt(_XPS, "LLAMA_CUDA_ARCH", "86"),
-    autotune_baseline_gap_max=_num(_XPS, "LLM_AUTOTUNE_BASELINE_GAP_MAX", 3500),
+    cuda_fa_quants=_txt(_XPS, "LLAMA_CUDA_FA_QUANTS"),
+    build_dir=_txt(_XPS, "LLAMA_BUILD_DIR", "$HOME/llama.cpp/build"),
+    server_bin=_txt(_XPS, "LLAMA_CUDA_SERVER_BIN", "$HOME/llama.cpp/build/bin/llama-server"),
+    autotune_census=_txt(_XPS, "LLM_AUTOTUNE_CENSUS", ""),
+    autotune_census_max_mib=_num(_XPS, "LLM_AUTOTUNE_CENSUS_MAX_MIB", 0),
+    autotune_baseline_gap_max=_num(_XPS, "LLM_AUTOTUNE_BASELINE_GAP_MAX", 0),
+    gpu_free_threshold_mib=_num(_XPS, "LLAMA_GPU_FREE_THRESHOLD_MIB", 0),
+    model_dir=_txt(_XPS, "LLAMA_MODEL_DIR"),
+    archive_dir=_txt(_XPS, "LLAMA_ARCHIVE_DIR"),
+    hf_home=_txt(_XPS, "HF_HOME"),
+    hf_hub_cache=_txt(_XPS, "HF_HUB_CACHE"),
+    registry_path=_txt(_XPS, "LLM_REGISTRY"),
+    state_dir=_txt(_XPS, "LLM_STATE_DIR"),
     autotune_max_probe_ctx=_num(_XPS, "LLAMA_MAX_PROBE_CTX", 65536),
     baseline_model=_txt(_XPS, "TAC_HOST_BASELINE_MODEL", "cuda-llama32-3b/llama32"),
 )

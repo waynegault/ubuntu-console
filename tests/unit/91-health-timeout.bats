@@ -75,3 +75,40 @@ setup() {
     ' _ "$REPO_ROOT"
     [ "$output" = "600" ] || { echo "got '$output' — a bad override did not fall through"; return 1; }
 }
+
+@test "identity: /props model_path matches, mismatches, and aliases stay unknown" {
+    # Stub curl: /props and /v1/models answer from fixture variables.
+    curl() {
+        case "$*" in
+            *"/props"*) [[ -n "${FIXTURE_PROPS:-}" ]] && printf '%s' "$FIXTURE_PROPS" || return 7 ;;
+            *"/v1/models"*) [[ -n "${FIXTURE_MODELS:-}" ]] && printf '%s' "$FIXTURE_MODELS" || return 7 ;;
+            *) return 7 ;;
+        esac
+    }
+    local out rc=0
+    # Match: the loaded path names the expected file.
+    FIXTURE_PROPS='{"model_path":"/models/qwen/Qwen4.gguf","default_generation_settings":{"n_ctx":32768}}'
+    out=$(__llm_serving_identity 18091 "qwen/Qwen4.gguf") || rc=$?
+    [[ "$rc" -eq 0 && "$out" == "/models/qwen/Qwen4.gguf" ]] \
+        || { echo "match: rc=$rc out=$out"; return 1; }
+    # Positive mismatch: a different model file is serving.
+    FIXTURE_PROPS='{"model_path":"/models/other/Other.gguf"}'
+    rc=0; out=$(__llm_serving_identity 18091 "qwen/Qwen4.gguf") || rc=$?
+    [[ "$rc" -eq 1 && "$out" == "/models/other/Other.gguf" ]] \
+        || { echo "mismatch: rc=$rc out=$out"; return 1; }
+    # No /props identity; /v1/models alias id cannot prove either way.
+    FIXTURE_PROPS='{"default_generation_settings":{"n_ctx":32768}}'
+    FIXTURE_MODELS='{"data":[{"id":"llama3"}]}'
+    rc=0; out=$(__llm_serving_identity 18091 "qwen/Qwen4.gguf") || rc=$?
+    [[ "$rc" -eq 2 && "$out" == "llama3" ]] \
+        || { echo "alias: rc=$rc out=$out"; return 1; }
+    # A *.basalt id naming another pack is a positive mismatch (Basalt lane).
+    FIXTURE_MODELS='{"data":[{"id":"Other-Pack.basalt"}]}'
+    rc=0; out=$(__llm_serving_identity 18095 "qwen/pack.basalt") || rc=$?
+    [[ "$rc" -eq 1 ]] || { echo "basalt mismatch: rc=$rc out=$out"; return 1; }
+    # Unreachable endpoint: unknown, never a fabricated mismatch.
+    FIXTURE_PROPS=""; FIXTURE_MODELS=""
+    rc=0; out=$(__llm_serving_identity 18091 "qwen/Qwen4.gguf") || rc=$?
+    [[ "$rc" -eq 2 && -z "$out" ]] \
+        || { echo "unreachable: rc=$rc out=$out"; return 1; }
+}

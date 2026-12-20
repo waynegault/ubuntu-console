@@ -2,7 +2,19 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 75
+# Module Version: 77
+#   v77 (2026-12-20): merged parallel branches; both entries below.
+#   v76 (2026-12-20): undeclared-tree fallback tries build/ before build-cuda/,
+#     so a stale build-cuda tree cannot win over the Dell's declared-shape
+#     build/ when no profile spoke; a declared LLAMA_BUILD_DIR still wins.
+#   v76 (2026-12-20): the registry header gains spec_draft_sampling (53) —
+#     the draft-sampling mode the spec sweep certified (greedy |
+#     probabilistic; empty = never swept / ngram / no spec).  Appended at
+#     the end so every existing column keeps its index; a 52-field row
+#     pads at the end in every writer.  Only probabilistic emits a launch
+#     flag (--spec-draft-sampling probabilistic); greedy is the binary's
+#     default and emits nothing, so a greedy row launches unchanged on a
+#     build without the flag.
 #   v75 (2026-12-18): the registry header gains pack_sha256 (52) — the recorded
 #     SHA-256 of a non-GGUF pack (today a .basalt container, backend=basalt in
 #     col 15), empty for GGUF rows and for a pack whose hash was never taken.
@@ -229,8 +241,7 @@
 #   column set, consumed by every writer (11a sync_state + __renumber_registry,
 #   11b profile_save + remap, 11e scan).  Card e0579318: the remap kept emitting a
 #   32-column header after the schema reached 39 columns.
-# ==============================================================================
-
+# =======================================================================
 # ==============================================================================
 # 0. USER-CONFIGURABLE PATHS (Customize these for your environment)
 # ==============================================================================
@@ -244,8 +255,7 @@
 # To override, add to ~/.bashrc before sourcing tactical-console.bashrc:
 #   export LLAMA_DRIVE_ROOT="/mnt/n"  # Use different drive
 #   export WINDOWS_USER_ROOT="/mnt/c/Users/yourname"
-# ==============================================================================
-
+# =======================================================================
 # ---- Host profile (WHICH box this is) ----
 # The per-machine half of the console: model drive, GPU/CPU tuning, quant policy,
 # resident lanes and labels.  Resolved once, here, because every module below reads
@@ -434,14 +444,14 @@ export LLAMA_DRIVE_SIZE
 LLAMA_BUILD_DIR="${LLAMA_BUILD_DIR:-$LLAMA_ROOT/build}"
 export LLAMA_BUILD_DIR
 _LLAMA_CUDA_TREE=""
-for _llama_tree in "$LLAMA_BUILD_DIR" "$LLAMA_ROOT/build-cuda" "$LLAMA_ROOT/build"; do
+for _llama_tree in "$LLAMA_BUILD_DIR" "$LLAMA_ROOT/build" "$LLAMA_ROOT/build-cuda"; do
     [[ -x "$_llama_tree/bin/llama-server" ]] && { _LLAMA_CUDA_TREE="$_llama_tree"; break; }
 done
 if [[ -z "$_LLAMA_CUDA_TREE" ]]; then
     # A glob that matches nothing yields its own pattern, which `-x` then rejects — so
     # asking "is any .prev tree here?" needs no `ls` and swallows no error.  The list is
     # sorted, so the highest commit suffix wins: the newest tree that was serving.
-    for _llama_prev in "$LLAMA_BUILD_DIR".prev-* "$LLAMA_ROOT/build-cuda".prev-*; do
+    for _llama_prev in "$LLAMA_BUILD_DIR".prev-* "$LLAMA_ROOT/build".prev-* "$LLAMA_ROOT/build-cuda".prev-*; do
         [[ -x "$_llama_prev/bin/llama-server" ]] && _LLAMA_CUDA_TREE="$_llama_prev"
     done
 fi
@@ -575,6 +585,11 @@ unset _llama_src_eff
 # A value outside those forms is REJECTED by the writer rather than stored as a label, so a
 # consumer can trust any non-empty value it reads.
 #
+# spec_draft_sampling (53) is the certified draft-sampling mode for a
+# model-based draft type: "" = not swept, "greedy" = the default arm won,
+# "probabilistic" = --spec-draft-sampling probabilistic won the same-window
+# recheck.  Writers reject any other value.
+#
 # pack_sha256 (52) is the recorded SHA-256 of a non-GGUF pack file (backend=basalt);
 # empty means never taken, not verified.  See v75 above for when it is computed.
 #
@@ -582,7 +597,7 @@ unset _llama_src_eff
 # (-ot per_layer_token_embd=CPU + --lazy-mode): "" = the sweep never ran and launch
 # auto-detects (11d __llm_engram_detect); "on"/"off" = measured.  "off" suppresses the
 # flags AND the mmap exemption, reproducing the pre-offload argv exactly.
-export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram|pack_sha256'
+export LLM_REGISTRY_HEADER='#|name|file|size_gb|quant_cache|arch|gpu_layers|gguf_ctx|ctx|threads|batch|ubatch|parallel|fit_target_mb|backend|mmap_mode|flash_attn|tps|autotuned|is_default|in_vram|prefill_tps|p2_ctx|p2_batch|p2_ubatch|p2_tps|p2_prefill|spec_type|spec_draft_model|spec_draft_n_max|spec_draft_ngl|spec_draft_device|spec_accept_len|workload|ttft_ms|bench_ctx|bench_max_chunks|bench_avg_prompt_tokens|repeat_penalty|repeat_last_n|meas_load|meas_n|meas_spread_pct|meas_drift_pct|meas_state|ctx_policy|llama_build|llama_build_prev|gpu_carve|moe_placement|engram|pack_sha256|spec_draft_sampling'
 # A DRAFT HEAD is a GGUF architecture in its own right, passed beside its target as
 # --spec-draft-model (docs/speculative.md: `--spec-type draft-dflash` / `draft-eagle3`).
 # It is not a standalone chat model, so a registry row or an autotune sweep for one can

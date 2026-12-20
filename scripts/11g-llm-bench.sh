@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-20): bench exit code aggregates every row: a failed row
+#     (attempt rc, autotune rc, FAIL/VOID verdict) is preserved in the
+#     final return instead of vanishing into the TSV-save rc — a sweep
+#     with failed rows no longer exits 0.  First failure wins; the
+#     adapter halt (3) still outranks it.
 #   v16 (2026-12-20): measure-lock wait bounded by default (120s) with
 #     holder named; unbounded queue behind a serving lane deadlocked (F2).
 #   v12 (2026-12-19): bench heavy lock is class-aware measure — serve lock
@@ -427,6 +432,23 @@ function __bench_heavy_lock_release() {
     fi
 }
 
+# __bench_aggregate_rc <current> <new> — the aggregated bench exit code:
+# the FIRST failure wins and is never overwritten by a later row (a later
+# success must not erase it; a later failure must not replace the code
+# that named the first cause).  Non-numeric input is a failure (1), never
+# a silent success.
+function __bench_aggregate_rc() {
+    if [[ "${1:-}" =~ ^[0-9]+$ ]] && (( $1 != 0 ))
+    then
+        printf '%s\n' "$1"
+    elif [[ "${1:-}" == "0" && "${2:-}" =~ ^[0-9]+$ ]]
+    then
+        printf '%s\n' "$2"
+    else
+        printf '1\n'
+    fi
+}
+
 # __bench_eval_enabled — is the capability-eval stage on for this bench run?
 # DEFAULT ON (v187): a bench row's rating is the point of the run.  The v179
 # opt-in existed because the stage curled whatever answered
@@ -735,8 +757,9 @@ function __model_bench() {
         then
             if (( ${#bench_selectors[@]} > 0 ))
             then
-                local _bench_basalt_msg="[#${num} ${name} is a .basalt pack — bench/eval launch"
-                _bench_basalt_msg+=" llama.cpp and cannot read it; use 'model bench ${num}' alone]"
+                local _bench_basalt_msg="[#${num} ${name} is a .basalt pack — the GGUF bench"
+                _bench_basalt_msg+=" launches llama.cpp and cannot read it;"
+                _bench_basalt_msg+=" use 'model eval ${num}' or 'model autotune ${num}']"
                 __tac_info "Bench" "$_bench_basalt_msg" "$C_Warning"
             fi
             continue
@@ -885,6 +908,10 @@ function __model_bench() {
     # reached the rc-3 halt above.  The counter is CONSECUTIVE, so two unrelated bad rows
     # still let the queue continue; 0 disables the guard.
     local _bench_fail_streak=0 _bench_max_streak="${LLM_BENCH_MAX_CONSECUTIVE_FAILURES:-2}"
+    # Aggregated row verdict: every failed row folds into _bench_row_rc
+    # (first failure wins) so the final return cannot read as success
+    # over a sweep whose rows failed.
+    local _bench_row_rc=0 _bench_row_failures=0
     local _bench_halted=0
     [[ "$_bench_max_streak" =~ ^[0-9]+$ ]] || _bench_max_streak=2
     local bench_backend=""
@@ -1646,6 +1673,8 @@ PYEOF
                         b_tps+=("FAIL_AUTOTUNE")
                         b_notes+=("autotune failed: ${_autotune_why}")
                     fi
+                    _bench_row_rc=$(__bench_aggregate_rc "$_bench_row_rc" "$_autotune_rc")
+                    _bench_row_failures=$(( _bench_row_failures + 1 ))
                     # swallow-ok: clear_vram is an optional privileged cleanup helper after autotune failure
                     sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
                     # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
@@ -1819,6 +1848,18 @@ PYEOF
         then
             tps="VOID"
         fi
+        # Fold this row into the aggregated verdict: its attempt rc when
+        # it failed, else 1 for a FAIL/VOID verdict that exited 0 (no
+        # rate recorded is a failed row, whatever the runner returned).
+        if [[ "$_attempt_rc" =~ ^[0-9]+$ ]] && (( _attempt_rc != 0 ))
+        then
+            _bench_row_rc=$(__bench_aggregate_rc "$_bench_row_rc" "$_attempt_rc")
+            _bench_row_failures=$(( _bench_row_failures + 1 ))
+        elif [[ "$tps" == "FAIL" || "$tps" == "VOID" ]]
+        then
+            _bench_row_rc=$(__bench_aggregate_rc "$_bench_row_rc" 1)
+            _bench_row_failures=$(( _bench_row_failures + 1 ))
+        fi
         b_tps+=("$tps")
         local win_note=""
         [[ -f "$LLM_WINDOW_MISMATCH_CACHE" ]] && win_note="window mismatch: $(< "$LLM_WINDOW_MISMATCH_CACHE")"
@@ -1988,16 +2029,35 @@ PYEOF
             "[HALTED by the consecutive-failure guard after $(( _bench_fail_streak ))" \
             "autotune failures — ${#b_num[@]} rows were planned, ${#b_tps[@]} attempted]" "$C_Error"
     fi
+    if (( _bench_row_failures > 0 ))
+    then
+        __tac_info "Bench" \
+            "[${_bench_row_failures} row(s) failed — aggregated exit rc=${_bench_row_rc}; see the row notes above]" \
+            "$C_Error"
+    fi
     __tac_footer
+    # Precedence: the adapter halt (3) is a queue-level verdict and
+    # outranks a row failure; otherwise the first row failure is
+    # preserved over the clamp/halt/save codes that follow it.
+    if (( _bench_halted )) && (( _bench_halt_rc == 3 ))
+    then
+        return 3  # 3 = stopped for the adapter / exhausted cycle budget
+    fi
     if (( _bench_clamped ))
     then
-        return 1
+        local _bench_clamp_rc
+        _bench_clamp_rc=$(__bench_aggregate_rc "$_bench_row_rc" 1)
+        return "$_bench_clamp_rc"
     fi
     if (( _bench_halted ))
     then
-        return "${_bench_halt_rc:-1}"
+        local _bench_final_rc
+        _bench_final_rc=$(__bench_aggregate_rc "$_bench_row_rc" "${_bench_halt_rc:-1}")
+        return "$_bench_final_rc"
     fi
-    return "$_bench_save_rc"
+    local _bench_final_rc
+    _bench_final_rc=$(__bench_aggregate_rc "$_bench_row_rc" "$_bench_save_rc")
+    return "$_bench_final_rc"
 }
 
 # ---------------------------------------------------------------------------

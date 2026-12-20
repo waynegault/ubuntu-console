@@ -792,3 +792,18 @@ PROFILE
     [ "$status" -eq 0 ]
     [ "$output" = "20480|65536" ]
 }
+
+@test "applying a profile clears stale Basalt, baseline and CUDA-arch facts" {
+    # Dell audit: the clear/export lists omitted BASALT_*, the baseline model
+    # and the CUDA arch facts, so a parent shell's ASUS values survived the
+    # Dell profile's := and described the wrong box.
+    run env LLM_HOST_PROFILE="intel-xe-cuda" TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
+        BASALT_ENABLE=1 BASALT_BIN=/stale/basalt BASALT_PACK=/stale/pack \
+        TAC_HOST_BASELINE_MODEL=cuda-qwen4-35b-a3b/qwen4-35b-a3b \
+        LLAMA_CUDA_ARCH=121a-real LLAMA_CUDA_FA_QUANTS=all \
+        bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s|%s|%s|%s|%s\n" \
+            "$BASALT_ENABLE" "${BASALT_BIN:-}" "${BASALT_PACK:-}" \
+            "$TAC_HOST_BASELINE_MODEL" "$LLAMA_CUDA_ARCH" "${LLAMA_CUDA_FA_QUANTS:-}"' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "0|||cuda-llama32-3b/llama32|86|" ]
+}

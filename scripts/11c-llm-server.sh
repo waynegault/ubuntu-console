@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11c-llm-server ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 22
+# Module Version: 23
+#   v23 (2026-12-20): __llm_serving_identity — health now has an identity
+#     witness: /props model_path (then /v1/models id) must name the expected
+#     model file; a positive mismatch is rc 1, an alias/unreachable endpoint
+#     is rc 2 (unknown, never a false mismatch).
 #   v22 (2026-12-16): the production-port ownership test takes the port from the box profile and
 #     answers "not owned" when it is unset, instead of probing the XPS's 18081 on every box.
 #   v21 (2026-11-11): one canonical version line; the historical entries below
@@ -22,6 +26,7 @@
 # @modular-section: llm-manager
 # @depends: constants, design-tokens, ui-engine, hooks, telemetry, llm-registry
 # @exports: __llm_active_entry, __llm_active_state_recorded, __llm_is_healthy,
+#   __llm_serving_identity,
 #   __llm_server_running, __llm_server_gone,
 #   __llm_server_stop, __llm_python_bin_resolve, __llm_health_timeout,
 #   __llm_burn_request_timeout, __llm_wait_for_health, __llm_quant_rating,
@@ -130,6 +135,79 @@ function __llm_is_healthy() {
     # Some OpenAI-compatible variants return object=list first; accept that
     # as a readiness signal when the process is bound and responding.
     [[ "$models_body" == *'"object"'* && "$models_body" == *'"list"'* ]]
+}
+
+# ---------------------------------------------------------------------------
+# __llm_serving_identity <port> <expected-file> — WHO is answering, not just
+# whether something answers.  /health "ok" from a stale or foreign listener
+# is how a wrong model gets reported ONLINE / already-active / scored.
+# Prints the serving identity the endpoint reports (empty when it reports
+# none) and returns:
+#   0  the identity names <expected-file> (full path, path suffix, basename)
+#   1  POSITIVE mismatch: the endpoint names a different model file
+#   2  unknown: unreachable, no identity field, or an alias-style id
+#      ("llama3", a display name) that cannot prove either way — callers
+#      must fail soft on 2 and fail loud only on 1.
+# /props model_path is the definitive witness (llama.cpp reports the -m
+# path it loaded); /v1/models data[0].id is the fallback (the only identity
+# surface a Basalt lane or an OpenAI-compatible variant offers), and there
+# only a *.gguf/*.basalt id can prove a mismatch.
+# ---------------------------------------------------------------------------
+function __llm_serving_identity() {
+    local _port="${1:-}" _expected="${2:-}"
+    [[ "$_port" =~ ^[0-9]+$ && -n "$_expected" ]] || return 2  # 2 = identity unknown
+    command -v jq >/dev/null 2>&1 || return 2  # 2 = identity unknown
+    local _expected_base="${_expected##*/}"
+    local _timeout="${LLM_HEALTH_HTTP_TIMEOUT:-5}"
+    [[ "$_timeout" =~ ^[0-9]+$ ]] || _timeout=5
+    local _props="" _identity=""
+    # swallow-ok: an unreachable /props is the unknown answer; /v1/models is tried next
+    _props=$(curl -s --max-time "$_timeout" "http://127.0.0.1:$_port/props" 2>/dev/null) || _props=""
+    if [[ -n "$_props" ]]
+    then
+        # swallow-ok: a non-JSON /props body yields no identity, i.e. unknown
+        _identity=$(jq -r '(.model_path // .model) | strings' \
+            <<< "$_props" 2>/dev/null) || _identity=""  # swallow-ok: non-JSON reads unknown
+    fi
+    if [[ -n "$_identity" ]]
+    then
+        printf '%s\n' "$_identity"
+        if [[ "$_identity" == "$_expected" || "$_identity" == */"$_expected" \
+            || "${_identity##*/}" == "$_expected_base" ]]
+        then
+            return 0
+        fi
+        # A path, or a model-file basename, naming something else is proof.
+        # A bare alias is not.
+        if [[ "$_identity" == */* || "${_identity##*/}" == *.gguf \
+            || "${_identity##*/}" == *.basalt ]]
+        then
+            return 1
+        fi
+        return 2  # 2 = identity unknown (bare alias)
+    fi
+    local _models=""
+    # swallow-ok: an unreachable /v1/models is the unknown answer, returned as 2 below
+    _models=$(curl -s --max-time "$_timeout" "http://127.0.0.1:$_port/v1/models" 2>/dev/null) \
+        || _models=""
+    if [[ -n "$_models" ]]
+    then
+        # swallow-ok: a non-JSON /v1/models body yields no identity, i.e. unknown
+        _identity=$(jq -r '(.data[0].id) | strings' \
+            <<< "$_models" 2>/dev/null) || _identity=""  # swallow-ok: non-JSON reads unknown
+    fi
+    [[ -n "$_identity" ]] || return 2  # 2 = identity unknown
+    printf '%s\n' "$_identity"
+    if [[ "$_identity" == "$_expected" || "$_identity" == */"$_expected" \
+        || "${_identity##*/}" == "$_expected_base" ]]
+    then
+        return 0
+    fi
+    if [[ "${_identity##*/}" == *.gguf || "${_identity##*/}" == *.basalt ]]
+    then
+        return 1
+    fi
+    return 2  # 2 = identity unknown (alias id)
 }
 
 # ---------------------------------------------------------------------------

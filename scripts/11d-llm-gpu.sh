@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 73
+# Module Version: 74
+#   v74 (2026-12-20): __spec_launch_flags takes the row's spec_draft_sampling
+#     (col 53) as a sixth positional / LLM_SPEC_DRAFT_SAMPLING and emits
+#     --spec-draft-sampling probabilistic for a model-based draft only.
+#     Greedy emits nothing: it is the binary default the sweep measured,
+#     and a build without the flag (the Dell's, unverified) must never be
+#     handed it for a row that does not need it.
 #   v73 (2026-12-20): __gguf_metadata walks the KV section structurally via
 #     gguf_metadata_add.py --metadata (seek-skipping values by type), because
 #     the captured Glimmer header writes muse-glimmer.context_length=1048576
@@ -2270,6 +2276,7 @@ function __spec_launch_flags() {
     local _ngl="${LLM_SPEC_DRAFT_NGL:-${4:-${row_spec_ngl:-0}}}"
     [[ "$_ngl" =~ ^[0-9]+$ ]] || _ngl=0
     local _device="${LLM_SPEC_DRAFT_DEVICE:-${5:-${row_spec_device:-}}}"
+    local _sampling="${LLM_SPEC_DRAFT_SAMPLING:-${6:-${row_spec_sampling:-}}}"
     local _ngram="${LLM_SPECULATIVE_NGRAM:-0}"
     [[ "$_ngram" =~ ^[0-9]+$ ]] || _ngram=0
 
@@ -2343,6 +2350,17 @@ function __spec_launch_flags() {
         case "${LLM_SPEC_DRAFT_BACKEND_SAMPLING:-1}" in
             0 | false | FALSE | no | NO | off | OFF) ;;
             *) printf '%s\n' "--spec-draft-backend-sampling" ;;
+        esac
+        # Draft sampling mode (col 53): only the non-default arm is named.
+        # Greedy/empty emits nothing, reproducing the argv the greedy sweep
+        # measured and staying launchable on builds without the flag; an
+        # unrecognised value warns and emits nothing rather than guessing.
+        case "$_sampling" in
+            ""|greedy) ;;
+            probabilistic)
+                printf '%s\n' "--spec-draft-sampling" "probabilistic" ;;
+            *)
+                warn "spec-decode: unknown spec_draft_sampling $_sampling — launching greedy default" ;;
         esac
     fi
 }

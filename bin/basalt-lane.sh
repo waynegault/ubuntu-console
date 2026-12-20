@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-20): BASALT_ENABLE is read — a profile declaring 0 (the
+#     Dell) refuses direct invocation before any lane is resolved or stood
+#     down; it was declared by both confs and read by nothing.
 #   v12 (2026-12-19): heavy-job exit codes split — 3 lock busy (retryable),
 #     4 measure-inside-serve policy refusal; comment only, guard unchanged.
 #   v11 (2026-12-19): lock classes — --serve/plain hold takes heavy-job
@@ -102,6 +105,11 @@ REPO="${REPO:-$_SCRIPT_REPO}"
 source "$REPO/scripts/01-constants.sh"
 # shellcheck source=_tac-bin-lib.sh
 source "$_SCRIPT_DIR/_tac-bin-lib.sh"
+if [[ "${BASALT_ENABLE:-}" == "0" ]]
+then
+    __basalt_warn "basalt-lane: REFUSING — BASALT_ENABLE=0 on this box's host profile (Basalt is Spark-only)"
+    exit 1
+fi
 SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
 LANE="$(_tac_cuda_lane_unit)"
 if [[ -z "$LANE" ]]

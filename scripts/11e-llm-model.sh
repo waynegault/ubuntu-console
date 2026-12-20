@@ -1,7 +1,24 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 228
+# Module Version: 231
+#   v231 (2026-12-20): merged parallel branches; both entries below.
+#   v230 (2026-12-20): chunk-stop Basalt deferral (below) merged with v229.
+#   v229 (2026-12-20): Basalt capability eval is real (outcomes against the
+#     lane's OpenAI surface + a structured capability report, Spark-only
+#     fail-soft) instead of a loud refusal; eval/bench/autotune dispatch
+#     aggregates exit codes without overwriting an earlier failure; health
+#     gains a model-identity witness (__llm_serving_identity) in
+#     wait-healthy, already-active and status.
+#   v229b (2026-12-20): a GGUF chunk/budget stop (exit 4) defers the Basalt
+#   v230 (2026-12-20): spec_draft_sampling (col 53) carried across scan,
+#     passed to __spec_launch_flags at serve, and bound in list/info reads
+#     so it cannot pollute pack_sha256 (the previous last field).
+#   v229 (2026-12-20): a GGUF chunk/budget stop (exit 4) defers the Basalt
+#     arm like the adapter stop (3): the wrapper has armed a WSL restart
+#     for the deferred GGUF rows, and starting a Basalt sweep into that
+#     restart would have it killed mid-measure.  The message names the
+#     resume plan instead of a generic INCOMPLETE.
 #   v228 (2026-12-20): __model_is_embedding asks the structural GGUF reader
 #     (gguf_metadata_add.py --has-metadata-key-suffix pooling_type) instead of
 #     substring-scanning a fixed 256 KiB window — the same bug class as the
@@ -1761,6 +1778,360 @@ PYEOF
     return 0
 }
 
+# __model_aggregate_rc <current> <new> — the aggregated exit code: the
+# FIRST failure wins and is never overwritten by a later row's verdict
+# (a later success must not erase it, a later failure must not replace
+# the code that named the first cause).
+function __model_aggregate_rc() {
+    if [[ "${1:-}" =~ ^[0-9]+$ ]] && (( $1 != 0 ))
+    then
+        printf '%s\n' "$1"
+    elif [[ "${1:-}" == "0" && "${2:-}" =~ ^[0-9]+$ ]]
+    then
+        printf '%s\n' "$2"
+    else
+        printf '1\n'
+    fi
+}
+
+# __model_basalt_eval_python — interpreter for the eval tools/report
+# (AGENTS §2: the .venv resolver, never a bare guess when one is known).
+function __model_basalt_eval_python() {
+    if declare -f __bench_eval_python >/dev/null 2>&1
+    then
+        __bench_eval_python
+        return 0
+    fi
+    if [[ -n "${TAC_PYTHON:-}" && -x "${TAC_PYTHON}" ]]
+    then
+        printf '%s\n' "$TAC_PYTHON"
+        return 0
+    fi
+    if declare -f _tac_python_path >/dev/null 2>&1
+    then
+        _tac_python_path "${TACTICAL_REPO_ROOT:-.}"
+        return 0
+    fi
+    printf 'python3\n'
+}
+
+# __model_basalt_capability_report <num> <name> <file> <status> <reason>
+#   <serving-identity> <identity> <serving-ctx> <kv> <outcomes-path>
+# Writes the structured capability report every Basalt eval leaves behind
+# — evaluated or skipped — to evals/latest/<safe>.capability.json and
+# prints its path.  A skipped eval with no artefact is indistinguishable
+# from an eval nobody ran; the report is what makes fail-soft honest.
+function __model_basalt_capability_report() {
+    local _num="$1" _name="$2" _file="$3" _status="$4" _reason="$5"
+    local _serving="$6" _identity="$7" _serving_ctx="$8" _kv="$9"
+    local _outcomes="${10:-}"
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    local _safe="${_file//[^A-Za-z0-9._-]/_}"
+    local _dir="$_state/evals/latest"
+    # swallow-ok: mkdir failure is the return value; the caller names it
+    mkdir -p "$_dir" 2>/dev/null || return 1
+    local _path="$_dir/${_safe}.capability.json"
+    local _host_supported=false
+    __model_basalt_host_supported && _host_supported=true
+    local _py
+    _py="$(__model_basalt_eval_python)"
+    BASALT_CAP_PATH="$_path" BASALT_CAP_NUM="$_num" \
+    BASALT_CAP_NAME="$_name" BASALT_CAP_FILE="$_file" \
+    BASALT_CAP_STATUS="$_status" BASALT_CAP_REASON="$_reason" \
+    BASALT_CAP_SERVING="$_serving" BASALT_CAP_IDENTITY="$_identity" \
+    BASALT_CAP_CTX="$_serving_ctx" BASALT_CAP_KV="$_kv" \
+    BASALT_CAP_OUTCOMES="$_outcomes" \
+    BASALT_CAP_HOST="${TAC_HOST_PROFILE_ID:-unmatched}" \
+    BASALT_CAP_HOST_SUPPORTED="$_host_supported" \
+    BASALT_CAP_PORT="${BASALT_PORT:-18095}" \
+    "$_py" - <<'PYEOF' || return 1
+import datetime, json, os
+env = os.environ
+ctx = env.get("BASALT_CAP_CTX", "")
+outcomes_path = env.get("BASALT_CAP_OUTCOMES", "") or None
+summary = None
+if outcomes_path and os.path.isfile(outcomes_path):
+    try:
+        with open(outcomes_path, encoding="utf-8") as handle:
+            summary = (json.load(handle) or {}).get("summary")
+    except Exception:
+        summary = None
+report = {
+    "schema_version": 1,
+    "engine": "basalt",
+    "row": int(env["BASALT_CAP_NUM"]) if env["BASALT_CAP_NUM"].isdigit() else None,
+    "name": env["BASALT_CAP_NAME"],
+    "file": env["BASALT_CAP_FILE"],
+    "host_profile": env["BASALT_CAP_HOST"],
+    "host_supported": env["BASALT_CAP_HOST_SUPPORTED"] == "true",
+    "status": env["BASALT_CAP_STATUS"],
+    "reason": env["BASALT_CAP_REASON"],
+    "serving_port": int(env["BASALT_CAP_PORT"]) if env["BASALT_CAP_PORT"].isdigit() else None,
+    "serving_identity": env["BASALT_CAP_SERVING"] or None,
+    "identity": env["BASALT_CAP_IDENTITY"],
+    "serving_ctx": int(ctx) if ctx.isdigit() else None,
+    "kv": env["BASALT_CAP_KV"],
+    "axes": {
+        "outcomes": "evaluated" if summary is not None else "not_evaluated",
+        "perf": "skipped: Basalt speed is the autotune record (model autotune)",
+        "contract": "skipped: outcomes is the Basalt capability axis",
+    },
+    "outcomes_artefact": outcomes_path,
+    "outcomes_summary": summary,
+    "evaluated_at": datetime.datetime.now(datetime.timezone.utc)
+        .strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+path = env["BASALT_CAP_PATH"]
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(report, handle, indent=2)
+    handle.write("\n")
+os.replace(tmp, path)
+PYEOF
+    printf '%s\n' "$_path"
+}
+
+# __model_basalt_eval_outcomes — run the held-out outcome cases against
+# the serving Basalt lane.  Dynamic scope from __model_basalt_eval:
+# _num, _file, _state, _safe, _serving in; _status, _reason, _rc,
+# _outcomes out.
+function __model_basalt_eval_outcomes() {
+    local _repo="${TACTICAL_REPO_ROOT:-}"
+    if [[ -z "$_repo" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _repo="${_src%/*}/.."
+    fi
+    local _tool="$_repo/tools/llm_outcome_cases.py"
+    local _run_dir
+    _run_dir="$_state/evals/$(date +%Y%m%d_%H%M%S)-basalt-${_num}"
+    # swallow-ok: mkdir failure is named by the status below
+    if [[ ! -f "$_tool" ]] || ! mkdir -p "$_run_dir" \
+        "$_state/evals/latest" "$_state/outcomes" 2>/dev/null  # swallow-ok: named by status below
+    then
+        _status="failed"
+        _reason="outcome tool or artefact dir unavailable ($_tool)"
+        _rc=1
+    else
+        _outcomes="$_run_dir/${_safe}.outcomes.json"
+        local _log="$_run_dir/${_safe}.eval.log"
+        local _py
+        _py="$(__model_basalt_eval_python)"
+        local _repeat="${LLM_BENCH_OUTCOMES_REPEAT:-1}"
+        [[ "$_repeat" =~ ^[0-9]+$ ]] && (( _repeat >= 1 )) \
+            || _repeat=1
+        local _req_timeout="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
+        [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
+        local _served_model="${_serving:-${_file##*/}}"
+        _served_model="${_served_model##*/}"
+        local -a _eval_cmd=(
+            env PYTHONPATH="$_repo" "$_py" "$_tool" --run
+            --base-url "http://127.0.0.1:${BASALT_PORT:-18095}/v1"
+            --model "$_served_model" --repeat "$_repeat"
+            --write "$_outcomes" --json
+            --timeout "$_req_timeout"
+        )
+        local _tool_rc=0
+        if declare -f __bench_run_with_timeout >/dev/null 2>&1
+        then
+            __bench_run_with_timeout $(( 2400 * _repeat )) \
+                "${_eval_cmd[@]}" >>"$_log" 2>&1 || _tool_rc=$?
+        else
+            "${_eval_cmd[@]}" >>"$_log" 2>&1 || _tool_rc=$?
+        fi
+        if [[ -f "$_outcomes" ]]
+        then
+            # swallow-ok: latest/ is a convenience copy; the per-run artefact is the record
+            cp "$_outcomes" "$_state/evals/latest/${_safe}.outcomes.json" 2>/dev/null || true
+            # swallow-ok: the outcomes/ copy feeds llm_selection_report.py; the per-run artefact is saved
+            cp "$_outcomes" "$_state/outcomes/${_safe}.json" 2>/dev/null || true
+            _status="evaluated"
+            _reason="held-out outcome cases against :${BASALT_PORT:-18095}/v1 (tool rc=${_tool_rc})"
+        else
+            _status="failed"
+            _reason="outcome cases produced no artefact (rc=${_tool_rc}); see $_log"
+            _outcomes=""
+            _rc=1
+        fi
+    fi
+}
+
+# __model_basalt_eval_restore — stop a lane this eval started and put
+# the previously active model back.  Dynamic scope from
+# __model_basalt_eval: _started, _prior_active, _file in; _reason, _rc out.
+function __model_basalt_eval_restore() {
+# Restore exactly what this eval displaced — and only that.  A lane
+# already serving the pack before the eval is not ours to stop.
+if (( _started == 1 ))
+then
+    __model_stop_basalt_if_active >/dev/null
+    if [[ -n "$_prior_active" && "$_prior_active" != "$_file" ]]
+    then
+        local _prior_num=""
+        # swallow-ok: an unregistered prior model cannot be restored by row; named below
+        _prior_num=$(__llm_registry_row_for_file "$_prior_active" 2>/dev/null || true)
+        if [[ -z "$_prior_num" ]] || ! __model_use "$_prior_num"
+        then
+            _reason="${_reason:+$_reason; }prior active model $_prior_active was NOT restored"
+            _rc=1
+        fi
+    fi
+fi
+}
+
+# __model_basalt_eval <num> — capability-evaluate a .basalt row.
+#
+# The GGUF eval harness launches llama.cpp, which cannot read a pack, so
+# this used to refuse loudly.  The pack's own lane serves an OpenAI
+# surface, and capability is a property of the served model, not of the
+# launcher: serve the row through the existing lane path (or reuse the
+# lane already serving it), verify the serving identity, then run the
+# same held-out outcome cases the GGUF eval runs, writing the same
+# artefacts (evals/latest/<safe>.outcomes.json + outcomes/) so model
+# list/info/report read a Basalt rating exactly like a GGUF one.  Perf
+# is not re-measured here — the Basalt autotune record is its speed
+# figure — and the contract axis stays GGUF-only; both skips are named
+# in the structured capability report every run leaves behind.
+#
+# Spark-only fail-soft: an unsupported host, a missing pack/binary, or a
+# lane that cannot start is a SKIPPED report (rc 0), never a loud
+# refusal that kills a mixed GGUF+Basalt eval.  A supported host whose
+# eval actually runs and fails (identity mismatch, no artefact) is rc 1.
+# A lane this eval started is stopped afterwards and the previously
+# active model restored; a lane already serving the pack is left alone.
+function __model_basalt_eval() {
+    local _num="${1:-}"
+    [[ "$_num" =~ ^[0-9]+$ ]] || return 1
+    local _row=""
+    _row=$(awk -F'|' -v n="$_num" '$1 == n {print; exit}' "$LLM_REGISTRY")
+    [[ -n "$_row" ]] || return 1
+    local _name _file _ctx _backend
+    IFS='|' read -r _ _name _file _ _ _ _ _ _ctx _ _ _ _ _ _backend _ <<< "$_row"
+    __model_is_basalt_row "$_backend" "$_file" || return 1
+    local _kv
+    _kv="$(__model_basalt_row_kv "$_file")"
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    local _safe="${_file//[^A-Za-z0-9._-]/_}"
+    local _status="" _reason="" _serving="" _identity=unknown
+    local _serving_ctx="" _outcomes="" _rc=0
+    local _prior_active=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _prior_active=$(< "$ACTIVE_LLM_FILE")
+    local _was_serving=0 _started=0
+    if [[ "$_prior_active" == "$_file" && -n "$(__model_basalt_lane_pid)" ]] \
+        && __model_basalt_health_ok
+    then
+        _was_serving=1
+    fi
+    if ! __model_basalt_host_supported
+    then
+        _status="skipped_unsupported_host"
+        _reason="Basalt packs need the Spark/aarch64 host; this profile is ${TAC_HOST_PROFILE_ID:-unmatched}"
+    elif [[ ! -f "$LLAMA_MODEL_DIR/$_file" ]]
+    then
+        _status="skipped_missing_pack"
+        _reason="pack not found: $LLAMA_MODEL_DIR/$_file — run 'model scan'"
+    elif [[ ! -x "${BASALT_BIN:-$HOME/basalt/current/bin/basalt}" ]]
+    then
+        _status="skipped_missing_binary"
+        _reason="no Basalt binary at ${BASALT_BIN:-$HOME/basalt/current/bin/basalt} (set BASALT_BIN)"
+    else
+        if (( _was_serving == 0 ))
+        then
+            if __model_use "$_num"
+            then
+                _started=1
+            else
+                _status="skipped_lane_unavailable"
+                _reason="the Basalt lane did not start/load; see $_state/basalt-lane-model-use.log"
+            fi
+        fi
+        if (( _was_serving == 1 || _started == 1 ))
+        then
+            local _identity_rc=0
+            _serving=$(__llm_serving_identity "${BASALT_PORT:-18095}" \
+                "$_file") || _identity_rc=$?
+            case "$_identity_rc" in
+                0) _identity=match ;;
+                1) _identity=mismatch ;;
+                *) _identity=unknown ;;
+            esac
+            _serving_ctx="$(__model_basalt_health_ctx)"
+            if (( _identity_rc == 1 ))
+            then
+                _status="failed_identity_mismatch"
+                _reason=":${BASALT_PORT:-18095} serves '${_serving}', not $_file — not scoring the wrong model"
+                _rc=1
+            elif [[ "${LLM_BENCH_SKIP_OUTCOMES:-0}" == "1" ]]
+            then
+                _status="skipped_outcomes_disabled"
+                _reason="LLM_BENCH_SKIP_OUTCOMES=1"
+            else
+                __model_basalt_eval_outcomes
+            fi
+        fi
+    fi
+    __model_basalt_eval_restore
+    local _report=""
+    _report=$(__model_basalt_capability_report "$_num" "$_name" "$_file" \
+        "$_status" "$_reason" "$_serving" "$_identity" "$_serving_ctx" \
+        "$_kv" "$_outcomes") || _report=""
+    if [[ -z "$_report" ]]
+    then
+        __tac_info "Eval" \
+            "[#${_num} ${_name}: ${_status} — capability report could not be written under $_state/evals/latest]" \
+            "$C_Error"
+        return 1
+    fi
+    local _eval_msg="[#${_num} ${_name}: ${_status}"
+    [[ -n "$_reason" ]] && _eval_msg+=" — ${_reason}"
+    _eval_msg+="; report $_report]"
+    if (( _rc == 0 ))
+    then
+        __tac_info "Eval" "$_eval_msg" "$C_Success"
+    else
+        __tac_info "Eval" "$_eval_msg" "$C_Error"
+    fi
+    return "$_rc"
+}
+
+# __model_eval_rows [MODEL ...] — capability-eval dispatch: GGUF rows via
+# the bench eval-only harness, Basalt rows via __model_basalt_eval, each
+# named row exactly once, exit codes aggregated (first failure wins; a
+# fail-soft Basalt skip is rc 0 and never masks a GGUF failure).  No
+# selectors means every row: the GGUF sweep plus every Basalt pack.
+function __model_eval_rows() {
+    local _rc=0 _brow
+    export LLM_BENCH_EVAL=1 LLM_BENCH_EVAL_ONLY=1
+    if (( $# == 0 ))
+    then
+        __model_bench || _rc=$?
+        while IFS= read -r _brow
+        do
+            [[ -n "$_brow" ]] || continue
+            local _eval_rc=0
+            __model_basalt_eval "$_brow" || _eval_rc=$?
+            _rc=$(__model_aggregate_rc "$_rc" "$_eval_rc")
+        done < <(if [[ -f "$LLM_REGISTRY" ]]; then
+            awk -F'|' '$15 == "basalt" || $3 ~ /\.basalt$/ {print $1}' \
+                "$LLM_REGISTRY"
+        fi)
+        return "$_rc"
+    fi
+    __model_partition_rows "$@"
+    if (( ${#_PART_OTHER[@]} > 0 ))
+    then
+        __model_bench "${_PART_OTHER[@]}" || _rc=$?
+    fi
+    for _brow in "${_PART_BASALT[@]}"
+    do
+        local _eval_rc=0
+        __model_basalt_eval "$_brow" || _eval_rc=$?
+        _rc=$(__model_aggregate_rc "$_rc" "$_eval_rc")
+    done
+    return "$_rc"
+}
+
 function __model_scan() {
     local _scan_dry_run=0 _scan_hash_basalt=0
     while (( $# > 0 ))
@@ -1976,6 +2347,7 @@ function __model_scan() {
         local prev_meas_load="" prev_meas_n="" prev_meas_spread="" prev_meas_drift=""
         local prev_meas_state="" prev_ctx_policy="" prev_llama_build="" prev_llama_build_prev=""
         local prev_gpu_carve="" prev_moe_placement="" prev_engram="" prev_pack_sha256=""
+        local prev_spec_sampling=""
         # prefill/p2_* are ALSO read from the previous row — they must be declared and
         # initialised here like the rest.  They used to be assigned only by the `read`
         # below, which is skipped when the model has no previous row, so a newly added
@@ -2010,7 +2382,7 @@ function __model_scan() {
                 then
                     prev_row=$(awk -F'|' 'BEGIN{OFS="|"} {$0=$0; for(i=NF+1;i>=9;i--)$i=$(i-1); $8=""; print}' <<< "$prev_row")
                 fi
-                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n prev_meas_load prev_meas_n prev_meas_spread prev_meas_drift prev_meas_state prev_ctx_policy prev_llama_build prev_llama_build_prev prev_gpu_carve prev_moe_placement prev_engram prev_pack_sha256 <<< "$prev_row"
+                IFS='|' read -r _pn _pname _pfile _psize _pqc _parch _pgpu _pgguf _pctx _pthr prev_batch prev_ubatch prev_parallel prev_fit prev_backend prev_mmap prev_flash_attn prev_tps prev_autotuned prev_default prev_active prev_prefill prev_p2_ctx prev_p2_batch prev_p2_ubatch prev_p2_tps prev_p2_prefill prev_spec_type prev_spec_draft_model prev_spec_n_max prev_spec_ngl prev_spec_device prev_spec_accept_len prev_workload prev_ttft prev_bench_ctx prev_bench_max_chunks prev_bench_avg_prompt_tokens prev_repeat_penalty prev_repeat_last_n prev_meas_load prev_meas_n prev_meas_spread prev_meas_drift prev_meas_state prev_ctx_policy prev_llama_build prev_llama_build_prev prev_gpu_carve prev_moe_placement prev_engram prev_pack_sha256 prev_spec_sampling <<< "$prev_row"
                 [[ -z "${prev_flash_attn:-}" ]] && prev_flash_attn="on"
             fi
         fi
@@ -2095,7 +2467,7 @@ function __model_scan() {
         # engram) are carried EXPLICITLY now: the row is emitted at full schema width, so a
         # failed remap no longer silently drops the verdict and engram columns.  The remap
         # still runs afterwards as the normaliser for pre-gguf_ctx snapshots.
-        _reg_line+="|${prev_meas_load:-}|${prev_meas_n:-}|${prev_meas_spread:-}|${prev_meas_drift:-}|${prev_meas_state:-}|${prev_ctx_policy:-}|${prev_llama_build:-}|${prev_llama_build_prev:-}|${prev_gpu_carve:-}|${prev_moe_placement:-}|${prev_engram:-}|${prev_pack_sha256:-}"
+        _reg_line+="|${prev_meas_load:-}|${prev_meas_n:-}|${prev_meas_spread:-}|${prev_meas_drift:-}|${prev_meas_state:-}|${prev_ctx_policy:-}|${prev_llama_build:-}|${prev_llama_build_prev:-}|${prev_gpu_carve:-}|${prev_moe_placement:-}|${prev_engram:-}|${prev_pack_sha256:-}|${prev_spec_sampling:-}"
         echo "$_reg_line" >> "$tmpconf"
 
         # Progress: not printing each model individually
@@ -2177,7 +2549,7 @@ function __model_scan() {
         # backend=basalt is the engine tag every consumer keys on.
         # Built as an array so the column count is countable: 1-10 identity,
         # 11-21 launch, 22-38 prefill/spec/workload (empty), 39-40 sampler,
-        # 41-51 measurement/engram (empty), 52 pack_sha256.
+        # 41-51 measurement/engram (empty), 52 pack_sha256, 53 spec sampling (empty).
         local -a _pf=(
             "$num" "${_pp_name:-${_pfname%.basalt}}" "$_prel" "${_psize_gb}G"
             "${_pquant}/int8/int8" "basalt" "999" "" "$_pctx" "0"
@@ -2186,7 +2558,7 @@ function __model_scan() {
             "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" ""
             "1.1" "256"
             "" "" "" "" "" "" "" "" "" "" ""
-            "$_psha"
+            "$_psha" ""
         )
         local _pline
         _pline=$(IFS='|'; printf '%s' "${_pf[*]}")
@@ -2865,7 +3237,7 @@ function __model_list() {
     then
         printf '{\n  "models": [\n'
         local first=1
-        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy _lb _lbp _gc _moe _eng pack_sha256
+        while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch ubatch parallel fit_target_mb backend mmap_mode flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift meas_state _ctx_policy _lb _lbp _gc _moe _eng pack_sha256 _spec_sampling
         do
             [[ "$num" == "#" || -z "$num" ]] && continue
             local quant_rating="unknown"
@@ -3277,6 +3649,9 @@ function __model_use_resolve_model() {
     # so dropping a name would shift every field after it.  The `_` prefix marks
     # the field as deliberately unread for SC2034 — do not delete these.
     IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx threads batch_size ubatch_size parallel_slots fit_target_mb row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram _row_prefill _row_p2_ctx _row_p2_batch _row_p2_ubatch _row_p2_tps _row_p2_prefill row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device _row_spec_accept_len <<< "$entry"
+    # spec_draft_sampling is col 53, far past the positional read above;
+    # take it by index so the read list does not grow twenty dummy names.
+    row_spec_sampling=$(awk -F'|' '{print $53}' <<< "$entry")
 
     # AUTOTUNE-004 retired (2026-09-14): the registry parallel column is no
     # longer read for launch, and --parallel is pinned to 1 below.  The column
@@ -4540,7 +4915,7 @@ function __model_use_build_command() {
         # reader, which is how these went unset for a day (v105).
         mapfile -t _spec_flags < <(__spec_launch_flags \
             "$row_spec_type" "$row_spec_draft_model" "$row_spec_n_max" \
-            "$row_spec_ngl" "$row_spec_device")
+            "$row_spec_ngl" "$row_spec_device" "${row_spec_sampling:-}")
         (( ${#_spec_flags[@]} > 0 )) && cmd+=("${_spec_flags[@]}")
 
         # Anti-repetition sampler (BENCH-SAMPLER-001).  Applied HERE so the serve path
@@ -4901,6 +5276,41 @@ function __model_use_switch_notice() {
     return 0
 }
 
+# __model_use_identity_witness — 0 when the healthy port serves this
+# launch's model (or cannot prove otherwise), 1 on a positive mismatch
+# (server stopped, pointer cleared).  Dynamic scope: file.
+function __model_use_identity_witness() {
+    # Identity witness: /health "ok" proves SOMETHING answers on the
+    # port, not that it is this launch's model — a stale/foreign
+    # listener would otherwise be reported ONLINE under this row's
+    # name.  A positive mismatch (/props model_path or a *.gguf
+    # /v1/models id naming another file) fails the launch; an alias
+    # or silent identity surface is unknown and fails soft, named.
+    local _serving_identity="" _identity_rc=0
+    _serving_identity=$(__llm_serving_identity "$LLM_PORT" "$file") \
+        || _identity_rc=$?
+    if (( _identity_rc == 1 ))
+    then
+        local _identity_msg="[FAILED: :$LLM_PORT is healthy but serving"
+        _identity_msg+=" '${_serving_identity}', not $file — refusing to"
+        _identity_msg+=" report ONLINE for the wrong model]"
+        __tac_info "Error" "$_identity_msg" "$C_Error"
+        __llm_server_stop
+        rm -f "$ACTIVE_LLM_FILE"
+        # swallow-ok: best-effort registry sync on the identity-failure path
+        __llm_registry_sync_state >/dev/null 2>&1 || true
+        return 1
+    fi
+    if (( _identity_rc == 2 )) && [[ -z "${__BENCH_MODE:-}" ]]
+    then
+        local _identity_note="[serving identity unconfirmed on :$LLM_PORT"
+        _identity_note+=" (/props and /v1/models name no model file)"
+        _identity_note+=" — ONLINE rests on /health alone]"
+        __tac_info "Warning" "$_identity_note" "$C_Warning"
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # __model_use_wait_healthy
 # @description Wait for server health check, run bench preflight if needed.
@@ -4983,6 +5393,7 @@ function __model_use_wait_healthy() {
                 printf 'advertised=%s served=%s\n' "$ctx" "$_slot_ctx" > "$LLM_WINDOW_MISMATCH_CACHE" 2>/dev/null
             fi
         fi
+        __model_use_identity_witness || return 1
         # Read back the recorded state immediately before the success line (card
         # CLAIMED-SUCCESS-WITNESS-001).  This is the read-back that makes "ONLINE"
         # mean something: the port answers AND the model this launch started is the
@@ -5042,6 +5453,47 @@ function __model_use_wait_healthy() {
     return 1
 }
 
+# __model_use_already_active — 0 when this GGUF row is already serving
+# healthy, at the requested ctx, with a matching (or unprovable) serving
+# identity: a no-op success.  Uses dynamic scope from __model_use:
+# num, name, file, ctx.
+function __model_use_already_active() {
+    # Already-active GGUF: same file serving healthy at the requested ctx is
+    # a no-op success, from any shell (Basalt had this; GGUF tore down and
+    # reloaded, or refused on another shell's serve marker).
+    # swallow-ok: absent pointer/unhealthy reads as not already-active
+    if [[ -f "${ACTIVE_LLM_FILE:-}" ]] && [[ "$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)" == "$file" ]] \
+        && __test_port "$LLM_PORT" && __llm_is_healthy 2>/dev/null # swallow-ok: unhealthy = not active
+    then
+        # Healthy is not enough: the pointer can name this file while a
+        # different model actually serves the port.  Only a POSITIVE
+        # identity mismatch breaks the no-op; unknown fails soft.
+        local _aa_identity="" _aa_identity_rc=0
+        _aa_identity=$(__llm_serving_identity "$LLM_PORT" "$file") \
+            || _aa_identity_rc=$?
+        if (( _aa_identity_rc == 1 ))
+        then
+            __tac_info "Model" \
+                "[#$num $name recorded active but :$LLM_PORT serves '${_aa_identity}' — restarting]" \
+                "$C_Warning"
+        else
+            local _serving_ctx=""
+            # swallow-ok: unreachable /props leaves serving ctx unknown; no-op stands
+            _serving_ctx=$(curl -s --max-time 5 "http://127.0.0.1:$LLM_PORT/props" 2>/dev/null \
+                | jq -r '.default_generation_settings.n_ctx // empty' || true) # swallow-ok: unknown ctx
+            if [[ ! "$_serving_ctx" =~ ^[0-9]+$ ]] || (( _serving_ctx == ctx ))
+            then
+                __tac_info "Model" \
+                    "[#$num $name already active and healthy at ctx ${ctx} — nothing to do]" \
+                    "$C_Success"
+                return 0
+            fi
+            __tac_info "Model" "[#$num $name serving ctx ${_serving_ctx}, requested ${ctx} — restarting]" "$C_Info"
+        fi
+    fi
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # __model_use (thin orchestrator)
 # @description Start a registry model with adaptive llama-server settings
@@ -5063,6 +5515,7 @@ function __model_use() {
     # fallback stays for cache-ram-probe.sh, but a handoff nothing reads is a handoff
     # the next reader cannot see.
     local row_spec_type row_spec_draft_model row_spec_n_max row_spec_ngl row_spec_device
+    local row_spec_sampling
     local model_path model_bytes quant_rating llm_backend python_bin
     local smi_cmd free_vram_mb type_k_val use_no_mmap
     local cmd model_shell_pid moe_offload_flag=""
@@ -5102,24 +5555,7 @@ function __model_use() {
         __tac_info "Error" "[ctx $ctx exceeds the GGUF window $gguf_ctx for model #$num]" "$C_Error"
         return 1
     fi
-    # Already-active GGUF: same file serving healthy at the requested ctx is
-    # a no-op success, from any shell (Basalt had this; GGUF tore down and
-    # reloaded, or refused on another shell's serve marker).
-    # swallow-ok: absent pointer/unhealthy reads as not already-active
-    if [[ -f "${ACTIVE_LLM_FILE:-}" ]] && [[ "$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)" == "$file" ]] \
-        && __test_port "$LLM_PORT" && __llm_is_healthy 2>/dev/null # swallow-ok: unhealthy = not active
-    then
-        local _serving_ctx=""
-        # swallow-ok: unreachable /props leaves serving ctx unknown; no-op stands
-        _serving_ctx=$(curl -s --max-time 5 "http://127.0.0.1:$LLM_PORT/props" 2>/dev/null \
-            | jq -r '.default_generation_settings.n_ctx // empty' || true) # swallow-ok: unknown ctx
-        if [[ ! "$_serving_ctx" =~ ^[0-9]+$ ]] || (( _serving_ctx == ctx ))
-        then
-            __tac_info "Model" "[#$num $name already active and healthy at ctx ${ctx} — nothing to do]" "$C_Success"
-            return 0
-        fi
-        __tac_info "Model" "[#$num $name serving ctx ${_serving_ctx}, requested ${ctx} — restarting]" "$C_Info"
-    fi
+    __model_use_already_active && return 0
     __model_use_ensure_downloaded || return 1
     __model_use_select_backend || return 1
     # BEFORE the card is taken: an impossible placement must not stop a serving lane.
@@ -5446,6 +5882,46 @@ function __model_stop() {
     return 0
 }
 
+# __model_status_health <expected-file> — health verdict for the GGUF
+# lane, identity included: a healthy port serving a DIFFERENT file than
+# the active pointer names is MISMATCH, not OK; unknown identity (alias
+# id / silent /props) keeps the health verdict.  Sets _STATUS_HEALTH_LABEL,
+# _STATUS_HEALTH_COLOR, _STATUS_SERVING, _STATUS_IDENTITY.
+function __model_status_health() {
+    local _health=""
+    # swallow-ok: the empty result renders as UNHEALTHY — the fail-safe wording, not a claim of health
+    _health=$(curl -s --max-time 2 "http://127.0.0.1:$LLM_PORT/health" 2>/dev/null || true)
+    if __llm_is_healthy
+    then
+        _STATUS_HEALTH_LABEL="OK"
+        _STATUS_HEALTH_COLOR="$C_Success"
+    else
+        _STATUS_HEALTH_LABEL="${_health:-UNHEALTHY}"
+        _STATUS_HEALTH_COLOR="$C_Warning"
+    fi
+    __model_status_identity "$LLM_PORT" "${1:-}"
+    if [[ "$_STATUS_IDENTITY" == "mismatch" ]]
+    then
+        _STATUS_HEALTH_LABEL="MISMATCH"
+        _STATUS_HEALTH_COLOR="$C_Error"
+    fi
+}
+
+# __model_status_identity <port> <expected-file> — set _STATUS_SERVING /
+# _STATUS_IDENTITY (match|mismatch|unknown) from the identity witness.
+function __model_status_identity() {
+    _STATUS_SERVING=""
+    _STATUS_IDENTITY=unknown
+    [[ -n "${2:-}" ]] || return 0
+    local _rc=0
+    _STATUS_SERVING=$(__llm_serving_identity "$1" "$2") || _rc=$?
+    case "$_rc" in
+        0) _STATUS_IDENTITY=match ;;
+        1) _STATUS_IDENTITY=mismatch ;;
+        *) _STATUS_IDENTITY=unknown ;;
+    esac
+}
+
 # __model_status_basalt <output-mode> <active-file> — status for a .basalt
 # active row, from the lane's own /health on BASALT_PORT.
 function __model_status_basalt() {
@@ -5461,15 +5937,26 @@ function __model_status_basalt() {
     fi
     local _b_online=0
     __model_basalt_health_ok && _b_online=1
+    # Identity witness: loaded:true proves a pack serves, not WHICH pack.
+    local _b_serving="" _b_identity=unknown
+    if (( _b_online == 1 ))
+    then
+        __model_status_identity "${BASALT_PORT:-18095}" "$_status_active"
+        _b_serving="$_STATUS_SERVING"
+        _b_identity="$_STATUS_IDENTITY"
+    fi
     if [[ "$output_mode" == "json" ]]
     then
         local _online_json=false _health_json=UNHEALTHY
         if (( _b_online == 1 )); then _online_json=true; _health_json=OK; fi
+        [[ "$_b_identity" == "mismatch" ]] && _health_json=MISMATCH
         printf '{"online":%s,"port":%s,"engine":"basalt","active_num":"%s",' \
             "$_online_json" "${BASALT_PORT:-18095}" "$(__llm_json_escape "$_b_num")"
-        printf '"active_name":"%s","active_file":"%s","size":"%s","health":"%s"}\n' \
+        printf '"active_name":"%s","active_file":"%s","size":"%s","health":"%s",' \
             "$(__llm_json_escape "$_b_name")" "$(__llm_json_escape "$_status_active")" \
             "$(__llm_json_escape "$_b_size")" "$_health_json"
+        printf '"serving_file":"%s","identity":"%s"}\n' \
+            "$(__llm_json_escape "$_b_serving")" "$_b_identity"
         return 0
     fi
     if [[ "$output_mode" == "plain" ]]
@@ -5481,9 +5968,16 @@ function __model_status_basalt() {
         printf '%s\n' "active_name=$_b_name"
         printf '%s\n' "active_file=$_status_active"
         printf '%s\n' "size=$_b_size"
+        printf '%s\n' "serving_file=$_b_serving"
+        printf '%s\n' "identity=$_b_identity"
         return 0
     fi
-    if (( _b_online == 1 ))
+    if (( _b_online == 1 )) && [[ "$_b_identity" == "mismatch" ]]
+    then
+        __tac_info "Status" \
+            "[identity mismatch: recorded active $_status_active but :${BASALT_PORT:-18095} serves '${_b_serving}']" \
+            "$C_Error"
+    elif (( _b_online == 1 ))
     then
         __tac_info "Active" \
             "#${_b_num} ${_b_name} (${_b_size}) — basalt :${BASALT_PORT:-18095}/v1" \
@@ -5533,17 +6027,9 @@ function __model_status() {
             local _n _rest
             IFS='|' read -r _n name file size _rest <<< "$entry"
         fi
-        local health health_label health_color
-        # swallow-ok: the empty result renders as UNHEALTHY in the row below — the fail-safe wording, not a claim of health
-        health=$(curl -s --max-time 2 "http://127.0.0.1:$LLM_PORT/health" 2>/dev/null || true)
-        if __llm_is_healthy
-        then
-            health_label="OK"
-            health_color="$C_Success"
-        else
-            health_label="${health:-UNHEALTHY}"
-            health_color="$C_Warning"
-        fi
+        __model_status_health "${file:-}"
+        local health_label="$_STATUS_HEALTH_LABEL" health_color="$_STATUS_HEALTH_COLOR"
+        local _serving_file="$_STATUS_SERVING" _identity="$_STATUS_IDENTITY"
         local tps
         # swallow-ok: the trailing ignore is the author's optional marker: an absent cache leaves the field empty rather than failing the report
         tps=$(cat "$LLM_TPS_CACHE" 2>/dev/null) || true
@@ -5557,6 +6043,8 @@ function __model_status() {
             printf '"active_file":"%s",' "$(__llm_json_escape "$file")"
             printf '"size":"%s",' "$(__llm_json_escape "$size")"
             printf '"health":"%s",' "$(__llm_json_escape "$health_label")"
+            printf '"serving_file":"%s",' "$(__llm_json_escape "$_serving_file")"
+            printf '"identity":"%s",' "$_identity"
             printf '"last_tps":"%s",' "$(__llm_json_escape "$tps")"
             printf '"build":"%s"' "$(__llm_json_escape "$LLAMA_BUILD_VERSION")"
             printf '}\n'
@@ -5571,6 +6059,8 @@ function __model_status() {
             printf '%s\n' "active_file=${file:-}"
             printf '%s\n' "size=${size:-}"
             printf '%s\n' "health=$health_label"
+            printf '%s\n' "serving_file=$_serving_file"
+            printf '%s\n' "identity=$_identity"
             printf '%s\n' "last_tps=${tps:-}"
             printf '%s\n' "build=$LLAMA_BUILD_VERSION"
             return 0
@@ -5582,6 +6072,12 @@ function __model_status() {
             __tac_info "Active" "[Running but unknown model]" "$C_Warning"
         fi
         __tac_info "Health" "$health_label" "$health_color"
+        if [[ "$_identity" == "mismatch" ]]
+        then
+            __tac_info "Serving" \
+                "[identity mismatch: recorded active ${file} but :$LLM_PORT serves '${_serving_file}']" \
+                "$C_Error"
+        fi
         [[ -n "$tps" ]] && __tac_info "Last TPS" "$tps" "$C_Dim"
         __tac_info "Build" "$LLAMA_BUILD_VERSION" "$C_Dim"
         return 0
@@ -5634,7 +6130,7 @@ function __model_info() {
         _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx \
         _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n \
         meas_load meas_n meas_spread meas_drift meas_state _ctx_policy \
-        _llama_build _llama_build_prev _gpu_carve _moe_placement _engram pack_sha256
+        _llama_build _llama_build_prev _gpu_carve _moe_placement _engram pack_sha256 _spec_sampling
     # The trailing fields are bound for position only, and marked unread (SC2034)
     # so the positional binding needs no suppression.  The list runs to column 50
     # because meas_state (45) is the registry's own not-certified flag and DEF-024
@@ -5648,7 +6144,8 @@ function __model_info() {
         _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms \
         _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty \
         _repeat_last_n meas_load meas_n meas_spread meas_drift meas_state \
-        _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement _engram pack_sha256 <<< "$entry"
+        _ctx_policy _llama_build _llama_build_prev _gpu_carve _moe_placement _engram \
+        pack_sha256 _spec_sampling <<< "$entry"
     local quant_rating="unknown"
     quant_rating=$(__llm_quant_rating "$file")
 
@@ -5687,6 +6184,8 @@ function __model_info() {
     # engram (51): the certified offload verdict, printed only when the sweep ran —
     # "" means auto-detect at launch, which is the ordinary state and stays quiet.
     [[ -n "${_engram:-}" ]] && __tac_info "engram" "${_engram}" "$C_Text"
+    # spec_draft_sampling (53): printed only when the sweep recorded a mode.
+    [[ -n "${_spec_sampling:-}" ]] && __tac_info "spec_draft_sampling" "${_spec_sampling}" "$C_Text"
     __tac_info "autotuned" "${autotuned:-no}" "$C_Text"
     __tac_info "is_default" "${is_default:-no}" "$C_Text"
     __tac_info "in_vram" "${in_vram:-no}" "$C_Text"
@@ -7056,23 +7555,20 @@ function model() {
                     echo ""
                     echo "Rate capability at each row's recorded config (no autotune, no burn)."
                     echo "Equivalent to: model bench --eval-only [MODEL ...]"
+                    echo "Basalt rows: outcome cases against the pack lane (Spark-only;"
+                    echo "  elsewhere a structured skipped report, rc 0). No selectors = all rows."
                     echo "Artefacts write to \$LLM_STATE_DIR/evals/ and \$LLM_STATE_DIR/outcomes/."
                     echo "Knobs: LLM_BENCH_OUTCOMES_REPEAT (default 1), LLM_BENCH_CONTRACT_REPEAT (default 3)."
                     echo "View results with: model list | model info N | model report"
                     return 0
                     ;;
                 *)
-                    # Eval must never autotune: bench dispatch routes a Basalt
-                    # row to its KV sweep, so a Basalt eval is refused by name.
-                    __model_partition_rows "$@"
-                    if (( ${#_PART_BASALT[@]} > 0 ))
-                    then
-                        __tac_info "Eval" \
-                            "[Basalt row(s) ${_PART_BASALT[*]}: no eval path; use model autotune ${_PART_BASALT[*]}]" \
-                            "$C_Error"
-                        return 1
-                    fi
-                    model bench --eval-only "$@"
+                    # Eval must never autotune: GGUF rows go to the bench
+                    # eval-only harness, Basalt rows to their own lane
+                    # capability eval (Spark-only fail-soft, structured
+                    # report) — never to the KV sweep bench dispatch uses.
+                    __model_eval_rows "$@"
+                    return $?
                     ;;
             esac
             ;;
@@ -7176,12 +7672,12 @@ function model() {
             then
                 if [[ "${LLM_BENCH_EVAL_ONLY:-}" == "1" ]]
                 then
-                    __tac_info "Bench" \
-                        "[Basalt row(s) ${_PART_BASALT[*]}: no eval path; use model autotune ${_PART_BASALT[*]}]" \
-                        "$C_Error"
-                    return 1
+                    # Eval-only must never autotune a pack: same dispatch
+                    # as `model eval`, aggregated exit code.
+                    __model_eval_rows "$@"
+                    return $?
                 fi
-                local _bench_rc=0 _brow _bfile
+                local _bench_rc=0 _brow _bfile _b_rc=0
                 if (( ${#_PART_OTHER[@]} > 0 ))
                 then
                     __model_bench "${_PART_OTHER[@]}" || _bench_rc=$?
@@ -7189,10 +7685,18 @@ function model() {
                 for _brow in "${_PART_BASALT[@]}"
                 do
                     _bfile=$(awk -F'|' -v n="$_brow" '$1 == n {print $3; exit}' "$LLM_REGISTRY")
+                    _b_rc=0
                     __model_basalt_autotune "$_brow" "$(__model_basalt_row_kv "$_bfile")" \
-                        || _bench_rc=1
+                        || _b_rc=$?
+                    _bench_rc=$(__model_aggregate_rc "$_bench_rc" "$_b_rc")
                 done
                 return "$_bench_rc"
+            fi
+            if [[ "${LLM_BENCH_EVAL_ONLY:-}" == "1" ]] && (( $# == 0 ))
+            then
+                # No selectors = every row, Basalt packs included.
+                __model_eval_rows
+                return $?
             fi
             __model_bench "$@"
             ;;
@@ -7210,14 +7714,19 @@ function model() {
                 __model_autotune_clean_room --all-but-done "$@" || _at_rc=$?
                 # --all-but-done is the GGUF sweep only; Basalt packs were
                 # never reached by "autotune all". Run each pack row through
-                # its own KV sweep unless the adapter stop says restart first.
-                if (( _at_rc != 3 )) && [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]]
+                # its own KV sweep unless a stop says restart first: exit 3
+                # (adapter) and exit 4 (cycle chunk/budget — the wrapper has
+                # armed a restart for the deferred GGUF rows, so a Basalt
+                # sweep started now would be killed by that restart).
+                if (( _at_rc != 3 && _at_rc != 4 )) && [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]]
                 then
                     local _at_brow
                     while IFS= read -r _at_brow
                     do
                         [[ -n "$_at_brow" ]] || continue
-                        __model_basalt_autotune "$_at_brow" || _at_rc=1
+                        local _at_b_rc=0
+                        __model_basalt_autotune "$_at_brow" || _at_b_rc=$?
+                        _at_rc=$(__model_aggregate_rc "$_at_rc" "$_at_b_rc")
                     done < <(awk -F'|' '$15 == "basalt" || $3 ~ /\.basalt$/ {print $1}' "$LLM_REGISTRY")
                 fi
                 if (( _at_rc == 0 ))
@@ -7227,6 +7736,13 @@ function model() {
                 then
                     __tac_info "Autotune All" "[STOPPED for the adapter (exit 3) — see the HALTED line above; restart WSL before re-running the printed resume command]" "$C_Error"
                     return 3  # 3 = stopped for adapter / exhausted cycle budget
+                elif (( _at_rc == 4 ))
+                then
+                    local _chunk_msg="[CHUNK DONE for this boot — remaining GGUF rows are in "
+                    _chunk_msg+="the resume plan and the restart is armed (see CHUNK PLAN "
+                    _chunk_msg+="above); Basalt row(s) deferred to after the restart, not run into it]"
+                    __tac_info "Autotune All" "$_chunk_msg" "$C_Warning"
+                    return 4  # 4 = this boot's cycle chunk is spent; resume next boot
                 else
                     __tac_info "Autotune All" "[INCOMPLETE (exit ${_at_rc}) — see the FAILED line above, then re-run the printed resume command]" "$C_Error"
                     return "$_at_rc"
@@ -7286,23 +7802,25 @@ function model() {
             then
                 __model_autotune_clean_room "${_PART_OTHER[@]}" || _at_final=$?
             fi
-            if (( _at_final != 3 ))
+            if (( _at_final != 3 && _at_final != 4 ))
             then
                 for _at_brow2 in "${_PART_BASALT[@]}"
                 do
+                    local _at_b2_rc=0
                     if [[ -n "$_at_ctx" ]]
                     then
                         TAC_CTX_SIZE="$_at_ctx" __model_basalt_autotune "$_at_brow2" \
-                            || _at_final=1
+                            || _at_b2_rc=$?
                     else
-                        __model_basalt_autotune "$_at_brow2" || _at_final=1
+                        __model_basalt_autotune "$_at_brow2" || _at_b2_rc=$?
                     fi
+                    _at_final=$(__model_aggregate_rc "$_at_final" "$_at_b2_rc")
                 done
             elif (( ${#_PART_BASALT[@]} > 0 ))
             then
-                __tac_info "Autotune" \
-                    "[Basalt row(s) ${_PART_BASALT[*]} not run — adapter stop; re-run after the WSL restart]" \
-                    "$C_Warning"
+                local _basalt_msg="[Basalt row(s) ${_PART_BASALT[*]} not run — GGUF stop "
+                _basalt_msg+="(exit ${_at_final}); re-run after the WSL restart]"
+                __tac_info "Autotune" "$_basalt_msg" "$C_Warning"
             fi
             return "$_at_final"
             ;;

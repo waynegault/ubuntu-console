@@ -16,7 +16,10 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 68
+# Module Version: 69
+#   v69 (2026-12-20): pure autotune chunk arithmetic
+#     (_tac_autotune_chunk_rows / _tac_autotune_boots_needed) so a multi-row
+#     sweep is planned against the 60-cycle boot budget before it starts.
 #   v67 (2026-12-20): inherit live ancestor clean-room ownership token.
 #   v61 (2026-12-19): suspend acquire is re-entrant for its own pid —
 #     refreshing an own-shell serve marker instead of refusing it.
@@ -1063,6 +1066,44 @@ _tac_retired_reason() {
         $1 == f { sub(/^[^|]*[|]/, ""); print; found = 1; exit }
         END { exit(found ? 0 : 1) }
     ' "$_list"
+}
+
+# _tac_autotune_chunk_rows <cycles_left> <est_per_row> <min_per_row> <n_rows> — how many
+# of the requested rows this boot should START.  Pure arithmetic, so the plan is testable
+# without a GPU.  Five GGUF rows at the measured 13-21 cycles each (Glimmer 21, plus the
+# spec-sampling probes) cannot fit one 60-cycle boot; starting them all anyway meant the
+# last row began with the 13-cycle minimum in hand and died mid-row, spending the remainder
+# for no verdict.  Planning by the ESTIMATE (default 20 in the wrapper) defers whole rows
+# to the next boot instead.  0 = start none (below one row's minimum); an estimate of 0
+# disables chunking and starts every row (the legacy behaviour, kept as the opt-out).
+_tac_autotune_chunk_rows() {
+    local _left="${1:-0}" _est="${2:-0}" _min="${3:-0}" _n="${4:-0}" _chunk=0
+    [[ "$_left" =~ ^[0-9]+$ ]] || _left=0
+    [[ "$_est" =~ ^[0-9]+$ ]] || _est=0
+    [[ "$_min" =~ ^[0-9]+$ ]] || _min=0
+    [[ "$_n" =~ ^[0-9]+$ ]] || _n=0
+    if (( _n == 0 )); then printf '0\n'; return 0; fi
+    if (( _est == 0 )); then printf '%s\n' "$_n"; return 0; fi
+    if (( _left < _min )); then printf '0\n'; return 0; fi
+    _chunk=$(( _left / _est ))
+    # One row may still finish under the estimate when the minimum is met, and
+    # deferring a sole row to a fresh boot it may not need wastes a restart.
+    (( _chunk < 1 )) && _chunk=1
+    (( _chunk > _n )) && _chunk="$_n"
+    printf '%s\n' "$_chunk"
+}
+
+# _tac_autotune_boots_needed <cycles_left> <budget> <est_per_row> <n_rows> — estimated
+# boots for the whole list: this boot spends what is left, later boots a full budget each.
+_tac_autotune_boots_needed() {
+    local _left="${1:-0}" _budget="${2:-0}" _est="${3:-0}" _n="${4:-0}" _total=0
+    [[ "$_left" =~ ^[0-9]+$ ]] || _left=0
+    [[ "$_budget" =~ ^[0-9]+$ ]] || _budget=0
+    [[ "$_est" =~ ^[0-9]+$ ]] || _est=0
+    [[ "$_n" =~ ^[0-9]+$ ]] || _n=0
+    _total=$(( _n * _est ))
+    if (( _total <= _left || _budget == 0 )); then printf '1\n'; return 0; fi
+    printf '%s\n' "$(( 1 + (_total - _left + _budget - 1) / _budget ))"
 }
 
 # _tac_heavy_job_busy_from <status text> — does this text say a heavy job holds the box?

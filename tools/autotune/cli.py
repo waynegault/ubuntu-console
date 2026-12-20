@@ -352,7 +352,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--model", required=True)
     p_dp.add_argument("--depths", default="0,8192")
     p_dp.add_argument("--reps", type=int, default=3)
-    p_dp.add_argument("--ngl", type=int, default=99)
+    p_dp.add_argument("--ngl", type=int, default=None)
     p_dp.add_argument("--extra", default="")
     p_dp.add_argument("--llama-bench", default="llama-bench")
 
@@ -368,7 +368,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--depths", default="0,8192")
     p_dc.add_argument("--reps", type=int, default=3)
     p_dc.add_argument("--rounds", type=int, default=1)
-    p_dc.add_argument("--ngl", type=int, default=99)
+    p_dc.add_argument("--ngl", type=int, default=None)
     p_dc.add_argument("--llama-bench", default="", help="default: $AUTOTUNE_LLAMA_BENCH, PATH, ~/llama.cpp builds")
     p_dc.add_argument("--out", default="", help="also write the JSON record to this file")
     p_dc.add_argument(

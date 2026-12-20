@@ -330,3 +330,48 @@ EOF
     grep -q -- '--restart' "$CALLS" \
         || { echo "an interactive spent ledger must ARM; calls: $(cat "$CALLS")"; return 1; }
 }
+
+@test "chunk: five GGUF rows plan 3 this boot, 2 deferred, plan written before the batch" {
+    # Pure arithmetic first: 60 left, est 20, min 13, five rows.
+    run bash -c "source '$REPO_ROOT/bin/_tac-bin-lib.sh'; \
+        _tac_autotune_chunk_rows 60 20 13 5; _tac_autotune_chunk_rows 50 20 13 5; \
+        _tac_autotune_chunk_rows 10 20 13 5; _tac_autotune_chunk_rows 60 0 13 5; \
+        _tac_autotune_boots_needed 60 60 20 5"
+    [[ "$output" == $'3\n2\n0\n5\n2' ]] || { echo "chunk arithmetic: $output"; return 1; }
+
+    # Wrapper integration: a held foreign GPU lock stops the run at the
+    # pre-flight AFTER the chunk plan, so the plan is observable without
+    # launching a row or standing anything down.
+    printf '0\n' > "$SANDBOX/ledger"
+    : > "$SANDBOX/gpu.lock"
+    exec 9>"$SANDBOX/gpu.lock"
+    flock -n 9
+    run env PATH="$SANDBOX/bin:$PATH" HEAVY_JOB_HELD=1 TAC_BENCH_HERMETIC=1 \
+        LLM_STATE_DIR="$SANDBOX/.llm" TAC_STATE_DIR="$SANDBOX/tac-state" \
+        LLM_REGISTRY="$SANDBOX/models.conf" RESTART_CALLS="$CALLS" \
+        TAC_RESUME_RESTART_TOOL="$RECORDER" CUDA_CYCLE_FILE="$SANDBOX/ledger" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$SANDBOX/suspend" \
+        INVESTIGATOR_GPU_LOCK="$SANDBOX/gpu.lock" AUTOTUNE_RESTART_DELAY=3 \
+        TAC_SUSPEND_RELEASE_WAIT_S=0 \
+        LLAMA_CUDA_LANE_UNIT=llama-cuda-test.service \
+        TAC_HOST_PRIMARY_LANE=llama-cuda-test.service \
+        bash "$REPO_ROOT/bin/autotune-rows.sh" --force-live-fleet \
+        a.gguf b.gguf c.gguf d.gguf e.gguf 2>&1
+    flock -u 9; exec 9>&-
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"CHUNK PLAN: 5 row(s) at ~20 cycles/row"* ]]
+    [[ "$output" == *"this boot (3): a.gguf b.gguf c.gguf"* ]]
+    [[ "$output" == *"deferred to the next boot (2): d.gguf e.gguf"* ]]
+    [[ "$output" == *"estimated 2 boot(s)"* ]]
+    # The upfront plan carries every requested row, so this early refusal
+    # still leaves the whole campaign claimable on the next boot.
+    [ "$(cat "$SANDBOX/tac-state/autotune-resume.rows")" = \
+        $'a.gguf\nb.gguf\nc.gguf\nd.gguf\ne.gguf' ]
+}
+
+@test "chunk: a pre-flight refusal writes the resume plan it arms the restart for" {
+    run run_wrapper 63 env STUB_CI_WORKERS=0
+    [[ "$output" == *"deferred to the next boot"* ]]
+    [ "$(cat "$SANDBOX/tac-state/autotune-resume.rows")" = "999" ]
+    grep -q -- '--restart' "$CALLS"
+}

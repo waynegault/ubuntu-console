@@ -28,7 +28,10 @@
 #   tac_host_profile_apply
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 24
+# Module Version: 25
+#   v25 (2026-12-20): BASALT_ENABLE/BASALT_BIN/BASALT_PACK, TAC_HOST_BASELINE_MODEL
+#   and LLAMA_CUDA_ARCH/LLAMA_CUDA_FA_QUANTS join the cleared set (Basalt also
+#   exported), so a parent shell's ASUS facts cannot survive the Dell profile.
 #   v24 (2026-12-20): LLAMA_MAX_PROBE_CTX leaves the cleared set (v15 precedent):
 #   clearing it made a caller's explicit probe ceiling unexpressible, so selftest
 #   fixtures could not pin the ceiling and broke when the ASUS profile raised it
@@ -559,7 +562,8 @@ tac_host_profile_apply() {
           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT \
           LLAMA_MODEL_DIR LLAMA_ARCHIVE_DIR \
           HF_HOME HF_HUB_CACHE \
-          TAC_SWEEP_PRIMARY \
+          TAC_SWEEP_PRIMARY BASALT_ENABLE BASALT_BIN BASALT_PACK \
+          TAC_HOST_BASELINE_MODEL LLAMA_CUDA_ARCH LLAMA_CUDA_FA_QUANTS \
           LLAMA_QUANT_GUIDE_REL QUANT_GUIDE
     # LLAMA_MAX_PROBE_CTX likewise NOT cleared (v24): explicit caller ceiling wins.
     # LLM_REGISTRY / LLM_DEFAULT_FILE / LLM_STATE_DIR are deliberately NOT cleared here
@@ -641,7 +645,8 @@ tac_host_profile_apply() {
            TAC_HOST_PRIMARY_LANE VRAM_TOTAL_BYTES_FALLBACK TAC_HOST_GPU_LABEL \
            TAC_HOST_BASELINE_MODEL TAC_SWEEP_PRIMARY \
            TAC_HOST_IGPU_LABEL TAC_HOST_PROFILE_XE TAC_HOST_PROFILE_DESCRIPTION \
-           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT
+           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT \
+           BASALT_ENABLE BASALT_BIN BASALT_PACK
     # The quant guide is a PATH, and `""` is meaningful (this host has no guide),
     # so an empty value is exported as empty rather than skipped.
     QUANT_GUIDE=""

@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 53
+# Module Version: 55
+#   v55 (2026-12-20): wrap the resume-plan path assignment (count ratchet).
+#   v54 (2026-12-20): chunk planning by estimated cycles
+#     (AUTOTUNE_ROW_CYCLES_EST, default 20): five GGUF rows cannot fit one
+#     60-cycle boot, so the wrapper plans this boot's chunk, defers whole
+#     rows, writes the resume plan BEFORE the batch (and on a pre-flight
+#     refusal, which previously armed a restart with no plan to claim),
+#     and passes the deferred rows to the batch footer.  A clean chunk
+#     with rows deferred exits 4 so the restart arms for the next boot.
 #   v52 (2026-12-20): cycle preflight refuses/arms when remaining cycles
 #     are below one row minimum (AUTOTUNE_ROW_CYCLES_MIN, default 13), not
 #     only at/over budget — ledger 50/60 entered clean-room then halted.
@@ -510,13 +518,43 @@ _cycle_budget="${CUDA_CYCLE_BUDGET:-60}"
 [[ "$_cycle_budget" =~ ^[0-9]+$ ]] || _cycle_budget=60
 _row_cycles_min="${AUTOTUNE_ROW_CYCLES_MIN:-13}"
 [[ "$_row_cycles_min" =~ ^[0-9]+$ ]] || _row_cycles_min=13
+# The ESTIMATE a chunk is planned by, distinct from the minimum a row may
+# start with: measured rows cost 13-21 cycles (Glimmer 21, before the
+# spec-sampling probes), so 20 plans whole rows per boot instead of
+# starting a row on the 13-cycle minimum and losing it mid-measure.
+# AUTOTUNE_ROW_CYCLES_EST=0 disables chunking (every row starts).
+_row_cycles_est="${AUTOTUNE_ROW_CYCLES_EST:-20}"
+[[ "$_row_cycles_est" =~ ^[0-9]+$ ]] || _row_cycles_est=20
 _cycles_left=$(( _cycle_budget - _ledger_now ))
+# _autotune_write_resume_plan <row>... — write the rows the next boot owes,
+# one per line, to the plan autotune-resume.service claims.  Same path
+# formula as the batch footer, so the two writers cannot disagree.
+_autotune_write_resume_plan() {
+    (( $# > 0 )) || return 0
+    local _plan="${TAC_RESUME_PLAN:-}"
+    if [[ -z "$_plan" ]]; then
+        _plan="${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}"
+        _plan+="/autotune-resume.rows"
+    fi
+    # swallow-ok: an unwritable state dir is reported by the WARN below, not hidden
+    if mkdir -p "$(dirname "$_plan")" 2>/dev/null && printf '%s\n' "$@" > "$_plan"; then
+        echo "=== resume plan: ${_plan} ($# row(s) for the next boot)" | tee -a "$LOG"
+        return 0
+    fi
+    echo "=== WARN: could not write the resume plan ${_plan} — the next boot has nothing to claim" | tee -a "$LOG"
+    return 1
+}
 if (( _cycles_left < _row_cycles_min )); then
     {
         echo "=== PRE-FLIGHT: the CUDA cycle ledger reads ${_ledger_now} (budget ${_cycle_budget}) —"
         echo "    ${_cycles_left} cycle(s) left, below the ${_row_cycles_min} a row needs minimum."
         echo "    Nothing was stood down and nothing was measured."
+        echo "    All ${#ROWS[@]} requested row(s) are deferred to the next boot: ${ROWS[*]}"
     } | tee -a "$LOG"
+    # The plan is written HERE, not only by a batch footer this refusal never
+    # reaches: arming the restart without it woke autotune-resume with
+    # nothing to claim and the requested rows dropped out of the campaign.
+    _autotune_write_resume_plan "${ROWS[@]}"
     _tac_suspend_release "$SUSPEND"
     # NOT `exit 4` here: the arm at the foot of this file is the one place that decides
     # whether a restart is safe (CI workers, the tool's presence, the opt-out), and a
@@ -524,6 +562,46 @@ if (( _cycles_left < _row_cycles_min )); then
     rc=4
 else
     _autotune_preflight_ok=1
+    # ── CHUNK PLAN: plan whole rows against this boot's remaining cycles ──
+    # The batch's per-row gate only asks "can a row start" (the 13-cycle
+    # minimum); it cannot ask "does this LIST fit", so a five-row sweep
+    # discovered the answer by dying on row four.  Plan here, where the
+    # ledger and the whole list are both known: start the rows the
+    # estimate fits, defer the rest whole, and say so before anything is
+    # stood down.  The deferred rows travel to the batch footer
+    # (AUTOTUNE_DEFERRED_ROWS, newline-separated — file names may carry
+    # spaces) so its remaining/plan arithmetic includes them; the plan
+    # written now carries EVERY requested row, so an early refusal or a
+    # kill before the footer still leaves the campaign claimable (the
+    # resume loop filters rows already certified).
+    _chunk_n="$(_tac_autotune_chunk_rows "$_cycles_left" "$_row_cycles_est" \
+        "$_row_cycles_min" "${#ROWS[@]}")"
+    [[ "$_chunk_n" =~ ^[0-9]+$ ]] || _chunk_n="${#ROWS[@]}"
+    if (( _chunk_n < ${#ROWS[@]} )); then
+        _deferred_rows=("${ROWS[@]:_chunk_n}")
+        _chunk_rows=("${ROWS[@]:0:_chunk_n}")
+        _est_total=$(( ${#ROWS[@]} * _row_cycles_est ))
+        _boots="$(_tac_autotune_boots_needed "$_cycles_left" "$_cycle_budget" \
+            "$_row_cycles_est" "${#ROWS[@]}")"
+        {
+            echo "=== CHUNK PLAN: ${#ROWS[@]} row(s) at ~${_row_cycles_est} cycles/row"
+            echo "    ≈${_est_total} cycles; ${_cycles_left} of ${_cycle_budget} left this boot —"
+            echo "    they do not fit one boot (estimated ${_boots} boot(s) for the whole list)."
+            echo "    this boot (${#_chunk_rows[@]}): ${_chunk_rows[*]}"
+            echo "    deferred to the next boot (${#_deferred_rows[@]}): ${_deferred_rows[*]}"
+            echo "    When this chunk ends, the restart arms and autotune-resume claims"
+            echo "    the resume plan on the next boot (AUTOTUNE_AUTO_RESTART=0 opts out;"
+            echo "    the plan is still written for a hand restart)."
+        } | tee -a "$LOG"
+        _autotune_write_resume_plan "${ROWS[@]}"
+        AUTOTUNE_DEFERRED_ROWS="$(printf '%s\n' "${_deferred_rows[@]}")"
+        export AUTOTUNE_DEFERRED_ROWS
+        ROWS=("${_chunk_rows[@]}")
+    elif (( _row_cycles_est > _cycles_left && ${#ROWS[@]} == 1 )); then
+        echo "=== CHUNK PLAN: one row at ~${_row_cycles_est} cycles estimated," \
+             "${_cycles_left} left — it may not finish this boot; if the budget" \
+             "halts it, the resume plan carries it to the next boot." | tee -a "$LOG"
+    fi
 fi
 
 # ── PRE-FLIGHT: another tenant's lock is not ours to stand down for (v33) ───

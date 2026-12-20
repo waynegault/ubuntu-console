@@ -102,6 +102,21 @@ from tools.autotune.multi_objective import (
     measurements_from_depth_records,
     score_candidates,
 )
+from tools.autotune.priors import (
+    CertificationAdvice,
+    DonorContribution,
+    LooRow,
+    MechanisticMean,
+    SurrogateValidation,
+    WarmStartDonor,
+    WarmStartPrior,
+    WarmStartTarget,
+    certification_advice,
+    mechanistic_mean,
+    mechanistic_mean_from_reading,
+    validate_surrogate_loo,
+    warm_start_prior,
+)
 from tools.autotune.recipe_prior import assess_recipe_prior, parse_recipe_id
 from tools.autotune.result import (
     AutotuneResult,
@@ -279,4 +294,17 @@ __all__ = [
     "parse_name_float_spec",
     "score_depth_record",
     "suggest_next_combo",
+    "CertificationAdvice",
+    "DonorContribution",
+    "LooRow",
+    "MechanisticMean",
+    "SurrogateValidation",
+    "WarmStartDonor",
+    "WarmStartPrior",
+    "WarmStartTarget",
+    "certification_advice",
+    "mechanistic_mean",
+    "mechanistic_mean_from_reading",
+    "validate_surrogate_loo",
+    "warm_start_prior",
 ]

@@ -61,6 +61,7 @@ from tools.autotune import (
     write_autotune_result,
 )
 from tools.autotune.cli import main as cli_main
+from tools.autotune.clocks import clock_throttle_counts_from_samples
 from tools.llm_client import LLMClientError
 
 
@@ -263,11 +264,14 @@ def test_power_trend_reads_the_state_a_decode_ran_in_v228(tmp_path: Path) -> Non
     assert one is not None and one <= 5
 
     two_states = tmp_path / "two_states.csv"
+    # The fall comes AFTER the card reached the floor: a leading cold sample is
+    # the sampler's startup head and is trimmed for every statistic, so the
+    # regime change this case pins must be expressed inside the working window.
     two_states.write_text(
-        "663,3003,42,0x0,3.35\n2100,3003,42,0x0,38.10\n2550,3003,42,0x0,47.00\n2587,3003,42,0x0,48.14\n",
+        "2550,3003,42,0x0,47.00\n2587,3003,42,0x0,48.14\n663,3003,42,0x0,3.35\n700,3003,42,0x0,3.40\n",
         encoding="utf-8",
     )
-    # The halves sat at ~3.4 W and ~42 W: a spread that no tolerance could mistake for one state.
+    # The halves sat at ~48 W and ~3.4 W: a spread that no tolerance could mistake for one state.
     two = power_trend(two_states)
     assert two is not None and two > 50
 
@@ -354,6 +358,44 @@ def test_clock_low_pct_reads_the_working_window_not_the_files_edges(tmp_path: Pa
     one = tmp_path / "one.csv"
     one.write_text("1837,2100,72,0x1\n", encoding="utf-8")
     assert clock_low_pct(one) is None
+
+
+def test_every_window_statistic_trims_the_same_cold_head(tmp_path: Path) -> None:
+    """One window, one trim: every statistic must describe the working stretch.
+
+    ``clock_low_pct`` learned to drop the cold head in v231 (the sampler starts
+    before the decode drives the card up), but drift/pct/temp, throttle share,
+    clamp evidence and the power/bus trends still read the whole file — so the
+    same window could read low-end 87% while its drift and clamp counts were
+    computed over the parked card.  Paired falsifier: the held-low window must
+    keep reading held-low in every statistic (the trim must not launder a
+    genuine clamp, Wayne's 2026-12-02 ruling).
+    """
+    cold = tmp_path / "cold_head.csv"
+    cold.write_text(
+        "".join(["210,2100,45,0x20,3.0,10\n"] * 10)  # parked, thermal bit set
+        + "".join(["1837,2100,72,0x1,30.0,60\n"] * 20),  # the decode itself
+        encoding="utf-8",
+    )
+    assert clock_low_pct(cold) == 87
+    assert clock_state_from_samples(cold) == ClockSampleStats(
+        drift_pct=0, pct_of_max=87, temp_med_c=72, sm_med_mhz=1837
+    )
+    assert clock_throttle_counts_from_samples(cold) == (0, 20)
+    ev = clamp_evidence(cold)
+    assert ev is not None
+    assert (ev.clamped, ev.sample_count, ev.low_clock_samples) == (False, 20, 0)
+    assert power_trend(cold) == 0
+    assert bus_trend(cold) == 0
+
+    held = tmp_path / "held_low.csv"
+    held.write_text("".join(["735,2100,76,0x24,4.0,10\n"] * 20), encoding="utf-8")
+    assert clock_low_pct(held) == 35
+    st = clock_state_from_samples(held)
+    assert st is not None and st.pct_of_max == 35
+    assert clock_throttle_counts_from_samples(held) == (20, 20)
+    ev2 = clamp_evidence(held)
+    assert ev2 is not None and ev2.clamped is True and ev2.sample_count == 20
 
 
 def test_sample_spread_and_position_drift() -> None:
