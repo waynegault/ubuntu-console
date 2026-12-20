@@ -45,7 +45,7 @@ remedy() {
 # _dflash_branch — the dflash argv branch only, ending before the next elif.
 _dflash_branch() {
     local start next
-    start="$(grep -n 'BENCH_SPEC_TYPE:-off}" == "draft-dflash"' "$SCRIPT" | cut -d: -f1)"
+    start="$(grep -n 'BENCH_SPEC_TYPE:-off}" == draft-dflash' "$SCRIPT" | cut -d: -f1)"
     next="$(awk -v s="$start" 'NR > s && /^        elif/ {print NR; exit}' "$SCRIPT")"
     [[ -n "$start" && -n "$next" ]] || return 1
     sed -n "${start},$((next - 1))p" "$SCRIPT"
@@ -104,9 +104,9 @@ _dflash_branch() {
     #   3. the sweep selects DFLASH_DRAFT_PATH for it, on the device
     #   4. the argv builder emits --spec-type draft-dflash WITHOUT --spec-draft-device none
     [ "$(grep -c 'HAS_DFLASH=1' "$SCRIPT")" -eq 1 ]
-    [ "$(grep -c 'HAS_DFLASH:-0}" == "1" ]] && _sb_types' "$SCRIPT")" -eq 1 ]
-    [ "$(grep -c '_sb_type" == "draft-dflash" &&' "$SCRIPT")" -eq 1 ]
-    [ "$(grep -c 'BENCH_SPEC_TYPE:-off}" == "draft-dflash"' "$SCRIPT")" -eq 1 ]
+    [ "$(grep -c 'HAS_DFLASH:-0}" == "1" ]] && _sb_types.*DFLASH_SPEC_TYPE' "$SCRIPT")" -eq 1 ]
+    [ "$(grep -c '_sb_type" == draft-dflash' "$SCRIPT")" -eq 1 ]
+    [ "$(grep -c 'BENCH_SPEC_TYPE:-off}" == draft-dflash' "$SCRIPT")" -eq 1 ]
     # and the dflash branch must NOT hand the draft to the CPU
     local block
     block="$(_dflash_branch)"

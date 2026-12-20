@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 225
+# Module Version: 226
+#   v226 (2026-12-20): validate-before-displace no-ctx refusal speaks the
+#     AUTOTUNE-002 vocabulary ("No context for model ... (AUTOTUNE-002)"),
+#     one refusal wording wherever it fires (suite 41).
 #   v225 (2026-12-20): scan ctx repair keys on the ROW, not the old gguf_ctx:
 #     an untuned row stuck at the 4096 floor whose header now declares more
 #     (Glimmer: gguf_ctx was 0/unknown, not 4096, so the 4096/4096 repair
@@ -5055,7 +5058,10 @@ function __model_use() {
     # stopped. A refusal here leaves the serving model serving.
     if [[ ! "${ctx:-}" =~ ^[0-9]+$ ]] || (( ctx == 0 ))
     then
-        __tac_info "Error" "[no ctx for model #$num — run 'model autotune $num' or pass --ctx-size]" "$C_Error"
+        local _no_ctx_msg="[No context for model #$num: no autotuned ctx and"
+        _no_ctx_msg+=" no --ctx-size given — run 'model autotune $num'"
+        _no_ctx_msg+=" or pass --ctx-size (AUTOTUNE-002)]"
+        __tac_info "Error" "$_no_ctx_msg" "$C_Error"
         return 1
     fi
     if [[ "${gguf_ctx:-}" =~ ^[0-9]+$ ]] && (( gguf_ctx > 0 && ctx > gguf_ctx ))

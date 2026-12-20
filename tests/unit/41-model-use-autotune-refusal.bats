@@ -116,7 +116,9 @@ _stub_side_steps() {
     _stub_side_steps
     __model_use_configure_params() { return 0; }
 
-    run model use 1
+    # --ctx-size: validate-before-displace (2026-12-20) refuses a ctx-less row
+    # before configure_params, so the healthy path must carry a ctx.
+    run model use 1 --ctx-size 4096
 
     [ "$status" -eq 0 ]
     [ -e "$LAUNCH_MARKER" ]
