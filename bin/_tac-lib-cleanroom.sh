@@ -6,7 +6,7 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
 #   v6 (2026-12-20): ownership token exported on enter; a child row must
 #     not release the parent clean-room runner hold mid-batch (F1).
 #   v4 (2026-12-18): TAC_WINDOW_PURPOSE=serve (model use) is serving, not a

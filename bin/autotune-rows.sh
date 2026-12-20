@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 52
+# Module Version: 53
 #   v52 (2026-12-20): cycle preflight refuses/arms when remaining cycles
 #     are below one row minimum (AUTOTUNE_ROW_CYCLES_MIN, default 13), not
 #     only at/over budget — ledger 50/60 entered clean-room then halted.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 255
+# Module Version: 256
 #   v255 (2026-12-20): drafter discovery tries the prefix convention
 #     dflash-<stem>*.gguf beside the weights (Glimmer) as well as the
 #     -LiLiCorr suffix and the env override; a prefix drafter sweeps as

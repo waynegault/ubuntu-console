@@ -6,7 +6,7 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 21
+# Module Version: 22
 #   v21 (2026-12-20): cancelled-job runner lag drains instead of refusing.
 #     GitHub showed no running/queued run while the local runner still
 #     executed the cancelled job; autotune aborted rc=7 twice. When gh

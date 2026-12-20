@@ -60,7 +60,7 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 39
+# Module Version: 40
 #   v39 (2026-12-20): Basalt packs excluded from derive/scope — a plan
 #     naming row 6 made autotune-rows refuse the whole chunk (F5).
 #   v38 (2026-12-16): a STORED PLAN is narrowed before it replays.

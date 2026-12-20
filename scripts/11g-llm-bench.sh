@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 16
+# Module Version: 17
 #   v16 (2026-12-20): measure-lock wait bounded by default (120s) with
 #     holder named; unbounded queue behind a serving lane deadlocked (F2).
 #   v12 (2026-12-19): bench heavy lock is class-aware measure — serve lock
