@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 254
+# Module Version: 255
+#   v255 (2026-12-20): drafter discovery tries the prefix convention
+#     dflash-<stem>*.gguf beside the weights (Glimmer) as well as the
+#     -LiLiCorr suffix and the env override; a prefix drafter sweeps as
+#     draft-dflash2, the winner path is stored relative to the model store
+#     (basename lost the nested directory), and the n_max sweep includes 15.
 #   v253 (2026-12-19): depth-confirm advisory also runs after the
 #     full-path save, not only on early-keep. Extracted to
 #     _autotune_depth_confirm_advisory; model 1/2 hardware runs
@@ -1129,6 +1134,13 @@ IFS='|' read -r _num name file size _qc _arch gpu_layers _gguf_ctx _ctx _thr _ba
 MODEL="$_num"
 [[ -n "$MODEL" ]] || { echo "Error: registry row for '$MODEL_FILE' has no number" >&2; exit 1; }
 
+# Direct-entry Basalt refusal (F9): llama.cpp cannot read a pack; every
+# entry point must refuse before burning cycles, not only the dispatcher.
+if [[ "${_be:-}" == "basalt" || "$file" == *.basalt ]]
+then
+    warn "Error: '$file' is a Basalt pack — use: model autotune $_num"
+    exit 1
+fi
 MODEL_PATH="$LLAMA_MODEL_DIR/$file"
 [[ -f "$MODEL_PATH" ]] || { echo "Error: File not found: $MODEL_PATH" >&2; exit 1; }
 
@@ -1974,24 +1986,40 @@ __autotune_file_capabilities() {
     # some draft lying around, because the flags change every measurement of that row.
     HAS_DFLASH=0
     DFLASH_DRAFT_PATH=""
-    local _df_cand="${LLM_AUTOTUNE_DFLASH_DRAFT_MODEL:-}"
-    if [[ -z "$_df_cand" ]]; then
-        case "$file" in
-            *.gguf) _df_cand="${file%.gguf}-LiLiCorr.gguf" ;;
-            *)      _df_cand="" ;;
-        esac
+    DFLASH_SPEC_TYPE="draft-dflash"
+    # Candidate order: env override, prefix dflash-<stem>*.gguf beside the
+    # weights (Glimmer ships dflash-Muse-... beside Muse-...; the suffix-only
+    # probe never offered it), then the -LiLiCorr suffix. Name-matched only.
+    local -a _df_cands=()
+    [[ -n "${LLM_AUTOTUNE_DFLASH_DRAFT_MODEL:-}" ]] && _df_cands+=("$LLM_AUTOTUNE_DFLASH_DRAFT_MODEL")
+    if [[ "$file" == *.gguf && -n "${LLAMA_MODEL_DIR:-}" ]]; then
+        local _df_dir="${file%/*}"; [[ "$_df_dir" == "$file" ]] && _df_dir="."
+        local _df_stem="${file##*/}"; _df_stem="${_df_stem%.gguf}"
+        local _df_glob
+        for _df_glob in "$LLAMA_MODEL_DIR/$_df_dir/dflash-$_df_stem"*.gguf; do
+            [[ -f "$_df_glob" ]] && _df_cands+=("${_df_glob#"$LLAMA_MODEL_DIR"/}")
+        done
+        _df_cands+=("${file%.gguf}-LiLiCorr.gguf")
     fi
-    if [[ -n "$_df_cand" ]]; then
-        local _df_path=""
+    local _df_cand _df_path=""
+    for _df_cand in "${_df_cands[@]}"; do
         if [[ "$_df_cand" == /* ]]; then
             _df_path="$_df_cand"
         elif [[ -n "${LLAMA_MODEL_DIR:-}" && -f "$LLAMA_MODEL_DIR/$_df_cand" ]]; then
             _df_path="$LLAMA_MODEL_DIR/$_df_cand"
+        else
+            _df_path=""
         fi
-        if [[ -n "$_df_path" && -f "$_df_path" ]]; then
-            HAS_DFLASH=1
-            DFLASH_DRAFT_PATH="$_df_path"
-        fi
+        [[ -n "$_df_path" && -f "$_df_path" ]] && break
+        _df_path=""
+    done
+    if [[ -n "$_df_path" ]]; then
+        HAS_DFLASH=1
+        DFLASH_DRAFT_PATH="$_df_path"
+        case "${_df_path##*/}" in
+            dflash-*) DFLASH_SPEC_TYPE="draft-dflash2" ;;
+            *) ;; # suffix drafter keeps draft-dflash
+        esac
     fi
 
     local _probe="$_SELF_DIR/gguf_metadata_add.py"
@@ -2052,8 +2080,19 @@ _detect_mmproj_flag() {
     local _mmproj="${LLAMA_MMPROJ:-}" _mmdir _cand
     if [[ -z "$_mmproj" ]]; then
         _mmdir="$(dirname "$MODEL_PATH")"
-        for _cand in "$_mmdir"/mmproj-F16.gguf "$_mmdir"/mmproj-BF16.gguf \
-            "$_mmdir"/mmproj*.gguf; do
+        # Model-specific first, generic last — the serve builder's order.
+        # Generic-first certified with a different projector than serve
+        # launched in a shared directory.
+        local -a _mm_specific=() _mm_generic=()
+        for _cand in "$_mmdir"/*mmproj*.gguf; do
+            [[ -f "$_cand" ]] || continue
+            if [[ "${_cand##*/}" =~ ^mmproj-(BF16|F16|F32)\.gguf$ ]]; then
+                _mm_generic+=("$_cand")
+            else
+                _mm_specific+=("$_cand")
+            fi
+        done
+        for _cand in "${_mm_specific[@]}" "${_mm_generic[@]}"; do
             if [[ -f "$_cand" ]] && {
                 ! declare -F __model_mmproj_compatible >/dev/null 2>&1 \
                 || __model_mmproj_compatible "$MODEL_PATH" "$_cand"
@@ -2065,6 +2104,9 @@ _detect_mmproj_flag() {
     fi
     if [[ -n "$_mmproj" && -f "$_mmproj" ]]; then
         BENCH_MMPROJ_FLAG=(--mmproj "$_mmproj")
+        if [[ "${LLAMA_IMAGE_MAX_TOKENS:-}" =~ ^[0-9]+$ ]]; then
+            BENCH_MMPROJ_FLAG+=(--image-max-tokens "$LLAMA_IMAGE_MAX_TOKENS")
+        fi
         echo "  mmproj: $(basename "$_mmproj")"
     fi
 }
@@ -2243,7 +2285,9 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
         _kv_heads=$(cut -d'|' -f6 <<< "$_meta")
         _kv_dim=$(cut -d'|' -f7 <<< "$_meta")
         _kv_dim_src=$(cut -d'|' -f8 <<< "$_meta")
-        _kv_mb=$(__kv_mb_per_1k "${_n_layers:-0}" "${_kv_heads:-0}" "${_kv_dim:-0}")
+        _swa_win=$(cut -d'|' -f9 <<< "$_meta")
+        _swa_layers=$(cut -d'|' -f10 <<< "$_meta")
+        _kv_mb=$(__kv_mb_per_1k "${_n_layers:-0}" "${_kv_heads:-0}" "${_kv_dim:-0}" 1.06 "${_swa_layers:-0}")
         # Say whether the number IS geometry or the fallback constant.  The old line printed
         # "head_dim=0 -> 64.00 MiB/1k" as if derived, then warned it was not (v176).
         _kv_note=""
@@ -2265,6 +2309,17 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
         # is the geometry beside it, so the clamp now uses exactly the numbers a reader sees.
         __LLM_AUTOTUNE_KV_BUDGET_MB="${BUDGET:-}"
         __LLM_AUTOTUNE_KV_MB_PER_1K="${_kv_mb:-}"
+        # Fixed SWA term (v255): the marginal rate above prices only global
+        # layers; SWA layers hold window-sized KV whatever ctx is chosen, so
+        # the clamp subtracts that fixed MiB from the budget first.
+        __LLM_AUTOTUNE_KV_FIXED_MB=0
+        if [[ "${_swa_layers:-0}" =~ ^[0-9]+$ && "${_swa_win:-0}" =~ ^[0-9]+$ ]] \
+           && (( _swa_layers > 0 && _swa_win > 0 )) && declare -f __kv_mb_at_ctx &>/dev/null; then
+            __LLM_AUTOTUNE_KV_FIXED_MB=$(__kv_mb_at_ctx "$_swa_layers" \
+                "${_kv_heads:-0}" "${_kv_dim:-0}" 1.06 "$_swa_win" 0 0)
+            echo "  kv sliding-window: ${_swa_layers} SWA layers window ${_swa_win}" \
+                 "-> fixed ${__LLM_AUTOTUNE_KV_FIXED_MB} MiB + ${_kv_mb} MiB/1k marginal"
+        fi
         # BOTH DIRECTIONS OF THE FALLBACK, SAID.  A header without the two keys still gets the
         if [[ -n "$_kv_note" ]]; then
             _kv_missing=""
@@ -2485,7 +2540,12 @@ __autotune_ctx_by_kv() {
 # ceiling is not a floor.
 __autotune_clamp_ctx_by_kv() {
     local start="${1:-0}" max="${2:-0}" min="${3:-0}" ceil="" need=""
-    ceil=$(__autotune_ctx_by_kv "${__LLM_AUTOTUNE_KV_BUDGET_MB:-}" \
+    local _budget="${__LLM_AUTOTUNE_KV_BUDGET_MB:-}"
+    if [[ "$_budget" =~ ^[0-9]+$ && "${__LLM_AUTOTUNE_KV_FIXED_MB:-0}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        _budget=$(awk -v b="$_budget" -v f="${__LLM_AUTOTUNE_KV_FIXED_MB}" \
+            'BEGIN{ r = b - f; printf "%d", (r > 0 ? r : 0) }')
+    fi
+    ceil=$(__autotune_ctx_by_kv "$_budget" \
         "${__LLM_AUTOTUNE_KV_MB_PER_1K:-}") || ceil=""
     if [[ "$ceil" =~ ^[0-9]+$ ]] && (( ceil > 0 )) && (( max > ceil )); then
         need=$(awk -v k="${__LLM_AUTOTUNE_KV_MB_PER_1K}" -v c="$max" 'BEGIN{printf "%d", k*c/1024}')
@@ -2672,7 +2732,7 @@ _autotune_depth_confirm_advisory() {
             echo ""
             echo "  ── Depth confirmation (advisory, depths 0/8192) ──"
             AUTOTUNE_DEPTH_CONFIRM_NGL="${WIN_NGL:-}" \
-                __autotune_depth_confirm_finalists "$MODEL_FILE" \
+                __autotune_depth_confirm_finalists "${MODEL_PATH:-$MODEL_FILE}" \
                 "$LLM_STATE_DIR/autotune-depth-confirm.json" \
                 "${_dc_finalists[@]}" >/dev/null || _dc_rc=$?
             if (( _dc_rc == 0 )); then
@@ -4206,12 +4266,14 @@ _bench_spawn() {
                     spec_args+=(--spec-draft-device none)
                 fi
             fi
-        elif [[ "${BENCH_SPEC_TYPE:-off}" == "draft-dflash" ]]; then
+        elif [[ "${BENCH_SPEC_TYPE:-off}" == draft-dflash* \
+            || "${BENCH_SPEC_TYPE:-off}" == "draft-lilicorr" ]]; then
             # DECLARED per row (Wayne, 2026-11-23): the draft is a SEPARATE GGUF held ON THE
             # DEVICE at --spec-draft-ngl 999.  It is never given --spec-draft-device none:
             # Wayne's rule is that no part of a model runs on the CPU, and a CPU draft would
             # also defeat the point at ~1 GiB of weights per draft step.
-            spec_args=(--spec-type draft-dflash --spec-draft-n-max "${BENCH_SPEC_N_MAX:-5}")
+            spec_args=(--spec-type "$BENCH_SPEC_TYPE" \
+                --spec-draft-n-max "${BENCH_SPEC_N_MAX:-15}" --spec-draft-backend-sampling)
             if [[ -n "${BENCH_SPEC_DRAFT_MODEL:-}" ]]; then
                 spec_args+=(--spec-draft-model "$BENCH_SPEC_DRAFT_MODEL")
                 if [[ "${BENCH_SPEC_NGL:-0}" =~ ^[0-9]+$ ]] && (( BENCH_SPEC_NGL > 0 )); then
@@ -6671,7 +6733,7 @@ WIN_SPEC_N_MAX=""; WIN_SPEC_NGL=""; WIN_SPEC_ACCEPT_LEN=""
 WIN_ENGRAM=""
 BENCH_ENGRAM="on"
 SPEC_N_MAX_LIST=${LLM_AUTOTUNE_SPEC_N_MAX_LIST:-"4 8 16 32"}
-DFLASH_N_MAX_LIST=${LLM_AUTOTUNE_DFLASH_N_MAX_LIST:-"4 5 8 16"}
+DFLASH_N_MAX_LIST=${LLM_AUTOTUNE_DFLASH_N_MAX_LIST:-"4 5 8 15 16"}
 # MTP's ladder is 2/3/4/8, not 4/8/16/32: the head proposes a few tokens ahead, and its
 # default in llama.cpp and NVIDIA's RTX Spark recipe is 3.
 MTP_N_MAX_LIST=${LLM_AUTOTUNE_MTP_N_MAX_LIST:-"2 3 4 8"}
@@ -6764,7 +6826,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # the ngram baseline (and draft-mtp where the row also has that head) rather than
     # assumed.  Cross-seam gap measured 2026-11-23: the argv branch alone was unreachable
     # because this list never named the type.
-    [[ "${HAS_DFLASH:-0}" == "1" ]] && _sb_types="${_sb_types:+$_sb_types }draft-dflash"
+    [[ "${HAS_DFLASH:-0}" == "1" ]] && _sb_types="${_sb_types:+$_sb_types }${DFLASH_SPEC_TYPE:-draft-dflash}"
     echo "  ── Phase 5a: spec-decode sweep (${_sb_types:-none viable}) ──"
     echo "  -------------------------------------"
     _sb_best_tps=$(awk -v b="${BEST_TPS:-0}" -v g="${SPEC_MIN_GAIN_PCT:-5}" 'BEGIN{
@@ -6818,7 +6880,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             if [[ "$_sb_type" == "draft-mtp" && -n "${MTP_DRAFT_PATH:-}" ]]; then
                 BENCH_SPEC_DRAFT_MODEL="$MTP_DRAFT_PATH"
                 BENCH_SPEC_NGL="${MTP_DRAFT_NGL:-}"
-            elif [[ "$_sb_type" == "draft-dflash" && "${HAS_DFLASH:-0}" == "1" ]]; then
+            elif [[ ( "$_sb_type" == draft-dflash* || "$_sb_type" == "draft-lilicorr" ) \
+                && "${HAS_DFLASH:-0}" == "1" ]]; then
                 BENCH_SPEC_DRAFT_MODEL="$DFLASH_DRAFT_PATH"
                 BENCH_SPEC_NGL="999"
             else
@@ -6878,7 +6941,10 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                         WIN_SPEC_NGL="${MTP_DRAFT_NGL:-}"
                     elif [[ "$_sb_type" == "draft-dflash" ]]; then
                         if [[ -n "${DFLASH_DRAFT_PATH:-}" ]]; then
-                            WIN_SPEC_DRAFT_MODEL="$(basename "$DFLASH_DRAFT_PATH")"
+                            # Relative to the model store, like the row file
+                            # column: basename lost muse-glimmer-1.5-30b/ and
+                            # serve resolved against the store root only.
+                            WIN_SPEC_DRAFT_MODEL="${DFLASH_DRAFT_PATH#"$LLAMA_MODEL_DIR"/}"
                             WIN_SPEC_DRAFT_PATH="$DFLASH_DRAFT_PATH"
                             WIN_SPEC_NGL="999"
                         fi
@@ -7055,7 +7121,7 @@ __autotune_engram_off_footprint() {
     _bpe_v=$(__autotune_kv_bytes_per_element "$_kv_v")
     _bpe="$_bpe_k"
     if awk -v a="$_bpe_v" -v b="$_bpe_k" 'BEGIN{exit !(a+0 > b+0)}'; then _bpe="$_bpe_v"; fi
-    _per_1k=$(__kv_mb_per_1k "$_layers" "${_kv_heads:-0}" "${_kv_dim:-0}" "$_bpe")
+    _per_1k=$(__kv_mb_per_1k "$_layers" "${_kv_heads:-0}" "${_kv_dim:-0}" "$_bpe" "${_swa_layers:-0}")
     [[ "$_per_1k" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
     _kv_mib=$(awk -v p="$_per_1k" -v c="$_ctx" 'BEGIN{printf "%d", p * c / 1000}')
     [[ "$_kv_mib" =~ ^[0-9]+$ ]] || return 1
@@ -7424,8 +7490,9 @@ ttft_probe() {
                     spec_args+=(--spec-draft-device none)
                 fi
             fi
-        elif [[ "${WIN_SPEC_TYPE:-}" == "draft-dflash" ]]; then
-            spec_args=(--spec-type draft-dflash --spec-draft-n-max "${WIN_SPEC_N_MAX:-5}")
+        elif [[ "${WIN_SPEC_TYPE:-}" == draft-dflash* \
+            || "${WIN_SPEC_TYPE:-}" == "draft-lilicorr" ]]; then
+            spec_args=(--spec-type "$WIN_SPEC_TYPE" --spec-draft-n-max "${WIN_SPEC_N_MAX:-15}")
             if [[ -n "${WIN_SPEC_DRAFT_PATH:-}" ]]; then
                 spec_args+=(--spec-draft-model "$WIN_SPEC_DRAFT_PATH" --spec-draft-backend-sampling)
                 spec_args+=(--spec-draft-ngl "${WIN_SPEC_NGL:-999}")

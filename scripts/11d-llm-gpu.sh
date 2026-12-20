@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 71
+# Module Version: 72
+#   v72 (2026-12-20): __gguf_metadata never invents a 4096 window: unknown ctx
+#     reads 0, exact <arch>.* keys outrank nested candidates (nextn/rope), the
+#     header window grows to 1 MiB, early break requires ctx seen, and fields
+#     9/10 carry sliding_window + SWA layer count for KV pricing. Glimmer
+#     scanned 4k/4k against a 1048576 window. __spec_launch_flags also names
+#     draft-dflash2/draft-lilicorr and defaults dflash-family n_max to 15.
 #   v71 (2026-12-19): __gguf_metadata derives head_dim as
 #     embedding_length / attention.head_count when attention.key_length is
 #     absent (llama.cpp default), reporting source in field 8.  Dell model 10
@@ -1571,15 +1577,18 @@ function gpu-check() {
 
 # ---------------------------------------------------------------------------
 # __gguf_metadata — Extract key metadata from a GGUF file header.
-# Outputs: name|architecture|block_count|context_length|file_type|kv_heads|head_dim|head_dim_source
+# Outputs: name|arch|blocks|ctx|file_type|kv_heads|head_dim|src|swa_win|swa_layers
 # Uses dd+awk to parse GGUF binary format (pure bash, no python dependency).
-# Reads first 256KB — sufficient for all KV metadata in any GGUF file.
+# Reads first 1 MiB (TAC_GGUF_HEADER_BYTES): a chat template or tokenizer
+# string ahead of the arch keys overflowed the old 256 KiB window and every
+# field after it silently read as a default. Unknown ctx is 0, never 4096:
+# a plausible invented window capped scan and autotune alike (Glimmer 4k/4k).
 # ---------------------------------------------------------------------------
 function __gguf_metadata() {
     local fpath="$1" fname
     fname=$(basename "$fpath" .gguf)
     # swallow-ok: unreadable GGUF file produces empty stream cleanly
-    dd if="$fpath" bs=262144 count=1 2>/dev/null | od -A n -t u1 -v | \
+    dd if="$fpath" bs="${TAC_GGUF_HEADER_BYTES:-1048576}" count=1 2>/dev/null | od -A n -t u1 -v | \
     awk -v fname="$fname" '
     #-------------------------------------------------------------------
     # GGUF binary parser (pure awk).
@@ -1602,10 +1611,12 @@ function __gguf_metadata() {
         # Magic + sanity: no valid GGUF has more than 10000 metadata keys;
         # corrupted/truncated files could have garbage nkv causing OOB reads.
         if (n < 24 || b[0] != 71 || b[1] != 71 || b[2] != 85 || b[3] != 70 || nkv > 10000 || nkv < 0) {
-            print fname "|unknown|0|4096|0|0|0|unknown"; exit
+            print fname "|unknown|0|0|0|0|0|unknown|0|0"; exit
         }
         # --- Defaults (overwritten if keys are found) ---
-        name = fname; arch = "unknown"; blocks = 0; ctx = 4096; ftype = 0
+        name = fname; arch = "unknown"; blocks = 0; ctx = 0; ftype = 0
+        ctx_cand = 0; blocks_cand = 0; emb_cand = 0; heads_cand = 0
+        swa_win = 0; swa_layers = 0; swa_pat_n = 0
         # KV GEOMETRY (fields 6 and 7, added 2026-11-03).  0 = not present in the header,
         # which is the signal for __kv_mb_per_1k to fall back to its old shape-agnostic
         # constant rather than compute from a half-read geometry.
@@ -1643,7 +1654,13 @@ function __gguf_metadata() {
                 if (off + ew > n) break
                 val = u32(off); off += ew
                 if (key == "general.file_type")  { ftype  = val; found++ }
-                if (key ~ /block_count/)         { blocks = val; found++ }
+                # Exact <arch>.block_count only: unanchored /block_count/ also
+                # matched <arch>.nextn.block_count (last-wins), inflating the
+                # early-break count and replacing the layer count with the
+                # draft head. A non-nextn candidate is kept only until the
+                # exact key (arch may be read after it) settles the value.
+                if (arch != "unknown" && key == arch ".block_count") { blocks = val; found++ }
+                else if (key ~ /\.block_count$/ && key !~ /nextn/) blocks_cand = val
                 # Anchored, because unanchored this also matched
                 # phi3.rope.scaling.original_context_length (the LongRoPE original
                 # window, 4096) and — that key being written AFTER
@@ -1651,15 +1668,20 @@ function __gguf_metadata() {
                 # the real 131072 with 4096 for the whole phi3 family (found
                 # 2026-09-16: those rows reported a 4096 window, so their ctx
                 # estimates and KV-math ceilings were capped at 4096 too).
-                if (key ~ /^[A-Za-z0-9_-]+\.context_length$/ || key == "general.context_length") { ctx = val; found++ }
+                if ((arch != "unknown" && key == arch ".context_length") \
+                    || key == "general.context_length") { ctx = val; found++ }
+                else if (key ~ /\.context_length$/ && key !~ /rope/ && key !~ /original_/) ctx_cand = val
+                if (key ~ /\.attention\.sliding_window$/ && val > 0) swa_win = val
                 # KV GEOMETRY — scalar form (many archs write these as one u32).
                 # llama.cpp default head size when key_length is absent:
                 # embedding_length / attention.head_count.  Anchored so
                 # head_count_kv can never match head_count.
                 if (key ~ /head_count_kv$/) kvh = val
                 if (key ~ /key_length$/ && val > 0) { kdim = val; kdim_src = "explicit" }
-                if (key ~ /^[A-Za-z0-9_-]+\.embedding_length$/) emb = val
-                if (key ~ /^[A-Za-z0-9_-]+\.attention\.head_count$/) heads = val
+                if (arch != "unknown" && key == arch ".embedding_length") emb = val
+                else if (key ~ /\.embedding_length$/) emb_cand = val
+                if (arch != "unknown" && key == arch ".attention.head_count") heads = val
+                else if (key ~ /\.attention\.head_count$/) heads_cand = val
             }
             # -- Type 6: FLOAT32 (4 bytes) --
             else if (vt == 6) { off += 4 }
@@ -1688,9 +1710,14 @@ function __gguf_metadata() {
                         if (sk > 0) { kvh = (nz == al) ? u32(off) : int((sk + al - 1) / al); if (kvh < 1) kvh = 1 }
                     }
                     # First positive element wins for the scalar geometry keys.
+                    if (key ~ /\.attention\.sliding_window_pattern$/) {
+                        swa_layers = 0; swa_pat_n = al
+                        for (a = 0; a < al && (off + (a + 1) * ew) <= n; a++)
+                            if (u32(off + a * ew) > 0) swa_layers++
+                    }
                     tgt = (key ~ /\.attention\.key_length$/) ? "kdim" : \
-                          (key ~ /^[A-Za-z0-9_-]+\.embedding_length$/) ? "emb" : \
-                          (key ~ /^[A-Za-z0-9_-]+\.attention\.head_count$/) ? "heads" : ""
+                          (key ~ /\.embedding_length$/) ? "emb" : \
+                          (key ~ /\.attention\.head_count$/) ? "heads" : ""
                     if (tgt != "") for (a = 0; a < al && (off + (a + 1) * ew) <= n; a++) {
                         ev = u32(off + a * ew)
                         if (ev > 0) {
@@ -1699,6 +1726,10 @@ function __gguf_metadata() {
                             break
                         }
                     }
+                }
+                if ((at == 0 || at == 1 || at == 7) && key ~ /\.attention\.sliding_window_pattern$/) {
+                    swa_layers = 0; swa_pat_n = al
+                    for (a = 0; a < al && off + a < n; a++) if (b[off + a] > 0) swa_layers++
                 }
                 if      (at == 0 || at == 1 || at == 7)          off += al
                 else if (at == 2 || at == 3)                     off += al * 2
@@ -1710,14 +1741,22 @@ function __gguf_metadata() {
                 else break  # unknown element type - bail
             }
             else break  # unknown value type - bail
-            # Only an EXPLICIT key_length may stop the walk early: with it
-            # absent, embedding_length/head_count may not have been read yet,
-            # and an explicit key later in the header must outrank a derived
-            # value, so the derived case walks the remaining pairs.
-            if (found >= 5 && kvh > 0 && kdim_src == "explicit") break
+            # No early break (v72): it fired before sliding_window keys on
+            # Glimmer-shaped headers and before context_length when a nextn
+            # block_count inflated the count. The KV section is bounded by
+            # the header window; walking it whole is the honest price.
         }
+        if (ctx == 0) ctx = ctx_cand
+        if (blocks == 0) blocks = blocks_cand
+        if (emb == 0) emb = emb_cand
+        if (heads == 0) heads = heads_cand
         if (kdim == 0 && emb > 0 && heads > 0 && emb % heads == 0) { kdim = emb / heads; kdim_src = "derived" }
-        print name "|" arch "|" blocks "|" ctx "|" ftype "|" kvh "|" kdim "|" kdim_src
+        # A pattern shorter than the block count repeats (Glimmer writes
+        # [T,T,T,F] x13 or the full 52); scale a repeating pattern to blocks.
+        if (swa_pat_n > 0 && blocks > swa_pat_n && blocks % swa_pat_n == 0)
+            swa_layers = swa_layers * (blocks / swa_pat_n)
+        if (swa_win == 0) swa_layers = 0
+        print name "|" arch "|" blocks "|" ctx "|" ftype "|" kvh "|" kdim "|" kdim_src "|" swa_win "|" swa_layers
     }'
 }
 
@@ -2210,13 +2249,29 @@ function __spec_launch_flags() {
     local _ngram="${LLM_SPECULATIVE_NGRAM:-0}"
     [[ "$_ngram" =~ ^[0-9]+$ ]] || _ngram=0
 
-    [[ -n "$_draft" || "$_type" == "ngram" || "$_type" == "draft-mtp" \
-        || "$_type" == "draft-dflash" || $_ngram -gt 0 ]] || return 0
-    if [[ "$_type" == "draft-dflash" && -z "$_draft" ]]
+    # One spec-type table, stated once: model-based draft types need a draft
+    # file and a named --spec-type; dflash-family defaults n_max to 15 (the
+    # measured Glimmer optimum), not llama.cpp's 3. draft-dflash2 and
+    # draft-lilicorr were missing, so a Glimmer drafter row launched typeless
+    # with no backend sampling and the server guessed the draft type.
+    local _needs_draft=0 _default_n_max=0
+    case "$_type" in
+        draft-simple|draft-eagle3|draft-mtp|draft-dspark) _needs_draft=1 ;;
+        draft-dflash|draft-dflash2|draft-lilicorr) _needs_draft=1; _default_n_max=15 ;;
+        *) ;; # ngram/unknown handled by the guards below
+    esac
+    [[ -n "$_draft" || "$_type" == "ngram" || $_needs_draft -eq 1 || $_ngram -gt 0 ]] || return 0
+    if [[ $_needs_draft -eq 1 && -z "$_draft" && "$_type" != "draft-mtp" ]]
     then
-        warn "spec-decode: draft-dflash requires spec_draft_model — ignoring"
+        warn "spec-decode: $_type requires spec_draft_model — ignoring"
         return 0
     fi
+    if [[ -n "$_type" && "$_type" != "ngram" && $_needs_draft -eq 0 ]]
+    then
+        warn "spec-decode: unknown spec_type $_type — not launching a typeless draft"
+        return 0
+    fi
+    (( _n_max > 0 )) || _n_max=$_default_n_max
 
     if [[ -n "$_draft" ]]
     then
@@ -2257,24 +2312,15 @@ function __spec_launch_flags() {
     # with no type at all and llama-server fell back to its own default — the row's
     # value was read and then silently dropped.  Measured 2026-11-09: the adopted
     # Qwen3.8-27B DFlash arm named the type explicitly, so the row must reproduce it.
-    case "$_type" in
-        '' | ngram) ;;
-        draft-simple | draft-eagle3 | draft-mtp | draft-dflash | draft-dspark)
-            printf '%s\n' "--spec-type" "$_type"
-            # Backend sampling is what the measured DFlash arm ran and what a
-            # model-based drafter expects; LLM_SPEC_DRAFT_BACKEND_SAMPLING=0 disables
-            # it.  ngram drafting has no sampler of its own, so it is not emitted there.
-            case "${LLM_SPEC_DRAFT_BACKEND_SAMPLING:-1}" in
-                0 | false | FALSE | no | NO | off | OFF) ;;
-                *) printf '%s\n' "--spec-draft-backend-sampling" ;;
-            esac
-            ;;
-        *)
-            # stdout is the flag stream (mapfile at the caller), so the note goes through
-            # this file's warn helper; a hand-written >&2 here raises §18.3 10.7.
-            warn "spec-decode: unknown spec_type $_type ignored"
-            ;;
-    esac
+    if (( _needs_draft == 1 ))
+    then
+        printf '%s\n' "--spec-type" "$_type"
+        # Backend sampling: what the measured DFlash arm ran; =0 disables.
+        case "${LLM_SPEC_DRAFT_BACKEND_SAMPLING:-1}" in
+            0 | false | FALSE | no | NO | off | OFF) ;;
+            *) printf '%s\n' "--spec-draft-backend-sampling" ;;
+        esac
+    fi
 }
 
 # __llm_engram_detect <model_path> — 0 when the model carries a per-layer token

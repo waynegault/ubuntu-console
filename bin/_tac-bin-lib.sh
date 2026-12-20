@@ -16,7 +16,8 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 66
+# Module Version: 67
+#   v67 (2026-12-20): inherit live ancestor clean-room ownership token.
 #   v61 (2026-12-19): suspend acquire is re-entrant for its own pid —
 #     refreshing an own-shell serve marker instead of refusing it.
 #   v59 (2026-12-18): suspend marker records pid, /proc start-time, purpose
@@ -1094,7 +1095,18 @@ _TAC_CLEANROOM_RUNNERS_STOPPED=()
 _TAC_CLEANROOM_RUNNERS_HELD=()
 _TAC_CLEANROOM_RUNNERS_BUSY=()
 _TAC_CLEANROOM_FLEET_SWITCHED=0
-_TAC_CLEANROOM_ENTERED=0
+# Inherit a live ancestor clean-room: entered=1 without owning its holds,
+# so child rows neither re-park nor release the parent's runner hold.
+# swallow-ok: dead owner means not inherited
+if [[ "${TAC_CLEANROOM_OWNER_PID:-}" =~ ^[0-9]+$ ]] && kill -0 "$TAC_CLEANROOM_OWNER_PID" 2>/dev/null \
+    && [[ "$TAC_CLEANROOM_OWNER_PID" != "$$" ]]
+then
+    _TAC_CLEANROOM_ENTERED=1
+    _TAC_CLEANROOM_INHERITED=1
+else
+    _TAC_CLEANROOM_ENTERED=0
+    _TAC_CLEANROOM_INHERITED=0
+fi
 _TAC_CLEANROOM_REPO=""
 _TAC_CLEANROOM_LOG=""
 _TAC_CLEANROOM_QUIET=0

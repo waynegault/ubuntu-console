@@ -6,7 +6,9 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-20): ownership token exported on enter; a child row must
+#     not release the parent clean-room runner hold mid-batch (F1).
 #   v4 (2026-12-18): TAC_WINDOW_PURPOSE=serve (model use) is serving, not a
 #     measurement row: skip CI gate and runner hold/refusal, keep suspend,
 #     tenant/lane stand-down and drain. Smoke/bench keep every gate.
@@ -291,6 +293,7 @@ _tac_cleanroom_enter() {
     fi
 
     _TAC_CLEANROOM_ENTERED=1
+    export TAC_CLEANROOM_OWNER_PID="$$"
 
     _tac_cleanroom_switch_fleet "$_lane"
 
@@ -382,7 +385,11 @@ _tac_cleanroom_restore() {
     if (( ${#_TAC_CLEANROOM_RUNNERS_STOPPED[@]} > 0 )); then _owed=1; fi
     if (( ${#_TAC_CLEANROOM_RUNNERS_HELD[@]} > 0 )); then _owed=1; fi
     (( _owed == 1 )) || return 0
+    # Inherited clean-room: the ancestor owns every hold; releasing here
+    # would let queued CI start beside the next row.
+    if [[ "${_TAC_CLEANROOM_INHERITED:-0}" == "1" ]]; then return 0; fi
     _TAC_CLEANROOM_ENTERED=0
+    unset TAC_CLEANROOM_OWNER_PID
     local _w _t _r _rscope _runit
     for _w in "${_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]:-}"; do
         [[ -n "$_w" ]] || continue

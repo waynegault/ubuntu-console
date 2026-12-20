@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 67
+# Module Version: 68
+#   v68 (2026-12-20): KV pricing knows sliding-window layers. Glimmer is
+#     39 SWA (window 2048) + 13 global; pricing all 52 at full ctx overstates
+#     KV ~4x at large ctx and clamps MAX_CTX far below the real ceiling.
+#     __kv_mb_per_1k gains swa args (marginal global-layer rate) and
+#     __kv_mb_at_ctx prices the fixed SWA term exactly.
 #   v67 (2026-12-19): __autotune_split_shards_missing / __autotune_split_refusal — the shards
 #     a split GGUF's own -NNNNN-of-NNNNN name requires and its directory does not hold
 #     (AUTOTUNE-SHARD-001, PR #3 updated onto current main; suite renumbered 91 -> 112).
@@ -1475,9 +1480,15 @@ function __autotune_staging_fits() {
 # ---------------------------------------------------------------------------
 function __kv_mb_per_1k() {
     local n_layers="${1:-0}" kv_heads="${2:-0}" head_dim="${3:-0}" bpe="${4:-1.06}"
+    local swa_layers="${5:-0}"
     [[ "$n_layers" =~ ^[0-9]+$ ]] || n_layers=0
     [[ "$kv_heads" =~ ^[0-9]+$ ]] || kv_heads=0
     [[ "$head_dim" =~ ^[0-9]+$ ]] || head_dim=0
+    [[ "$swa_layers" =~ ^[0-9]+$ ]] || swa_layers=0
+    # Marginal rate: SWA layers stop growing at their window, so only the
+    # global layers price each extra 1k. The fixed SWA term is priced by
+    # __kv_mb_at_ctx and subtracted from the budget by the ctx clamp.
+    (( swa_layers > 0 && swa_layers < n_layers )) && n_layers=$((n_layers - swa_layers))
     # Mirror of the "one budget, two pools" defect this closes (card bf92711c): the old
     # constant was n_layers * 2.0 MiB per 1k tokens REGARDLESS of KV width — no KV heads,
     # no head dimension, no dtype.  For a GQA model with 8 KV heads the real cost is far
@@ -1497,6 +1508,24 @@ function __kv_mb_per_1k() {
     else
         echo "48.0"
     fi
+}
+
+
+# __kv_mb_at_ctx <layers> <kv_heads> <head_dim> <bpe> <ctx> <swa_layers> <swa_window>
+# Exact KV MiB at a context: global layers scale with ctx, SWA layers with
+# min(ctx, window). Unknown geometry prints 0 (no arithmetic, no verdict).
+function __kv_mb_at_ctx() {
+    local L="${1:-0}" h="${2:-0}" d="${3:-0}" bpe="${4:-1.06}" ctx="${5:-0}"
+    local swa="${6:-0}" win="${7:-0}"
+    [[ "$L" =~ ^[0-9]+$ && "$h" =~ ^[0-9]+$ && "$d" =~ ^[0-9]+$ ]] || { echo "0"; return 0; }
+    [[ "$ctx" =~ ^[0-9]+$ ]] || ctx=0
+    [[ "$swa" =~ ^[0-9]+$ ]] || swa=0
+    [[ "$win" =~ ^[0-9]+$ ]] || win=0
+    (( L > 0 && h > 0 && d > 0 )) || { echo "0"; return 0; }
+    (( swa > L )) && swa=$L
+    awk -v L="$L" -v h="$h" -v d="$d" -v b="$bpe" -v c="$ctx" -v s="$swa" -v w="$win" \
+        'BEGIN{ sw = (w > 0 && c > w) ? w : c;
+                printf "%.2f", (((L - s) * c + s * sw) * 2 * h * d * b) / 1048576 }'
 }
 
 # ---------------------------------------------------------------------------

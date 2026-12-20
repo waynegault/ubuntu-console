@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 51
+# Module Version: 52
+#   v52 (2026-12-20): cycle preflight refuses/arms when remaining cycles
+#     are below one row minimum (AUTOTUNE_ROW_CYCLES_MIN, default 13), not
+#     only at/over budget — ledger 50/60 entered clean-room then halted.
 #   v49 (2026-12-19): heavy-job entry is class-aware — pass through only
 #     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
 #     inside batch/serve it re-execs through `heavy-job --class measure`,
@@ -283,8 +286,13 @@ RESTART_TOOL="${TAC_RESUME_RESTART_TOOL:-$REPO/bin/wsl-restart.sh}"
 # whose store moved off ~/.llm, or whose CUDA lane is not the old box's, names its
 # own).  01-constants exports LLM_REGISTRY / LLM_STATE_DIR / LLAMA_MODEL_DIR /
 # LLAMA_CUDA_LANE_UNIT from the profile, so the children inherit the same paths.
+_lane_preset="${LLAMA_CUDA_LANE_UNIT:-${TAC_HOST_PRIMARY_LANE:-}}"
 # shellcheck source=01-constants.sh
 source "$REPO/scripts/01-constants.sh"
+# A lane named by the operator/test outranks an empty profile answer:
+# 01-constants overwrites the variable even when no profile matched, which
+# refused every hermetic run on a profile-less box despite the explicit lane.
+[[ -n "$_lane_preset" && -z "${LLAMA_CUDA_LANE_UNIT:-}" ]] && LLAMA_CUDA_LANE_UNIT="$_lane_preset"
 REGISTRY="${LLM_REGISTRY:-$HOME/.llm/models.conf}"
 SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
 # A .basalt pack named explicitly is refused, not honoured: unlike a retired
@@ -498,10 +506,16 @@ if [[ -r "$_ledger_file" ]]; then
     _ledger_now=$(< "$_ledger_file")
 fi
 [[ "$_ledger_now" =~ ^[0-9]+$ ]] || _ledger_now=0
-if (( _ledger_now >= ${CUDA_CYCLE_BUDGET:-60} )); then
+_cycle_budget="${CUDA_CYCLE_BUDGET:-60}"
+[[ "$_cycle_budget" =~ ^[0-9]+$ ]] || _cycle_budget=60
+_row_cycles_min="${AUTOTUNE_ROW_CYCLES_MIN:-13}"
+[[ "$_row_cycles_min" =~ ^[0-9]+$ ]] || _row_cycles_min=13
+_cycles_left=$(( _cycle_budget - _ledger_now ))
+if (( _cycles_left < _row_cycles_min )); then
     {
-        echo "=== PRE-FLIGHT: the CUDA cycle ledger reads ${_ledger_now} (budget ${CUDA_CYCLE_BUDGET:-60}) —"
-        echo "    this boot's measuring is done.  Nothing was stood down and nothing was measured."
+        echo "=== PRE-FLIGHT: the CUDA cycle ledger reads ${_ledger_now} (budget ${_cycle_budget}) —"
+        echo "    ${_cycles_left} cycle(s) left, below the ${_row_cycles_min} a row needs minimum."
+        echo "    Nothing was stood down and nothing was measured."
     } | tee -a "$LOG"
     _tac_suspend_release "$SUSPEND"
     # NOT `exit 4` here: the arm at the foot of this file is the one place that decides

@@ -35,6 +35,7 @@ TYPE_U64 = 10
 TYPE_STRING = 8
 TYPE_ARRAY = 9
 TYPE_F32 = 6
+TYPE_BOOL = 7
 
 # ggml tensor type ids the fixtures use: F32 = 0, F16 = 1.
 GGML_F32 = 0
@@ -189,6 +190,52 @@ CASES = {
         ("llama.context_length", TYPE_U32, 8192),
         ("split.count", TYPE_U32, 3),
     ],
+
+    # Glimmer shape (2026-12-20): 52 blocks, 39 SWA (window 2048, pattern
+    # [T,T,T,F] repeating) + 13 global, 2 KV heads, head_dim 128, ctx 1M.
+    # Scanned 4k/4k on the ASUS; every field here must survive the parser.
+    "glimmer-like": [
+        ("general.architecture", TYPE_STRING, "muse-glimmer"),
+        ("general.name", TYPE_STRING, "Muse Glimmer Fixture"),
+        ("general.file_type", TYPE_U32, 15),
+        ("muse-glimmer.block_count", TYPE_U32, 52),
+        ("muse-glimmer.context_length", TYPE_U32, 1048576),
+        ("muse-glimmer.embedding_length", TYPE_U32, 6656),
+        ("muse-glimmer.attention.head_count", TYPE_U32, 32),
+        ("muse-glimmer.attention.head_count_kv", TYPE_U32, 2),
+        ("muse-glimmer.attention.key_length", TYPE_U32, 128),
+        ("muse-glimmer.attention.sliding_window", TYPE_U32, 2048),
+        ("muse-glimmer.attention.sliding_window_pattern", TYPE_ARRAY,
+         [True, True, True, False] * 13),
+    ],
+    # Dotted architecture prefix: exact-arch matching must still find ctx.
+    "dotted-arch": [
+        ("general.architecture", TYPE_STRING, "muse.glimmer"),
+        ("muse.glimmer.block_count", TYPE_U32, 52),
+        ("muse.glimmer.context_length", TYPE_U32, 1048576),
+        ("muse.glimmer.attention.head_count_kv", TYPE_U32, 2),
+        ("muse.glimmer.attention.key_length", TYPE_U32, 128),
+    ],
+    # nextn draft-head block_count after the real one must not replace it,
+    # and must not trip the early break before context_length is read.
+    "nextn-block": [
+        ("general.architecture", TYPE_STRING, "qwen4"),
+        ("general.name", TYPE_STRING, "Nextn Fixture"),
+        ("general.file_type", TYPE_U32, 15),
+        ("qwen4.block_count", TYPE_U32, 48),
+        ("qwen4.attention.head_count_kv", TYPE_U32, 4),
+        ("qwen4.attention.key_length", TYPE_U32, 128),
+        ("qwen4.nextn.block_count", TYPE_U32, 1),
+        ("qwen4.context_length", TYPE_U32, 262144),
+    ],
+    # A >256 KiB chat template ahead of the arch keys overflowed the old
+    # header window; ctx/blocks after it must still parse.
+    "big-template": [
+        ("general.architecture", TYPE_STRING, "llama"),
+        ("tokenizer.chat_template", TYPE_STRING, "x" * 300000),
+        ("llama.block_count", TYPE_U32, 32),
+        ("llama.context_length", TYPE_U32, 131072),
+    ],
 }
 
 # How many physical blk.<N>.attn_q.weight tensors each layout case actually writes.
@@ -214,8 +261,13 @@ def encode(key, vtype, value):
     elif vtype == TYPE_ARRAY:
         # GGUF array: element type (u32), count (u64), then the elements.  The parser reads
         # element 0 for the KV geometry and skips the rest by element width.
-        out += struct.pack("<I", TYPE_U32) + struct.pack("<Q", len(value))
-        out += b"".join(struct.pack("<I", v) for v in value)
+        # A list of bools encodes as a BOOL array (sliding_window_pattern).
+        if value and isinstance(value[0], bool):
+            out += struct.pack("<I", TYPE_BOOL) + struct.pack("<Q", len(value))
+            out += bytes(1 if v else 0 for v in value)
+        else:
+            out += struct.pack("<I", TYPE_U32) + struct.pack("<Q", len(value))
+            out += b"".join(struct.pack("<I", v) for v in value)
     else:
         raise ValueError(f"unsupported fixture type {vtype}")
     return out

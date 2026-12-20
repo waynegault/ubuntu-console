@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 223
+# Module Version: 224
+#   v224 (2026-12-20): dispatch partitions GGUF/Basalt rows for autotune
+#     and bench (mixed lists dropped rows; autotune all never reached the
+#     Basalt row), eval refuses Basalt instead of autotuning it, model use
+#     validates its flags and consumes TAC_CTX_SIZE exactly once, scan
+#     repairs a ctx capped at a bogus 4096 gguf_ctx, list shows unknown ctx
+#     as -, mmproj glob matches *mmproj*.gguf, Glimmer reads as vision, and
+#     LLAMA_IMAGE_MAX_TOKENS reaches the serve argv.
 #   v223 (2026-12-19): already-active ctx check runs BEFORE the lock
 #     preflight, and the preflight exempts our own lane's serve lock —
 #     `model use 5 --ctx-size 65536` while serving 32768 refused BUSY
@@ -1674,6 +1681,10 @@ function __model_basalt_autotune() {
     local _state="${LLM_STATE_DIR:-$HOME/.llm}"; mkdir -p "$_state"
     local _record="$_state/basalt-autotune-${_num}.json"
     [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    if [[ "${TAC_CTX_SIZE:-}" =~ ^[0-9]+$ ]] && (( TAC_CTX_SIZE > 0 ))
+    then
+        _ctx="$TAC_CTX_SIZE"
+    fi
     __tac_info "Basalt" \
         "[autotuning #${_num} ${_name}: KV sweep at ctx ${_ctx}, depth 0/8192]" \
         "$C_Highlight"
@@ -1981,11 +1992,38 @@ function __model_scan() {
         fi
         local quant_cache="${quant}/${kv_k}/${kv_v}"
 
+        # Fresh-row spec discovery: a sibling dflash-*/mtp-* head shipped with
+        # the weights is declared on the row at scan, so first activation
+        # attaches it instead of silently serving without the draft.
+        if [[ -z "${prev_spec_type:-}" ]]
+        then
+            local _spec_dir="${rel%/*}"; [[ "$_spec_dir" == "$rel" ]] && _spec_dir="."
+            local _spec_cand
+            for _spec_cand in "$LLAMA_MODEL_DIR/$_spec_dir"/dflash-*.gguf \
+                              "$LLAMA_MODEL_DIR/$_spec_dir"/mtp-*.gguf
+            do
+                [[ -f "$_spec_cand" ]] || continue
+                prev_spec_draft_model="${_spec_cand#"$LLAMA_MODEL_DIR"/}"
+                case "${_spec_cand##*/}" in
+                    dflash-*) prev_spec_type="draft-dflash2"; prev_spec_n_max="15" ;;
+                    *) prev_spec_type="draft-mtp" ;;
+                esac
+                break
+            done
+        fi
         # Preserve autotuned ctx: use prev_ctx instead of fresh calc when autotuned
         local _final_ctx="$ctx"
         if [[ "$prev_autotuned" == "yes" ]] && [[ -n "${_pctx:-}" ]] && (( _pctx > 0 ))
         then
             _final_ctx="$_pctx"
+        fi
+        # Repair a ctx capped at the old parser's invented 4096 window: prev
+        # gguf_ctx and prev ctx both 4096 while the header now declares more
+        # means the row was capped by the parser, not measured there.
+        if [[ "${_pgguf:-}" == "4096" && "${_pctx:-}" == "4096" ]] \
+           && [[ "$mctx" =~ ^[0-9]+$ ]] && (( mctx > 4096 ))
+        then
+            _final_ctx="$ctx"
         fi
         # The previous row's NAME wins when there is one.  It is a curation, not a
         # derivation: the GGUF's own `general.name` is junk for Unsloth/HF merges (rows
@@ -2591,7 +2629,10 @@ function __model_list_ctx() {
         printf '%s\n' "${_v:--}"
         return 0
     fi
-    if (( _v >= 1048576 ))
+    if (( _v == 0 ))
+    then
+        printf '%s\n' "-"
+    elif (( _v >= 1048576 ))
     then
         printf '%d.%dM\n' $(( _v / 1048576 )) $(( (_v % 1048576) * 10 / 1048576 ))
     elif (( _v >= 1024 ))
@@ -3299,8 +3340,27 @@ function __model_use_ensure_downloaded() {
         return 1
     fi
 
+    # Split completeness at USE, not only scan: shard 2 missing must refuse
+    # before any lane stops, and fit must budget every shard.
+    if declare -f __model_split_shards_missing >/dev/null 2>&1
+    then
+        local _missing_shards=""
+        _missing_shards="$(__model_split_shards_missing "$LLAMA_MODEL_DIR" "$file")"
+        if [[ -n "$_missing_shards" ]]
+        then
+            __tac_info "Error" "[split model incomplete — missing shard(s): $_missing_shards]" "$C_Error"
+            return 1
+        fi
+    fi
     # swallow-ok: an unreadable size reads as 0 bytes, which the caller reports rather than mistaking for a full file
     model_bytes=$(stat --format=%s "$model_path" 2>/dev/null || echo 0)
+    local _shard
+    for _shard in "${model_path%-00001-of-*.gguf}"-[0-9][0-9][0-9][0-9][0-9]-of-[0-9][0-9][0-9][0-9][0-9].gguf
+    do
+        [[ -f "$_shard" && "$_shard" != "$model_path" ]] || continue
+        # swallow-ok: unreadable shard counts 0, fit still guards
+        model_bytes=$(( model_bytes + $(stat --format=%s "$_shard" 2>/dev/null || echo 0) ))
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -3344,6 +3404,14 @@ function __model_use_select_backend() {
         if [[ ! -x "$LLAMA_SERVER_BIN" ]]
         then
             __tac_info "Error" "[Native llama-server binary not found: $LLAMA_SERVER_BIN]" "$C_Error"
+            return 1
+        fi
+        # -x is not runnable: a stale/wrong-arch binary passes -x, lanes are
+        # displaced, then the server dies at load. Probe before displacement.
+        # swallow-ok: probe output discarded, rc is the verdict
+        if ! timeout 10 "$LLAMA_SERVER_BIN" --version >/dev/null 2>&1
+        then
+            __tac_info "Error" "[llama-server binary does not run: $LLAMA_SERVER_BIN — run llm-build]" "$C_Error"
             return 1
         fi
     fi
@@ -4224,7 +4292,7 @@ function __model_use_build_command() {
                 # `mmproj-<model>-<quant>.gguf` is model-specific and goes first.
                 local -a _mm_specific=() _mm_generic=() _mm_ordered=()
                 local _mm_cb
-                for _cand in "$_mmdir"/mmproj*.gguf
+                for _cand in "$_mmdir"/*mmproj*.gguf
                 do
                     [[ -f "$_cand" ]] || continue
                     # Match on the LOWERCASED basename: the store's own generic files are
@@ -4258,6 +4326,12 @@ function __model_use_build_command() {
                 if [[ -f "$_mmproj" ]]
                 then
                     cmd+=("--mmproj" "$_mmproj")
+                    # Glimmer's card recommends an image-token ceiling; the
+                    # knob is opt-in so no row changes silently.
+                    if [[ "${LLAMA_IMAGE_MAX_TOKENS:-}" =~ ^[0-9]+$ ]]
+                    then
+                        cmd+=("--image-max-tokens" "$LLAMA_IMAGE_MAX_TOKENS")
+                    fi
                 else
                     local _mm_msg
                     _mm_msg="[LLAMA_MMPROJ=$_mmproj does not exist - launching WITHOUT a"
@@ -4273,7 +4347,7 @@ function __model_use_build_command() {
                     # and never states the arch its projector attaches to).
                     qwen2vl|qwen2_vl|qwen25vl|qwen2.5vl|qwen3vl|qwen3_vl|qwen3vlmoe)
                         _vision_like=1 ;;
-                    inkling2|inkling2_loop)
+                    inkling2|inkling2_loop|muse-glimmer|muse.glimmer)
                         _vision_like=1 ;;
                     llava*|bakllava|minicpmv*|gemma3*|mllama*|pixtral*|idefics*)
                         _vision_like=1 ;;
@@ -4936,7 +5010,7 @@ function __model_use() {
     # Shared variables — declared local here, populated by helpers via
     # dynamic scope (caller locals are visible to called functions).
     local target num name file size quant_cache arch gpu_layers
-    local ctx threads batch_size ubatch_size parallel_slots fit_target_mb
+    local ctx gguf_ctx threads batch_size ubatch_size parallel_slots fit_target_mb
     local row_backend row_mmap_mode row_flash_attn tps autotuned is_default in_vram
     local row_kv_k row_kv_v
     # SPEC-DEC-004 inputs.  __model_use_resolve_model fills these from the row (they
@@ -4970,21 +5044,47 @@ function __model_use() {
         __model_use_basalt
         return $?
     fi
-    # Switching back to a GGUF: the Basalt lane holds the card, so it goes
-    # down first and its trap restores the production lane before the GGUF
-    # launch claims the card through the ordinary path.
-    if [[ -n "$(__model_basalt_lane_pid)" ]]
+    # VALIDATE BEFORE DISPLACE (2026-12-20 audit): ctx, file, shards, binary
+    # and fit are all proven before the Basalt lane or any resident lane is
+    # stopped. A refusal here leaves the serving model serving.
+    if [[ ! "${ctx:-}" =~ ^[0-9]+$ ]] || (( ctx == 0 ))
     then
-        __model_basalt_stop_lane || return 1
-        # The pack is no longer active; leaving its pointer standing
-        # through claim/configure/launch makes every reader resolve a
-        # model that is not serving (and the launch witness race it).
-        rm -f "$ACTIVE_LLM_FILE"
+        __tac_info "Error" "[no ctx for model #$num — run 'model autotune $num' or pass --ctx-size]" "$C_Error"
+        return 1
+    fi
+    if [[ "${gguf_ctx:-}" =~ ^[0-9]+$ ]] && (( gguf_ctx > 0 && ctx > gguf_ctx ))
+    then
+        __tac_info "Error" "[ctx $ctx exceeds the GGUF window $gguf_ctx for model #$num]" "$C_Error"
+        return 1
+    fi
+    # Already-active GGUF: same file serving healthy at the requested ctx is
+    # a no-op success, from any shell (Basalt had this; GGUF tore down and
+    # reloaded, or refused on another shell's serve marker).
+    # swallow-ok: absent pointer/unhealthy reads as not already-active
+    if [[ -f "${ACTIVE_LLM_FILE:-}" ]] && [[ "$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)" == "$file" ]] \
+        && __test_port "$LLM_PORT" && __llm_is_healthy 2>/dev/null # swallow-ok: unhealthy = not active
+    then
+        local _serving_ctx=""
+        # swallow-ok: unreachable /props leaves serving ctx unknown; no-op stands
+        _serving_ctx=$(curl -s --max-time 5 "http://127.0.0.1:$LLM_PORT/props" 2>/dev/null \
+            | jq -r '.default_generation_settings.n_ctx // empty' || true) # swallow-ok: unknown ctx
+        if [[ ! "$_serving_ctx" =~ ^[0-9]+$ ]] || (( _serving_ctx == ctx ))
+        then
+            __tac_info "Model" "[#$num $name already active and healthy at ctx ${ctx} — nothing to do]" "$C_Success"
+            return 0
+        fi
+        __tac_info "Model" "[#$num $name serving ctx ${_serving_ctx}, requested ${ctx} — restarting]" "$C_Info"
     fi
     __model_use_ensure_downloaded || return 1
     __model_use_select_backend || return 1
     # BEFORE the card is taken: an impossible placement must not stop a serving lane.
     __model_use_fit_preflight || return 1
+    # Switching back to a GGUF: only now does the Basalt lane go down.
+    if [[ -n "$(__model_basalt_lane_pid)" ]]
+    then
+        __model_basalt_stop_lane || return 1
+        rm -f "$ACTIVE_LLM_FILE"
+    fi
     __model_use_claim_cuda_card || return 1
     # configure_params refuses with rc 21 when the registry row has no autotuned
     # ctx and no --ctx-size was given (AUTOTUNE-002); that refusal must abort the
@@ -6738,6 +6838,43 @@ bench-diff|bench-compare|bench-latest|bench-history|delete|archive|download|regi
 # When splitting into modules, extract it into its own file (e.g.
 # ~/.bashrc.d/11-llm-model.sh) along with __renumber_registry, __quant_label,
 # and __save_model_ctx.
+
+
+# __llm_build_rollback_tree <build_dir> <prev_dir> — restore the moved-aside
+# tree after a failed build. A fresh move followed by pull/arch/configure/
+# build failure left no llama-server at the lane path (2026-12-20); the
+# partial new tree is kept beside it, never deleted.
+function __llm_build_rollback_tree() {
+    local _bd="$1" _prev="$2"
+    [[ -n "$_prev" && -d "$_prev" ]] || return 0
+    if [[ -e "$_bd" ]]
+    then
+        mv "$_bd" "${_bd}.failed-$(date +%Y%m%d%H%M%S)" || return 1
+    fi
+    mv "$_prev" "$_bd" || return 1
+    __tac_info "Fresh" "build failed — previous tree restored from ${_prev}" "$C_Warning"
+}
+
+# __model_partition_rows <args...> — split numeric selectors into Basalt rows
+# (_PART_BASALT) and everything else (_PART_OTHER: GGUF rows, text selectors,
+# flags). Mixed lists used to drop rows silently: a Basalt first row returned
+# after itself, a Basalt later row was handed to the GGUF clean-room, which
+# refuses it. Every named row must reach its own engine exactly once.
+function __model_partition_rows() {
+    _PART_BASALT=()
+    _PART_OTHER=()
+    local _a
+    for _a in "$@"
+    do
+        if [[ "$_a" =~ ^[0-9]+$ ]] && __model_basalt_row_is "$_a"
+        then
+            _PART_BASALT+=("$_a")
+        else
+            _PART_OTHER+=("$_a")
+        fi
+    done
+}
+
 function model() {
     local action="${1:-}"
     (( $# > 0 )) && shift
@@ -6757,23 +6894,46 @@ function model() {
 
         use)
             # Parse --ctx-size and --idle-timeout overrides from remaining args
-            local _use_ctx="" _use_idle=""
+            local _use_ctx="" _use_idle="" _use_rc=0
             local _use_num="${1:-}"
             # swallow-ok: shifting past the arguments is a no-op with nothing to report
             shift 2>/dev/null || true
             while [[ $# -gt 0 ]]
             do
                 case "$1" in
+                    --ctx-size=*|--ctx=*)
+                        _use_ctx="${1#*=}"
+                        if [[ ! "$_use_ctx" =~ ^[0-9]+$ ]]
+                        then
+                            __tac_info "Error" "[--ctx-size needs a whole number of tokens]" "$C_Error"
+                            return 1
+                        fi
+                        shift
+                        ;;
                     --ctx-size|--ctx)
+                        if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]
+                        then
+                            __tac_info "Error" \
+                                "[--ctx-size needs a whole number of tokens]" "$C_Error"
+                            return 1
+                        fi
                         _use_ctx="$2"
                         shift 2
                         ;;
                     --idle-timeout|--idle)
+                        if [[ $# -lt 2 ]]
+                        then
+                            __tac_info "Error" \
+                                "[--idle-timeout needs a whole number of seconds]" "$C_Error"
+                            return 1
+                        fi
                         _use_idle="$2"
                         shift 2
                         ;;
                     *)
-                        shift
+                        __tac_info "Error" \
+                            "[unknown model use argument: $1]" "$C_Error"
+                        return 1
                         ;;
                 esac
             done
@@ -6793,6 +6953,11 @@ function model() {
                 export TAC_IDLE_TIMEOUT="$_use_idle"
             fi
             __model_use "$_use_num"
+            _use_rc=$?
+            # One-shot overrides: a ctx/idle meant for this activation must
+            # not leak into the next one through the exported variables.
+            unset TAC_CTX_SIZE TAC_IDLE_TIMEOUT
+            return "$_use_rc"
             ;;
 
         stop)
@@ -6847,6 +7012,16 @@ function model() {
                     return 0
                     ;;
                 *)
+                    # Eval must never autotune: bench dispatch routes a Basalt
+                    # row to its KV sweep, so a Basalt eval is refused by name.
+                    __model_partition_rows "$@"
+                    if (( ${#_PART_BASALT[@]} > 0 ))
+                    then
+                        __tac_info "Eval" \
+                            "[Basalt row(s) ${_PART_BASALT[*]}: no eval path; use model autotune ${_PART_BASALT[*]}]" \
+                            "$C_Error"
+                        return 1
+                    fi
                     model bench --eval-only "$@"
                     ;;
             esac
@@ -6946,13 +7121,28 @@ function model() {
                     ;;
                 *) ;;
             esac
-            if (( $# == 1 )) && [[ "$1" =~ ^[0-9]+$ ]] \
-                && __model_basalt_row_is "$1"
+            __model_partition_rows "$@"
+            if (( ${#_PART_BASALT[@]} > 0 ))
             then
-                local _bfile=""
-                _bfile=$(awk -F'|' -v n="$1" '$1 == n {print $3; exit}' "$LLM_REGISTRY")
-                __model_basalt_autotune "$1" "$(__model_basalt_row_kv "$_bfile")"
-                return $?
+                if [[ "${LLM_BENCH_EVAL_ONLY:-}" == "1" ]]
+                then
+                    __tac_info "Bench" \
+                        "[Basalt row(s) ${_PART_BASALT[*]}: no eval path; use model autotune ${_PART_BASALT[*]}]" \
+                        "$C_Error"
+                    return 1
+                fi
+                local _bench_rc=0 _brow _bfile
+                if (( ${#_PART_OTHER[@]} > 0 ))
+                then
+                    __model_bench "${_PART_OTHER[@]}" || _bench_rc=$?
+                fi
+                for _brow in "${_PART_BASALT[@]}"
+                do
+                    _bfile=$(awk -F'|' -v n="$_brow" '$1 == n {print $3; exit}' "$LLM_REGISTRY")
+                    __model_basalt_autotune "$_brow" "$(__model_basalt_row_kv "$_bfile")" \
+                        || _bench_rc=1
+                done
+                return "$_bench_rc"
             fi
             __model_bench "$@"
             ;;
@@ -6968,6 +7158,18 @@ function model() {
                 # a 2-of-2 failure, and this line then announced "[Complete]" over it).
                 _at_rc=0
                 __model_autotune_clean_room --all-but-done "$@" || _at_rc=$?
+                # --all-but-done is the GGUF sweep only; Basalt packs were
+                # never reached by "autotune all". Run each pack row through
+                # its own KV sweep unless the adapter stop says restart first.
+                if (( _at_rc != 3 )) && [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]]
+                then
+                    local _at_brow
+                    while IFS= read -r _at_brow
+                    do
+                        [[ -n "$_at_brow" ]] || continue
+                        __model_basalt_autotune "$_at_brow" || _at_rc=1
+                    done < <(awk -F'|' '$15 == "basalt" || $3 ~ /\.basalt$/ {print $1}' "$LLM_REGISTRY")
+                fi
                 if (( _at_rc == 0 ))
                 then
                     __tac_info "Autotune All" "[Complete — all untuned models processed]" "$C_Success"
@@ -7008,15 +7210,51 @@ function model() {
                     __tac_info "Autotune" "[running it because you named it explicitly; a sweep skips it]" "$C_Warning"
                 fi
             fi
-            if [[ "${1:-}" =~ ^[0-9]+$ ]] && __model_basalt_autotune "$1"
+            # Partition: GGUF rows/flags to the clean-room, Basalt rows to
+            # their KV sweep, each exactly once, aggregate exit code.
+            # --ctx-size N is consumed here and honoured by the Basalt arm
+            # (row ctx otherwise); GGUF bounds derive their own ceiling.
+            local -a _at_args=()
+            local _at_ctx=""
+            while (( $# > 0 ))
+            do
+                case "$1" in
+                    --ctx-size|--ctx)
+                        if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]
+                        then
+                            __tac_info "Error" \
+                                "[--ctx-size needs a whole number of tokens]" "$C_Error"
+                            return 1
+                        fi
+                        _at_ctx="$2"; shift 2 ;;
+                    *) _at_args+=("$1"); shift ;;
+                esac
+            done
+            __model_partition_rows "${_at_args[@]}"
+            local _at_final=0 _at_brow2
+            if (( ${#_PART_OTHER[@]} > 0 ))
             then
-                return 0
-            elif [[ "${1:-}" =~ ^[0-9]+$ ]] \
-                && __model_basalt_row_is "$1"
-            then
-                return 1
+                __model_autotune_clean_room "${_PART_OTHER[@]}" || _at_final=$?
             fi
-            __model_autotune_clean_room "$@"
+            if (( _at_final != 3 ))
+            then
+                for _at_brow2 in "${_PART_BASALT[@]}"
+                do
+                    if [[ -n "$_at_ctx" ]]
+                    then
+                        TAC_CTX_SIZE="$_at_ctx" __model_basalt_autotune "$_at_brow2" \
+                            || _at_final=1
+                    else
+                        __model_basalt_autotune "$_at_brow2" || _at_final=1
+                    fi
+                done
+            elif (( ${#_PART_BASALT[@]} > 0 ))
+            then
+                __tac_info "Autotune" \
+                    "[Basalt row(s) ${_PART_BASALT[*]} not run — adapter stop; re-run after the WSL restart]" \
+                    "$C_Warning"
+            fi
+            return "$_at_final"
             ;;
 
         bench-diff)
@@ -7522,6 +7760,7 @@ function llm-build() {
     # advertises.  So the tree is MOVED aside when the jump is at least LLAMA_BUILD_FRESH_AT
     # (default 20) commits, or when --fresh asks for it.  Moved, never deleted: a lane may
     # still be executing the binary inside it, and a rename does not disturb that.
+    local _build_prev_dir=""
     local fresh_at="${LLAMA_BUILD_FRESH_AT:-20}"
     if [[ ! "$fresh_at" =~ ^[0-9]+$ ]]
     then
@@ -7555,7 +7794,7 @@ function llm-build() {
     if [[ -n "$head_short" ]]
     then
         # swallow-ok: an object id this repo does not know cannot date the tree, and the elif reads that as stale
-        if [[ -n "$tree_commit" ]] && git cat-file -e "${tree_commit}^{commit}" 2>/dev/null
+        if [[ -n "$tree_commit" ]] && git -C "$src" cat-file -e "${tree_commit}^{commit}" 2>/dev/null
         then
             # swallow-ok: a failed count leaves 0, which reads as a tree that matches HEAD
             tree_behind=$(git -C "$src" rev-list --count "${tree_commit}..HEAD" 2>/dev/null) || tree_behind=0
@@ -7600,6 +7839,7 @@ function llm-build() {
         mv "$build_dir" "$prev_dir" || {
             __tac_info "Error" "could not move ${build_dir} aside" "$C_Error"; return 1
         }
+        _build_prev_dir="$prev_dir"
         __tac_info "Fresh" "moved the build tree aside (${why}) -> ${prev_dir}" "$C_Info"
     fi
 
@@ -7608,6 +7848,7 @@ function llm-build() {
         __tac_info "Pull" "Fetching latest upstream ..." "$C_Info"
         git -C "$src" pull --ff-only || {
             __tac_info "Error" "git pull failed (force-push? try: git fetch && git reset --hard origin/master)" "$C_Error"
+            __llm_build_rollback_tree "$build_dir" "$_build_prev_dir"; _build_prev_dir=""
             return 1
         }
     fi
@@ -7649,6 +7890,7 @@ function llm-build() {
         then
             local guess_refusal="compute capability unreadable and LLAMA_CUDA_ARCH unset - refusing to guess"
             __tac_info "Error" "${guess_refusal} (set LLAMA_CUDA_ARCH: 86 or 121a-real)" "$C_Error"
+            __llm_build_rollback_tree "$build_dir" "$_build_prev_dir"; _build_prev_dir=""
             return 1
         fi
     fi
@@ -7686,10 +7928,12 @@ function llm-build() {
         # being quiet between the gate and this step.
         if [[ $configure_rc -eq 3 || $configure_rc -eq 4 ]]; then
             __tac_info "Refused" "heavy-job lock not acquired for configure - box not quiet, nothing built" "$C_Error"
+            __llm_build_rollback_tree "$build_dir" "$_build_prev_dir"; _build_prev_dir=""
             return 1
         fi
         if [[ $configure_rc -ne 0 ]]; then
             __tac_info "Error" "CMake configuration failed (exit=$configure_rc)" "$C_Error"
+            __llm_build_rollback_tree "$build_dir" "$_build_prev_dir"; _build_prev_dir=""
             return 1
         fi
     else
@@ -7706,10 +7950,12 @@ function llm-build() {
     # 3 = lock busy, 4 = measure-in-serve refusal, as at configure above.
     if [[ $rc -eq 3 || $rc -eq 4 ]]; then
         __tac_info "Refused" "heavy-job lock not acquired for the build - box not quiet" "$C_Error"
+        __llm_build_rollback_tree "$build_dir" "$_build_prev_dir"; _build_prev_dir=""
         return 1
     fi
     if [[ $rc -ne 0 ]]; then
         __tac_info "Error" "Build failed (exit=$rc)" "$C_Error"
+        __llm_build_rollback_tree "$build_dir" "$_build_prev_dir"; _build_prev_dir=""
         return $rc
     fi
 

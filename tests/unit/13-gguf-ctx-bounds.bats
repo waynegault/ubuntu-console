@@ -81,9 +81,9 @@ __meta_field() {
     local f; f="$(__fixture rope-only)"
     # The fixture's only context-ish key is 2048 — a window the model does NOT
     # have.  Reporting it would be worse than reporting nothing, so the parser
-    # must fall back to its own default (4096) instead.
+    # must report unknown (0), never an invented 4096 window (v72).
     [[ "$(__meta_field "$f" 4)" != "2048" ]]
-    [[ "$(__meta_field "$f" 4)" == "4096" ]]
+    [[ "$(__meta_field "$f" 4)" == "0" ]]
 }
 
 @test "gguf-metadata: general.context_length is accepted when that is all there is" {
@@ -98,10 +98,39 @@ __meta_field() {
     [[ "$(__meta_field "$f" 3)" == "28" ]]
 }
 
-@test "gguf-metadata: a missing context key yields the default, not a wrong value" {
+@test "gguf-metadata: a missing context key yields unknown, not an invented window" {
     local f; f="$(__fixture no-ctx)"
-    [[ "$(__meta_field "$f" 4)" == "4096" ]]
+    [[ "$(__meta_field "$f" 4)" == "0" ]]
     [[ "$(__meta_field "$f" 2)" == "llama" ]]
+}
+
+
+@test "gguf-metadata: glimmer shape parses ctx and sliding-window geometry" {
+    local f; f="$(__fixture glimmer-like)"
+    [[ "$(__meta_field "$f" 3)" == "52" ]]
+    [[ "$(__meta_field "$f" 4)" == "1048576" ]]
+    [[ "$(__meta_field "$f" 6)" == "2" ]]
+    [[ "$(__meta_field "$f" 7)" == "128" ]]
+    [[ "$(__meta_field "$f" 9)" == "2048" ]]
+    [[ "$(__meta_field "$f" 10)" == "39" ]]
+}
+
+@test "gguf-metadata: dotted architecture prefix still finds its ctx" {
+    local f; f="$(__fixture dotted-arch)"
+    [[ "$(__meta_field "$f" 4)" == "1048576" ]]
+    [[ "$(__meta_field "$f" 3)" == "52" ]]
+}
+
+@test "gguf-metadata: nextn block_count neither replaces blocks nor hides ctx" {
+    local f; f="$(__fixture nextn-block)"
+    [[ "$(__meta_field "$f" 3)" == "48" ]]
+    [[ "$(__meta_field "$f" 4)" == "262144" ]]
+}
+
+@test "gguf-metadata: a big chat template before arch keys does not hide ctx" {
+    local f; f="$(__fixture big-template)"
+    [[ "$(__meta_field "$f" 3)" == "32" ]]
+    [[ "$(__meta_field "$f" 4)" == "131072" ]]
 }
 
 # --- ctx-probe bounds -------------------------------------------------------
@@ -694,10 +723,10 @@ __bounds() { __autotune_ctx_bounds "$1" "$2" "$3" 4096; }
     # hot path (256 KB, ~47 ms; a 128 MB window measured ~25 s), and its field 6/7 are
     # what the KV estimate reads — a census field shifting those columns would silently
     # misprice every model on the box.  Field 8 (head_dim source, 2026-12-19)
-    # appends after 6/7 without shifting them.
+    # appends after 6/7 without shifting them; fields 9/10 (SWA, 2026-12-20) likewise.
     local f; f="$(__fixture kv-geometry)"
     local row; row="$(__gguf_metadata "$f")"
-    [ "$(awk -F'|' '{print NF}' <<< "$row")" = "8" ]
+    [ "$(awk -F'|' '{print NF}' <<< "$row")" = "10" ]
     [ "$(cut -d'|' -f6 <<< "$row")" = "4" ]
     [ "$(cut -d'|' -f7 <<< "$row")" = "128" ]
     [ "$(cut -d'|' -f8 <<< "$row")" = "explicit" ]
