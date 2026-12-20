@@ -28,6 +28,12 @@
 #   tac_host_profile_apply
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
+# Module Version: 24
+#   v24 (2026-12-20): LLAMA_MAX_PROBE_CTX leaves the cleared set (v15 precedent):
+#   clearing it made a caller's explicit probe ceiling unexpressible, so selftest
+#   fixtures could not pin the ceiling and broke when the ASUS profile raised it
+#   to 1,048,576. The confs declare it with `:=`, so explicit env wins, profile
+#   default otherwise.
 # Module Version: 23
 #   v23 (2026-12-15): TAC_HOST_PROFILE_CPU accepts an `A|B` list, and matching tries each.
 #   A single-name pin is not stable on a box whose SoC is masked as one core name or the
@@ -543,7 +549,7 @@ tac_host_profile_apply() {
     unset LLAMA_LANE_SPECS LLAMA_LANE_KEEP_UNITS LLAMA_CUDA_LANE_UNIT LLAMA_CUDA_LANE_PORT \
           TAC_HOST_GPU_COUNT TAC_HOST_CUDA_GPU_INDEX \
           LLAMA_OPENCL_ENABLE LLAMA_OPENCL_DIR LLAMA_OPENCL_ADRENO LLAMA_OPENCL_TARGET \
-          LLAMA_GPU_FREE_THRESHOLD_MIB LLAMA_MAX_PROBE_CTX \
+          LLAMA_GPU_FREE_THRESHOLD_MIB \
           LLAMA_CTX_WINDOW LLAMA_MAX_CTX_SIZE \
           LLM_AUTOTUNE_BASELINE_GAP_MAX LLM_AUTOTUNE_CENSUS LLM_AUTOTUNE_CENSUS_MAX_MIB \
           LLAMA_THREAD_CAP LLAMA_BUILD_DIR LLAMA_CUDA_SERVER_BIN LLM_SERVICE_PORT \
@@ -555,6 +561,7 @@ tac_host_profile_apply() {
           HF_HOME HF_HUB_CACHE \
           TAC_SWEEP_PRIMARY \
           LLAMA_QUANT_GUIDE_REL QUANT_GUIDE
+    # LLAMA_MAX_PROBE_CTX likewise NOT cleared (v24): explicit caller ceiling wins.
     # LLM_REGISTRY / LLM_DEFAULT_FILE / LLM_STATE_DIR are deliberately NOT cleared here
     # (v15): they are PATHS, not machine facts, and the confs declare them with `:=`.
     # Clearing them discarded a caller's explicit value before 01-constants:407-409 could

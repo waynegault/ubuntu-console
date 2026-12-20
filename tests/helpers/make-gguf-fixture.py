@@ -18,7 +18,8 @@ Cases: both-keys | rope-only | general-ctx | plain-ctx | no-ctx | junk-name |
        kv-geometry | kv-array | hybrid-kv | no-kv | kv-derived |
        kv-derived-nondivisible | kv-derived-array | kv-explicit-wins |
        layout-complete | layout-short | layout-split | glimmer-like |
-       dotted-arch | nextn-block | big-template
+       dotted-arch | nextn-block | big-template | embedding-pooling |
+       embedding-pooling-late | chat-pooling-mention
 
 A case may name a `tensors:` entry: block_count = the number of blk.<N>.attn_q.weight
 tensors to write (so a census has something to count), plus any extra (name, type, dims)
@@ -264,6 +265,32 @@ CASES = {
         ("qwen4.attention.key_length", TYPE_U32, 128),
         ("qwen4.nextn.block_count", TYPE_U32, 1),
         ("qwen4.context_length", TYPE_U32, 262144),
+    ],
+    # Embedding export with a CHAT arch (Qwen3-Embedding shape): arch `qwen3`,
+    # distinguishable only by the pooling metadata it declares.
+    "embedding-pooling": [
+        ("general.architecture", TYPE_STRING, "qwen3"),
+        ("qwen3.block_count", TYPE_U32, 28),
+        ("qwen3.context_length", TYPE_U32, 32768),
+        ("qwen3.pooling_type", TYPE_U32, 1),
+    ],
+    # The same pooling key written AFTER a >256 KiB value: the old classifier
+    # substring-scanned a fixed 256 KiB window and read this as a chat model
+    # (the Glimmer context_length bug class, in the embedding classifier).
+    "embedding-pooling-late": [
+        ("general.architecture", TYPE_STRING, "qwen3"),
+        ("tokenizer.chat_template", TYPE_STRING, "x" * 300000),
+        ("qwen3.block_count", TYPE_U32, 28),
+        ("qwen3.pooling_type", TYPE_U32, 1),
+    ],
+    # A CHAT export whose template merely MENTIONS pooling_type inside the old
+    # 256 KiB window: the substring scan read this as an embedding export and
+    # skipped a real chat model.  No pooling key is declared.
+    "chat-pooling-mention": [
+        ("general.architecture", TYPE_STRING, "qwen3"),
+        ("tokenizer.chat_template", TYPE_STRING, "{% if pooling_type is defined %}pooling_type{% endif %}"),
+        ("qwen3.block_count", TYPE_U32, 28),
+        ("qwen3.context_length", TYPE_U32, 32768),
     ],
     # A >256 KiB chat template ahead of the arch keys overflowed the old
     # header window; ctx/blocks after it must still parse.

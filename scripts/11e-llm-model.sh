@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 227
+# Module Version: 228
+#   v228 (2026-12-20): __model_is_embedding asks the structural GGUF reader
+#     (gguf_metadata_add.py --has-metadata-key-suffix pooling_type) instead of
+#     substring-scanning a fixed 256 KiB window — the same bug class as the
+#     Glimmer context_length header: a pooling key written after tokenizer
+#     arrays read as a chat model, and the string inside a value (chat
+#     template, name) read as an embedding export.  The window remains only
+#     as the fallback when no Python/reader is resolved or the header is
+#     refused, mirroring __gguf_metadata's awk fallback in 11d.
 #   v227 (2026-12-20): __model_stop ends the idle-release monitor BEFORE the
 #     Basalt early return (suite 89): the Basalt arm returned first, leaving
 #     a monitor polling a dead port to act on it later.  The stop helper is
@@ -1102,8 +1110,18 @@ function __model_row_files() {
 # registry").  TWO signals, because the arch alone is not enough: EmbeddingGemma names itself
 # in the arch (`gemma-embedding`), while Qwen3-Embedding exports arch `qwen3` — the very string
 # a chat model carries — and is distinguishable only by the POOLING metadata an embedding
-# export declares and a chat export does not.  GGUF keys are plain UTF-8 in the header, so a
-# byte scan over the same 256 KiB window `__gguf_metadata` already reads is enough.
+# export declares and a chat export does not.
+#
+# The pooling signal is read STRUCTURALLY (gguf_metadata_add.py
+# --has-metadata-key-suffix pooling_type): the KV walk seeks past each value by type and
+# length, so the key is found wherever the converter wrote it.  The previous classifier
+# substring-scanned a fixed 256 KiB window — the same bug class as the Glimmer
+# context_length header (KV 33/39, beyond 4 MiB): a pooling key after the tokenizer arrays
+# read as a chat model and registered, while the string "pooling_type" occurring inside a
+# value (chat template, model name) inside the window read as an embedding export and was
+# skipped.  A definitive structural answer (key present rc 0 / absent rc 3) settles it; the
+# window scan below remains only as the fallback when no Python/reader is resolved or the
+# header is refused, mirroring __gguf_metadata's awk fallback in 11d.
 function __model_is_embedding() {
     local fpath="$1" arch="${2:-}"
     case "${arch,,}" in
@@ -1112,13 +1130,23 @@ function __model_is_embedding() {
         # every chat model.
         *embed*|*bert*) return 0 ;;
     esac
-    # `dd | grep -qa` breaks under `set -o pipefail` (tac-exec sets it): grep exits at the
-    # first match, dd takes SIGPIPE and the pipeline's status is dd's 141 — so every
-    # embedding export read as "not an embedding" and the scan registered harrier-oss-v1-0.6b
-    # as a chat row (measured 2026-12-11: `tac-exec model scan` found 4 models, the same scan
-    # from a plain shell found 3).  Read the whole window first: no early close, no SIGPIPE.
+    local _reader
+    _reader="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gguf_metadata_add.py"
+    if [[ -f "$_reader" && -n "${TAC_PYTHON:-}" ]]
+    then
+        local _rc=0
+        # swallow-ok: a refused header (rc 2) falls through to the window scan below
+        "$TAC_PYTHON" "$_reader" --src "$fpath" --has-metadata-key-suffix pooling_type >/dev/null 2>/dev/null || _rc=$?
+        [[ $_rc -eq 0 ]] && return 0
+        [[ $_rc -eq 3 ]] && return 1
+    fi
+    # Fallback window scan (no Python/reader, or a refused header).  `dd | grep -qa` breaks
+    # under `set -o pipefail` (tac-exec sets it): grep exits at the first match, dd takes
+    # SIGPIPE and the pipeline's status is dd's 141 — so every embedding export read as
+    # "not an embedding" and the scan registered harrier-oss-v1-0.6b as a chat row (measured
+    # 2026-12-11: `tac-exec model scan` found 4 models, the same scan from a plain shell
+    # found 3).  Read the whole window first: no early close, no SIGPIPE.
     local _window=""
-    # swallow-ok: an unreadable file yields an empty window, i.e. "not an embedding export"
     # tr -d strips the header's NUL bytes before command substitution sees
     # them: raw binary in $() printed "ignored null byte in input" once per
     # GGUF per scan (measured 2026-12-18).  The pooling_type key is ASCII,

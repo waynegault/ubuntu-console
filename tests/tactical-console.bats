@@ -1389,14 +1389,16 @@ EOF
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "cross-script: watchdog LLM_SERVICE_PORT default matches the canonical constant" {
-    # Compared against 01-constants' own literal, NOT the running profile's value: the
-    # profile legitimately overrides the port per box (asus-n1n-rtx-spark declares 18087),
-    # so comparing with $LLM_SERVICE_PORT asserted that ONE box's override in a
-    # cross-script contract test and went red on the other box (measured 2026-11-04).
-    local wd_port const_port
-    wd_port=$(grep -oP 'LLM_SERVICE_PORT="\$\{LLM_SERVICE_PORT:-\K[0-9]+' "$REPO_ROOT/bin/llama-watchdog.sh")
-    const_port=$(grep -oP 'LLM_SERVICE_PORT="\$\{LLM_SERVICE_PORT:-\K[0-9]+' "$REPO_ROOT/scripts/01-constants.sh")
-    [[ -n "$wd_port" && "$wd_port" == "$const_port" ]]
+    # Since 01-constants v74 (2026-12-16) there is NO literal default: the production
+    # lane port is a per-box profile fact, and both files declare the empty default
+    # ${LLM_SERVICE_PORT:-}. The contract is that neither reintroduces a literal
+    # (which would assert one box's port on the other, measured 2026-11-04) and the
+    # watchdog warns when the profile declared none.
+    grep -qF 'LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"' "$REPO_ROOT/bin/llama-watchdog.sh"
+    grep -qF 'export LLM_SERVICE_PORT="${LLM_SERVICE_PORT:-}"' "$REPO_ROOT/scripts/01-constants.sh"
+    ! grep -qP 'LLM_SERVICE_PORT="\$\{LLM_SERVICE_PORT:-[0-9]+\}"' \
+        "$REPO_ROOT/bin/llama-watchdog.sh" "$REPO_ROOT/scripts/01-constants.sh"
+    grep -q 'declared no LLM_SERVICE_PORT' "$REPO_ROOT/bin/llama-watchdog.sh"
 }
 
 @test "cross-script: all scripts have VERSION variable or Module Version comment" {

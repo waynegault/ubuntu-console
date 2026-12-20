@@ -29,6 +29,7 @@ Usage:
                          [--replace] [--force]
     gguf_metadata_add.py --src IN.gguf --metadata   (pipe summary for __gguf_metadata)
     gguf_metadata_add.py --src IN.gguf --has-tensor-prefix SUBSTR
+    gguf_metadata_add.py --src IN.gguf --has-metadata-key-suffix SUFFIX
 
 Types: uint8 int8 uint16 int16 uint32 int32 float32 bool uint64 int64 float64 string
 Exit:  0 written and verified, 2 refused (nothing written), 64 usage error.
@@ -259,6 +260,41 @@ def read_metadata(path: Path) -> dict:
             if value is not None:
                 meta[key] = value
         return meta
+
+
+def metadata_keys_with_suffix(path: Path, suffix: str) -> list[str]:
+    """Return metadata keys equal to `suffix` or ending in `.<suffix>`, found structurally.
+
+    This is the query `__model_is_embedding` (scripts/11e-llm-model.sh) uses
+    for `pooling_type`: the KV walk seeks past each value by type and length,
+    so a key written after a tokenizer-scale array is found wherever it sits,
+    and the same string occurring inside a value (a chat template mentioning
+    pooling, a model name) is never mistaken for the key.  The previous
+    classifier substring-scanned a fixed 256 KiB window, which had both
+    failure modes: a pooling key beyond the window read as a chat model, and
+    a mention inside the window read as an embedding export.
+    """
+    if not suffix:
+        raise GgufError("metadata key suffix must not be empty")
+    dotted = suffix if suffix.startswith(".") else f".{suffix}"
+    with open(path, "rb") as fh:
+        if _exact(fh, 4) != GGUF_MAGIC:
+            raise GgufError(f"{path} is not a GGUF file (no GGUF magic)")
+        (version,) = struct.unpack("<I", _exact(fh, 4))
+        if version not in (2, 3):
+            raise GgufError(f"GGUF version {version} is not supported (this tool handles 2 and 3)")
+        _exact(fh, 8)  # tensor_count: the metadata walk does not need it
+        (kv_count,) = struct.unpack("<Q", _exact(fh, 8))
+        if kv_count > 10000:
+            raise GgufError(f"implausible metadata kv count {kv_count}")
+        hits: list[str] = []
+        for _ in range(kv_count):
+            key = _string(fh)
+            (vtype,) = struct.unpack("<I", _exact(fh, 4))
+            _skip_value(fh, vtype)
+            if key == suffix or key.endswith(dotted):
+                hits.append(key)
+        return hits
 
 
 def _clean(text: str) -> str:
@@ -532,6 +568,15 @@ def _main(argv: list[str]) -> int:
         action="store_true",
         help="print name|arch|blocks|ctx|file_type|kv_heads|head_dim|src|swa_win|swa_layers",
     )
+    # QUERY MODE (2026-12-20): does the metadata carry a key with this suffix?
+    # __model_is_embedding asks for `pooling_type`; a substring scan of a fixed
+    # header window both missed keys written after the tokenizer arrays and
+    # matched the string inside values.  The structural walk has neither mode.
+    parser.add_argument(
+        "--has-metadata-key-suffix",
+        metavar="SUFFIX",
+        help="print metadata keys equal to SUFFIX or ending in .SUFFIX; exit 0 if any, 3 if none",
+    )
     args = parser.parse_args(argv)
     if args.metadata:
         try:
@@ -540,6 +585,15 @@ def _main(argv: list[str]) -> int:
             print(f"gguf_metadata_add: refused: {exc}", file=sys.stderr)
             return 2
         return 0
+    if args.has_metadata_key_suffix is not None:
+        try:
+            hits = metadata_keys_with_suffix(args.src, args.has_metadata_key_suffix)
+        except (GgufError, OSError) as exc:
+            print(f"gguf_metadata_add: refused: {exc}", file=sys.stderr)
+            return 2
+        for key in hits:
+            print(key)
+        return 0 if hits else 3
     if args.has_tensor_prefix:
         try:
             layout = read_layout(args.src)

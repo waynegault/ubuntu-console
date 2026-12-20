@@ -2,7 +2,12 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 28
+# Module Version: 29
+#   v29 (2026-12-20): llama-cli/llama-server aliases are single-quoted over the
+#   persisted _llama_alias_tree, expanding at use — the two SC2139 suppressions
+#   v28 added took the shell-suppression count to 18 against the fast suite's
+#   baseline of 16 (test 17 red on main and PR #30 alike).  No suppression, and
+#   the baseline stays 16.
 #   v27 (2026-12-07): the 127.0.0.2 check accepts the 127.0.0.0/8 supernet.  `lo`
 #   carries 127.0.0.1/8 by DEFAULT, and a /8 makes every address in the block local,
 #   so 127.0.0.2 is reachable at ECONNREFUSED (not EADDRNOTAVAIL) while the literal
@@ -161,12 +166,13 @@ _llama_alias_tree="${LLAMA_BUILD_DIR:-}"
 [[ -x "$_llama_alias_tree/bin/llama-cli" ]] || _llama_alias_tree="$HOME/llama.cpp/build"
 if [[ -x "$_llama_alias_tree/bin/llama-cli" ]]
 then
-    # shellcheck disable=SC2139 # expand at definition: the tree was just resolved
-    alias llama-cli="$_llama_alias_tree/bin/llama-cli"
-    # shellcheck disable=SC2139 # expand at definition: the tree was just resolved
-    alias llama-server="$_llama_alias_tree/bin/llama-server"
+    # Single-quoted on purpose: the alias bodies expand $_llama_alias_tree when
+    # USED, so the variable persists (re-sourcing this module re-resolves it)
+    # and no SC2139 suppression is needed — v28's two took the shell-suppression
+    # count past the fast suite's baseline of 16.
+    alias llama-cli='$_llama_alias_tree/bin/llama-cli'
+    alias llama-server='$_llama_alias_tree/bin/llama-server'
 fi
-unset _llama_alias_tree
 
 # Homebrew Node@24 — specific Node version (before general Homebrew PATH)
 if [[ -d "/home/linuxbrew/.linuxbrew/opt/node@24/bin" ]] \

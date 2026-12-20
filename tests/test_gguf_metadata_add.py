@@ -302,3 +302,62 @@ def test_metadata_walk_reaches_context_after_tokenizer_arrays(tmp_path: Path) ->
     assert meta["general.sampling.temp"] == 1.0
     assert meta["general.sampling.top_k"] == 64
     assert "tokenizer.ggml.tokens" not in meta  # skipped by seek, never materialised
+
+
+# ── Query mode: "does the metadata carry a key with this suffix?" (2026-12-20) ──
+# __model_is_embedding asks for `pooling_type`.  The old classifier substring-scanned
+# a fixed 256 KiB window: a pooling key written after tokenizer-scale values read as
+# a chat model, and the string inside a value read as an embedding export.
+
+
+def _fixture(tmp_path: Path, case: str) -> Path:
+    import subprocess
+    import sys
+
+    src = tmp_path / f"{case}.gguf"
+    helper = Path(REPO_ROOT) / "tests" / "helpers" / "make-gguf-fixture.py"
+    subprocess.run([sys.executable, str(helper), case, str(src)], check=True, capture_output=True)
+    return src
+
+
+def test_key_suffix_query_finds_pooling_beyond_the_old_window(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches: the 256 KiB substring window missing a pooling key written after a
+    large value — the Glimmer context_length bug class in the embedding classifier."""
+    src = _fixture(tmp_path, "embedding-pooling-late")
+    assert src.read_bytes().find(b"qwen3.pooling_type") > 262144
+    rc = mod._main(["--src", str(src), "--has-metadata-key-suffix", "pooling_type"])
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "qwen3.pooling_type"
+    assert mod.metadata_keys_with_suffix(src, "pooling_type") == ["qwen3.pooling_type"]
+
+
+def test_key_suffix_query_ignores_a_mention_inside_a_value(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Catches: `pooling_type` inside a chat-template VALUE read as the pooling KEY,
+    which skipped a real chat model as an embedding export."""
+    src = _fixture(tmp_path, "chat-pooling-mention")
+    assert b"pooling_type" in src.read_bytes()  # the mention is really there
+    rc = mod._main(["--src", str(src), "--has-metadata-key-suffix", "pooling_type"])
+    assert rc == 3
+    assert capsys.readouterr().out == ""
+
+
+def test_key_suffix_query_matches_exact_and_dotted_keys(tmp_path: Path) -> None:
+    """Catches: suffix matching that needs the arch spelled out, or that matches a
+    key merely CONTAINING the suffix (`pooling_type_extra` is not pooling)."""
+    src = _fixture(tmp_path, "embedding-pooling")
+    assert mod.metadata_keys_with_suffix(src, "qwen3.pooling_type") == ["qwen3.pooling_type"]
+    assert mod.metadata_keys_with_suffix(src, ".pooling_type") == ["qwen3.pooling_type"]
+    assert mod.metadata_keys_with_suffix(src, "pooling") == []
+    assert mod.metadata_keys_with_suffix(src, "type") == []
+
+
+def test_key_suffix_query_refuses_a_truncated_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Catches: a truncated file read as "no pooling key" (rc 3, a chat verdict)
+    instead of as unreadable (rc 2), which is what lets the caller fall back."""
+    src = tmp_path / "in.gguf"
+    build_fixture(src, truncate=40)
+    rc = mod._main(["--src", str(src), "--has-metadata-key-suffix", "pooling_type"])
+    assert rc == 2
+    assert "refused" in capsys.readouterr().err
