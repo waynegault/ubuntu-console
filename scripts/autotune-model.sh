@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 257
+# Module Version: 258
 #   v257 (2026-12-20): spec sweep list-selection and winner draft-path
 #     recording match draft-dflash* (not only draft-dflash): a prefix
 #     drafter sweeping as draft-dflash2 used the generic n_max list and
