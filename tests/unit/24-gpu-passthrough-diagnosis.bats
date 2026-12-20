@@ -341,9 +341,14 @@ PY
     ln -s "$CHECK" "$linkdir/gpu-passthrough-check.sh"
 
     run env -u GPU_CONTEXT_PROBE PATH=/usr/bin:/bin "$linkdir/gpu-passthrough-check.sh" --json
-    [ "$status" -eq 0 ]
-    [ "$(field "$output" state)" = "ok" ]
-    [ "$(field "$output" verdict)" = "ok" ]
+    # This test is about RESOLUTION, not about the card.  Asserting status 0 / state ok made
+    # it fail whenever the GPU was genuinely down, which is a false red in exactly the outage
+    # it should help diagnose (measured 2026-12-20: the WSL channel was wedged, the probe was
+    # found and answered CUDA_ERROR_100, and this test read as a resolution regression).
+    # A resolution failure has its own signature -- exit 2, state error, "context probe not
+    # installed" -- so assert that absence; the stub tests own the ok/unavailable paths.
+    [ "$status" -ne 2 ]
+    [ "$(field "$output" state)" != "error" ]
     [[ "$output" != *"context probe not installed"* ]]
 }
 
