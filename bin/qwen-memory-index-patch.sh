@@ -138,7 +138,36 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 30
+# Module Version: 31
+#   v31 (2026-12-20): teach the patcher the 0.30.8 SPLIT, and stop the per-file all-or-nothing
+#   rule from refusing both halves of it. 0.30.8 divided the five hunks between a constants chunk
+#   (chunk-URBZWDTM.js: MAX_INDEX_LINES, MAX_INDEX_CHARS, trimIndexToBudget*) and a builder chunk
+#   (chunk-UGMLQSVE.js: docIndexLine, encodeIndexPathTarget, assembleIndex, the builders), so NO
+#   file carried all five anchors and `--apply` refused every one of them at the first miss while
+#   `--check` printed five separate needs. The caps stayed stock at 25e3/200 -- the store's
+#   pre-push refused on it for a day -- and nothing on the box could have fixed it.
+#     * Each hunk now resolves per chunk to applied / upstream / n/a, and `n/a` is EVIDENCE-BASED:
+#       it requires the construct that hunk patches to be ABSENT (no cap DECLARATION, no
+#       docIndexLine, no encodeIndexPathTarget, no assembleIndex, no truncator). Every post-
+#       condition is scoped the same way, so a chunk is judged on the hunks it hosts.
+#     * The per-chunk `n/a` is safe because a cross-chunk post-condition refuses a run in which a
+#       hunk has NO HOST anywhere -- "not mine" in every file cannot read as a clean run.
+#     * `st_path` defaulted to `applied`, so a chunk with no encodeIndexPathTarget at all read
+#       green. That is the vacuous shape this file exists to reject; it is now `n/a`.
+#     * 0.30.8's bytecap witness lives in the OTHER chunk, so the raise accepts
+#       `describeDroppedIndexEntries` as the never-shed-silently half beside INDEX_TRUNCATION_NOTICE.
+#     * titlecap: 0.30.8 still never budgets the TITLE from the path (it drops the hook entirely
+#       when room < MIN_INDEX_HOOK_CHARS), so TITLE_HEAD_0308 matches the head as a SHAPE -- the
+#       link variable's minifier index is not the property.
+#     * linebudget: the early return moved one call deeper into trimIndexToBudgetWithIndices and
+#       Detailed became a wrapper, so the cap now lands on the function that decides survival, and
+#       droppedIndices is preserved.
+#     * corefilter: 0.30.8 split the managed builder -- the wrapper is a one-liner and the
+#       enumeration moved to buildManagedAutoMemoryIndexDetailed. The team anchor still matched,
+#       so --check read `applied` while the managed builder (which writes the user and project
+#       indexes) enumerated EVERY note; and the early exit printed "already corefilter" and WROTE
+#       NOTHING behind a shell line reading "patched corefilter; syntax verified". Both the early
+#       exit's stock list and the state predicate now know the new body.
 #   v30 (2026-12-16): anchor the corefilter hunk to the 0.30.x builder arity. Upstream added a
 #   SIXTH parameter `skipped=[]` to buildManagedAutoMemoryIndex and a THIRD to
 #   buildTeamAutoMemoryIndex, so every earlier anchor matched nothing and the hunk reported
@@ -432,6 +461,15 @@ STOCK_TEAM_BUILDER='return assembleIndex(groupTeamDocsByDescription(docs)'
 # The anchor is the FUNCTION BODY ONLY, deliberately: the trailing `__name(...)` annotation is
 # not part of the builder's semantics, and the shipped bundle and the test fixtures differ in
 # whether they carry it. Anchoring on the body keeps one definition shared by check and apply.
+# 0.30.8's stock managed builder HEAD (measured 2026-12-20): the enumeration lives in
+# `buildManagedAutoMemoryIndexDetailed`, and the old name is a one-line wrapper. Both the
+# `corefilter: stock` state and its 0.30.8 anchor share this one spelling.
+STOCK_MANAGED_0308_HEAD='function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],'\
+'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]'
+# 0.29.0..0.30.8's stock docIndexLine head, for the titlecap state: the title is sanitized and
+# used UNCAPPED, and the room below is computed around the link only.
+TITLE_STOCK_0308='function docIndexLine\(doc,others=\[\]\)\{const title=sanitizeIndexField'\
+'\(doc\.title\)\|\|doc\.type;'
 STOCK_MANAGED_BUILDER_0251='function buildManagedAutoMemoryIndex(docs,_metadata){return assembleIndex('\
 'docs.map(doc=>docIndexLine(doc)))}'
 STOCK_SCANNER_TAIL='body:bodyContent.trim(),mtimeMs}}'
@@ -608,16 +646,43 @@ if (( ${#files[@]} == 0 && ${#scan_files[@]} == 0 )); then
 fi
 
 rc=0
+# Which of the five hunks this run satisfied SOMEWHERE on this box. 0.30.8 split them across
+# chunks, so no single file carries all five and per-file `n/a` is correct; this accumulator is
+# what makes `n/a` safe, because a hunk satisfied in NO file is refused after the loop rather
+# than reading as a clean run. A patch that silently applies nowhere is the same defect as a
+# success message with no write, one level above the file.
+_hunk_seen_trunc=""
+_hunk_seen_path=""
+_hunk_seen_bytes=""
+_hunk_seen_title=""
+_hunk_seen_lines=""
 for f in "${files[@]}"; do
     name="${f/#$HOME/~}"
 
+    # 0.30.8 (measured 2026-12-20) SPLIT the five hunks across two chunks: the constants and the
+    # trim helper sit in one file (chunk-URBZWDTM.js) and the builders in another
+    # (chunk-UGMLQSVE.js), so NO single chunk hosts all of them. The state of a hunk a chunk does
+    # not host is `n/a`, never `UNKNOWN`: `UNKNOWN` red the guard over a file with nothing to
+    # patch, and the applier then refused that file outright at the first missing anchor, which
+    # is how both 0.30.8 chunks stayed stock while --check reported five separate needs.
+    #
+    # `n/a` is EVIDENCE-BASED -- it requires the construct the hunk patches to be ABSENT from the
+    # file -- and it is not a silent skip: the post-condition after this loop refuses a run in
+    # which some hunk was satisfied NOWHERE, so a future version that moves a hunk somewhere no
+    # predicate recognises cannot read `n/a` everywhere and green over a patch that never ran.
     st_trunc="UNKNOWN"
     if grep -qF "$MARKER_TRUNC" "$f"; then st_trunc="applied"
     elif grep -qF "$FUNC_TRUNC_STOCK" "$f"; then st_trunc="stock"
-    elif grep -qF "$UPSTREAM_FIELD_TRUNC" "$f" && grep -qE "$UPSTREAM_ROOM_CALC" "$f"; then st_trunc="upstream"; fi
+    elif grep -qF "$UPSTREAM_FIELD_TRUNC" "$f" && grep -qE "$UPSTREAM_ROOM_CALC" "$f"; then st_trunc="upstream"
+    elif ! grep -qF 'function truncateIndexLine(' "$f" \
+         && ! grep -qF 'function docIndexLine(' "$f"; then st_trunc="n/a"; fi
 
+    # `applied` is the DEFAULT only where the construct exists: before 2026-12-20 this read
+    # `applied` for every chunk, including ones with no encodeIndexPathTarget at all, which is the
+    # vacuous green this file exists to reject (a state that cannot disagree with the bytes).
     st_path="applied"
-    if grep -qF "$PATHCAP_STOCK_SPACED" "$f" || grep -qF "$PATHCAP_STOCK_MIN" "$f"; then st_path="stock"; fi
+    if grep -qF "$PATHCAP_STOCK_SPACED" "$f" || grep -qF "$PATHCAP_STOCK_MIN" "$f"; then st_path="stock"
+    elif ! grep -qF 'function encodeIndexPathTarget(' "$f"; then st_path="n/a"; fi
 
     # VALUES, NOT MARKERS (2026-10-25, Hal's finding -- reproduced here before the fix).
     # Until this change each of these three read `applied` iff the file contained the marker
@@ -665,6 +730,8 @@ for f in "${files[@]}"; do
         else st_bytes="stock"; fi
     elif grep -qF "$MARKER_BYTES" "$f"; then
         st_bytes="counterfeit"   # a receipt for a cap that is not declared anywhere in the file
+    else
+        st_bytes="n/a"           # no cap declared here: 0.30.8 keeps it in the constants chunk
     fi
 
     # swallow-ok: same shape as byte_decls — `set -o pipefail` would abort this file's scan on an empty grep; "no MAX_INDEX_LINES declared" is the UNKNOWN case handled below
@@ -676,6 +743,8 @@ for f in "${files[@]}"; do
         else st_lines="stock"; fi
     elif grep -qF "$MARKER_LINES" "$f"; then
         st_lines="counterfeit"
+    else
+        st_lines="n/a"           # no line cap declared here: 0.30.8 keeps it in the constants chunk
     fi
 
     # titlecap has no single constant to read: the patch's property is that the TITLE is
@@ -689,17 +758,35 @@ for f in "${files[@]}"; do
     if grep -qE 'Math\.max\( *8 *, *MAX_INDEX_LINE_CHARS *- *6 *- *target\.length *\)' "$f"; then
         st_title="applied"
     elif grep -qF "$MARKER_TITLE" "$f"; then st_title="counterfeit"
-    elif grep -qF "$TITLE_STOCK_SPACED" "$f" || grep -qF "$TITLE_STOCK_MIN" "$f"; then st_title="stock"; fi
+    elif grep -qF "$TITLE_STOCK_SPACED" "$f" || grep -qF "$TITLE_STOCK_MIN" "$f"; then st_title="stock"
+    # 0.29.0..0.30.8 spell it `const title=sanitizeIndexField(doc.title)||doc.type;` with the
+    # room computed around the link only -- same defect, one line later, and the two literals
+    # above no longer match it. Measured 2026-12-20: this read `titlecap: stock` here while the
+    # apply's own anchor list had nothing that matched, so --check and --apply disagreed about
+    # the same bytes (they must not).
+    elif grep -qE "$TITLE_STOCK_0308" "$f"; then st_title="stock"
+    elif ! grep -qF 'function docIndexLine(' "$f"; then st_title="n/a"; fi
 
     # `upstream` counts as satisfied: on 0.25.0 the builder already does what hunks 1-2 asked
     # for, so there is nothing to apply and reporting it as missing would be false.
+    #
+    # The counters below record whether a hunk has a HOST anywhere on this box (any state but
+    # `n/a`), not whether it is already satisfied: this state is read BEFORE the apply, so a run
+    # that patches everything would otherwise report every hunk as seen nowhere. "Hosted
+    # somewhere" is the invariant `n/a` needs -- each host's own post-conditions are what refuse
+    # a hosted hunk that failed to apply.
     states="truncator: $st_trunc; pathcap: $st_path; bytecap: $st_bytes"
     states="$states; titlecap: $st_title; linecap: $st_lines"
-    if [[ "$st_trunc" == "applied" || "$st_trunc" == "upstream" ]] \
-       && [[ "$st_path" == "applied" ]] \
-       && [[ "$st_bytes" == "applied" ]] \
-       && [[ "$st_title" == "applied" ]] \
-       && [[ "$st_lines" == "applied" ]]; then
+    if [[ "$st_trunc" != "n/a" ]]; then _hunk_seen_trunc=1; fi
+    if [[ "$st_path"  != "n/a" ]]; then _hunk_seen_path=1;  fi
+    if [[ "$st_bytes" != "n/a" ]]; then _hunk_seen_bytes=1; fi
+    if [[ "$st_title" != "n/a" ]]; then _hunk_seen_title=1; fi
+    if [[ "$st_lines" != "n/a" ]]; then _hunk_seen_lines=1; fi
+    if [[ "$st_trunc" == "applied" || "$st_trunc" == "upstream" || "$st_trunc" == "n/a" ]] \
+       && [[ "$st_path" == "applied" || "$st_path" == "n/a" ]] \
+       && [[ "$st_bytes" == "applied" || "$st_bytes" == "n/a" ]] \
+       && [[ "$st_title" == "applied" || "$st_title" == "n/a" ]] \
+       && [[ "$st_lines" == "applied" || "$st_lines" == "n/a" ]]; then
         echo "  ok       $name ($states)"
         continue
     fi
@@ -740,6 +827,9 @@ src = p.read_text(encoding="utf-8")
 # fingerprint: our patch never touches it, so it identifies the shape on a RE-APPLY as well as on
 # a first apply (the MAX_INDEX_CHARS spelling does not -- this patch renames it away).
 bytes_v0251 = "INDEX_TRUNCATION_NOTICE" in src
+# 0.30.8's equivalent witness, living in the BUILDER chunk: a describer that names each dropped
+# entry. Either one satisfies "never shed silently"; neither, and the raise is refused.
+bytes_described = "describeDroppedIndexEntries" in src
 
 # 0.25.0's builder already keeps the link, so hunks 1-2 are upstream-satisfied there.
 # Recognised by the same two spellings the shell side uses; without this a copy that needs
@@ -1030,6 +1120,38 @@ NEW_TITLE_MIN = (
     "const link2=`- [${title}](${target})`;"
 )
 
+# --- hunk 4 (titlecap), the parameterised builder: 0.29.0..0.30.8 ---
+# From 0.29.0 upstream moved the caps from module constants into PARAMETERS and rewrote
+# docIndexLine's tail; 0.30.8 then split the constants into a different chunk entirely, so the
+# builder no longer even NAMES MAX_INDEX_LINES.  Neither the old literal nor the old regex
+# matched, and --check called a stock 0.30.8 builder `titlecap: stock` while the apply refused it.
+# Measured 2026-12-20: the line above is `const room=MAX_INDEX_LINE_CHARS-link2.length-...` and
+# the room is still computed WITHOUT the title, so the defect this hunk exists to fix is intact.
+#
+# The anchor is the HEAD of docIndexLine, captured as a SHAPE: the link variable's index is a
+# minifier artefact (link2, link4, ...) and the `others=[]` default is upstream's, not ours.
+TITLE_HEAD_0308 = re.compile(
+    r"function docIndexLine\(doc,others=\[\]\)\{"
+    r"const title=sanitizeIndexField\(doc\.title\)\|\|doc\.type;"
+    r"const (link[0-9]+)=`- \[\$\{title\}\]\(\$\{encodeIndexPathTarget\(doc\.relativePath\)\}\)`;"
+)
+
+
+def titlecap_0308_body(link: str) -> str:
+    """The 0.30.8 docIndexLine head, with the title budgeted from the path.
+
+    The `also:` loop and the suffix stay upstream's: they feed the `room` the description gets,
+    and rewriting them here would be a second, unbudgeted copy of logic this hunk does not own.
+    """
+    return (
+        "function docIndexLine(doc,others=[]){"
+        "/* LOCAL PATCH 2026-10-11 (qwen-memory-index-titlecap) */"
+        "const target=encodeIndexPathTarget(doc.relativePath);"
+        "const title=truncateIndexField(sanitizeIndexField(doc.title)||doc.type,"
+        "Math.max(8,MAX_INDEX_LINE_CHARS-6-target.length));"
+        "const " + link + "=`- [${title}](${target})`;"
+    )
+
 # --- hunk 5: raise MAX_INDEX_LINES so a real store is not truncated at 200 (two spellings) ---
 # The line cap counts LINES, so no amount of shortening an entry's text frees a slot: measured
 # 2026-10-11, a 245-note store produced 200 index lines and 45 notes that nothing pointed at.
@@ -1053,11 +1175,24 @@ LINES = {
 applied = []
 already = []
 
+# Which constructs this chunk hosts. 0.30.8 (measured 2026-12-20) split the hunks across two
+# chunks -- the constants and trim helper in one, the builders in the other -- so a file that
+# does not host a hunk's construct has nothing to patch there. Each predicate tests the DECLARED
+# construct, never a mention of the name: the builder chunk names MAX_INDEX_CHARS in an import
+# list and declares nothing.
+has_trunc_def = "function truncateIndexLine(" in src
+has_docline_def = "function docIndexLine(" in src
+has_cap_decl = re.search(r"var MAX_INDEX_(?:CHARS|BYTES)\s*=", src) is not None
+has_lines_decl = re.search(r"var MAX_INDEX_LINES\s*=", src) is not None
+has_pathcap_def = "function encodeIndexPathTarget(" in src
+
 # hunk 1 (truncator)
 if marker_trunc in src:
     already.append("truncator")
 elif UPSTREAM:
     already.append("truncator (upstream 0.25.0)")
+elif not has_trunc_def and not has_docline_def:
+    already.append("truncator (n/a: no line builder in this chunk)")
 elif STOCK_TRUNC_SPACED in src:
     src = src.replace(STOCK_TRUNC_SPACED, NEW_TRUNC)
     applied.append("truncator")
@@ -1082,12 +1217,19 @@ elif UPSTREAM:
     already.append("pathcap (upstream: the path is no longer capped)")
 elif marker_trunc in src and not re.search(r"\[\.\.\.value\]\.slice\(0,\s*MAX_INDEX_FIELD_CHARS\)", src):
     already.append("pathcap")
+elif not has_pathcap_def:
+    already.append("pathcap (n/a: no encodeIndexPathTarget in this chunk)")
 else:
     raise SystemExit("refusing to patch: no known encodeIndexPathTarget path-cap anchor (UNKNOWN shape)")
 
 # hunk 3 (bytecap)
 if marker_bytes in src:
     already.append("bytecap")
+elif not has_cap_decl:
+    # 0.30.8 keeps the cap in the constants chunk, so the builder chunk declares neither cap and
+    # carries no truncation notice.  A file with NO cap of its own has nothing for hunks 3 and 5
+    # to do; that is decided by the bytes, never by which file the loop happens to be on.
+    already.append("bytecap (n/a: no cap declared in this chunk)")
 else:
     b = None
     for old, new in BYTES.items():
@@ -1097,9 +1239,17 @@ else:
             # Renaming the 0.25.1 cap is only safe when the split's own notice is present: that
             # notice IS the "never shed silently" half there, so without it we would be raising a
             # cap and silently dropping the tail -- the exact defect hunk 3 exists to stop.
-            if old.startswith("var MAX_INDEX_CHARS") and not bytes_v0251:
+            #
+            # 0.30.8 APPENDS that notice from a different call site in the builder chunk rather
+            # than composing it beside the cap, so the precondition cannot be read off this file.
+            # It is met there by `describeDroppedIndexEntries`, which names every dropped entry
+            # and how many of how many were kept -- a stronger form of the same promise. Accept
+            # either witness, and refuse only when NEITHER is present, naming both.
+            if (old.startswith("var MAX_INDEX_CHARS") and not bytes_v0251
+                    and not bytes_described):
                 raise SystemExit(
-                    "refusing to patch: a MAX_INDEX_CHARS chunk lacks INDEX_TRUNCATION_NOTICE (UNKNOWN shape)"
+                    "refusing to patch: a MAX_INDEX_CHARS chunk lacks both INDEX_TRUNCATION_NOTICE "
+                    "and a dropped-entry describer (UNKNOWN shape)"
                 )
             src = src.replace(old, new)
             b = new
@@ -1129,7 +1279,17 @@ else:
     # On 0.25.1 there is no body of ours to rewrite: upstream's trimIndexToBudget + its own
     # INDEX_TRUNCATION_NOTICE already do the "never shed silently" half, so the missing anchor is
     # BY DESIGN, not drift.  (Third instance of this precedent -- v2/v3 did the same for hunks 1-2.)
-    if not hit and not bytes_v0251:
+    #
+    # 0.30.8: the cap is in ONE chunk and assembleIndex in ANOTHER, so the constants file has no
+    # builder to rewrite at all. The same is true of the scan rewires below, which reach the
+    # scanners by name from the builder. Scoped on the ABSENT construct, not on the version.
+    if not hit and "function assembleIndex(" not in src:
+        # The cap was raised above (or was already raised); what is missing is the builder.
+        # NOT gated on bytes_v0251: that flag is true for the 0.30.8 constants chunk too (it
+        # declares INDEX_TRUNCATION_NOTICE), so gating on it here made this branch unreachable
+        # and the run refused a file whose only defect was the absence of a builder it never had.
+        already.append("bytecap (n/a: no assembleIndex in this chunk)")
+    elif not hit and not bytes_v0251:
         raise SystemExit("refusing to patch: no known stock assembleIndex body (UNKNOWN shape)")
 
     # The SCAN itself caps at MAX_SCANNED_MEMORY_FILES = 200, BEFORE assembleIndex runs - so a
@@ -1145,7 +1305,7 @@ else:
     # so the bundle would pass its syntax gate and throw at runtime.  The rewires are therefore
     # SKIPPED on that shape -- skipped, not merely tolerated, because `re.subn` would rewrite it
     # whether or not the raise fires.
-    if not bytes_v0251:
+    if not bytes_v0251 and "function assembleIndex(" in src:
         managed_scan = re.subn(
             r"scanAutoMemoryTopicDocuments\(projectRoot\)(\s*,\s*)readAutoMemoryMetadata\(projectRoot\)",
             r"scanAllAutoMemoryTopicDocuments(projectRoot)\1readAutoMemoryMetadata(projectRoot)",
@@ -1172,6 +1332,10 @@ else:
 # hunk 4 (titlecap)
 if marker_title in src:
     already.append("titlecap")
+elif not has_docline_def:
+    # 0.30.8 keeps docIndexLine in the builder chunk, and the constants chunk hosts no line
+    # builder at all, so there is no title here to budget.
+    already.append("titlecap (n/a: no docIndexLine in this chunk)")
 else:
     t = None
     for old, new in ((TITLE_STOCK_SPACED, NEW_TITLE_SPACED), (TITLE_STOCK_MIN, NEW_TITLE_MIN)):
@@ -1190,24 +1354,10 @@ else:
         # title eats the description's room instead of being shortened to fit the line).  The
         # minifier's index is not the property -- measured 2026-10-25 across 0.25.1 (link2) and
         # 0.26.1 (link4) -- so capture the NAME and emit it back unchanged.
-        mt = re.search(
-            r"function docIndexLine\(doc,others=\[\]\)\{"
-            r"const title=sanitizeIndexField\(doc\.title\)\|\|doc\.type;"
-            r"const (link[0-9]+)=`- \[\$\{title\}\]\(\$\{encodeIndexPathTarget\(doc\.relativePath\)\}\)`;",
-            src,
-        )
+        mt = TITLE_HEAD_0308.search(src)
         if mt is None:
             raise SystemExit("refusing to patch: no known docIndexLine title anchor (UNKNOWN shape)")
-        lv = mt.group(1)
-        t = (
-            "function docIndexLine(doc,others=[]){"
-            "/* LOCAL PATCH 2026-10-11 (qwen-memory-index-titlecap) */"
-            "const target=encodeIndexPathTarget(doc.relativePath);"
-            "const title=truncateIndexField(sanitizeIndexField(doc.title)||doc.type,"
-            "Math.max(8,MAX_INDEX_LINE_CHARS-6-target.length));"
-            "const " + lv + "=`- [${title}](${target})`;"
-        )
-        src = src[:mt.start()] + t + src[mt.end():]
+        src = src[:mt.start()] + titlecap_0308_body(mt.group(1)) + src[mt.end():]
     applied.append("titlecap")
 
 # hunk 5 (linecap)
@@ -1219,6 +1369,10 @@ else:
 _lines_decl = re.search(r"MAX_INDEX_LINES *= *([0-9]+)", src)
 if _lines_decl and int(_lines_decl.group(1)) >= LINE_TARGET_CAP:
     already.append("linecap")
+elif not _lines_decl and not has_lines_decl:
+    # 0.30.8 keeps MAX_INDEX_LINES in the constants chunk. A builder chunk that never names it
+    # has no line cap of its own to raise, so "no anchor" there is the shape, not drift.
+    already.append("linecap (n/a: no line cap declared in this chunk)")
 else:
     ln = None
     for old, new in LINES.items():
@@ -1238,10 +1392,12 @@ else:
 # Post-conditions: everything this patch promises must be present in the text about to be written.
 # The truncator marker and its definition are required ONLY where our hunk 1 ran: a 0.25.0-shaped
 # copy has no `truncateIndexLine` at all (upstream keeps the link itself), so demanding them there
-# would refuse a hunk-3-only apply -- the defect fixed in v3.
-if marker_bytes not in src:
+# would refuse a hunk-3-only apply -- the defect fixed in v3.  The same scoping applies to the
+# byte-cap marker for the 0.30.8 split: the builder chunk hosts no cap, so requiring its marker
+# there refused a file whose OWN hunks (titlecap) had applied cleanly.
+if "bytecap" in applied and marker_bytes not in src:
     raise SystemExit("refusing to patch: the byte-cap marker is absent from the result")
-if not UPSTREAM and marker_trunc not in src:
+if "truncator" in applied and marker_trunc not in src:
     raise SystemExit("refusing to patch: the truncator marker is absent from the result")
 if re.search(r"\[\.\.\.value\]\.slice\(0,\s*MAX_INDEX_FIELD_CHARS\)", src):
     raise SystemExit("refusing to patch: path cap still present in result")
@@ -1269,7 +1425,8 @@ if ("var MAX_INDEX_BYTES = 25e3;" in src or "var MAX_INDEX_BYTES=25e3;" in src
 # that operation -- and the last TWO released bundles (0.28.6 on the Windows side and 0.29.0 here)
 # both carry two, so "expected 1" was never true of a shipped copy.  Assert the property the code
 # depends on, and name the count in the error so a genuinely missing builder is still loud.
-if not re.search(r"function assembleIndex\(", src):
+if not re.search(r"function assembleIndex\(", src) and not any(
+        a.startswith("bytecap (n/a") for a in already):
     raise SystemExit(
         "refusing to patch: no `function assembleIndex(` definition in this chunk, so the "
         "index builder is not here to patch (a builder that EXISTS is all this code needs; the "
@@ -1280,7 +1437,9 @@ if UPSTREAM:
         raise SystemExit("refusing to patch: the upstream truncateIndexField is absent from the result")
     if "function truncateIndexLine(text)" in src:
         raise SystemExit("refusing to patch: truncateIndexLine appeared in an upstream-shaped result")
-elif src.count("function truncateIndexLine(text)") != 1:
+elif has_trunc_def and src.count("function truncateIndexLine(text)") != 1:
+    # Scoped to a chunk that HAS a truncateIndexLine: 0.30.8's constants chunk has none at all,
+    # and counting zero definitions there refused a file whose own hunks had all applied.
     raise SystemExit("refusing to patch: the truncateIndexLine definition count is not 1")
 # The two "we rewired it" promises hold only where our own body ran.  On 0.25.1 hunk 3 skipped
 # both by design: upstream's INDEX_TRUNCATION_NOTICE is the never-shed-silently half (and it
@@ -1292,13 +1451,13 @@ if "DROPPED (" not in src and not bytes_v0251:
 if ("scanAllAutoMemoryTopicDocuments(projectRoot)" not in src
         or "scanAllUserAutoMemoryTopicDocuments()" not in src) and not bytes_v0251:
     raise SystemExit("refusing to patch: the uncapped index scan is not wired")
-if marker_title not in src:
+if "titlecap" in applied and marker_title not in src:
     raise SystemExit("refusing to patch: the title-cap marker is absent from the result")
-if marker_lines not in src:
+if "linecap" in applied and marker_lines not in src:
     raise SystemExit("refusing to patch: the line-cap marker is absent from the result")
 if "var MAX_INDEX_LINES = 200;" in src or "var MAX_INDEX_LINES=200;" in src:
     raise SystemExit("refusing to patch: the stock MAX_INDEX_LINES declaration is still present")
-if src.count("function docIndexLine") != 1:
+if has_docline_def and src.count("function docIndexLine") != 1:
     raise SystemExit("refusing to patch: the docIndexLine definition count is not 1")
 
 for label in applied:
@@ -1322,6 +1481,20 @@ PY
         rc=1
     fi
 done
+
+# The cross-chunk post-condition for the `n/a` above. Each of the five hunks must have a HOST
+# somewhere on this box; if every chunk said "not mine", the hunk's construct has moved somewhere
+# no predicate here recognises, and the run would otherwise report clean while the caps stayed
+# stock -- the silent no-apply this file exists to refuse. Either a chunk hosts the construct
+# (and `n/a` elsewhere is then correct), or none does: name the hunk.
+for _hunk in trunc:"$_hunk_seen_trunc" path:"$_hunk_seen_path" bytes:"$_hunk_seen_bytes" \
+             title:"$_hunk_seen_title" lines:"$_hunk_seen_lines"; do
+    if [[ -z "${_hunk#*:}" && ${#files[@]} -gt 0 ]]; then
+        warn "  NEEDS    all chunks - hunk ${_hunk%%:*} has no host on this box"
+        rc=1
+    fi
+done
+unset _hunk
 
 # ------------------------------------------------------------------------------
 # Hunk 6 (scancap): the notes-scanned cap, in the SCANNER chunk rather than the builder's.
@@ -1458,7 +1631,7 @@ for f in "${files[@]}"; do
     st_linebudget="UNKNOWN"
     if grep -qF 'const capped=entries.map' "$f"; then
         st_linebudget="applied"
-    elif grep -qE 'function trimIndexToBudget(Detailed)?\(' "$f"; then
+    elif grep -qE 'function trimIndexToBudget(WithIndices|Detailed)?\(' "$f"; then
         st_linebudget="stock"
     fi
 
@@ -1521,6 +1694,19 @@ pat_plain = re.compile(
     r"const raw=entries\.join\(\"\\n\"\);"
     r"if\(raw\.length<=MAX_INDEX_CHARS\)\{return raw\}"
 )
+# 0.30.8 (measured 2026-12-20): the same hole, one call deeper. `trimIndexToBudgetWithIndices`
+# holds the early return and returns {content,dropped,droppedIndices}; `trimIndexToBudgetDetailed`
+# is now a two-line wrapper over it. Matched as the same shape -- the caps arrive as parameters
+# here, which the slotted regex above already tolerates.
+pat_withindices = re.compile(
+    r"(function trimIndexToBudgetWithIndices\([^)]*\)\{"
+    r"const entries=lines\.slice\(0," + _LINES_CAP + r"\);"
+    r"const overLineCap=lines\.slice\(" + _LINES_CAP + r"\);"
+    r"const overLineCapIndices=overLineCap\.map\(\(_,idx\)=>" + _LINES_CAP + r"\+idx\);)"
+    r"const raw=entries\.join\(\"\\n\"\);"
+    r"if\(raw\.length<=" + _CHARS_CAP + r"\)\{return\{content:raw,dropped:overLineCap,"
+    r"droppedIndices:overLineCapIndices\}\}"
+)
 
 m = pat_detailed.search(src)
 if m:
@@ -1533,17 +1719,33 @@ if m:
     )
     fnname = "trimIndexToBudgetDetailed"
 else:
-    m = pat_plain.search(src)
-    if not m:
-        raise SystemExit("refusing to patch: no stock trimIndexToBudget early return (UNKNOWN shape)")
-    capped = (
-        m.group(1)
-        + "const capped=entries.map(function(line2){"
-          "return line2.length>MAX_INDEX_LINE_CHARS?line2.slice(0,MAX_INDEX_LINE_CHARS):line2});"
-          "const raw=capped.join(\"\\n\");"
-          "if(raw.length<=MAX_INDEX_CHARS){return raw}"
-    )
-    fnname = "trimIndexToBudget"
+    m = pat_withindices.search(src)
+    if m:
+        # 0.30.8 (measured 2026-12-20): the early return moved one call deeper, into
+        # trimIndexToBudgetWithIndices, and Detailed became a wrapper that returns only
+        # {content,dropped}. Patching the wrapper would leave the hole; the cap belongs on the
+        # function that decides what survives. The return keeps the extra droppedIndices member,
+        # which upstream added for its own callers and which this hunk does not own.
+        capped = (
+            m.group(1)
+            + "const capped=entries.map(function(line2){"
+              "return line2.length>MAX_INDEX_LINE_CHARS?line2.slice(0,MAX_INDEX_LINE_CHARS):line2});"
+              "const raw=capped.join(\"\\n\");"
+              "if(raw.length<=maxChars){return{content:raw,dropped:overLineCap,droppedIndices:overLineCapIndices}}"
+        )
+        fnname = "trimIndexToBudgetWithIndices"
+    else:
+        m = pat_plain.search(src)
+        if not m:
+            raise SystemExit("refusing to patch: no stock trimIndexToBudget early return (UNKNOWN shape)")
+        capped = (
+            m.group(1)
+            + "const capped=entries.map(function(line2){"
+              "return line2.length>MAX_INDEX_LINE_CHARS?line2.slice(0,MAX_INDEX_LINE_CHARS):line2});"
+              "const raw=capped.join(\"\\n\");"
+              "if(raw.length<=MAX_INDEX_CHARS){return raw}"
+        )
+        fnname = "trimIndexToBudget"
 out = src[:m.start()] + capped + src[m.end():]
 
 # Post-conditions: the cap is present exactly once, and the stock early return is GONE from the
@@ -1716,13 +1918,20 @@ for f in "${files[@]}"; do
     if grep -qF 'memoryCoreSplit' "$f" \
         && ! grep -qF 'includeNoticeInBudget=false){const ordered=[...docs]' "$f" \
         && ! grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        && ! grep -qF "$STOCK_MANAGED_0308_HEAD" "$f" \
         && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex' "$f" \
         && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
         st_core="applied"
     elif grep -qF "$MARKER_CORE" "$f"; then st_core="counterfeit"
+    # 0.30.8 (measured 2026-12-20): the managed enumeration moved into a *Detailed builder and
+    # the old signature became a one-line wrapper, so BOTH tests below missed it -- the `applied`
+    # branch's stock-body literal was absent, and so was this branch's. The chunk read
+    # `corefilter: applied` on the team builder's marker alone while the managed builder (the one
+    # that writes the user and project indexes) enumerated every note.
     elif grep -qF "$STOCK_MANAGED_BUILDER" "$f" || grep -qF "$STOCK_TEAM_BUILDER" "$f" \
         || grep -qF "$STOCK_MANAGED_BUILDER_0251" "$f" \
         || grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        || grep -qF "$STOCK_MANAGED_0308_HEAD" "$f" \
         || grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
         st_core="stock"
     fi
@@ -1765,6 +1974,13 @@ src = p.read_text(encoding="utf-8")
 # builder patched and the managed builder stock reported `applied` and kept enumerating.
 _STOCK_BODIES = (
     "includeNoticeInBudget=false){const ordered=[...docs]",
+    # 0.30.8 (measured 2026-12-20) added `skipped=[]` to the managed builder, and the SPLIT put
+    # the enumeration in `buildManagedAutoMemoryIndexDetailed`. Without this literal the early
+    # exit read `marker present + nothing stock` on a bundle whose managed builder was still
+    # enumerating every note, printed "already corefilter", and WROTE NOTHING -- while the shell
+    # printed "patched corefilter; syntax verified". A success message with no write, produced by
+    # the check that exists to catch it.
+    "includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]",
     "function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex",
     "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){",
 )
@@ -1833,6 +2049,33 @@ STOCK_TEAM_0301 = (
     "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
     "docIndexLine(primary,others)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped)}"
     '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
+# 0.30.8 (measured 2026-12-20) SPLIT the managed builder in two: `buildManagedAutoMemoryIndex` is
+# now a one-line wrapper and the enumeration moved into `buildManagedAutoMemoryIndexDetailed`,
+# which also returns the window's CHARACTER COUNT and the omitted paths. Two consequences, both
+# measured on the same bundle:
+#
+#   1. The team anchor still matched, so `--check` read `corefilter: applied` while the managed
+#      builder -- the one that writes the user and project indexes -- enumerated EVERY note. The
+#      2026-11-28 incident in a new shape: one builder patched, the other stock, reported green.
+#   2. The new one-line wrapper matched STOCK_MANAGED_0301's PREFIX, so the no-overwrite guard
+#      fired and the MANAGED hunk could not apply at all.
+#
+# The detailed body is a full literal, never a substring of the wrapper, so listing it here
+# cannot shadow the older anchor.
+STOCK_MANAGED_0308 = (
+    "function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const assembled=assembleIndexDetailed(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    "const omittedPaths=[...assembled.droppedIndices.map(index=>ordered[index].relativePath),"
+    "...omitted.map(doc=>doc.relativePath)];"
+    "return{content:assembled.content,indexChars:assembled.content.length,omittedPaths}}"
+    '__name(buildManagedAutoMemoryIndexDetailed,"buildManagedAutoMemoryIndexDetailed");'
 )
 
 # CLI 0.25.1's builders, byte-for-byte. A DIFFERENT SHAPE, not a variant of the above: 0.25.1
@@ -2032,8 +2275,33 @@ NEW_TEAM_030 = (
     '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
 )
 
+NEW_MANAGED_0308 = (
+    "function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],includeNoticeInBudget=false,skipped=[]){"
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const assembled=assembleIndexDetailed(ordered.map(doc=>docIndexLine(doc)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    # indexChars and omittedPaths are the DETAILED contract's own return members: the wrapper
+    # publishes them and callers read them, so dropping them would turn the core filter into a
+    # silent breaking change of the builder's API.
+    "const omittedPaths=[...assembled.droppedIndices.map(index=>ordered[index].relativePath),"
+    "...omitted.map(doc=>doc.relativePath)];"
+    "if(fallback){const content=assembled.content+memoryCoreFallbackNotice(docs);"
+    "return{content,indexChars:content.length,omittedPaths}}"
+    "const more=hidden.length+omitted.length;"
+    "const content=more>0?assembled.content+\"\\n\\n\"+memoryCorePointerLine(docs,more):assembled.content;"
+    "return{content,indexChars:content.length,omittedPaths}}"
+    '__name(buildManagedAutoMemoryIndexDetailed,"buildManagedAutoMemoryIndexDetailed");'
+)
+
 hits = 0
-for stock, new in ((STOCK_MANAGED_030, NEW_MANAGED_030), (STOCK_TEAM_030, NEW_TEAM_030),
+for stock, new in ((STOCK_MANAGED_0308, NEW_MANAGED_0308),
+                   (STOCK_MANAGED_030, NEW_MANAGED_030), (STOCK_TEAM_030, NEW_TEAM_030),
                    (STOCK_MANAGED_0301, NEW_MANAGED_0301),
                    (STOCK_TEAM_0301, NEW_TEAM_0301),
                    (STOCK_MANAGED_029, NEW_MANAGED_029),
@@ -2078,7 +2346,7 @@ if src.count("function memoryCoreSplit(") != 1:
 # two, so a fixed `>= 3` refused a correct patch — measured 2026-11-17.
 if src.count("memoryCorePointerLine(") < hits + 1:
     raise SystemExit("refusing to patch: the pointer line is not wired into every patched builder")
-for stock in (STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_0301, STOCK_TEAM_0301,
+for stock in (STOCK_MANAGED_0308, STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_0301, STOCK_TEAM_0301,
               STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
               STOCK_MANAGED_0251, STOCK_TEAM_0251):
     if stock in src:
