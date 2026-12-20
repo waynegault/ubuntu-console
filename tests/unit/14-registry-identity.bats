@@ -898,7 +898,10 @@ HARNESS
     __gguf_metadata() { printf 'Meta|qwen2|40|8192|8\n'; }
 
     LLM_SCAN_WRITE_GUARD_SEC=3600
-    run __model_scan
+    # < /dev/null: steady/fresh are byte-identical sparse files, so the second scan
+    # finds a duplicate pair; from a terminal the delete prompt would block bats
+    # invisibly (same trap as the byte-identical-pair test above).
+    run __model_scan < /dev/null
     [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
     [[ "$output" == *"possibly in-flight fresh.gguf"* ]] \
         || { echo "the in-flight skip was not logged: $output"; return 1; }
@@ -910,7 +913,7 @@ HARNESS
     # The same file once its mtime ages out registers normally — the guard is a window,
     # not a blacklist.
     touch -d '2 hours ago' "$LLAMA_MODEL_DIR/fresh.gguf"
-    run __model_scan
+    run __model_scan < /dev/null
     [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
     [ "$(awk -F'|' '$3 == "fresh.gguf" {n++} END {print n+0}' "$LLM_REGISTRY")" -eq 1 ] \
         || { echo "an aged file was still skipped"; return 1; }

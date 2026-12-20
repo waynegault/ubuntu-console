@@ -105,7 +105,11 @@ _dflash_branch() {
     #   4. the argv builder emits --spec-type draft-dflash WITHOUT --spec-draft-device none
     [ "$(grep -c 'HAS_DFLASH=1' "$SCRIPT")" -eq 1 ]
     [ "$(grep -c 'HAS_DFLASH:-0}" == "1" ]] && _sb_types.*DFLASH_SPEC_TYPE' "$SCRIPT")" -eq 1 ]
-    [ "$(grep -c '_sb_type" == draft-dflash' "$SCRIPT")" -eq 1 ]
+    # Three sweep seams must all match draft-dflash* (list selection, draft
+    # path for the probe, winner draft-path recording): exact-matching only
+    # draft-dflash left draft-dflash2 sweeping the generic list and recording
+    # no draft path, so its recheck relaunched draftless (2026-12-20).
+    [ "$(grep -c '_sb_type" == draft-dflash\*' "$SCRIPT")" -eq 3 ]
     [ "$(grep -c 'BENCH_SPEC_TYPE:-off}" == draft-dflash' "$SCRIPT")" -eq 1 ]
     # and the dflash branch must NOT hand the draft to the CPU
     local block

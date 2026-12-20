@@ -191,6 +191,12 @@ setup() {
     # never resolved): just the gated CUDA lane these cases exercise.
     export LLAMA_WATCHDOG_LANE_SPECS="llama-cuda-llama32-3b-chat.service|18083"
     export LLAMA_WATCHDOG_CUDA_LANE_UNIT="llama-cuda-llama32-3b-chat.service"
+    # The seam bypasses the host profile, which is also where LLM_SERVICE_PORT
+    # comes from — and the watchdog refuses to supervise without it ("declared
+    # no LLM_SERVICE_PORT", exit 1).  Export the injected lane's own port so
+    # the suite is hermetic on a box with no profile (and cannot inherit the
+    # other box's production port from the caller's shell).
+    export LLM_SERVICE_PORT=18083
     # The classifier override is per-case (the "missing classifier" case sets it).
     unset LLAMA_WATCHDOG_GPU_CHECK
     # The hold WINDOW is deliberately left unset: the default must be the file's

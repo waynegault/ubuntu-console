@@ -42,6 +42,12 @@ llama-xe-llama32-3b-chat.service|18085
 llama-cuda-llama32-3b-chat.service|18083
 llama-cpu-qwen25-3b-chat.service|18084"
     export LLAMA_WATCHDOG_CUDA_LANE_UNIT="llama-cuda-llama32-3b-chat.service"
+    # The seam bypasses the host profile, which is also where LLM_SERVICE_PORT
+    # comes from — and the watchdog refuses to supervise without it ("declared
+    # no LLM_SERVICE_PORT", exit 1).  Export the injected table's production
+    # (Xe baseline) port so the suite is hermetic on a box with no profile
+    # (and cannot inherit the other box's production port from the caller).
+    export LLM_SERVICE_PORT=18081
     mkdir -p "$WATCHDOG_MOCK_BIN" "$WATCHDOG_MOCK_STATE" "$WATCHDOG_MOCK_HOME/.local/bin"
 
     # The heavy-job seam.  recover() DEFERS while a heavy job holds the box

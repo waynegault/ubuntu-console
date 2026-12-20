@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 226
+# Module Version: 227
+#   v227 (2026-12-20): __model_stop ends the idle-release monitor BEFORE the
+#     Basalt early return (suite 89): the Basalt arm returned first, leaving
+#     a monitor polling a dead port to act on it later.  The stop helper is
+#     idempotent and cmdline-guarded, so running it on the Basalt path too
+#     (where no monitor was started) is a no-op.
 #   v226 (2026-12-20): validate-before-displace no-ctx refusal speaks the
 #     AUTOTUNE-002 vocabulary ("No context for model ... (AUTOTUNE-002)"),
 #     one refusal wording wherever it fires (suite 41).
@@ -5255,8 +5260,13 @@ function __model_stop_basalt_if_active() {
 # @returns 0 always.
 # ---------------------------------------------------------------------------
 function __model_stop() {
-    __model_stop_basalt_if_active && return 0
+    # End the idle-release monitor FIRST, before either lane stops: a monitor
+    # left polling a dead port would act on it later (suite 89).  This must
+    # precede the Basalt early return, which previously skipped it entirely.
+    # Safe on every path: __model_idle_release_stop is idempotent (absent pid
+    # record = no-op) and signals only a pid whose cmdline names the monitor.
     __model_idle_release_stop
+    __model_stop_basalt_if_active && return 0
     __llm_server_stop
     # Release the CUDA card mark this lane took (__model_use_claim_cuda_card) so
     # the watchdog may bring the CUDA lane back.  Left in place when a bench or

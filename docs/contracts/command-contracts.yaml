@@ -288,7 +288,7 @@ commands:
         asserts: a requested idle window starts a monitor, and the monitor's pid is published before it watches
     verified_by:
       - "tests/unit/25-claimed-success-witness.bats::model use: the recorded state makes ONLINE honest"
-      - "tests/unit/25-claimed-success-witness.bats::model use: the state missing at the success line is FAILURE, not ONLINE"
+      - "tests/unit/25-claimed-success-witness.bats::model use: a pointer lost during load is re-asserted; only an unlandable one fails"
       - "tests/unit/89-model-idle-release.bats::model use: the monitor starts only when a positive timeout is asked for"
       - "tests/unit/89-model-idle-release.bats::model use: bench mode starts no monitor even with a timeout set"
       - "tests/unit/90-model-mmproj.bats::mmproj: an F16 projector beside the model is passed as --mmproj"
