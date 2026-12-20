@@ -164,6 +164,10 @@ EOF
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
     [[ "$src" == *'DFLASH_N_MAX_LIST=${LLM_AUTOTUNE_DFLASH_N_MAX_LIST:-"4 5 8 15 16"}'* ]]
     [[ "$src" == *'elif [[ ( "$_sb_type" == draft-dflash* || "$_sb_type" == "draft-lilicorr" )'* ]]
+    [[ "$src" == *'elif [[ "$_sb_type" == draft-dflash* ]]; then
+            _sb_list="$DFLASH_N_MAX_LIST"'* ]]
+    [[ "$src" == *'elif [[ "$_sb_type" == draft-dflash* ]]; then
+                        if [[ -n "${DFLASH_DRAFT_PATH:-}" ]]; then'* ]]
     [[ "$src" == *'elif [[ "${WIN_SPEC_TYPE:-}" == draft-dflash*'* ]]
 }
 

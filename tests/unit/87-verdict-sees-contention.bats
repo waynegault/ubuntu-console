@@ -15,11 +15,24 @@
 # while it measures.  A window threshold would have refused every honest run.  Hence the
 # pressure is sampled BEFORE the server launches, and case 5 fails if anyone moves the read
 # back across the launch.
+#
+# LOAD BOUND TIGHTENED (2026-12-16, verdicts.py v242).  `load > cores` was not the bar: load
+# 7.53 on 12 cores (63%) certified a run whose samples scattered ten-fold beside a co-tenant.
+# Certification now also refuses when load exceeds 50% of the cores
+# (LLM_AUTOTUNE_LOAD_FRAC_MAX_PCT).  Two control loads below were written against the old
+# bound — 5.12/8 (64%) and 6.95/8 (87%) "certified with no CI / low pressure" — and now
+# refuse on the load term alone, before the CI/PSI terms are even reached, so they can no
+# longer isolate those terms.  The controls now sit under the 50% bound (3.48/8 = 43.5%),
+# and the old loads are asserted as load-term refusals instead, so neither the tightening
+# nor the CI/PSI terms can silently regress.
 # ==============================================================================
 
 setup() {
     REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
     export REPO_ROOT
+    # The cases pin the DEFAULT bounds (load 50% of cores, PSI 10%); an operator knob
+    # exported into the test environment must not move the boundary under them.
+    unset LLM_AUTOTUNE_LOAD_FRAC_MAX_PCT LLM_AUTOTUNE_PSI_MAX_PCT
     eval "$(sed -n '/^__autotune_measurement_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     eval "$(sed -n '/^__autotune_cpu_pressure_pct()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
     export __AUTOTUNE_VERDICT_REASON=""
@@ -30,22 +43,36 @@ setup() {
     declare -f __autotune_cpu_pressure_pct >/dev/null
 }
 
-@test "THE TWO MEASURED CASES: load under cores no longer certifies beside CI" {
+@test "THE TWO MEASURED CASES: load under the bound no longer certifies beside CI" {
     # 2026-11-07 22:14Z — load 3.48 on 8 cores certified, 8 CI workers were live.
+    # 3.48/8 = 43.5% is under the 50% load bound, so only the CI term can refuse this:
+    # the case still fails if the CI term is removed.
     [ "$(__autotune_measurement_verdict 3.48 8 0 0 "" 8)" = "refuse" ]
     # 2026-11-08 12:52Z — load 5.12 on 8 cores, 2 CI workers + 1 vitest.
     [ "$(__autotune_measurement_verdict 5.12 8 0 0 "" 2)" = "refuse" ]
-    # The same readings with NO CI: load alone still certifies.  Without this the cases
-    # above would pass for a function that refuses everything.
+    # The 3.48 reading with NO CI still certifies.  Without this the case above would
+    # pass for a function that refuses everything.
     [ "$(__autotune_measurement_verdict 3.48 8 0 0 "" 0)" = "certified" ]
-    [ "$(__autotune_measurement_verdict 5.12 8 0 0 "" 0)" = "certified" ]
+    # The 5.12 reading with NO CI no longer certifies: 64% of the machine refuses on
+    # the load term alone (2026-12-16 tightening).  This was the old control; asserting
+    # the refusal pins the tightened bound instead of pretending CI did the work.
+    [ "$(__autotune_measurement_verdict 5.12 8 0 0 "" 0)" = "refuse" ]
+    # The 50% bound is a real boundary, not a vibe: exactly half the cores certifies,
+    # just over refuses.
+    [ "$(__autotune_measurement_verdict 4.0 8 0 0 "" 0)" = "certified" ]
+    [ "$(__autotune_measurement_verdict 4.08 8 0 0 "" 0)" = "refuse" ]
 }
 
 @test "start-of-run CPU pressure refuses a box whose load term is silent" {
-    # busy but served — this box's real idle-with-load reading, must NOT refuse
-    [ "$(__autotune_measurement_verdict 6.95 8 0 0 "1.45" 0)" = "certified" ]
-    # genuine saturation, sampled before launch
-    [ "$(__autotune_measurement_verdict 5.12 8 0 0 "17.31" 0)" = "refuse" ]
+    # busy but served — this box's real idle-with-load pressure reading (1.45), at a
+    # load under the 50% bound, must NOT refuse.  The load it was measured at, 6.95/8
+    # (87%), now refuses on the load term alone whatever the pressure says, so it can
+    # no longer be the control that isolates the PSI term.
+    [ "$(__autotune_measurement_verdict 3.48 8 0 0 "1.45" 0)" = "certified" ]
+    [ "$(__autotune_measurement_verdict 6.95 8 0 0 "1.45" 0)" = "refuse" ]
+    # genuine saturation, sampled before launch, at a load the load term clears —
+    # only the PSI term can refuse this
+    [ "$(__autotune_measurement_verdict 3.48 8 0 0 "17.31" 0)" = "refuse" ]
     # the threshold is a real boundary, not a vibe
     [ "$(__autotune_measurement_verdict 1.0 8 0 0 "10.0" 0)" = "certified" ]
     [ "$(__autotune_measurement_verdict 1.0 8 0 0 "10.1" 0)" = "refuse" ]
@@ -121,19 +148,29 @@ setup() {
 @test "the refusal message names the term that refused, not always the load" {
     # The reason is SCRIPT-SCOPE state, so the call must not run in a subshell: my first two
     # attempts wrapped it in $(...) and read an empty global back every time.
+    # Loads here sit under the 50% bound (3.48/8) wherever another term must be the
+    # one that refused: at 5.12/8 the load term refuses too, and the reason could
+    # name the right term for the wrong cause.
     local out
-    __autotune_measurement_verdict 5.12 8 0 0 "" 2 >/dev/null
+    __autotune_measurement_verdict 3.48 8 0 0 "" 2 >/dev/null
     [[ "$__AUTOTUNE_VERDICT_REASON" == "2 CI runner worker(s) active" ]] \
         || { echo "CI case: reason='$__AUTOTUNE_VERDICT_REASON'"; return 1; }
 
     out=""
-    __autotune_measurement_verdict 5.12 8 0 0 "17.31" 0 >/dev/null
+    __autotune_measurement_verdict 3.48 8 0 0 "17.31" 0 >/dev/null
     [[ "$__AUTOTUNE_VERDICT_REASON" == *"cpu pressure 17.31%"* ]] \
         || { echo "pressure case: reason='$__AUTOTUNE_VERDICT_REASON'"; return 1; }
 
     __autotune_measurement_verdict 20.0 8 0 0 "" 0 >/dev/null
     [[ "$__AUTOTUNE_VERDICT_REASON" == "load 20.0 on 8 cores" ]] \
         || { echo "load case: reason='$__AUTOTUNE_VERDICT_REASON'"; return 1; }
+
+    # The tightened bound names itself too: 5.12/8 with no CI and no pressure is a
+    # load-fraction refusal, and the sentence must carry the fraction and the bound,
+    # not the bare absolute-load claim a reader would check against the core count.
+    __autotune_measurement_verdict 5.12 8 0 0 "" 0 >/dev/null
+    [[ "$__AUTOTUNE_VERDICT_REASON" == *"64% of the machine (bound 50%)"* ]] \
+        || { echo "load-fraction case: reason='$__AUTOTUNE_VERDICT_REASON'"; return 1; }
 
     # A certified run must NOT leave a stale reason behind for the caller to print.
     __autotune_measurement_verdict 1.0 8 0 0 "" 0 >/dev/null

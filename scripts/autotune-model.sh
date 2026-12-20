@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 256
+# Module Version: 258
+#   v257 (2026-12-20): spec sweep list-selection and winner draft-path
+#     recording match draft-dflash* (not only draft-dflash): a prefix
+#     drafter sweeping as draft-dflash2 used the generic n_max list and
+#     recorded no draft path, so the same-window recheck relaunched
+#     without the draft and rejected a 32.88 tps winner at baseline.
 #   v255 (2026-12-20): drafter discovery tries the prefix convention
 #     dflash-<stem>*.gguf beside the weights (Glimmer) as well as the
 #     -LiLiCorr suffix and the env override; a prefix drafter sweeps as
@@ -6855,7 +6860,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _SPEC_SWEEP_RAN=1
         if [[ "$_sb_type" == "draft-mtp" ]]; then
             _sb_list="$MTP_N_MAX_LIST"
-        elif [[ "$_sb_type" == "draft-dflash" ]]; then
+        elif [[ "$_sb_type" == draft-dflash* ]]; then
             _sb_list="$DFLASH_N_MAX_LIST"
         else
             _sb_list="$SPEC_N_MAX_LIST"
@@ -6939,7 +6944,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                         WIN_SPEC_DRAFT_MODEL="$MTP_DRAFT_FILE"
                         WIN_SPEC_DRAFT_PATH="$MTP_DRAFT_PATH"
                         WIN_SPEC_NGL="${MTP_DRAFT_NGL:-}"
-                    elif [[ "$_sb_type" == "draft-dflash" ]]; then
+                    elif [[ "$_sb_type" == draft-dflash* ]]; then
                         if [[ -n "${DFLASH_DRAFT_PATH:-}" ]]; then
                             # Relative to the model store, like the row file
                             # column: basename lost muse-glimmer-1.5-30b/ and

@@ -180,17 +180,19 @@ _a_backend_alive() {
 
 @test "read-back: a write that cannot land leaves the witness failing" {
     _load_console
-    # The injected failure item 3 asks for: the state directory cannot be written.
+    # The injected failure item 3 asks for: the state write cannot land.  The
+    # pointer's parent is a regular file, so the write fails ENOTDIR for every
+    # uid — a chmod-500 directory does not stop root, and this case silently
+    # inverted when the suite ran as root.
     local ro="$SANDBOX/readonly"
     mkdir -p "$ro"
-    chmod 500 "$ro"
-    export ACTIVE_LLM_FILE="$ro/active_llm"
+    : > "$ro/blocker"
+    export ACTIVE_LLM_FILE="$ro/blocker/active_llm"
 
     run bash -c 'echo "model-a.gguf" > "${ACTIVE_LLM_FILE}.tmp" 2>&1'
-    [[ "$status" -ne 0 ]] || { chmod 700 "$ro"; return 1; }
+    [[ "$status" -ne 0 ]] || return 1
 
     __llm_active_state_recorded "model-a.gguf" && return 1
-    chmod 700 "$ro"
     return 0
 }
 
@@ -310,19 +312,56 @@ _a_backend_alive() {
     [[ "$output" != *"[FAILED:"* ]]
 }
 
-@test "model use: the state missing at the success line is FAILURE, not ONLINE" {
+@test "model use: a pointer lost during load is re-asserted; only an unlandable one fails" {
+    # DELIBERATE BEHAVIOUR CHANGE (2026-12-19, Basalt restore): the pointer can be
+    # cleared or overwritten during a multi-minute load, and the old witness then
+    # stopped a healthy server for a bookkeeping loss this launch could simply
+    # repair.  This launch owns the claim, so __model_use_wait_healthy now
+    # re-asserts its pointer ONCE (__model_use_record_active: atomic write plus
+    # read-back) before treating a mismatch as failure.  What ONLINE must still
+    # never mean: success while the recorded state does not hold this model.  So
+    # the assertions below are on the pointer's CONTENTS after the run, not just
+    # the banner — a re-assert that silently did nothing would fail them — and
+    # the failure half survives for the case the re-assert cannot land.
     _load_console
     _stub_killers
-    # The server answers (health stubbed OK) and the pointer is GONE — the shape the
-    # old code called success.
+    # Record whether the teardown was invoked: a repaired pointer must not stop
+    # the server, an unlandable one must.
+    __llm_server_stop() { : > "$SANDBOX/state/stop-called"; }
     __llm_wait_for_health() { return 0; }
     local size="1.0G" gpu_layers=99 name="Fixture-1B" num=1 ctx=2048 file="fixture.gguf"
 
+    # Pointer GONE at the success line: re-asserted, then ONLINE is honest.
+    rm -f "$ACTIVE_LLM_FILE" "$SANDBOX/state/stop-called"
     run __model_use_wait_healthy
+    [[ "$status" -eq 0 ]] || { echo "a lost pointer was not repaired: $output"; return 1; }
+    [[ "$output" == *"ONLINE [Port $LLM_PORT]"* ]]
+    [[ "$(< "$ACTIVE_LLM_FILE")" == "$file" ]] \
+        || { echo "ONLINE but the pointer holds '$(< "$ACTIVE_LLM_FILE")', not $file"; return 1; }
+    [[ ! -e "$SANDBOX/state/stop-called" ]] \
+        || { echo "the server was stopped despite a repaired pointer"; return 1; }
 
+    # Pointer OVERWRITTEN by another model during the load: this launch re-asserts
+    # its own claim rather than reporting ONLINE for a state naming someone else.
+    printf 'other-model.gguf\n' > "$ACTIVE_LLM_FILE"
+    run __model_use_wait_healthy
+    [[ "$status" -eq 0 ]] || { echo "an overwritten pointer was not repaired: $output"; return 1; }
+    [[ "$output" == *"ONLINE [Port $LLM_PORT]"* ]]
+    [[ "$(< "$ACTIVE_LLM_FILE")" == "$file" ]] \
+        || { echo "ONLINE but the pointer still holds '$(< "$ACTIVE_LLM_FILE")'"; return 1; }
+
+    # The re-assert CANNOT land (the pointer's parent is a regular file, so the
+    # atomic write fails ENOTDIR even for root — chmod would not): now the witness
+    # failure is real, and it is FAILURE, not ONLINE, with the server stopped.
+    : > "$SANDBOX/state/blocker"
+    export ACTIVE_LLM_FILE="$SANDBOX/state/blocker/active_llm"
+    rm -f "$SANDBOX/state/stop-called"
+    run __model_use_wait_healthy
     [[ "$status" -ne 0 ]] || { echo "ONLINE-shaped success with no recorded state"; return 1; }
     [[ "$output" == *"refusing to report ONLINE"* ]]
     [[ "$output" != *"ONLINE [Port"* ]]
+    [[ -e "$SANDBOX/state/stop-called" ]] \
+        || { echo "the unrecorded server was left running"; return 1; }
 }
 
 @test "model use: the recorded state makes ONLINE honest" {
