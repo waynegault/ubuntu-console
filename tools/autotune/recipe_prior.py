@@ -76,22 +76,46 @@ def assess_recipe_prior(request: RecipeRequest, record: RecipeRecord) -> RecipeP
     search order; it never means its flags or figures are trusted.
     """
     mismatches: list[str] = []
-    if record.model.lower() != request.model.lower():
-        mismatches.append("model")
-    if record.hardware.lower() != request.hardware.lower():
-        mismatches.append("hardware")
-    if record.backend.lower() != request.backend.lower():
-        mismatches.append("backend")
-    if record.os.lower() != request.os.lower():
-        mismatches.append("os")
-    if record.precision.lower() != request.precision.lower():
-        mismatches.append("precision")
-    if record.variant.lower() != request.variant.lower():
-        mismatches.append("variant")
-    if record.memory_gb != request.memory_gb:
-        mismatches.append("memory_gb")
 
-    if "model" in mismatches:
+    def _add(items: list[str], field: str) -> None:
+        if field not in items:
+            items.append(field)
+
+    # Identity consistency: the record's own recipe_id must agree with
+    # its parsed fields, else a poisoned/misparsed record can claim the
+    # requested identity while its id names another recipe entirely.
+    try:
+        declared = parse_recipe_id(record.recipe_id)
+    except ValueError:
+        declared = {}
+        mismatches.append("recipe_id")
+    if declared:
+        field_values = {
+            "model": record.model, "hardware": record.hardware, "os": record.os,
+            "backend": record.backend, "memory_gb": str(record.memory_gb),
+            "precision": record.precision, "variant": record.variant,
+        }
+        for field, value in field_values.items():
+            if declared[field].lower() != value.lower() and field not in mismatches:
+                mismatches.append(field)
+        if declared["model"].lower() != request.model.lower() and "model" not in mismatches:
+            _add(mismatches, "model")
+    if record.model.lower() != request.model.lower():
+        _add(mismatches, "model")
+    if record.hardware.lower() != request.hardware.lower():
+        _add(mismatches, "hardware")
+    if record.backend.lower() != request.backend.lower():
+        _add(mismatches, "backend")
+    if record.os.lower() != request.os.lower():
+        _add(mismatches, "os")
+    if record.precision.lower() != request.precision.lower():
+        _add(mismatches, "precision")
+    if record.variant.lower() != request.variant.lower():
+        _add(mismatches, "variant")
+    if record.memory_gb != request.memory_gb:
+        _add(mismatches, "memory_gb")
+
+    if "model" in mismatches or "recipe_id" in mismatches:
         return RecipePriorAssessment(
             usable=False,
             similarity_weight=0.0,

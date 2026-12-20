@@ -298,9 +298,12 @@ def rank_candidates(
                 # No claim, or a refused one (weight 0): the claim's figure
                 # must not move the prediction by any amount.
                 base_mean = baseline
+            # A refused claim (weight 0) contributes nothing, including
+            # its sd: honouring prior_sd_tps there would let wrong data
+            # tighten the prior it was refused from moving.
             base_sd = (
                 candidate.prior_sd_tps
-                if candidate.prior_sd_tps is not None
+                if candidate.prior_sd_tps is not None and candidate.prior_weight > 0.0
                 else default_prior_sd_tps * math.sqrt(2.0 - candidate.prior_weight)
             )
             components.append((base_mean, base_sd))
@@ -318,7 +321,16 @@ def rank_candidates(
             components.append((layer_mean, layer_sd if layer_sd is not None else default_prior_sd_tps))
         precision = sum(1.0 / (sd * sd) for _, sd in components)
         combined_mean = sum(mean / (sd * sd) for mean, sd in components) / precision
-        combined_sd = math.sqrt(1.0 / precision)
+        # Conflict must widen, not tighten: inverse-variance product of
+        # experts assumes independent unbiased layers, which recycled
+        # certified rows are not. Add the precision-weighted variance of
+        # layer means (mixture term) so a 7-sigma disagreement reads as
+        # uncertainty, not confidence. Identical layers still shrink:
+        # provenance/double-counting remains the caller's to avoid.
+        conflict_var = (
+            sum((mean - combined_mean) ** 2 / (sd * sd) for mean, sd in components) / precision
+        )
+        combined_sd = math.sqrt(1.0 / precision + conflict_var)
         capped = candidate.ceiling_tps is not None and combined_mean > candidate.ceiling_tps
         prior_capped[candidate.name] = capped
         prior_mean[candidate.name] = candidate.ceiling_tps if capped and candidate.ceiling_tps else combined_mean
@@ -426,7 +438,7 @@ def rank_candidates(
         score = (
             _expected_improvement(chase_mean, sd, incumbent)
             if acquisition == "ei"
-            else chase_mean + ucb_beta * sd
+            else max(chase_mean + ucb_beta * sd - incumbent, 0.0)
         )
         predictions.append(
             SurrogatePrediction(

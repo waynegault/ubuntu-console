@@ -297,3 +297,31 @@ def test_simulation_surrogate_beats_greedy_by_prior() -> None:
     greedy6_tps, greedy6_opt, surrogate6_tps, surrogate6_opt = _simulate(budget=6)
     assert surrogate6_tps > greedy6_tps
     assert surrogate6_opt > greedy6_opt
+
+
+def test_conflicting_layers_widen_not_tighten() -> None:
+    candidate = SurrogateCandidate(
+        name="a", features={"x": 0.0}, mechanistic_mean_tps=100.0, mechanistic_sd_tps=10.0,
+        warm_start_mean_tps=200.0, warm_start_sd_tps=10.0,
+    )
+    ranking = rank_candidates([candidate])
+    # Was 150 +/- 7.07 (tighter than either input) under product-of-experts.
+    assert ranking.predictions[0].prior_sd_tps > 40.0
+
+
+def test_refused_claim_sd_contributes_nothing() -> None:
+    tight = SurrogateCandidate(name="a", features={"x": 0.0}, prior_mean_tps=999.0,
+                               prior_weight=0.0, prior_sd_tps=1.0)
+    loose = SurrogateCandidate(name="a", features={"x": 0.0}, prior_mean_tps=999.0,
+                               prior_weight=0.0, prior_sd_tps=20.0)
+    assert (rank_candidates([tight], baseline_tps=100.0).predictions[0].prior_sd_tps
+            == rank_candidates([loose], baseline_tps=100.0).predictions[0].prior_sd_tps)
+
+
+def test_ucb_per_cost_is_improvement_not_absolute_level() -> None:
+    cheap = SurrogateCandidate(name="cheap", features={"x": 0.0}, prior_mean_tps=100.0,
+                               prior_weight=1.0, prior_sd_tps=0.001, probe_cost_s=10.0)
+    dear = SurrogateCandidate(name="dear", features={"x": 1.0}, prior_mean_tps=200.0,
+                              prior_weight=1.0, prior_sd_tps=0.001, probe_cost_s=100.0)
+    ranking = rank_candidates([cheap, dear], baseline_tps=100.0, acquisition="ucb")
+    assert ranking.recommended == "dear"

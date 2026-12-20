@@ -480,3 +480,52 @@ def test_advice_as_dict_is_json_ready_and_literal() -> None:
     assert payload["decides_certification"] is False
     assert payload["can_upgrade"] is False and payload["can_demote"] is False
     assert math.isfinite(1.0)  # payload carries no NaN sentinels by construction
+
+
+# --- audit falsifiers 2026-12-20: counterexamples that must stay dead ------
+
+
+def test_warm_start_distant_noisy_donor_cannot_leak_through_centre() -> None:
+    good = _donor("good", tps=130.0, ceiling_tps=200.0)
+    alone = warm_start_prior(_target(ceiling_tps=200.0), [good])
+    distant = _donor(
+        "distant", tps=20.0, ceiling_tps=200.0, arch_family="other",
+        quant="q8", meas_state="provisional", stddev_tps=200.0,
+    )
+    pooled = warm_start_prior(_target(ceiling_tps=200.0), [good, distant])
+    assert alone is not None and pooled is not None
+    # Was: 130.0 -> 69.6 via the unweighted shrinkage centre.
+    assert pooled.prior_mean_tps > 0.9 * alone.prior_mean_tps
+
+
+def test_warm_start_duplicate_and_noisy_donors_do_not_fabricate_precision() -> None:
+    one = warm_start_prior(_target(), [_donor("d", tps=50.0)])
+    dup = warm_start_prior(_target(), [_donor("d", tps=50.0)] * 8)
+    noisy = warm_start_prior(
+        _target(), [_donor(f"n{i}", tps=50.0, stddev_tps=500.0) for i in range(8)]
+    )
+    assert one is not None and dup is not None and noisy is not None
+    assert dup.donors_used == 1 and dup.prior_sd_tps == one.prior_sd_tps
+    assert noisy.prior_sd_tps > 3.0 * one.prior_sd_tps
+
+
+def test_loo_holds_out_twins_and_rejects_vacuous_width() -> None:
+    candidates, observations = _loo_fixture()
+    twins = observations + [
+        SurrogateObservation(name=o.name, mean_tps=o.mean_tps, stddev_tps=0.1, certified=False)
+        for o in observations
+    ]
+    clean = validate_surrogate_loo(candidates, observations, baseline_tps=100.0)
+    twinned = validate_surrogate_loo(candidates, twins, baseline_tps=100.0)
+    assert twinned.rms_z is not None and clean.rms_z is not None
+    assert twinned.rms_z > 0.5 * clean.rms_z  # own twin held out: no leakage collapse
+    wide = [
+        SurrogateCandidate(name=f"w{i}", features={"x": float(i)}, prior_mean_tps=50.0,
+                           prior_weight=1.0, prior_sd_tps=1000.0)
+        for i in range(10)
+    ]
+    obs = [SurrogateObservation(name=f"w{i}", mean_tps=150.0, stddev_tps=1000.0, certified=True)
+           for i in range(10)]
+    result = validate_surrogate_loo(wide, obs, baseline_tps=50.0)
+    assert result.coverage_90 == 1.0 and result.verdict == "miscalibrated"
+    assert result.mean_relative_sd is not None and result.mean_relative_sd > 0.5

@@ -120,3 +120,14 @@ def test_record_requires_provenance() -> None:
         _record(source_url="")
     with pytest.raises(ValueError, match="retrieved"):
         _record(retrieved="")
+
+
+def test_recipe_id_disagreeing_with_fields_is_refused() -> None:
+    # Fields claim the requested identity; the id names another recipe.
+    assessment = assess_recipe_prior(
+        REQUEST,
+        _record(recipe_id="qwen/qwen3.8-flash-next/rtx-spark/windows/llama-cpp/78gb/iq4-xs/vision-mtp"),
+    )
+    assert assessment.usable is False
+    assert assessment.similarity_weight == 0.0
+    assert "model" in assessment.mismatches

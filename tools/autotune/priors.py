@@ -99,6 +99,8 @@ DEFAULT_SHRINKAGE_PSEUDO_COUNT = 2.0
 #: with): 90% intervals should cover at least 70% of held-out rows
 #: and RMS standardised residual should stay within 2.
 _LOO_MIN_COVERAGE_90 = 0.7
+_LOO_MAX_ABS_MEAN_Z = 0.5
+_LOO_MAX_RELATIVE_SD = 0.5  # mean predictive sd / observed: sharpness gate
 _LOO_MAX_RMS_Z = 2.0
 _Z_90 = 1.6448536269514722
 
@@ -356,7 +358,14 @@ def warm_start_prior(
 
     excluded = impossible = unmeasured = 0
     usable: list[tuple[WarmStartDonor, float, float, float]] = []  # donor, log eff, within var, a-pre
+    seen_names: set[str] = set()
     for donor in donors:
+        if donor.meas_state not in ("certified", "indicative", "provisional"):
+            raise ValueError(f"donor {donor.name!r} meas_state must be certified/indicative/provisional")
+        if donor.name in seen_names:
+            excluded += 1  # same row twice is one measurement, not two
+            continue
+        seen_names.add(donor.name)
         if donor.name == target.name:
             excluded += 1
             continue
@@ -383,7 +392,9 @@ def warm_start_prior(
         if state_weight == 0.0:
             excluded += 1
             continue
-        if donor.stddev_tps is not None and math.isfinite(donor.stddev_tps) and donor.stddev_tps >= 0.0:
+        if donor.stddev_tps is not None:
+            if isinstance(donor.stddev_tps, bool) or not math.isfinite(donor.stddev_tps) or donor.stddev_tps < 0.0:
+                raise ValueError(f"donor {donor.name!r} stddev_tps must be finite and >= 0")
             relative_sd = max(donor.stddev_tps / donor.tps, _MIN_DONOR_RELATIVE_SD)
         else:
             relative_sd = _DEFAULT_DONOR_RELATIVE_SD
@@ -395,10 +406,17 @@ def warm_start_prior(
     # Heterogeneity: weighted dispersion of log efficiencies beyond
     # within-donor noise, floored and capped. One donor cannot
     # estimate it, so the floor is the estimate — stated, not hidden.
-    pre_weights = [a for _, _, _, a in usable]
-    weighted_mean = sum(a * y for (_, y, _, a) in usable) / sum(pre_weights)
-    dispersion = sum(a * (y - weighted_mean) ** 2 for (_, y, _, a) in usable) / sum(pre_weights)
-    mean_within = sum(a * v for (_, _, v, a) in usable) / sum(pre_weights)
+    # Weight by similarity/state AND measurement precision: a distant,
+    # provisional, noisy donor must not move heterogeneity or (below)
+    # the shrinkage centre as if it were a close certified row. The
+    # earlier unweighted centre let a donor with share 0.0002 move the
+    # pooled prior by 46% (audit 2026-12-20).
+    pre_weights = [a / (v + _MIN_HETEROGENEITY_SD**2) for (_, _, v, a) in usable]
+    weighted_mean = sum(w * y for w, (_, y, _, _) in zip(pre_weights, usable, strict=True)) / sum(pre_weights)
+    dispersion = sum(
+        w * (y - weighted_mean) ** 2 for w, (_, y, _, _) in zip(pre_weights, usable, strict=True)
+    ) / sum(pre_weights)
+    mean_within = sum(w * v for w, (_, _, v, _) in zip(pre_weights, usable, strict=True)) / sum(pre_weights)
     heterogeneity_var = min(
         max(dispersion - mean_within, _MIN_HETEROGENEITY_SD**2),
         _MAX_HETEROGENEITY_SD**2,
@@ -407,9 +425,10 @@ def warm_start_prior(
 
     weights = [a / (1.0 + within / heterogeneity_var) for (_, _, within, a) in usable]
     total_weight = sum(weights)
+    external_centre = centre_log is not None
     if centre_log is None:
-        centre_log = statistics.fmean(y for _, y, _, _ in usable)
-        centre_note = "shrinkage centre is the donors' unweighted mean log efficiency"
+        centre_log = sum(w * y for w, (_, y, _, _) in zip(weights, usable, strict=True)) / total_weight
+        centre_note = "shrinkage centre is the donors' weighted mean log efficiency (no external information)"
     else:
         centre_note = "shrinkage centre is the caller-supplied global efficiency"
     pooled_log = (
@@ -419,10 +438,13 @@ def warm_start_prior(
     pooled_efficiency = min(math.exp(pooled_log), 1.0)
 
     effective = total_weight * total_weight / sum(w * w for w in weights)
-    # Predictive variance: heterogeneity for the next row, plus
-    # uncertainty in the pooled mean itself (shrunk, so the pseudo
-    # count counts toward it).
-    mean_var = heterogeneity_var / max(effective + shrinkage_pseudo_count, 1.0)
+    # Predictive variance: heterogeneity plus pooled-mean uncertainty.
+    # Denominator is total weight magnitude, not the scale-invariant
+    # effective count: eight donors each weighted 2e-5 are not eight
+    # donors. The pseudo-count is information only when the centre is
+    # external; shrinking toward the donors' own mean adds none.
+    info = total_weight + (shrinkage_pseudo_count if external_centre else 0.0)
+    mean_var = heterogeneity_var / max(info, 1e-9)
     predictive_var = heterogeneity_var + mean_var
     prior_mean = ceiling * pooled_efficiency
     prior_sd = prior_mean * math.sqrt(math.expm1(predictive_var))
@@ -494,6 +516,9 @@ class SurrogateValidation:
     coverage_90: float | None
     mean_abs_pct_error: float | None
     rms_z: float | None
+    mean_z: float | None = None
+    mean_relative_sd: float | None = None
+    mean_log_score: float | None = None
     rows: tuple[LooRow, ...] = ()
     provisional_excluded: int = 0
     unmeasured_ignored: int = 0
@@ -507,6 +532,9 @@ class SurrogateValidation:
             "coverage_90": self.coverage_90,
             "mean_abs_pct_error": self.mean_abs_pct_error,
             "rms_z": self.rms_z,
+            "mean_z": self.mean_z,
+            "mean_relative_sd": self.mean_relative_sd,
+            "mean_log_score": self.mean_log_score,
             "rows": [
                 {
                     "name": r.name,
@@ -557,12 +585,14 @@ def validate_surrogate_loo(
             unmeasured_ignored += 1
         elif not row.certified:
             provisional_excluded += 1
-        else:
-            held_out.append(index)
+        elif row.name not in {observations[j].name for j in held_out}:
+            held_out.append(index)  # one scored row per candidate; twins held out too
     for index in held_out:
         row = observations[index]
         assert row.mean_tps is not None
-        rest = [obs for j, obs in enumerate(observations) if j != index]
+        # Hold out EVERY observation of this candidate: a provisional or
+        # certified twin left in would teach the held-out answer.
+        rest = [obs for obs in observations if obs.name != row.name]
         ranking = rank_candidates(
             candidates,
             rest,
@@ -592,6 +622,18 @@ def validate_surrogate_loo(
         "explicit baseline: held-out rows cannot leak into their own scale",
         "heuristic screen, not a calibration proof or hardware validation",
     ]
+    def _metrics() -> dict[str, float | None]:
+        if not rows:
+            return {"mean_z": None, "mean_relative_sd": None, "mean_log_score": None}
+        return {
+            "mean_z": statistics.fmean(r.z for r in rows),
+            "mean_relative_sd": statistics.fmean(r.predicted_sd_tps / r.observed_tps for r in rows),
+            "mean_log_score": statistics.fmean(
+                -0.5 * r.z * r.z - math.log(r.predicted_sd_tps) - 0.5 * math.log(2.0 * math.pi)
+                for r in rows
+            ),
+        }
+
     if len(rows) < min_n:
         return SurrogateValidation(
             verdict="insufficient-data",
@@ -608,10 +650,19 @@ def validate_surrogate_loo(
             provisional_excluded=provisional_excluded,
             unmeasured_ignored=unmeasured_ignored,
             notes=tuple([*notes, f"{len(rows)} certified row(s) below min_n={min_n}; surrogate is unvalidated"]),
+            **_metrics(),  # type: ignore[arg-type]
         )
     coverage = sum(r.covered_90 for r in rows) / len(rows)
     rms_z = math.sqrt(statistics.fmean(r.z * r.z for r in rows))
-    consistent = coverage >= _LOO_MIN_COVERAGE_90 and rms_z <= _LOO_MAX_RMS_Z
+    metrics = _metrics()
+    # Coverage alone is sharpness-blind: an sd of 1000 covers everything
+    # and validates nothing. Gate bias and relative width too.
+    consistent = (
+        coverage >= _LOO_MIN_COVERAGE_90
+        and rms_z <= _LOO_MAX_RMS_Z
+        and abs(metrics["mean_z"] or 0.0) <= _LOO_MAX_ABS_MEAN_Z
+        and (metrics["mean_relative_sd"] or 0.0) <= _LOO_MAX_RELATIVE_SD
+    )
     return SurrogateValidation(
         verdict="consistent" if consistent else "miscalibrated",
         n=len(rows),
@@ -625,6 +676,7 @@ def validate_surrogate_loo(
         provisional_excluded=provisional_excluded,
         unmeasured_ignored=unmeasured_ignored,
         notes=tuple(notes),
+        **metrics,  # type: ignore[arg-type]
     )
 
 
