@@ -56,7 +56,10 @@ permissions:
 # fall back to the ref exactly as before.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Draft efficiency change (2026-12-20): a manual dispatch also supersedes an older
+  # dispatch on the same ref.  Main pushes still do not cancel, for the verdict-loss
+  # reasons above; PR runs already cancelled per PR number.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON.  `pytest.ini` puts `. scripts tools
 # nas/butler/scripts` on sys.path for the TEST process, but a subprocess it starts inherits
@@ -97,12 +100,79 @@ jobs:
     timeout-minutes: 5
     outputs:
       boxes: ${{ steps.derive.outputs.boxes }}
+      shell: ${{ steps.changes.outputs.shell }}
+      python: ${{ steps.changes.outputs.python }}
+      bats: ${{ steps.changes.outputs.bats }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Which box is this
         uses: ./.github/actions/which-box
+      - name: Classify changed paths for heavy-job gating
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Manual dispatch is an explicit request for the full suite: never gate it.
+          # Unknown/zero bases also fail open (run everything), never silently skip.
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            printf 'shell=true\npython=true\nbats=true\n' >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          base="${PR_BASE:-$PUSH_BEFORE}"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            printf 'shell=true\npython=true\nbats=true\n' >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          files="$(git diff --name-only "$base" HEAD)"
+          printf 'changed files:\n%s\n' "$files"
+          shell=false; python=false; bats=false
+          while IFS= read -r f; do
+            [[ -n "$f" ]] || continue
+            case "$f" in
+              .github/ci-requirements.txt)
+                python=true ;;
+              # Workflow/tooling changes can alter every job: fail open.
+              .github/*|tools/lint.sh|tools/run-bats-bounded.sh|tools/install-*.sh|tools/ci-boxes.sh)
+                shell=true; python=true; bats=true ;;
+              # Shell production code is exercised by BATS and by pytest subprocesses.
+              scripts/*.sh|bin/*|tools/*.sh|config/*|tactical-console.bashrc|install.sh|env.sh)
+                shell=true; bats=true ;;
+              # Python production code: scripts/*.py is called from shell (e.g.
+              # 11d-llm-gpu.sh -> gguf_metadata_add.py --metadata), and tools/ + nas/
+              # Python is imported by shell-adjacent tooling, so it gates BATS too.
+              scripts/*.py|scripts/**/*.py|tools/*.py|tools/**/*.py|nas/**/*.py)
+                python=true; bats=true ;;
+              # Anything under tests/ — helpers, fixtures, golden files, BATS and
+              # pytest alike — can feed either suite (the BATS bridge collects
+              # suites from pytest and vice versa), so it gates both.  Broad on
+              # purpose: a fixture-only change must not slip past with a green
+              # tick and no heavy job run.
+              tests/*)
+                python=true; bats=true ;;
+              # Non-test Python / Python config outside the production trees
+              # above: Python jobs only.
+              *.py|*.pyi|pyproject.toml|pytest.ini)
+                python=true ;;
+              # Markdown docs: cheap jobs (lint/docs-sync/secret scan) still
+              # run; heavy jobs do not.  This is the docs-only saving.
+              *.md)
+                ;;
+              # Unknown non-doc path: fail open.  A new production directory,
+              # a contract YAML under docs/, a systemd unit, a data fixture —
+              # anything the classifier does not recognise runs everything,
+              # never silently less CI.  Add a named case above (with reason)
+              # to narrow it; do not widen this default.
+              *)
+                printf 'unclassified path, failing open: %s\n' "$f"
+                shell=true; python=true; bats=true ;;
+            esac
+          done <<< "$files"
+          printf 'shell=%s\npython=%s\nbats=%s\n' "$shell" "$python" "$bats" >> "$GITHUB_OUTPUT"
       - name: Derive the per-box matrix from config/hosts.d
         id: derive
         run: |
@@ -199,7 +269,7 @@ jobs:
 
   test:
     name: Fast Test Suite
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && (needs.boxes.outputs.shell == 'true' || needs.boxes.outputs.bats == 'true')
     needs: boxes
     runs-on:
       - self-hosted
@@ -312,7 +382,7 @@ jobs:
 
   behavioral:
     name: Behavioral BATS (unit + integration) (${{ matrix.box }})
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && needs.boxes.outputs.bats == 'true'
     # PER-BOX MATRIX (2026-11-16).  Two runners answer the `wsl-console` label —
     # wsl-console-x64 (X64, on the XPS 15) and wsl-console-arm64 (this box) — and a bare
     # label lets GitHub give this job to either.  Measured: run 43907073203 on 6bd3ad12
@@ -444,6 +514,7 @@ jobs:
                tests/unit/46-guarded-module-source.bats \
                tests/unit/47-capture-golden-fixtures.bats \
                tests/unit/48-error-handling-noise.bats \
+               tests/unit/49-error-handling-redaction.bats \
                tests/unit/49-nas-backup-critical-config.bats \
                tests/unit/50-python-interpreter-resolution.bats \
                tests/unit/51-memory-index-patch.bats \
@@ -520,6 +591,7 @@ jobs:
                tests/unit/108-stub-seams.bats \
                tests/unit/109-hermetic-umbrella.bats \
                tests/unit/110-basalt-lane.bats \
+               tests/unit/111-basalt-model.bats \
             2>&1 | tee "$RUNNER_TEMP/unit-tests.tap"
 
       - name: Upload the unit suite's output
@@ -648,7 +720,8 @@ jobs:
 
   python:
     name: Python Lint & Tests
-    if: github.event.action != 'closed'
+    # Shell changes also run this: pytest cases spawn shell entry points.
+    if: github.event.action != 'closed' && (needs.boxes.outputs.python == 'true' || needs.boxes.outputs.shell == 'true')
     needs: boxes
     runs-on:
       - self-hosted
@@ -733,7 +806,7 @@ jobs:
     # (test_bats_bridge.py, test_bats_unittest.py); the push lane excludes them with
     # `-m "not host_coupled"` but still collects every other suite.  There is
     # deliberately no `-x`: stopping at the first failure would hide every later one.
-    if: github.event_name != 'push' && github.event.action != 'closed'
+    if: github.event_name != 'push' && github.event.action != 'closed' && (needs.boxes.outputs.python == 'true' || needs.boxes.outputs.shell == 'true' || needs.boxes.outputs.bats == 'true')
     # PER-BOX, same reason as `behavioral`: this job runs the HOST-COUPLED cases, whose
     # expectations are the running box's profile.  It fires only on PRs and dispatch, so
     # a second arm costs nothing on the push lane.
