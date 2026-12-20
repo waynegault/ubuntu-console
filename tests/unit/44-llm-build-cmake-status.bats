@@ -204,6 +204,12 @@ _ocl_harness() {
     OCL_ARGV="$BATS_TEST_TMPDIR/ocl-argv.log"
     mkdir -p "$OCL_BIN" "$OCL_ROOT"
     : > "$OCL_ARGV"
+    # Hermetic libOpenCL: __llm_build_opencl refuses before cmake when no
+    # libOpenCL.so.1 is found via ldconfig, which is host-dependent (absent on
+    # the aarch64 CI box, present on x86_64) — these cases test the build
+    # flow, not the host loader cache, so pin a stub library that exists.
+    : > "$OCL_BIN/libOpenCL.so.1"
+    export LLAMA_OPENCL_LIBRARY="$OCL_BIN/libOpenCL.so.1"
     # cmake: record every call; materialise the binary when asked to build it.
     cat > "$OCL_BIN/cmake" <<EOF
 #!/bin/sh

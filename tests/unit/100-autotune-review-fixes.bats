@@ -162,9 +162,9 @@ EOF
 @test "card2: autotune-model persists dflash fields, sweeps n_max=5, and probes dflash TTFT" {
     local src
     src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
-    [[ "$src" == *'DFLASH_N_MAX_LIST=${LLM_AUTOTUNE_DFLASH_N_MAX_LIST:-"4 5 8 16"}'* ]]
-    [[ "$src" == *'elif [[ "$_sb_type" == "draft-dflash" ]]; then'* ]]
-    [[ "$src" == *'elif [[ "${WIN_SPEC_TYPE:-}" == "draft-dflash" ]]; then'* ]]
+    [[ "$src" == *'DFLASH_N_MAX_LIST=${LLM_AUTOTUNE_DFLASH_N_MAX_LIST:-"4 5 8 15 16"}'* ]]
+    [[ "$src" == *'elif [[ ( "$_sb_type" == draft-dflash* || "$_sb_type" == "draft-lilicorr" )'* ]]
+    [[ "$src" == *'elif [[ "${WIN_SPEC_TYPE:-}" == draft-dflash*'* ]]
 }
 
 @test "card3: __model_use_fit_verdict enforces GPU-only on shared=1 while keeping cpu-moe on shared=0" {

@@ -438,6 +438,55 @@ __row39() {  # <num> <file> <ctx> <tps> <workload> <ttft> <repeat_last_n>
     [[ "$(head -1 "$new")" == "$LLM_REGISTRY_HEADER" ]]
 }
 
+# __row_full — a current-schema row: gguf_ctx (8), ctx (9), tps (18),
+# autotuned (19) set explicitly, blank elsewhere.
+__row_full() {  # <num> <file> <gguf_ctx> <ctx> <tps> <autotuned>
+    awk -F'|' -v num="$1" -v file="$2" -v gguf="$3" -v ctx="$4" -v tps="$5" -v tuned="$6" \
+        -v hdr="$LLM_REGISTRY_HEADER" 'BEGIN {
+            n = split(hdr, h, "|")
+            for (i = 1; i <= n; i++) {
+                v = ""
+                if (i == 1) v = num; else if (i == 2) v = "Model " num
+                else if (i == 3) v = file; else if (i == 4) v = "14.6G"
+                else if (i == 5) v = "Q4_K/q8_0/q8_0"; else if (i == 6) v = "muse-glimmer"
+                else if (i == 7) v = "999"; else if (i == 8) v = gguf
+                else if (i == 9) v = ctx; else if (i == 10) v = "6"
+                else if (i == 14) v = "llama_server"; else if (i == 17) v = "on"
+                else if (i == 18) v = tps; else if (i == 19) v = tuned
+                else if (i == 20) v = "no"; else if (i == 21) v = "no"
+                printf "%s%s", (i > 1 ? "|" : ""), v
+            }
+            printf "\n"
+        }'
+}
+
+@test "remap: untuned row at 4096 floor keeps scan-recalculated ctx when gguf declares more" {
+    # Glimmer, 2026-12-20: prev gguf_ctx was 0 (unknown — context_length sits
+    # after the tokenizer arrays), ctx stuck at the 4096 floor.  The scan
+    # recalculated ctx from the fresh 1.0M window, then the remap carried the
+    # old 4096 over it.  The fresh ctx must survive; gguf_ctx stays fresh too.
+    local old="$TMPDIR_BATS/old-glimmer.conf" new="$TMPDIR_BATS/new-glimmer.conf"
+    { printf '%s\n' "$LLM_REGISTRY_HEADER"; __row_full 4 glimmer.gguf 0 4096 0 no; } > "$old"
+    { printf '%s\n' "$LLM_REGISTRY_HEADER"; __row_full 4 glimmer.gguf 1048576 262144 0 no; } > "$new"
+    __llm_autotune_profiles_remap_by_registry "$old" "$new"
+    local row; row=$(awk -F'|' '$3 == "glimmer.gguf"' "$new")
+    [[ "$(cut -d'|' -f8 <<< "$row")" == "1048576" ]]
+    [[ "$(cut -d'|' -f9 <<< "$row")" == "262144" ]]
+}
+
+@test "remap: tuned row at 4096 keeps its measured ctx even when gguf declares more" {
+    # Control: 4096 on a TUNED row is a measurement, not a parser cap — the
+    # repair must not touch it, and its tps carries as before.
+    local old="$TMPDIR_BATS/old-tuned.conf" new="$TMPDIR_BATS/new-tuned.conf"
+    { printf '%s\n' "$LLM_REGISTRY_HEADER"; __row_full 4 tuned.gguf 1048576 4096 42.5 yes; } > "$old"
+    { printf '%s\n' "$LLM_REGISTRY_HEADER"; __row_full 4 tuned.gguf 1048576 262144 0 no; } > "$new"
+    __llm_autotune_profiles_remap_by_registry "$old" "$new"
+    local row; row=$(awk -F'|' '$3 == "tuned.gguf"' "$new")
+    [[ "$(cut -d'|' -f9 <<< "$row")" == "4096" ]]
+    [[ "$(cut -d'|' -f18 <<< "$row")" == "42.5" ]]
+    [[ "$(cut -d'|' -f19 <<< "$row")" == "yes" ]]
+}
+
 @test "renumber: a failed tuning remap is NAMED, not swallowed (card e0579318)" {
     # Catches: the `|| true` that hid a remap failure — the renumber would look
     # healthy while every row lost its tuning.  Seed the failure by refusing the

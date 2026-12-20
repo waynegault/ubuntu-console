@@ -496,13 +496,22 @@ STUB
     [ "$status" -eq 0 ]
 }
 
-@test "suspend: serve child takes over ancestor serve marker; measure does not" {
+@test "suspend: serve and measure children take over ancestor serve marker" {
+    # 2026-12-20: model use 4 stamped Wayne's shell purpose=serve, then
+    # model autotune 4 (measure child of that shell) refused its own
+    # shell's marker. A serve marker is the shell's card claim, so a
+    # measure run inherits it; only an ancestor MEASURE marker (parent
+    # sweep) is refused.
     export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$TMP/cuda.suspend"
     TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
     run env TAC_SUSPEND_PURPOSE=measure bash -c \
-        'source "$1"; _tac_suspend_acquire "$2"' _ \
+        'source "$1"; _tac_suspend_acquire "$2" && _tac_suspend_pid "$2"' _ \
         "$REPO_ROOT/bin/_tac-bin-lib.sh" "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
-    [ "$status" -ne 0 ] || { echo "measure child took ancestor serve marker"; return 1; }
+    [ "$status" -eq 0 ] || { echo "measure child refused ancestor serve marker: $output"; return 1; }
+    [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" != "$$" ]
+    [ "$(_tac_suspend_field "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" 3)" = "measure" ]
+    # Parent re-stamps serve (child is gone) for the serve-child leg.
+    TAC_SUSPEND_PURPOSE=serve _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
     [ "$(_tac_suspend_pid "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE")" = "$$" ]
     run env TAC_SUSPEND_PURPOSE=serve bash -c \
         'source "$1"; _tac_suspend_acquire "$2" && _tac_suspend_pid "$2"' _ \

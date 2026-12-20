@@ -277,3 +277,28 @@ def test_query_mode_refuses_a_truncated_file(tmp_path: Path, capsys: pytest.Capt
     rc = mod._main(["--src", str(src), "--has-tensor-prefix", "kpool"])
     assert rc == 2
     assert "refused" in capsys.readouterr().err
+
+
+def test_metadata_walk_reaches_context_after_tokenizer_arrays(tmp_path: Path) -> None:
+    """Catches: the 2026-12-20 Glimmer scan (GGUF unknown, CTX 4k).
+
+    The captured header writes muse-glimmer.context_length=1048576 as KV
+    33/39, after 202048 tokenizer tokens and 439802 merges — beyond 4 MiB,
+    where no fixed header window reaches. The structural walk must skip the
+    string arrays by length and still return ctx, name and SWA geometry.
+    """
+    import subprocess
+    import sys
+
+    src = tmp_path / "glimmer.gguf"
+    helper = Path(REPO_ROOT) / "tests" / "helpers" / "make-gguf-fixture.py"
+    subprocess.run([sys.executable, str(helper), "glimmer-like", str(src)], check=True, capture_output=True)
+    raw = src.read_bytes()
+    assert raw.find(b"muse-glimmer.context_length") > 4 * 1024 * 1024
+    assert mod.metadata_pipe(src, "glimmer") == (
+        "Muse Glimmer 1.5 30B INT4 (Q4_K)|muse-glimmer|52|1048576|14|2|128|explicit|2048|39"
+    )
+    meta = mod.read_metadata(src)
+    assert meta["general.sampling.temp"] == 1.0
+    assert meta["general.sampling.top_k"] == 64
+    assert "tokenizer.ggml.tokens" not in meta  # skipped by seek, never materialised

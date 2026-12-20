@@ -622,3 +622,58 @@ _hold_class() {
         }
     done
 }
+
+@test "heavy-job: --timeout 0 tries once on a free lock (llm-build default), never refuses by arithmetic" {
+    # llm-build's lock_wait defaults to 0.  The deadline code computed
+    # remaining=0 and exited busy BEFORE flock, so configure refused on a
+    # free box with empty lock files while --status read free (2026-12-20).
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --timeout 0 echo ran
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ran"* ]]
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure --status
+    [[ "$output" == "heavy-job: free"* ]]
+}
+
+@test "heavy-job: --timeout 0 beside a live holder still refuses exit 3 and names it" {
+    _hold_class serve
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --timeout 0 echo ran
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"holder was class=serve"* ]]
+    [[ "$output" != *"ran"* ]]
+    kill "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: holder may have exited; cleanup only
+    wait "$_HOLDER_PID" 2>/dev/null || true # swallow-ok: reaping a killed holder
+}
+
+@test "heavy-job: a dead holder record is stale, never the current holder" {
+    local dead_pid
+    dead_pid="$(bash -c 'echo $$')"
+    printf 'class=measure pid=%s started=2026-12-19T23:48:31+00:00 cmd=bench-spec-ab.sh\n' \
+        "$dead_pid" > "$HLOCK"
+    printf 'class=measure pid=%s started=2026-12-19T23:48:31+00:00 cmd=bench-spec-ab.sh\n' \
+        "$dead_pid" > "$HLOCK.serve"
+    # Free locks with a dead record: status free, and the job runs.
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure --status
+    [[ "$output" == "heavy-job: free"* ]]
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --timeout 0 echo ran
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ran"* ]]
+    # Busy lock whose record names a dead pid: named stale, not holder.
+    printf 'class=measure pid=%s started=2026-12-19T23:48:31+00:00 cmd=bench-spec-ab.sh\n' \
+        "$dead_pid" > "$HLOCK.serve"
+    flock "$HLOCK.serve" sleep 2 &
+    local flock_pid=$!
+    sleep 0.3
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --timeout 0 echo ran
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"stale holder record (pid $dead_pid not running)"* ]]
+    [[ "$output" != *"holder was class=measure"* ]]
+    # Wait the holder out rather than killing flock: its sleep child
+    # inherits the lock fd and would hold it past a kill.
+    wait "$flock_pid" 2>/dev/null || true # swallow-ok: reaping the flock holder
+}

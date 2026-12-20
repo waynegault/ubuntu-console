@@ -17,7 +17,8 @@ Usage: make-gguf-fixture.py <case> <out-path>
 Cases: both-keys | rope-only | general-ctx | plain-ctx | no-ctx | junk-name |
        kv-geometry | kv-array | hybrid-kv | no-kv | kv-derived |
        kv-derived-nondivisible | kv-derived-array | kv-explicit-wins |
-       layout-complete | layout-short | layout-split
+       layout-complete | layout-short | layout-split | glimmer-like |
+       dotted-arch | nextn-block | big-template
 
 A case may name a `tensors:` entry: block_count = the number of blk.<N>.attn_q.weight
 tensors to write (so a census has something to count), plus any extra (name, type, dims)
@@ -31,10 +32,12 @@ import struct
 import sys
 
 TYPE_U32 = 4
+TYPE_I32 = 5
 TYPE_U64 = 10
 TYPE_STRING = 8
 TYPE_ARRAY = 9
 TYPE_F32 = 6
+TYPE_BOOL = 7
 
 # ggml tensor type ids the fixtures use: F32 = 0, F16 = 1.
 GGML_F32 = 0
@@ -189,6 +192,87 @@ CASES = {
         ("llama.context_length", TYPE_U32, 8192),
         ("split.count", TYPE_U32, 3),
     ],
+
+    # Muse Glimmer, captured from Wayne's real file 2026-12-20 (39 KV pairs,
+    # in file order). The load-bearing fact is ORDER: context_length is KV
+    # 33/39, after tokenizer.ggml.tokens (202048 strings), token_type
+    # (202048 i32) and merges (439802 strings) — beyond 4 MiB, so every
+    # fixed-window parser read GGUF unknown and the row scanned CTX 4k.
+    # Array contents are synthetic; counts, key order, types and scalar
+    # values are the captured header's. 52 blocks, pattern [1,1,1,0]x13 =
+    # 39 SWA (window 2048) + 13 global, 2 KV heads, head_dim 128.
+    "glimmer-like": [
+        ("general.architecture", TYPE_STRING, "muse-glimmer"),
+        ("muse-glimmer.block_count", TYPE_U32, 52),
+        ("muse-glimmer.embedding_length", TYPE_U32, 6656),
+        ("muse-glimmer.feed_forward_length", TYPE_U32, 19968),
+        ("muse-glimmer.attention.head_count", TYPE_U32, 32),
+        ("muse-glimmer.attention.head_count_kv", TYPE_U32, 2),
+        ("muse-glimmer.rope.freq_base", TYPE_F32, 500000.0),
+        ("muse-glimmer.rope.freq_base_swa", TYPE_F32, 500000.0),
+        ("muse-glimmer.attention.layer_norm_rms_epsilon", TYPE_F32, 1e-5),
+        ("muse-glimmer.attention.key_length", TYPE_U32, 128),
+        ("muse-glimmer.attention.value_length", TYPE_U32, 128),
+        ("general.file_type", TYPE_U32, 14),
+        ("muse-glimmer.final_logit_softcapping", TYPE_F32, 20.0),
+        ("muse-glimmer.logit_scale", TYPE_F32, 0.1961161345243454),
+        ("muse-glimmer.attention.sliding_window", TYPE_U32, 2048),
+        ("muse-glimmer.attention.sliding_window_pattern", TYPE_ARRAY,
+         [1, 1, 1, 0] * 13),
+        ("muse-glimmer.rope.dimension_count", TYPE_U32, 128),
+        ("muse-glimmer.vocab_size", TYPE_U32, 202048),
+        ("general.quantization_version", TYPE_U32, 2),
+        ("tokenizer.ggml.model", TYPE_STRING, "gpt2"),
+        ("tokenizer.ggml.pre", TYPE_STRING, "inkling2"),
+        ("tokenizer.ggml.tokens", TYPE_ARRAY, ("str-array", 202048, "tok{}")),
+        ("tokenizer.ggml.token_type", TYPE_ARRAY, ("i32-array", 202048, 1)),
+        ("tokenizer.ggml.merges", TYPE_ARRAY, ("str-array", 439802, "merge{}")),
+        ("tokenizer.ggml.bos_token_id", TYPE_U32, 200000),
+        ("tokenizer.ggml.eos_token_id", TYPE_U32, 200001),
+        ("tokenizer.ggml.padding_token_id", TYPE_U32, 200018),
+        ("tokenizer.ggml.eot_token_id", TYPE_U32, 200008),
+        ("tokenizer.ggml.add_bos_token", TYPE_BOOL, True),
+        ("tokenizer.ggml.add_sep_token", TYPE_BOOL, False),
+        ("tokenizer.ggml.add_eos_token", TYPE_BOOL, False),
+        ("muse-glimmer.context_length", TYPE_U32, 1048576),
+        ("tokenizer.chat_template", TYPE_STRING, "{%- set tools = tools | default(none) -%}"),
+        ("general.sampling.temp", TYPE_F32, 1.0),
+        ("general.sampling.top_p", TYPE_F32, 0.95),
+        ("general.sampling.top_k", TYPE_I32, 64),
+        ("general.name", TYPE_STRING, "Muse Glimmer 1.5 30B INT4 (Q4_K)"),
+        ("general.basename", TYPE_STRING, "Muse-Glimmer-1.5"),
+        ("general.description", TYPE_STRING,
+         "Muse Glimmer 1.5 30B text model. INT4 quantization-aware-trained "
+         "weights stored losslessly as Q4_K."),
+    ],
+    # Dotted architecture prefix: exact-arch matching must still find ctx.
+    "dotted-arch": [
+        ("general.architecture", TYPE_STRING, "muse.glimmer"),
+        ("muse.glimmer.block_count", TYPE_U32, 52),
+        ("muse.glimmer.context_length", TYPE_U32, 1048576),
+        ("muse.glimmer.attention.head_count_kv", TYPE_U32, 2),
+        ("muse.glimmer.attention.key_length", TYPE_U32, 128),
+    ],
+    # nextn draft-head block_count after the real one must not replace it,
+    # and must not trip the early break before context_length is read.
+    "nextn-block": [
+        ("general.architecture", TYPE_STRING, "qwen4"),
+        ("general.name", TYPE_STRING, "Nextn Fixture"),
+        ("general.file_type", TYPE_U32, 15),
+        ("qwen4.block_count", TYPE_U32, 48),
+        ("qwen4.attention.head_count_kv", TYPE_U32, 4),
+        ("qwen4.attention.key_length", TYPE_U32, 128),
+        ("qwen4.nextn.block_count", TYPE_U32, 1),
+        ("qwen4.context_length", TYPE_U32, 262144),
+    ],
+    # A >256 KiB chat template ahead of the arch keys overflowed the old
+    # header window; ctx/blocks after it must still parse.
+    "big-template": [
+        ("general.architecture", TYPE_STRING, "llama"),
+        ("tokenizer.chat_template", TYPE_STRING, "x" * 300000),
+        ("llama.block_count", TYPE_U32, 32),
+        ("llama.context_length", TYPE_U32, 131072),
+    ],
 }
 
 # How many physical blk.<N>.attn_q.weight tensors each layout case actually writes.
@@ -207,15 +291,38 @@ def encode(key, vtype, value):
         out += struct.pack("<Q", len(val_b)) + val_b
     elif vtype == TYPE_U32:
         out += struct.pack("<I", value)
+    elif vtype == TYPE_I32:
+        out += struct.pack("<i", value)
     elif vtype == TYPE_U64:
         out += struct.pack("<Q", value)
     elif vtype == TYPE_F32:
         out += struct.pack("<f", float(value))
+    elif vtype == TYPE_BOOL:
+        out += struct.pack("<B", 1 if value else 0)
     elif vtype == TYPE_ARRAY:
         # GGUF array: element type (u32), count (u64), then the elements.  The parser reads
         # element 0 for the KV geometry and skips the rest by element width.
-        out += struct.pack("<I", TYPE_U32) + struct.pack("<Q", len(value))
-        out += b"".join(struct.pack("<I", v) for v in value)
+        # A list of bools encodes as a BOOL array (sliding_window_pattern).
+        # ("str-array", count, template) / ("i32-array", count, fill) generate
+        # a tokenizer-scale array without listing hundreds of thousands of rows.
+        if isinstance(value, tuple) and value[0] == "str-array":
+            _, count, template = value
+            out += struct.pack("<I", TYPE_STRING) + struct.pack("<Q", count)
+            parts = []
+            for i in range(count):
+                raw = template.format(i, i).encode()
+                parts.append(struct.pack("<Q", len(raw)) + raw)
+            out += b"".join(parts)
+        elif isinstance(value, tuple) and value[0] == "i32-array":
+            _, count, fill = value
+            out += struct.pack("<I", TYPE_I32) + struct.pack("<Q", count)
+            out += struct.pack("<i", fill) * count
+        elif value and isinstance(value[0], bool):
+            out += struct.pack("<I", TYPE_BOOL) + struct.pack("<Q", len(value))
+            out += bytes(1 if v else 0 for v in value)
+        else:
+            out += struct.pack("<I", TYPE_U32) + struct.pack("<Q", len(value))
+            out += b"".join(struct.pack("<I", v) for v in value)
     else:
         raise ValueError(f"unsupported fixture type {vtype}")
     return out

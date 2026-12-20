@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 20
+# Module Version: 22
+#   v21 (2026-12-20): cancelled-job runner lag drains instead of refusing.
+#     GitHub showed no running/queued run while the local runner still
+#     executed the cancelled job; autotune aborted rc=7 twice. When gh
+#     proves nothing is queued/in_progress, wait TAC_CI_DRAIN_WAIT_S
+#     (default 120) for the local census to clear before prompting.
 #   v18 (2026-12-18): a setsid background lane inherits a tty stdin but has
 #     no controlling terminal; /dev/tty must actually open or the gate refuses
 #     immediately instead of prompting into the void and defaulting to WAIT.
@@ -751,7 +756,7 @@ _tac_ci_queue_lines() {
 # Returns 0 clear, 1 still busy when the bound ran out, 2 a different run took the runner.
 _tac_ci_cancel_settle() {
     local _gh="${TAC_GH_BIN:-gh}"
-    local _max="${TAC_CI_CANCEL_WAIT_SECONDS:-150}" _poll="${TAC_CI_CANCEL_POLL_SECONDS:-10}"
+    local _max="${TAC_CI_CANCEL_WAIT_SECONDS:-240}" _poll="${TAC_CI_CANCEL_POLL_SECONDS:-10}"
     local _waited=0 _step=0 _ids="" _id="" _name="" _job="" _runner=""
     local _ours=" ${_TAC_CI_CANCELLED_RUNS[*]:-} "
     [[ "$_max" =~ ^[0-9]+$ ]] || _max=150
@@ -794,7 +799,7 @@ _tac_ci_cancel_settle() {
 # _tac_ci_wait_idle — poll the ONE in-flight predicate until CI clears, or give up.
 # Returns 0 cleared, 1 still busy when the budget ran out (nothing was measured).
 _tac_ci_wait_idle() {
-    local _max="${TAC_CI_WAIT_SECONDS:-3600}" _poll="${TAC_CI_POLL_SECONDS:-300}"
+    local _max="${TAC_CI_WAIT_SECONDS:-3600}" _poll="${TAC_CI_POLL_SECONDS:-30}"
     local _waited=0 _step=0
     [[ "$_max" =~ ^[0-9]+$ ]] || _max=300
     [[ "$_poll" =~ ^[0-9]+$ ]] || _poll=15
@@ -899,6 +904,32 @@ _tac_ci_gate_ask() {
     printf '%s' "$_choice"
 }
 
+
+# _tac_ci_drain_cancelled — 0 when the local census cleared during the drain,
+# 1 when GitHub still has work (or cannot say) or the bound ran out.
+_tac_ci_drain_cancelled() {
+    local _gh="${TAC_GH_BIN:-gh}" _max="${TAC_CI_DRAIN_WAIT_S:-120}"
+    local _poll="${TAC_CI_DRAIN_POLL_S:-5}" _waited=0 _active=""
+    [[ "$_max" =~ ^[0-9]+$ ]] || _max=120
+    [[ "$_poll" =~ ^[0-9]+$ ]] && (( _poll > 0 )) || _poll=5
+    command -v "$_gh" >/dev/null 2>&1 || return 1
+    _active="$("$_gh" run list --limit 20 --json status \
+        --jq '[.[] | select(.status=="queued" or .status=="in_progress")] | length' \
+        2>/dev/null)" || _active="" # swallow-ok: gh failure reads empty; drain does not apply
+    [[ "$_active" == "0" ]] || return 1
+    _tac_cleanroom_msg \
+        "=== GitHub shows no queued/running run but the local runner is still busy" \
+        "— a cancelled job draining; waiting up to ${_max}s for it to clear"
+    while _tac_cleanroom_runners_in_flight
+    do
+        (( _waited >= _max )) && return 1
+        sleep "$_poll"
+        _waited=$(( _waited + _poll ))
+    done
+    _tac_cleanroom_msg "=== CI runner idle after ${_waited}s drain — proceeding"
+    return 0
+}
+
 # _tac_ci_gate — the card must be OURS before a bench or a sweep: refuse, cancel, or wait.
 #
 # Wayne, 2026-12-10: "keep refuse-by-default ... give the option to either cancel the ci and
@@ -933,6 +964,7 @@ _tac_ci_gate() {
         return 0
     fi
     _tac_cleanroom_runners_in_flight || return 0
+    _tac_ci_drain_cancelled && return 0
     # THE QUEUE BEHIND THE RUNNING JOB (v11, 2026-12-12).  Asked once, before the prompt, so
     # the banner can make `[w]` the default and `[c]` the arm that is refused.  Measured that
     # day: cancelling the one running job handed the runner to a run queued three minutes

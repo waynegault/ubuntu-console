@@ -60,7 +60,9 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 38
+# Module Version: 40
+#   v39 (2026-12-20): Basalt packs excluded from derive/scope — a plan
+#     naming row 6 made autotune-rows refuse the whole chunk (F5).
 #   v38 (2026-12-16): a STORED PLAN is narrowed before it replays.
 #     Measured: row 4 was in the plan as untuned when a run started at 15:23; it certified during
 #     that run in 10 cycles; the stored plan still named it, so the replay at 15:50 re-ran the
@@ -446,6 +448,7 @@ derive_rows() {
     awk -F'|' -v nq="$NEW_QUANTS" -v parked="$PARKED_ROWS" '
         $1 ~ /^[0-9]+$/ && NF > 1 {
             if (tolower($6) ~ /embedding/) next
+            if ($15 == "basalt" || $3 ~ /\.basalt$/) next
             if (parked != "" && $3 ~ ("^(" parked ")$")) next
             if ($45 == "unacceptable") next
             t = $18 + 0; p = $26 + 0
@@ -479,7 +482,8 @@ scope_rows() {
         NR == FNR {
             # `unacceptable` is TERMINAL too: a row capped by apply_indicative_cap is recorded,
             # not owed, so the scope cannot put it back into the plan.
-            if ($1 ~ /^[0-9]+$/ && NF > 1 && ($45 == "certified" || $45 == "unacceptable")) done[$3] = 1
+            if ($1 ~ /^[0-9]+$/ && NF > 1 && ($45 == "certified" || $45 == "unacceptable" \
+                || $15 == "basalt" || $3 ~ /\.basalt$/)) done[$3] = 1
             next
         }
         $0 == "" { next }

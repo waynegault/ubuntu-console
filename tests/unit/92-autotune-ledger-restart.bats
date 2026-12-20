@@ -78,6 +78,9 @@ case "$*" in *is-active*) exit 0 ;; esac
 exit 0
 EOS
     chmod +x "$SANDBOX/bin/systemctl"
+    # Fixture registry: row 999 absent, so a healthy ledger fails fast in the
+    # batch instead of reading the operator registry (clone has none).
+    printf '1|Chat|chat.gguf|1.0G|Q4/q8_0/q8_0|qwen2|999|8192|8192\n' > "$SANDBOX/models.conf"
 }
 
 teardown() {
@@ -120,12 +123,15 @@ run_wrapper() {
         TAC_BENCH_HERMETIC=1 \
         LLM_STATE_DIR="$SANDBOX/.llm" \
         TAC_STATE_DIR="$SANDBOX/tac-state" \
+        LLM_REGISTRY="$SANDBOX/models.conf" \
         RESTART_CALLS="$CALLS" \
         TAC_RESUME_RESTART_TOOL="$RECORDER" \
         CUDA_CYCLE_FILE="$ledger_file" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$SANDBOX/suspend" \
         INVESTIGATOR_GPU_LOCK="$SANDBOX/nonexistent-gpu.lock" \
         AUTOTUNE_RESTART_DELAY=3 \
+        LLAMA_CUDA_LANE_UNIT=llama-cuda-test.service \
+        TAC_HOST_PRIMARY_LANE=llama-cuda-test.service \
         bash "$REPO_ROOT/bin/autotune-rows.sh" --force-live-fleet 999 2>&1
 }
 
@@ -149,6 +155,8 @@ run_scope() {
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$SANDBOX/suspend" \
         INVESTIGATOR_GPU_LOCK="$SANDBOX/nonexistent-gpu.lock" \
         AUTOTUNE_RESTART_DELAY=3 \
+        LLAMA_CUDA_LANE_UNIT=llama-cuda-test.service \
+        TAC_HOST_PRIMARY_LANE=llama-cuda-test.service \
         bash "$REPO_ROOT/bin/autotune-rows.sh" --force-live-fleet --all-but-done 2>&1
 }
 
@@ -162,6 +170,16 @@ run_scope() {
     grep -q -- '--restart' "$CALLS" \
         || { echo "a spent ledger must ARM the restart; calls: $(cat "$CALLS")"; return 1; }
     [[ "$output" == *"PRE-FLIGHT"* ]]
+}
+
+
+@test "ledger: 50 of 60 arms before clean-room (below one row minimum)" {
+    # 2026-12-20: 10 cycles left, a row needs ~13, yet the wrapper entered
+    # clean-room, stopped tenants/runners, then halted measuring nothing.
+    run run_wrapper 50 env STUB_CI_WORKERS=0
+    [[ "$output" == *"PRE-FLIGHT"* ]]
+    [[ "$output" == *"10 cycle(s) left"* ]]
+    grep -q -- '--restart' "$CALLS"
 }
 
 @test "ledger: a CI job executing on this box DEFERS the arm" {
