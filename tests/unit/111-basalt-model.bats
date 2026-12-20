@@ -18,6 +18,11 @@ REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
 setup() {
     TMP="$(mktemp -d)"
     export HOME="$TMP/home"
+    # Hermetic: the CI pytest bridge holds a batch heavy-job lock and exports
+    # HEAVY_JOB_HELD, which makes the Basalt lock preflight skip its stub and
+    # start the lane — the busy-lock case then fails only in CI. The stub is
+    # the holder under test, so no enclosing hold may leak in.
+    unset HEAVY_JOB_HELD
     mkdir -p "$HOME"
     source "$REPO_ROOT/scripts/01-constants.sh"
     source "$REPO_ROOT/scripts/11a-llm-registry.sh"

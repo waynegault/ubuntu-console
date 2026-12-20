@@ -597,7 +597,7 @@ STUB
         HEAVY_JOB_LOCK="$sandbox/heavy-job.lock" \
         CUDA_CYCLE_FILE="$sandbox/cycles" CUDA_STALL_FILE="$sandbox/stalls" \
         LLM_AUTOTUNE_BASELINE_GAP_MAX=999999 AUTOTUNE_SELFTEST=1 \
-        LLM_AUTOTUNE_VRAM_CAP_MULT=4194304 \
+        LLM_AUTOTUNE_VRAM_CAP_MULT=4194304 LLAMA_MAX_PROBE_CTX=32768 \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sandbox/watchdog-cuda.suspend" \
         LLM_AUTOTUNE_RESULT_FILE="$sandbox/autotune.result" "$@" \
         bash "$REPO_ROOT/scripts/autotune-model.sh" 1 --workload chat 2>&1

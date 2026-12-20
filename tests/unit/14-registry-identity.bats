@@ -76,6 +76,14 @@ __prepend_model() {
     ' "$LLM_REGISTRY" > "$LLM_REGISTRY.new" && mv "$LLM_REGISTRY.new" "$LLM_REGISTRY"
 }
 
+# __gguf_fixture <case> — generate a metadata-only GGUF and echo its path
+# (tests/helpers/make-gguf-fixture.py, the suite-13 helper's shape).
+__gguf_fixture() {
+    local case="$1" out="$TMPDIR_BATS/$1.gguf"
+    "$TAC_PYTHON" "$REPO_ROOT/tests/helpers/make-gguf-fixture.py" "$case" "$out" >/dev/null
+    printf '%s' "$out"
+}
+
 @test "registry-identity: row number resolves to its file name and back" {
     [[ "$(__llm_registry_file_for_row 2)" == "beta.gguf" ]]
     [[ "$(__llm_registry_row_for_file "beta.gguf")" == "2" ]]
@@ -518,14 +526,37 @@ __row_full() {  # <num> <file> <gguf_ctx> <ctx> <tps> <autotuned>
 @test "model scan: an embedding export with a CHAT arch is caught by its pooling metadata" {
     # The failure this exists for: Qwen3-Embedding's arch is `qwen3`, identical to a chat
     # model's, so an arch-only test lets the model that prompted the ruling straight back in.
-    printf 'GGUFqwen3\x00qwen3.pooling_type\x00' > "$TMPDIR_BATS/embed-pool.gguf"
-    run __model_is_embedding "$TMPDIR_BATS/embed-pool.gguf" qwen3
+    local f; f="$(__gguf_fixture embedding-pooling)"
+    run __model_is_embedding "$f" qwen3
     [ "$status" -eq 0 ]
 }
 
+@test "model scan: a pooling key beyond the old 256 KiB window is still caught" {
+    # The Glimmer bug class in the embedding classifier: the pooling key is
+    # written after a >256 KiB chat template, where the old fixed-window
+    # substring scan could not see it and registered the export as a chat row.
+    # The structural KV walk seeks past the template value and finds the key.
+    local f; f="$(__gguf_fixture embedding-pooling-late)"
+    # Premise: the key really is beyond the old window, or this case tests nothing.
+    local off
+    off="$("$TAC_PYTHON" -c 'import sys; print(open(sys.argv[1],"rb").read().find(b"qwen3.pooling_type"))' "$f")"
+    [ "$off" -gt 262144 ] || { echo "premise broken: pooling key at $off"; return 1; }
+    run __model_is_embedding "$f" qwen3
+    [ "$status" -eq 0 ]
+}
+
+@test "model scan: a chat export whose template MENTIONS pooling_type is not skipped" {
+    # The substring scan's other failure mode: the string inside a VALUE (here
+    # the chat template) inside the window read as the pooling KEY, and a real
+    # chat model was skipped as an embedding export.  No pooling key declared.
+    local f; f="$(__gguf_fixture chat-pooling-mention)"
+    run __model_is_embedding "$f" qwen3
+    [ "$status" -eq 1 ]
+}
+
 @test "model scan: a chat export with neither signal is NOT treated as embedding" {
-    printf 'GGUFqwen3\x00qwen3.block_count\x00' > "$TMPDIR_BATS/chat.gguf"
-    run __model_is_embedding "$TMPDIR_BATS/chat.gguf" qwen3
+    local f; f="$(__gguf_fixture plain-ctx)"
+    run __model_is_embedding "$f" qwen2
     [ "$status" -eq 1 ]
 }
 
@@ -993,17 +1024,18 @@ HARNESS
     # Measured 2026-12-11: `dd if=… | grep -qa pooling_type` under `set -o pipefail`
     # returned dd's 141 when grep exited at the first match (SIGPIPE), so EVERY embedding
     # export read as "not an embedding" — tac-exec's scan registered harrier-oss-v1-0.6b as
-    # a chat row while the same scan from a plain shell skipped it.  What this case would
-    # catch: the classifier reading "chat" for a file that declares the pooling key.
-    local src
-    src="$(sed -n '/^function __model_is_embedding()/,/^}/p' "$REPO_ROOT/scripts/11e-llm-model.sh")"
-    local emb="$BATS_TEST_TMPDIR/emb.gguf" chat="$BATS_TEST_TMPDIR/chat.gguf"
-    printf 'GGUF\0pooling_type\0last' > "$emb"
-    printf 'GGUF\0qwen3\0chat' > "$chat"
+    # a chat row while the same scan from a plain shell skipped it.  The structural reader
+    # has no pipeline to SIGPIPE, and the window fallback reads whole before matching;
+    # either way the verdict under pipefail must be the verdict without it.  The late
+    # pooling fixture also proves the structural path (not the fallback) answered: the
+    # fallback window cannot see that key at all.
+    local emb chat
+    emb="$(__gguf_fixture embedding-pooling-late)"
+    chat="$(__gguf_fixture chat-pooling-mention)"
 
-    run bash -c "set -o pipefail; $src; __model_is_embedding '$emb' qwen3"
-    [ "$status" -eq 0 ] || { echo "an embedding export read as chat under pipefail"; return 1; }
+    run bash -c "set -o pipefail; source '$REPO_ROOT/scripts/01-constants.sh'; source '$REPO_ROOT/scripts/11e-llm-model.sh'; __model_is_embedding '$emb' qwen3"
+    [ "$status" -eq 0 ] || { echo "an embedding export read as chat under pipefail: $output"; return 1; }
 
-    run bash -c "set -o pipefail; $src; __model_is_embedding '$chat' qwen3"
-    [ "$status" -eq 1 ] || { echo "a chat model was misread as an embedding"; return 1; }
+    run bash -c "set -o pipefail; source '$REPO_ROOT/scripts/01-constants.sh'; source '$REPO_ROOT/scripts/11e-llm-model.sh'; __model_is_embedding '$chat' qwen3"
+    [ "$status" -eq 1 ] || { echo "a chat model was misread as an embedding: $output"; return 1; }
 }
