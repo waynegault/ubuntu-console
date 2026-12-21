@@ -124,11 +124,14 @@ profile() {
     # The ONE bare-label job is the producer; any other is a job that can land on the
     # wrong box, which is the defect this case exists to catch.
     [ "$(grep -c 'runs-on: \[self-hosted, wsl-console\]' "$ci")" -eq 1 ]
-    # A PULL-REQUEST push supersedes its run, so a stale per-box job cannot hold the runner;
-    # on MAIN a queued run waits, because cancelling cost four BATS verdicts in one evening
-    # (2026-12-12).  The literal `true` must not come back.
+    # A PULL-REQUEST push supersedes its run and a manual dispatch supersedes an
+    # earlier dispatch, so a stale per-box job cannot hold the runner; on MAIN a
+    # queued push run waits and nothing can cancel it, because cancelling cost four
+    # BATS verdicts in one evening (2026-12-12).  That safety comes from the GROUP
+    # SPLIT below (dispatch has its own group, never main's), not from restricting
+    # cancel to PRs (Wayne's ruling 2026-12-21).  The literal `true` must not come back.
     grep -q '^concurrency:$' "$ci"
-    grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci"
+    grep -qF "cancel-in-progress: \${{ github.event_name != 'push' }}" "$ci"
     # The group is keyed by PR NUMBER: a merged PR's closed event carries
     # refs/heads/main, so a ref-only key would cancel main's run, not the PR's
     # (2026-12-18 queue).  `closed` must be a listed type and every job gated
@@ -136,7 +139,7 @@ profile() {
     # consumers, four plainly and three that ALSO skip when the changed-path
     # classifier says their work is untouched (2026-12-20) — the extra clause may
     # only ever read the classifier's own outputs, never a second condition.
-    grep -qF 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}' "$ci"
+    grep -qF "group: \${{ github.workflow }}-\${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}" "$ci"
     grep -qF 'types: [opened, synchronize, reopened, closed]' "$ci"
     [ "$(grep -cE "^    if: github\.event\.action != 'closed'( && .*)?$" "$ci")" -eq 7 ]
     [ "$(grep -E "^    if: github\.event\.action != 'closed' && " "$ci" | grep -v 'needs\.boxes\.outputs\.' | wc -l)" -eq 0 ]
@@ -169,4 +172,18 @@ profile() {
     # the case that would have caught retiring the wrong profile.
     run bash -c "'$REPO_ROOT/tools/ci-boxes.sh'"
     [[ "$output" == *ARM64* ]]
+}
+
+@test "the subset pytest step is push-only; the full suite owns PR/dispatch" {
+    # 2026-12-21 dedupe: python-unit runs `pytest tests/` (superset) on PR and
+    # dispatch, so the python job's subset pytest step must be gated to push,
+    # or the single runner pays for the same cases twice.  Ruff/mypy/pyright
+    # are not in python-unit and must stay ungated.
+    local ci="$REPO_ROOT/.github/workflows/ci.yml"
+    [ "$(grep -c "^        if: github.event_name == 'push'$" "$ci")" -eq 2 ]
+    grep -qF 'run: python -m pytest -m "not host_coupled" --timeout=120 -q' "$ci"
+    grep -qF 'run: python -m pytest tests/ --timeout=120 -q' "$ci"
+    # The superset relation the dedupe rests on: python-unit's gate admits
+    # every event the python job's gate admits, plus bats-only changes.
+    grep -qF "if: github.event_name != 'push' && github.event.action != 'closed' && (needs.boxes.outputs.python == 'true' || needs.boxes.outputs.shell == 'true' || needs.boxes.outputs.bats == 'true')" "$ci"
 }

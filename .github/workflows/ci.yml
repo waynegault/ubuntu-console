@@ -55,12 +55,16 @@ permissions:
 # run itself takes no runner time.  Push/dispatch have no pull_request payload, so they
 # fall back to the ref exactly as before.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # PR-only, and pinned by tests/unit/96-ci-box-matrix.bats (2026-12-12: cancelling
-  # beyond a PR's own run cost four BATS verdicts in one evening).  A draft change to
-  # `github.event_name != 'push'` would also cancel a running PR suite on a manual
-  # dispatch; it was reverted before it shipped.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Group split by EVENT (Wayne's ruling 2026-12-21), so each event class can only
+  # ever supersede its own kind: a PR run supersedes that PR's run (keyed by number,
+  # so `closed` joins the PR group, never main's), a manual dispatch supersedes an
+  # earlier dispatch on the same ref, and a main push sits in its own group where
+  # nothing can cancel it.  The earlier `!= 'push'` draft was unsafe only because
+  # dispatch shared main's ref group and could cancel a main-push verdict; with the
+  # group split, `!= 'push'` cancels PR and dispatch runs only.  Pinned by
+  # tests/unit/96-ci-box-matrix.bats.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON.  `pytest.ini` puts `. scripts tools
 # nas/butler/scripts` on sys.path for the TEST process, but a subprocess it starts inherits
@@ -754,6 +758,10 @@ jobs:
           pip install -r .github/ci-requirements.txt
 
       - name: Install bats (pinned)
+        # Push only: this install exists for the pytest step below, which is
+        # itself push-only (see its comment).  On a PR/dispatch the full-suite
+        # job installs its own bats.
+        if: github.event_name == 'push'
         # The push lane now collects `tests/` (not a hand-listed file set), which
         # imports the two BATS bridge modules even though `-m "not host_coupled"`
         # runs none of their cases.  Collection resolves the bats executable, so it
@@ -785,6 +793,18 @@ jobs:
         run: pyright nas/
 
       - name: Run Python tests
+        # PUSH ONLY (2026-12-21 dedupe): on a PR or dispatch the python-unit
+        # job below runs `pytest tests/` — every case this step runs, plus the
+        # host-coupled ones — on the same single runner.  Running the subset
+        # here too bought no verdict the full suite does not give, and cost a
+        # queue slot behind 27 minutes of BATS (PR #32, run 50850561378: this
+        # job still queued at 17:55 for a 16:50 push).  Ruff/mypy/pyright
+        # above are NOT duplicated by python-unit, so they stay on every
+        # event; only the duplicated pytest step is gated.  The gate is safe
+        # because python-unit's own `if` is a superset of this job's: whenever
+        # this job runs on a non-push event (python or shell changed),
+        # python-unit runs too (python, shell or bats changed).
+        if: github.event_name == 'push'
         # Directories, not a file list: a hand-listed set silently omitted 17 suites
         # from the push lane (including every LLM-evaluation tool and both NAS
         # collector suites).  `host_coupled` is the one marker the push lane must
