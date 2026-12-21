@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-21): name what the Trash-reclaim branch destroyed. It counted the removal and
+#   logged nothing about the subject, so the permanent deletion of a 1.1 GB credential-bearing
+#   Doctor capture at 2026-12-17T05:10:26Z left one anonymous line and had to be reconstructed
+#   from directory mtimes. A retention tool that cannot say what it deleted cannot be audited
+#   after the fact. Retention policy and the set of what is deleted are unchanged.
 #   v6 (2026-10-17): add pass C, the update-STAGING sweep. An interrupted package update
 #   leaves its staging area behind and nothing on this host owned it:
 #     <node_modules>/.openclaw.package-activation-<hash>.superseded-<uuid>/   (16 KB, 2026-10-16)
@@ -297,6 +302,11 @@ for info in "$TRASH_INFO"/*.trashinfo; do
   [ $(( $(date +%s) - dts )) -gt $(( STAGING_D * 86400 )) ] || continue
   base="$(basename "$info" .trashinfo)"
   if rm -rf -- "${TRASH_FILES:?}/${base:?}" "$info"; then
+    # Name what was destroyed. Until 2026-12-17 this branch counted only, so the permanent
+    # removal of a 1.1 GB credential-bearing Doctor capture at 05:10:26Z left one anonymous
+    # line and had to be reconstructed from directory mtimes. A retention tool that cannot
+    # say what it deleted cannot be audited after the fact.
+    _cap_log "reclaim ${base}  (staged ${dd}, past ${STAGING_D}d)"
     reclaimed=$(( reclaimed + 1 ))
   else
     _cap_log "WARN   could not reclaim ${base} from Trash — leaving it staged"
