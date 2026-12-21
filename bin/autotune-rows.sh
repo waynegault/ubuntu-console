@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 57
+# Module Version: 58
+#   v58 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v57 (2026-12-21): one log writer (Dell defect E). The log is opened
 #     once on fd 3 (O_APPEND) and every line tees through that single
 #     handle; previously several `tee -a "$LOG"` processes plus a

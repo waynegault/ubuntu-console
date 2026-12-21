@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 263
+# Module Version: 264
+#   v264 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v263 (2026-12-21): recorded-collapse guard is like-for-like across
 #     spec-decode. A recorded spec figure (Glimmer 33.68 draft-dflash2/5)
 #     no longer collapse-halts the pre-spec baseline (16.27, matching the
