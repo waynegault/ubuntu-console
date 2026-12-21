@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 264
+# Module Version: 265
+#   v265 (2026-12-21): P1 clock snapshot survives P2's bench. bench_once_multi
+#     deleted /tmp/at-clock-raw-p1-$$ at every launch, so P1 was judged on a
+#     missing file: clamp evidence unreadable, low-clock no-clamp rows VOIDed
+#     as floor (CI e2e low-clock case). Capture now clears any stale snapshot
+#     before copying, so freshness does not depend on the bench deleting it.
 #   v264 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v263 (2026-12-21): recorded-collapse guard is like-for-like across
 #     spec-decode. A recorded spec figure (Glimmer 33.68 draft-dflash2/5)
@@ -2943,6 +2948,7 @@ __autotune_capture_cert_spread() {
     # log presented two windows as one (Dell row 10, 2026-12-21).  Snapshot
     # the certifying window's samples beside its scalars, here, where both
     # are captured together.
+    rm -f "/tmp/at-clock-raw-p1-$$"
     if [[ -r "/tmp/at-clock-raw-$$" ]]; then
         cp "/tmp/at-clock-raw-$$" "/tmp/at-clock-raw-p1-$$"
     fi
@@ -4997,7 +5003,9 @@ bench_once_multi() {
     local samples="$1" c="$2" b="$3" u="$4" mmap_mode="${5:-auto}" override_ngl="${6:-}"
     local mode="${7:-quick}" kv_k="${8:-q8_0}" kv_v="${9:-q8_0}"
     local tag="/tmp/at-vram-${MODEL}-${c}"
-    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-clock-raw-p1-$$" \
+    # NOT the P1 snapshot: it must survive this (possibly P2) bench until
+    # __autotune_eval_p1_clock judges P1 on it (v265).
+    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" \
         "/tmp/at-throttle-$$" "/tmp/at-probe-$$.json"
 
     _BENCH_FAIL_TYPE=""
