@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v17 (2026-12-21): cheap refusals (unknown argument, missing binary,
 #     missing pack, unmatched profile) precede lane resolution, so they
 #     refuse by name on any box — previously a box with no resolved lane
