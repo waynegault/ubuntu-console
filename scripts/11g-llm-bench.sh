@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-12-21): the privileged VRAM clear honours the HERMETIC seam.  All four
+#     `sudo -n clear_vram.sh` sites ran in a HERMETIC bench, which stubs the server and the smi
+#     because there is no VRAM to reclaim.  Measured on the XPS: one call takes 22.1 s and a row
+#     makes at least two, so test_model_bench_aggregates_row_failures_into_exit_code spent its
+#     whole 90 s cap inside the clear and was killed (rc -9) before row 2.  They now call
+#     `__bench_clear_vram`, which returns 0 under TAC_BENCH_HERMETIC/TAC_TEST_HERMETIC — the same
+#     seam v5 applied to the CI gate.
 #   v19 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v18 (2026-12-20): bench exit code aggregates every row: a failed row
 #     (attempt rc, autotune rc, FAIL/VOID verdict) is preserved in the
@@ -923,6 +930,25 @@ function __model_bench() {
         __tac_info "Bench" "[Ignoring LLM_BENCH_AUTOTUNE_ENGINE=${LLM_BENCH_AUTOTUNE_ENGINE}; single autotuner mode uses shell]" "$C_Dim"
     fi
 
+# __bench_clear_vram — the privileged VRAM clear, skipped by a HERMETIC run.
+#
+# WHY (v20, measured 2026-12-21).  A HERMETIC bench (TAC_BENCH_HERMETIC=1) drives a stub
+# llama-server and a stub smi, so there is no VRAM to reclaim — yet all four call sites ran
+# `sudo -n /usr/local/bin/clear_vram.sh` anyway.  Measured on the XPS: one call takes 22.1 s and
+# a row makes at least two, so tests/test_bench_autotune_safety.py's
+# test_model_bench_aggregates_row_failures_into_exit_code spent its whole 90 s cap inside the
+# clear, never finished row 1, and the run was killed (rc -9).  The seam's own doctrine is that
+# a hermetic run is NOT a measurement and must not touch the box — v5 skipped the CI gate for the
+# same reason — so this is that seam applied to the host, not a new one.
+function __bench_clear_vram() {
+    if [[ "${TAC_BENCH_HERMETIC:-0}" == "1" || "${TAC_TEST_HERMETIC:-0}" == "1" ]]
+    then
+        return 0
+    fi
+    # swallow-ok: clear_vram is an optional privileged cleanup helper; a refusal is not a row failure
+    sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+}
+
 # __bench_clock_start <log> — sample the SM clock and GPU utilisation while a row runs.
 #
 # WHY (v154).  Measured 2026-12-02: the Modern Standby clamp holds 663-871 MHz of 3003 while the
@@ -1547,8 +1573,7 @@ PYEOF
 
         # Full VRAM cleanup BEFORE checking VRAM state
         # swallow-ok: the VRAM clear is best-effort; the free-VRAM reading taken immediately after is what the run reports
-        # swallow-ok: clear_vram is an optional privileged cleanup helper
-        sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+        __bench_clear_vram
 
         local _bench_safe_overrides=0
         local _bench_min_free_vram_mb="${LLM_BENCH_MIN_FREE_VRAM_MB:-1200}"
@@ -1676,8 +1701,7 @@ PYEOF
                     fi
                     _bench_row_rc=$(__bench_aggregate_rc "$_bench_row_rc" "$_autotune_rc")
                     _bench_row_failures=$(( _bench_row_failures + 1 ))
-                    # swallow-ok: clear_vram is an optional privileged cleanup helper after autotune failure
-                    sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+                    __bench_clear_vram
                     # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
                     __model_stop 2>/dev/null || true
                     __gpu_clear_stale_processes
@@ -1731,8 +1755,7 @@ PYEOF
                 # corrupted state. The failure path already calls clear_vram.sh;
                 # the success path was missing it, jumping straight to the bench.
                 # REF: ubuntu-console card b9ba4596 — Card 2
-                # swallow-ok: clear_vram is an optional privileged cleanup helper before bench
-                sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+                __bench_clear_vram
             fi
         fi
 
@@ -1873,8 +1896,7 @@ PYEOF
         # swallow-ok: a stop before the next measurement; a model already stopped is the state sought
         __model_stop 2>/dev/null
         printf "\nClearing VRAM\n"
-        # swallow-ok: clear_vram is an optional privileged helper before post-row cooldown
-        sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
+        __bench_clear_vram
         # Always clean up any leaked overrides between model iterations.
         # LLAMA_GPU_LAYERS etc. may have been set by a previous model's safe
         # override block and persist into the next model if that model doesn't

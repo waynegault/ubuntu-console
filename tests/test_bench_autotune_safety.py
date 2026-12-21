@@ -200,6 +200,7 @@ __llm_autotune_done_for_model() {{ return 0; }}
 __llm_quant_rating() {{ printf 'good\\n'; }}
 __llm_health_timeout() {{ printf '30\\n'; }}
 __llm_burn_request_timeout() {{ printf '30\\n'; }}
+__llm_bench_perf_prep() {{ :; }}
 __bench_build_identity() {{ printf 'drv\\tcuda\\tbuild\\tarch\\n'; }}
 __model_stop() {{ return 0; }}
 __bench_run_with_timeout() {{ printf '42.0' > "$LLM_TPS_CACHE"; return 0; }}
@@ -455,6 +456,7 @@ def test_model_bench_aggregates_row_failures_into_exit_code(tmp_path: Path) -> N
             "ACTIVE_LLM_FILE": str(tmp_path / "active_llm"),
             "UIWidth": "80",
             "TAC_BENCH_HERMETIC": "1",
+            "SUDO_LOG": str(tmp_path / "sudo.log"),
         }
     )
     script = f"""
@@ -473,12 +475,19 @@ __llm_autotune_done_for_model() {{ return 0; }}
 __llm_quant_rating() {{ printf 'good\\n'; }}
 __llm_health_timeout() {{ printf '30\\n'; }}
 __llm_burn_request_timeout() {{ printf '30\\n'; }}
+__llm_bench_perf_prep() {{ :; }}
 __bench_build_identity() {{ printf 'drv\\tcuda\\tbuild\\tarch\\n'; }}
 __model_stop() {{ return 0; }}
 __bench_run_with_timeout() {{
     if [[ "$3" == "fail.gguf" && "${{FAIL_FIRST:-1}}" == "1" ]]; then return 2; fi
     printf '42.0' > "$LLM_TPS_CACHE"; return 0
 }}
+# The privileged VRAM clear must not run in a hermetic bench (11g v20).  The shim records every
+# sudo call and is proved to work by the one call before the log is cleared, so the assertion
+# below is about a real invocation that did not happen, not an absent string.
+sudo() {{ printf '%s\\n' "$*" >> "$SUDO_LOG"; return 0; }}
+sudo -n true
+: > "$SUDO_LOG"
 __model_bench 1 2
 """
     res = subprocess.run(
@@ -495,6 +504,13 @@ __model_bench 1 2
         f"failed row vanished from the exit code: rc={res.returncode}: {res.stdout} {res.stderr}"
     )
     assert "1 row(s) failed — aggregated exit rc=2" in res.stdout, res.stdout
+    # The hermetic seam covers the HOST, not just the CI gate: a run that stubs the server and the
+    # smi must not reach for the privileged VRAM clear either (11g v20).  Caught here because the
+    # guard was missing: two real 22.1 s clears blew this case's 90 s cap before row 2.
+    sudo_log = tmp_path / "sudo.log"
+    assert sudo_log.read_text(encoding="utf-8") == "", (
+        "a hermetic bench ran a privileged helper: " + sudo_log.read_text(encoding="utf-8")
+    )
     tsvs = list(state_dir.glob("bench_*.tsv"))
     assert len(tsvs) == 1, f"bench TSV not saved: {list(state_dir.iterdir())}"
     tsv = tsvs[0].read_text(encoding="utf-8")
