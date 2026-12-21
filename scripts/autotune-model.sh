@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 265
+# Module Version: 266
+#   v266 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v265 (2026-12-21): P1 clock snapshot survives P2's bench. bench_once_multi
 #     deleted /tmp/at-clock-raw-p1-$$ at every launch, so P1 was judged on a
 #     missing file: clamp evidence unreadable, low-clock no-clamp rows VOIDed
