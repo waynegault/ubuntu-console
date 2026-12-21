@@ -761,18 +761,36 @@ PROFILE
     done
 }
 
-@test "each profile exports its own LLAMA_MAX_PROBE_CTX and clears any inherited value" {
-    run env LLM_HOST_PROFILE="asus-n1n-rtx-spark" LLAMA_MAX_PROBE_CTX="999999" \
+@test "each profile exports its own LLAMA_MAX_PROBE_CTX and lets an explicit ceiling win" {
+    # Criterion (tools/host-profile.sh v24, 2026-12-20): the confs declare the ceiling
+    # with `:=`, so an explicit caller value is honoured and the profile's own default
+    # applies only when none was given.  v19 cleared the inherited value instead, which
+    # made a selftest fixture unable to pin the ceiling once the ASUS profile raised it
+    # to 1,048,576 -- so this case used to assert the clearing and now asserts v24's
+    # contract both ways.
+    run env -u LLAMA_MAX_PROBE_CTX LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
         TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
         bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
     [ "$status" -eq 0 ]
     [ "$output" = "1048576" ]
 
-    run env LLM_HOST_PROFILE="intel-xe-cuda" LLAMA_MAX_PROBE_CTX="262144" \
+    run env LLAMA_MAX_PROBE_CTX="123456" LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "123456" ]
+
+    run env -u LLAMA_MAX_PROBE_CTX LLM_HOST_PROFILE="intel-xe-cuda" \
         TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
         bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
     [ "$status" -eq 0 ]
     [ "$output" = "65536" ]
+
+    run env LLAMA_MAX_PROBE_CTX="123456" LLM_HOST_PROFILE="intel-xe-cuda" \
+        TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "123456" ]
 }
 
 @test "each profile exports its own LLAMA_CTX_WINDOW and LLAMA_MAX_CTX_SIZE and clears inherited values" {
