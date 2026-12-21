@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 27
+# Module Version: 28
+#   v28 (2026-12-21): sync_state's width list accepts EVERY post-gguf_ctx width
+#     (50..ncols), not only ncols-1/ncols.  Columns since gguf_ctx arrived one
+#     trailing field at a time (50 moe_placement, 51 engram, 52 pack_sha256,
+#     53 spec_draft_sampling), so each of those widths is a real schema a live
+#     row may carry; keyed on ncols-1, the 52-wide header already passed
+#     50-field rows through verbatim and the 53-wide header added 51-field
+#     rows — never padded, never is_default/in_vram-synced, silently.
 #   v26 (2026-12-18): sync_state flags a .basalt active row in_vram=yes from the
 #     Basalt lane's own /health (BASALT_PORT, loaded:true), not from the llama
 #     server probe — a Basalt pack serves through bin/basalt-lane.sh and never
@@ -421,7 +428,14 @@ function __llm_registry_sync_state() {
         # Preserve rows of unexpected width verbatim rather than dropping
         # them: a stray pipe character in a value (or a partially-written
         # row) must not make a model silently vanish from the registry.
-        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != 49 && NF != ncols-1 && NF != ncols) { print; next }
+        # The post-gguf_ctx widths are a RANGE, not ncols-1: every column since
+        # gguf_ctx arrived one trailing field at a time, so 50, 51, 52 and each
+        # later width up to ncols is a real schema a live row may carry.  Keyed
+        # on ncols-1 alone, each new column silently un-synced every row more
+        # than one schema behind.  Wider than ncols stays verbatim (a future
+        # schema this build does not know), as do the gaps between the legacy
+        # pre-gguf_ctx milestones.
+        (NF != 20 && NF != 26 && NF != 32 && NF != 37 && NF != 49 && !(NF >= 50 && NF <= ncols)) { print; next }
         {
             # A row written before gguf_ctx (col 8) existed has ctx AT 8.  Insert the
             # blank window there — shifting every old field from 8 up by one — instead
@@ -438,11 +452,12 @@ function __llm_registry_sync_state() {
             $20=d; $21=a
             if ($16 == "") $16="auto"
             if ($17 == "") $17="on"
-            # Pad legacy 20/26/32/37-column rows to the CURRENT schema so the registry
-            # converges on the extended header (AUTOTUNE-001/003/005, then the
-            # BENCH-SAMPLER-001 sampler columns).  The width list above must name every
-            # width this pads FROM and the width it pads TO: a width that is neither is
-            # passed through verbatim, which is how 39-column rows silently stopped
+            # Pad legacy 20/26/32/37/49-column rows and post-gguf_ctx rows short of
+            # the header to the CURRENT schema so the registry converges on the
+            # extended header (AUTOTUNE-001/003/005, then the BENCH-SAMPLER-001
+            # sampler columns).  The width list above must name every width this pads
+            # FROM and the width it pads TO: a width that is neither is passed
+            # through verbatim, which is how 39-column rows silently stopped
             # receiving the $19/$20/$15/$16 normalisation just above once the sampler
             # columns were added.  (No apostrophes in this string: it is inside an awk
             # single-quoted program, where one would close the quote and break the file.)

@@ -848,7 +848,12 @@ EOF
     ' _ "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR" "$LLM_REGISTRY" "$LLAMA_MODEL_DIR" \
         "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" "$ACTIVE_LLM_FILE" "$SANDBOX" "$REPO_ROOT"
 
-    [ "$status" -eq 0 ] || { echo "status=$status output=$output"; return 1; }
+    # The exit code is the fake autotuner's 1, not 0: the bench aggregates every
+    # row's verdict (11g v18), so a sweep whose first row FAIL_AUTOTUNEs must not
+    # read as success over the saved TSV just because a later row measured.  The
+    # b_notes alignment assertions below are the F10 property; this pins that the
+    # failure also reaches the caller, with the first failure's own code.
+    [ "$status" -eq 1 ] || { echo "status=$status output=$output"; return 1; }
     # The bench must hand the clean-room a journal path in the directory
     # ci-runner-guard scans ($LLM_STATE_DIR/autotune-logs), or a long run's runner
     # hold is invisible and the guard restarts the runners beside it (measured

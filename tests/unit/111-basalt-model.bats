@@ -115,8 +115,14 @@ basalt_num() { awk -F'|' '$15 == "basalt" {print $1; exit}' "$LLM_REGISTRY"; }
     [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
     local row; row="$(basalt_row)"
     [ -n "$row" ] || { echo "no basalt row: $(cat "$LLM_REGISTRY")"; return 1; }
-    [ "$(awk -F'|' '{print NF}' <<< "$row")" -eq 52 ] \
-        || { echo "row is not 52 fields: $row"; return 1; }
+    # Full schema width is the header's width (53 since spec_draft_sampling
+    # joined as col 53; pack_sha256 stays col 52) — derive it from the one
+    # definition so the next column cannot strand a stale literal here.
+    [ "$(awk -F'|' '{print NF}' <<< "$LLM_REGISTRY_HEADER")" -eq 53 ] \
+        || { echo "header is not 53 fields: $LLM_REGISTRY_HEADER"; return 1; }
+    [ "$(awk -F'|' '{print NF}' <<< "$row")" \
+        -eq "$(awk -F'|' '{print NF}' <<< "$LLM_REGISTRY_HEADER")" ] \
+        || { echo "row is not full schema width: $row"; return 1; }
     [ "$(awk -F'|' '{print $3}' <<< "$row")" = "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt" ]
     [ "$(awk -F'|' '{print $6}' <<< "$row")" = "basalt" ]
     # The GGUF row is untouched and still llama.

@@ -107,9 +107,14 @@ save_with_engram() {
     # Keyed on NF < ncols instead, the day the engram column made the header 51
     # wide every live 50-field row got fields 8+ shifted right and gguf_ctx
     # blanked.  49 is not derived from the header; do not "fix" it into ncols-1.
-    # This row is exactly that case: the current schema minus the engram column.
-    local header50 row
+    # This row is exactly that case: a post-gguf_ctx schema missing only trailing
+    # columns (engram and everything added since).  The width it must converge TO
+    # is derived from the ONE header definition, never a literal: pinning 52 here
+    # broke the day spec_draft_sampling made the header 53 wide, although every
+    # writer had converged the row correctly.
+    local header50 header_nf row
     header50=$(printf '%s\n' "$LLM_REGISTRY_HEADER" | cut -d'|' -f1-50)
+    header_nf=$(printf '%s\n' "$LLM_REGISTRY_HEADER" | awk -F'|' '{print NF}')
     row=$(printf '%s\n' "$header50" | awk -F'|' 'BEGIN{OFS="|"}
         { $1="1"; $2="Fifty Field"; $3="fifty-field.gguf"; $8="777777"; print }')
     {
@@ -118,21 +123,43 @@ save_with_engram() {
     } > "$LLM_REGISTRY"
     : > "$LLAMA_MODEL_DIR/fifty-field.gguf"
 
+    # sync_state first: its width list once named only ncols-1/ncols among the
+    # post-gguf_ctx widths, so a row more than one schema behind was passed
+    # through verbatim — gguf_ctx intact, but never padded and never
+    # is_default/in_vram-synced.  Point the default/active files at the sandbox
+    # and stub the serving probes so the flags prove the row was processed.
+    export LLM_DEFAULT_FILE="$TMPDIR_BATS/default-model"
+    export ACTIVE_LLM_FILE="$TMPDIR_BATS/active-llm"
+    printf 'fifty-field.gguf\n' > "$LLM_DEFAULT_FILE"
+    printf 'fifty-field.gguf\n' > "$ACTIVE_LLM_FILE"
+    __llm_server_running() { return 0; }
+    __test_port() { return 0; }
+    __llm_registry_sync_state
+    row=$(grep "^1|" "$LLM_REGISTRY")
+    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "$header_nf" ] \
+        || { echo "sync_state did not converge the row to the $header_nf-field header (got $(echo "$row" | awk -F'|' '{print NF}'))"; return 1; }
+    [ "$(echo "$row" | cut -d'|' -f8)" = "777777" ] \
+        || { echo "sync_state shifted gguf_ctx: field 8 is '$(echo "$row" | cut -d'|' -f8)'"; return 1; }
+    [ "$(echo "$row" | cut -d'|' -f20)" = "yes" ] \
+        || { echo "sync_state did not write is_default on the 50-field row"; return 1; }
+    [ "$(echo "$row" | cut -d'|' -f21)" = "yes" ] \
+        || { echo "sync_state did not write in_vram on the 50-field row"; return 1; }
+
     # set_field normalises then writes — field 8 must survive both.
     __llm_registry_set_field "1" "9" "12345"
     row=$(grep "^1|" "$LLM_REGISTRY")
-    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "52" ] \
-        || { echo "row did not converge to the 52-field header (got $(echo "$row" | awk -F'|' '{print NF}'))"; return 1; }
+    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "$header_nf" ] \
+        || { echo "row did not converge to the $header_nf-field header (got $(echo "$row" | awk -F'|' '{print NF}'))"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f8)" = "777777" ] \
         || { echo "gguf_ctx was shifted/blanked: field 8 is '$(echo "$row" | cut -d'|' -f8)'"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f9)" = "12345" ] \
         || { echo "the field-9 write did not land on ctx"; return 1; }
 
-    # profile_save is the second writer that carried the same gate.
+    # profile_save is the other writer that carried the same gate.
     save_with_engram "on"
     row=$(grep "^1|" "$LLM_REGISTRY")
-    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "52" ] \
-        || { echo "profile_save did not converge the row to 52 fields"; return 1; }
+    [ "$(echo "$row" | awk -F'|' '{print NF}')" = "$header_nf" ] \
+        || { echo "profile_save did not converge the row to $header_nf fields"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f8)" = "777777" ] \
         || { echo "profile_save shifted gguf_ctx: field 8 is '$(echo "$row" | cut -d'|' -f8)'"; return 1; }
     [ "$(echo "$row" | cut -d'|' -f51)" = "on" ] \

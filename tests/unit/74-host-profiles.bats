@@ -825,3 +825,23 @@ PROFILE
     [ "$status" -eq 0 ]
     [ "$output" = "0|||cuda-llama32-3b/llama32|86|" ]
 }
+
+@test "explicit BASALT_BIN/BASALT_PACK survive the ASUS profile; defaults otherwise" {
+    # Catches: clearing the caller PATH overrides (v25) so the profile's
+    # real engine/pack silently replaced an explicit value — a missing-
+    # binary refusal case then proceeded toward the window on the ASUS.
+    # The Dell case above still drops them (BASALT_ENABLE=0).
+    run env LLM_HOST_PROFILE="asus-n1n-rtx-spark" TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        BASALT_BIN=/explicit/basalt BASALT_PACK=/explicit/pack.basalt \
+        bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s|%s\n" \
+            "$BASALT_ENABLE" "$BASALT_BIN" "$BASALT_PACK"' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "1|/explicit/basalt|/explicit/pack.basalt" ]
+
+    run env -u BASALT_BIN -u BASALT_PACK \
+        LLM_HOST_PROFILE="asus-n1n-rtx-spark" TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s\n" \
+            "${BASALT_BIN##*/}" "${BASALT_PACK##*/}"' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "basalt|Qwen4-35B-A3B-NVFP4.basalt" ]
+}
