@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 50
+# Module Version: 51
+#   v51 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v50 (2026-12-20): chunk-plan deferred rows (AUTOTUNE_DEFERRED_ROWS from
 #     bin/autotune-rows.sh) join the footer's remaining/resume-plan list,
 #     and a clean chunk with rows deferred exits 4 (budget-for-planning

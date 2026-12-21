@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 55
+# Module Version: 56
+#   v56 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v55 (2026-12-20): wrap the resume-plan path assignment (count ratchet).
 #   v54 (2026-12-20): chunk planning by estimated cycles
 #     (AUTOTUNE_ROW_CYCLES_EST, default 20): five GGUF rows cannot fit one

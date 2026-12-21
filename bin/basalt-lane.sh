@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v15 (2026-12-20): BASALT_ENABLE is read — a profile declaring 0 (the
 #     Dell) refuses direct invocation before any lane is resolved or stood
 #     down; it was declared by both confs and read by nothing.

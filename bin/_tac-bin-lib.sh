@@ -16,7 +16,8 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 69
+# Module Version: 70
+#   v70 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v69 (2026-12-20): pure autotune chunk arithmetic
 #     (_tac_autotune_chunk_rows / _tac_autotune_boots_needed) so a multi-row
 #     sweep is planned against the 60-cycle boot budget before it starts.

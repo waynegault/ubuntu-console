@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 260
+# Module Version: 261
+#   v261 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v260 (2026-12-20): merged parallel branches; both entries below.
 #   v259 (2026-12-20): __autotune_clock_signal returns kind+value in
 #     _CLOCK_SIGNAL_KIND/_CLOCK_SIGNAL_VALUE and the judge calls it

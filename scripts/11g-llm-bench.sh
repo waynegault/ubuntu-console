@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v18 (2026-12-20): bench exit code aggregates every row: a failed row
 #     (attempt rc, autotune rc, FAIL/VOID verdict) is preserved in the
 #     final return instead of vanishing into the TSV-save rc — a sweep
