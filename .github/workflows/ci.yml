@@ -56,10 +56,11 @@ permissions:
 # fall back to the ref exactly as before.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # Draft efficiency change (2026-12-20): a manual dispatch also supersedes an older
-  # dispatch on the same ref.  Main pushes still do not cancel, for the verdict-loss
-  # reasons above; PR runs already cancelled per PR number.
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  # PR-only, and pinned by tests/unit/96-ci-box-matrix.bats (2026-12-12: cancelling
+  # beyond a PR's own run cost four BATS verdicts in one evening).  A draft change to
+  # `github.event_name != 'push'` would also cancel a running PR suite on a manual
+  # dispatch; it was reverted before it shipped.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON.  `pytest.ini` puts `. scripts tools
 # nas/butler/scripts` on sys.path for the TEST process, but a subprocess it starts inherits
