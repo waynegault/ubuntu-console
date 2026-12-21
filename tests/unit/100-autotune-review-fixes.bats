@@ -607,10 +607,16 @@ EOF
     # certified "98/100 samples (98%) — certified WITH THAT SHARE ATTACHED" and three lines later
     # voided the same window as "P1 card clamped at 54%".  Catches: one of the two doors into the
     # verdict refusing a fact the other has already accepted, which wastes the row AND the wait.
+    # v262 merged floor and trend into one lift/re-measure arm (floor|trend); the thermal
+    # acceptance inside it remains floor-only, so extract that combined arm.
     awk '/^    case "\$_p1_verdict" in$/{inselect=1; next}
-         inselect && /^        floor\)$/{inside=1; next}
+         inselect && /^        floor\|trend\)$/{inside=1; next}
          inside && /^            ;;$/{exit}
          inside' "$src" > "$SANDBOX/floor_arm.txt"
+    [ -s "$SANDBOX/floor_arm.txt" ] \
+        || { echo "the P1 floor|trend arm was not found"; return 1; }
+    grep -q 're-measuring P1 and P2 after the lift wait' "$SANDBOX/floor_arm.txt" \
+        || { echo "P1 trend no longer gets the lift/re-measure path"; return 1; }
     grep -q '_THERMAL_EXPLAINS:-0' "$SANDBOX/floor_arm.txt" \
         || { echo "the P1 floor arm still refuses a recorded thermal share"; return 1; }
     grep -q 'no clamp wait' "$SANDBOX/floor_arm.txt" \
