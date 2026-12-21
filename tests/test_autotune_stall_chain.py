@@ -230,8 +230,12 @@ def _run_probabilistic_case(tmp_path: Path, extra_env: dict[str, str]) -> str:
     (tmp_path / "stalls").write_text("0\n", encoding="utf-8")
     (tmp_path / "cycles").write_text("0\n", encoding="utf-8")
     stub = _stub_side_commands(tmp_path)
-    # LLAMA_CUDA_SERVER_BIN is unset by the host-profile loader, so the stub
-    # binary is placed where constants derive it from: $LLAMA_BUILD_DIR/bin.
+    # The stub sits where 01-constants derives the binary from LLAMA_BUILD_DIR, which
+    # only holds with the host profile out of the way (see LLM_HOST_PROFILE below): a
+    # matched profile exports its own LLAMA_CUDA_SERVER_BIN, and the probe then runs
+    # the box's real binary.  Measured 2026-12-21: that build does not advertise
+    # --spec-draft-sampling, so both cases reported the arm "not attempted" and never
+    # reached the behaviour they test.
     server = tmp_path / "llama" / "build" / "bin" / "llama-server"
     server.parent.mkdir(parents=True)
     server.write_text(
@@ -269,6 +273,10 @@ def _run_probabilistic_case(tmp_path: Path, extra_env: dict[str, str]) -> str:
         "LLM_STATE_DIR": str(tmp_path / ".llm"),
         "HEAVY_JOB_LOCK": str(tmp_path / "heavy-job.lock"),
         "TAC_BENCH_HERMETIC": "1",
+        # No matched profile: a profile exports its own LLAMA_CUDA_SERVER_BIN, and
+        # 01-constants keeps that over the LLAMA_BUILD_DIR-derived stub, so the probe
+        # would run the box's real binary instead of this harness's.
+        "LLM_HOST_PROFILE": "generic",
         **extra_env,
     }
     res = subprocess.run(
@@ -285,9 +293,7 @@ def _run_probabilistic_case(tmp_path: Path, extra_env: dict[str, str]) -> str:
 
 
 def test_probabilistic_sampling_wins_after_greedy_winner(tmp_path: Path) -> None:
-    output = _run_probabilistic_case(
-        tmp_path, {"_SELFTEST_PROB_GAIN": "5:1.10 7:1.25"}
-    )
+    output = _run_probabilistic_case(tmp_path, {"_SELFTEST_PROB_GAIN": "5:1.10 7:1.25"})
     assert "probabilistic block 5" in output, output[-3000:]
     assert "probabilistic block 7" in output, output[-3000:]
     assert "spec-decode winner: draft-dflash2 block 7" in output, output[-3000:]
