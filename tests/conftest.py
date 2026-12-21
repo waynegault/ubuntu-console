@@ -190,26 +190,27 @@ def _is_interactive_runner() -> bool:
 def heavy_job_wait_s() -> int:
     """How long this session queues for the heavy-job lock.
 
-    An HOUR for a terminal or CI run: Wayne's 2026-11-04 ruling — such a run waits behind
-    a heavy job instead of competing with it, and giving up is `bin/heavy-job`'s own
-    ``--timeout`` contract, not the default here.
+    An HOUR for EVERY runner, the VS Code Testing panel included (Wayne,
+    2026-12-21: "dont allow tests to skip", which overrides the panel half of
+    his 2026-12-07 ruling).  A two-minute panel leash turned a held lock into a
+    run that executed NOTHING: an all-BATS selection exited 3 with "no tests
+    ran" while a live `pytest tests/` batch held the box, so a selected case
+    that never runs is a skip whatever the exit code is called.
 
-    A VS Code PANEL run gets a short leash instead (Wayne, 2026-12-07, reversing the panel
-    half of that ruling).  The panel streams nothing while a collection-time wait runs, so
-    an hour-long queue is indistinguishable from a hung run — measured 2026-12-07 on this
-    box, where a live `model bench` held the lock and every BATS selection in the Testing
-    panel sat silent.  It still never competes with the job; it now SAYS so within two
-    minutes, naming the holder, which is what makes the reason actionable instead of
-    invisible.
+    2026-12-07's reason for the short leash was silence — "the panel streams
+    nothing while a collection-time wait runs".  That is no longer true: the
+    queue line below names the runner, the holder and the bound on the first
+    busy read, so an hour-long wait is visible in the panel's own log.
 
-    `TAC_HEAVY_JOB_WAIT_S` overrides both bounds; `TAC_HEAVY_JOB_WAIT_S_PANEL` tunes the
-    panel bound alone.
+    `TAC_HEAVY_JOB_WAIT_S` overrides the bound for any runner;
+    `TAC_HEAVY_JOB_WAIT_S_PANEL` still tunes the panel alone, for an operator
+    who deliberately wants a shorter leash.
     """
     override = os.environ.get("TAC_HEAVY_JOB_WAIT_S")
     if override:
         return int(override)
     if _is_interactive_runner():
-        return int(os.environ.get("TAC_HEAVY_JOB_WAIT_S_PANEL", "120"))
+        return int(os.environ.get("TAC_HEAVY_JOB_WAIT_S_PANEL", "3600"))
     return 3600
 
 

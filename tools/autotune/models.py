@@ -291,6 +291,18 @@ class SurrogateCandidate(BaseModel):
     model mismatch) means the claim contributes nothing at all.
     ``probe_cost_s`` is the expected wall-clock cost of one probe, so
     acquisition can be ranked per second spent, not per probe.
+
+    Two further prior layers may be supplied, each precision-combined
+    with the baseline/recipe prior in ``surrogate.rank_candidates`` and
+    reported separately so provenance never blurs: the mechanistic
+    layer (``mechanistic_mean_tps``/``mechanistic_sd_tps``, normally a
+    caller-stated efficiency times the roofline ``ceiling_tps``) and
+    the empirical warm-start layer (``warm_start_mean_tps``/
+    ``warm_start_sd_tps``, pooled from certified rows by
+    ``priors.warm_start_prior``). ``ceiling_tps`` alone is a hard bound
+    on the prior mean and on the mean acquisition may chase; a
+    posterior above it is flagged, never clipped away, because an
+    impossible rate is evidence about the probe, not the candidate.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -300,9 +312,25 @@ class SurrogateCandidate(BaseModel):
     prior_mean_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     prior_weight: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     prior_sd_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    mechanistic_mean_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    mechanistic_sd_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    warm_start_mean_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    warm_start_sd_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    ceiling_tps: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     probe_cost_s: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
 
-    @field_validator("prior_mean_tps", "prior_weight", "prior_sd_tps", "probe_cost_s", mode="before")
+    @field_validator(
+        "prior_mean_tps",
+        "prior_weight",
+        "prior_sd_tps",
+        "mechanistic_mean_tps",
+        "mechanistic_sd_tps",
+        "warm_start_mean_tps",
+        "warm_start_sd_tps",
+        "ceiling_tps",
+        "probe_cost_s",
+        mode="before",
+    )
     @classmethod
     def _no_bool_float(cls, value: Any) -> Any:
         if value is None:
@@ -360,6 +388,14 @@ class SurrogatePrediction(BaseModel):
     measured: bool
     certified_observations: int = Field(ge=0)
     provisional_observations: int = Field(ge=0)
+    #: Prior layers as supplied (None = layer absent), for audit.
+    mechanistic_mean_tps: float | None = Field(default=None, gt=0.0)
+    warm_start_mean_tps: float | None = Field(default=None, gt=0.0)
+    ceiling_tps: float | None = Field(default=None, gt=0.0)
+    #: Prior mean was capped at the ceiling (claim above physics).
+    prior_capped_at_ceiling: bool = False
+    #: Posterior mean above the ceiling: impossible rate, flagged not clipped.
+    exceeds_ceiling: bool = False
 
 
 class SurrogateRanking(BaseModel):
@@ -382,4 +418,7 @@ class SurrogateRanking(BaseModel):
     provisional_discounted: int = Field(ge=0)
     provisional_excluded: int = Field(ge=0)
     unmeasured_ignored: int = Field(ge=0)
+    mechanistic_used: int = Field(default=0, ge=0)
+    warm_start_used: int = Field(default=0, ge=0)
+    ceiling_violations: int = Field(default=0, ge=0)
     notes: list[str] = Field(default_factory=list)

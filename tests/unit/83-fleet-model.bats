@@ -41,9 +41,17 @@ SWEEP_MODEL="cheaper-inference/deepseek-v4.1-flash-1017"
 # The ruled baseline (workspace/policies/heartbeat-policy.md:32, Wayne 2026-11-07): the
 # model a human is told to set when the slot cannot answer.  Pinned from that ruling.
 # It is now a HOST PROFILE fact (TAC_HOST_BASELINE_MODEL) because the two boxes serve
-# different CUDA rows, so the fixture STATES it instead of reading whatever this box
-# happens to declare — and the last case proves the script follows the profile.
+# different CUDA rows, so the fixture declares it in a sandbox PROFILE instead of
+# reading whatever this box happens to declare.  Stating it in the environment is
+# not the same seam: the applier clears profile-owned facts before sourcing the
+# selected profile (tools/host-profile.sh v25), so an exported value is exactly the
+# stale-parent snapshot that must not survive — with no profile to replace it the
+# script fell back to its hardcoded arm64 literal and the x64 case below failed on
+# every box, while the arm64 cases passed by coincidence with that literal.
 BASELINE_MODEL="cuda-qwen4-35b-a3b/qwen4-35b-a3b"
+# The other box's baseline, for the recovery-message case: declared by its own
+# fixture profile, so the case proves the script follows the SELECTED profile.
+X64_BASELINE_MODEL="cuda-llama32-3b/llama32"
 
 setup() {
     TMP="$(mktemp -d)"
@@ -56,14 +64,18 @@ setup() {
     chmod +x "$TMP/heavy-job-free"
     export TAC_HEAVY_JOB_BIN="$TMP/heavy-job-free"
     # The profile applier is what fleet-model.sh resolves the baseline through.  This
-    # suite narrows PATH to a stub bin, so the real profile must not be read here: state
-    # the fact in the sandbox, exactly as a profile would.
-    export TAC_HOST_BASELINE_MODEL="$BASELINE_MODEL"
-    # Isolate repo-default tests from the host's config/hosts.d/*.conf while allowing
-    # boot-time tests to opt back in explicitly by unsetting TAC_HOST_PROFILE_DIR.
-    mkdir -p "$TMP/empty-profiles"
-    export TAC_HOST_PROFILE_DIR="$TMP/empty-profiles"
-    unset LLM_HOST_PROFILE
+    # suite narrows PATH to a stub bin, so the real profile must not be read here:
+    # declare the fact in sandbox profiles and select one explicitly, exactly as a
+    # box does.  An inherited TAC_HOST_BASELINE_MODEL is unset rather than trusted —
+    # it is a profile-owned fact the applier clears, not an operator knob.
+    unset TAC_HOST_BASELINE_MODEL
+    mkdir -p "$TMP/profiles"
+    printf ': "${TAC_HOST_BASELINE_MODEL:=%s}"\n' "$BASELINE_MODEL" \
+        > "$TMP/profiles/fixture-baseline.conf"
+    printf ': "${TAC_HOST_BASELINE_MODEL:=%s}"\n' "$X64_BASELINE_MODEL" \
+        > "$TMP/profiles/fixture-x64.conf"
+    export TAC_HOST_PROFILE_DIR="$TMP/profiles"
+    export LLM_HOST_PROFILE="fixture-baseline"
     # TAC_SWEEP_PRIMARY is EXPORTED by a box's host profile (asus-n1n-rtx-spark.conf), so
     # an interactive shell hands it to BATS.  Left inherited, the default-path cases below
     # assert the box's provider id instead of the repo default they exist to pin; the case
@@ -285,14 +297,17 @@ primary() {
 @test "the recovery message names THIS host's baseline, not a hardcoded one" {
     # Measured 2026-11-16 on the x64 box: status read RED and told the operator to set
     # cuda-qwen3coder-30b/..., the arm64 box's CUDA row, which does not exist here.
-    # Catches: any future narrowing back to one literal for both boxes.
-    local x64_baseline="cuda-llama32-3b/llama32"
+    # Catches: any future narrowing back to one literal for both boxes.  The x64
+    # baseline is stated by SELECTING the fixture profile that declares it — the
+    # route a real box takes — not by exporting the profile-owned fact, which the
+    # applier clears as a stale-parent snapshot.
     # RED needs the fleet to BE on the sweep lane with an empty slot — reproduce that.
     bash "$SRC" sweep
     : > "$TAC_STATE_DIR/fleet-model.saved"
-    run env TAC_HOST_BASELINE_MODEL="$x64_baseline" bash "$SRC" status
+    run env LLM_HOST_PROFILE="fixture-x64" bash "$SRC" status
     [ "$status" -eq 1 ]
-    [[ "$output" == *"openclaw models set $x64_baseline"* ]]
+    [[ "$output" == *"openclaw models set $X64_BASELINE_MODEL"* ]]
+    [[ "$output" != *"$BASELINE_MODEL"* ]]
     [[ "$output" != *"cuda-qwen3coder-30b"* ]]
 }
 

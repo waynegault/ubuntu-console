@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 69
+# Module Version: 70
+#   v70 (2026-12-20): profile_save takes spec_draft_sampling as slot 39 and
+#     writes col 53 (greedy|probabilistic only; __CLEAR__ clears it with
+#     the other spec columns).
 #   v69 (2026-12-20): remap no longer carries a stale 4096 ctx over the
 #     scan's recalculated ctx for an untuned row whose fresh gguf_ctx
 #     exceeds 4096 (Glimmer scanned GGUF 1.0M but CTX stayed 4k: the remap
@@ -910,6 +913,10 @@ function __llm_autotune_profile_save() {
     # caller has no verdict to report" and the awk leaves the column ALONE: a re-tune
     # that never reached the sweep must not erase a recorded choice.
     local engram="${38:-}"
+    # spec_draft_sampling (col 53) — certified draft-sampling mode.  Slot 39,
+    # after engram, so no existing positional caller shifts.  Empty leaves
+    # the column alone; __CLEAR__ spec clears it in the awk below.
+    local spec_sampling="${39:-}"
     if [[ -n "$threads_override" ]] && [[ ! "$threads_override" =~ ^[1-9][0-9]*$ ]]
     then
         warn "  ERROR: threads must be a positive integer (got '$threads_override')"
@@ -1008,6 +1015,14 @@ function __llm_autotune_profile_save() {
             engram=""
             ;;
     esac
+    case "$spec_sampling" in
+        ""|greedy|probabilistic) ;;
+        *)
+            warn "  ERROR: spec_draft_sampling '$spec_sampling' is not a recorded mode " \
+                "(greedy|probabilistic) — column left unchanged"
+            spec_sampling=""
+            ;;
+    esac
 
     # Registry hygiene: persist measured floats at a maximum of 2 decimal
     # places. The server timings carry full float64 precision (e.g. prefill
@@ -1067,6 +1082,7 @@ function __llm_autotune_profile_save() {
         -v gpu_carve_val="$gpu_carve" \
         -v moe_placement_val="$moe_placement" \
         -v engram_val="$engram" \
+        -v spec_sampling_val="$spec_sampling" \
         -v thread_cap="$_thread_cap" \
         -v threads_override="$_threads_override" \
         -v mmap_val="$mmap_mode_override" \
@@ -1122,6 +1138,7 @@ function __llm_autotune_profile_save() {
                 }
                 if (spec_type_val == "__CLEAR__") {
                     $28 = ""; $29 = ""; $30 = ""; $31 = ""; $32 = ""; $33 = ""
+                    $53 = ""
                 } else {
                     if (spec_type_val != "") $28 = spec_type_val
                     if (spec_draft_model_val != "") $29 = spec_draft_model_val
@@ -1165,6 +1182,8 @@ function __llm_autotune_profile_save() {
                 # ENGRAM OFFLOAD VERDICT (51): on/off only, written when the sweep
                 # reached a verdict; empty leaves a previously recorded choice alone.
                 if (engram_val != "") $51 = engram_val
+                # SPEC DRAFT SAMPLING (53): greedy|probabilistic, validated above.
+                if (spec_sampling_val != "") $53 = spec_sampling_val
                 # THREADS (10): the tuner measured this count, so it is written where every
                 # launch reads it.  The CLAMP below still applies afterwards, so a probe
                 # can never store more than the host allows.

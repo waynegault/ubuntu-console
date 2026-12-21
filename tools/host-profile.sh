@@ -28,7 +28,17 @@
 #   tac_host_profile_apply
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 24
+# Module Version: 26
+#   v26 (2026-12-21): BASALT_BIN/BASALT_PACK are caller PATH overrides (the
+#   confs declare them `:=`; refusals say "set BASALT_BIN"), not machine
+#   facts: v25 clearing them silently replaced an explicit value with the
+#   profile's real engine/pack, so a refusal test on the ASUS proceeded
+#   toward the window.  They are now stashed across the clear and restored
+#   unless the selected profile declares BASALT_ENABLE=0 (the Dell), where
+#   stale ASUS paths are still dropped.  BASALT_ENABLE itself stays cleared.
+#   v25 (2026-12-20): BASALT_ENABLE/BASALT_BIN/BASALT_PACK, TAC_HOST_BASELINE_MODEL
+#   and LLAMA_CUDA_ARCH/LLAMA_CUDA_FA_QUANTS join the cleared set (Basalt also
+#   exported), so a parent shell's ASUS facts cannot survive the Dell profile.
 #   v24 (2026-12-20): LLAMA_MAX_PROBE_CTX leaves the cleared set (v15 precedent):
 #   clearing it made a caller's explicit probe ceiling unexpressible, so selftest
 #   fixtures could not pin the ceiling and broke when the ASUS profile raised it
@@ -546,6 +556,9 @@ tac_host_ram_avail_bytes() {
 # export what the rest of the console reads.  Called once per shell.
 tac_host_profile_apply() {
     local _id _file _facts _arch _cuda _render _pool _ram
+    # Caller PATH overrides, stashed across the clear below (v26): restored
+    # after the conf unless it declares BASALT_ENABLE=0.
+    local _basalt_bin="${BASALT_BIN:-}" _basalt_pack="${BASALT_PACK:-}"
     unset LLAMA_LANE_SPECS LLAMA_LANE_KEEP_UNITS LLAMA_CUDA_LANE_UNIT LLAMA_CUDA_LANE_PORT \
           TAC_HOST_GPU_COUNT TAC_HOST_CUDA_GPU_INDEX \
           LLAMA_OPENCL_ENABLE LLAMA_OPENCL_DIR LLAMA_OPENCL_ADRENO LLAMA_OPENCL_TARGET \
@@ -559,7 +572,8 @@ tac_host_profile_apply() {
           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT \
           LLAMA_MODEL_DIR LLAMA_ARCHIVE_DIR \
           HF_HOME HF_HUB_CACHE \
-          TAC_SWEEP_PRIMARY \
+          TAC_SWEEP_PRIMARY BASALT_ENABLE BASALT_BIN BASALT_PACK \
+          TAC_HOST_BASELINE_MODEL LLAMA_CUDA_ARCH LLAMA_CUDA_FA_QUANTS \
           LLAMA_QUANT_GUIDE_REL QUANT_GUIDE
     # LLAMA_MAX_PROBE_CTX likewise NOT cleared (v24): explicit caller ceiling wins.
     # LLM_REGISTRY / LLM_DEFAULT_FILE / LLM_STATE_DIR are deliberately NOT cleared here
@@ -602,6 +616,9 @@ tac_host_profile_apply() {
             printf '[tac] host profile: none selected — generic defaults in use (see tools/host-profile.sh)\n' >&2
             __TAC_HOST_PROFILE_WARNED=1
         fi
+        # No profile declared Basalt off, so a caller's explicit paths stand.
+        [[ -n "$_basalt_bin" ]] && { BASALT_BIN="$_basalt_bin"; export BASALT_BIN; }
+        [[ -n "$_basalt_pack" ]] && { BASALT_PACK="$_basalt_pack"; export BASALT_PACK; }
         # No profile to name a device, so this is the old single-line read: it answers on a
         # one-card box and refuses on a multi-card one instead of guessing there either.
         if _pool="$(tac_host_gpu_pool_bytes)"
@@ -615,6 +632,17 @@ tac_host_profile_apply() {
     _file="$(tac_host_profile_file "$_id")" || return 1
     # shellcheck source=/dev/null
     source "$_file"
+
+    # v26: an explicit caller path beats the conf's `:=` default — except on
+    # a BASALT_ENABLE=0 profile, where a parent shell's ASUS paths are stale
+    # facts about another box and stay cleared (the Dell audit's point).
+    if [[ "${BASALT_ENABLE:-}" == "0" ]]
+    then
+        unset BASALT_BIN BASALT_PACK
+    else
+        [[ -n "$_basalt_bin" ]] && BASALT_BIN="$_basalt_bin"
+        [[ -n "$_basalt_pack" ]] && BASALT_PACK="$_basalt_pack"
+    fi
 
     TAC_HOST_PROFILE="$_id"
     TAC_HOST_PROFILE_MATCHED=1
@@ -641,7 +669,8 @@ tac_host_profile_apply() {
            TAC_HOST_PRIMARY_LANE VRAM_TOTAL_BYTES_FALLBACK TAC_HOST_GPU_LABEL \
            TAC_HOST_BASELINE_MODEL TAC_SWEEP_PRIMARY \
            TAC_HOST_IGPU_LABEL TAC_HOST_PROFILE_XE TAC_HOST_PROFILE_DESCRIPTION \
-           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT
+           TAC_HOST_PROFILE_SHARED_MEMORY TAC_HOST_PROFILE_MODEL_STORE_IS_MOUNT \
+           BASALT_ENABLE BASALT_BIN BASALT_PACK
     # The quant guide is a PATH, and `""` is meaningful (this host has no guide),
     # so an empty value is exported as empty rather than skipped.
     QUANT_GUIDE=""

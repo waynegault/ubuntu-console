@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 23
+# Module Version: 24
+#   v24 (2026-12-20): pass spec_draft_sampling (col 53) to __spec_launch_flags.
 #   v22 (2026-12-03): the ledger drain line says "card at start", not "card free before start" —
 #     it prints a USED figure, so the old label inverted its own direction.
 #   v21 (2026-11-18): build row-based BASE spec-decode flags through __spec_launch_flags
@@ -393,6 +394,7 @@ IFS='|' read -ra F <<< "$ROW_BEFORE"
 name="${F[1]:-}"; file="${F[2]:-}"; qc="${F[4]:-}"; ngl="${F[6]:-}"; ctx="${F[7]:-}"
 thr="${F[8]:-}"; ba="${F[9]:-}"; ub="${F[10]:-}"; pa="${F[11]:-}"; fa="${F[15]:-}"
 stype="${F[26]:-}"; sdmodel="${F[27]:-}"; snmax="${F[28]:-}"; sngl="${F[29]:-}"; sdev="${F[30]:-}"
+ssampling="${F[52]:-}"
 rp="${F[37]:-}"; rln="${F[38]:-}"
 MODEL_PATH="$LLAMA_MODEL_DIR/$file"
 [[ -f "$MODEL_PATH" ]] || { warn "FATAL: model file not found: $MODEL_PATH"; exit 1; }
@@ -501,6 +503,7 @@ if declare -f __spec_launch_flags &>/dev/null; then
     mapfile -t _spec_flags < <(
         row_spec_type="$stype" row_spec_draft_model="$sdmodel" \
         row_spec_n_max="$snmax" row_spec_ngl="$sngl" row_spec_device="$sdev" \
+        row_spec_sampling="$ssampling" \
         __spec_launch_flags
     )
     (( ${#_spec_flags[@]} > 0 )) && BASE+=("${_spec_flags[@]}")

@@ -8,6 +8,7 @@ and the runner is injected. The one hardware-touching path
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -119,3 +120,24 @@ def test_build_args_rejects_bad_model_reps_ngl_extra() -> None:
 def test_run_depth_probe_rejects_bad_timeout() -> None:
     with pytest.raises(ValueError):
         run_depth_probe("m.gguf", runner=lambda argv: "[]", timeout_s=0)
+
+
+def test_depth_probe_default_ngl_follows_the_box_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dell audit: depth probe/confirm defaulted ngl=99, so a Dell run that
+    did not pass --ngl probed at full offload instead of its profile's 24.
+    The shell exports LLAMA_GPU_LAYERS from the host profile; the default
+    must follow it, and only fall back to 99 when no profile spoke."""
+    seen: list[list[str]] = []
+
+    def fake_runner(argv: list[str]) -> str:
+        seen.append(argv)
+        return json.dumps(ROWS)
+
+    monkeypatch.setenv("LLAMA_GPU_LAYERS", "24")
+    run_depth_probe("model.gguf", depths=(0,), runner=fake_runner)
+    assert seen[0][seen[0].index("-ngl") + 1] == "24"
+
+    monkeypatch.delenv("LLAMA_GPU_LAYERS")
+    run_depth_probe("model.gguf", depths=(0,), runner=fake_runner)
+    assert seen[1][seen[1].index("-ngl") + 1] == "99"
+    assert os.environ.get("LLAMA_GPU_LAYERS") is None

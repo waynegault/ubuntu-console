@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 14
+# Module Version: 18
+#   v18 (2026-12-21): restore executable bit stripped by snapshot push.
+#   v17 (2026-12-21): cheap refusals (unknown argument, missing binary,
+#     missing pack, unmatched profile) precede lane resolution, so they
+#     refuse by name on any box — previously a box with no resolved lane
+#     masked them behind "no CUDA lane resolved", and the refusal cases
+#     were only hermetic on the ASUS.
+#   v16 (2026-12-21): restore executable bit stripped by snapshot push.
+#   v15 (2026-12-20): BASALT_ENABLE is read — a profile declaring 0 (the
+#     Dell) refuses direct invocation before any lane is resolved or stood
+#     down; it was declared by both confs and read by nothing.
 #   v12 (2026-12-19): heavy-job exit codes split — 3 lock busy (retryable),
 #     4 measure-inside-serve policy refusal; comment only, guard unchanged.
 #   v11 (2026-12-19): lock classes — --serve/plain hold takes heavy-job
@@ -102,15 +112,15 @@ REPO="${REPO:-$_SCRIPT_REPO}"
 source "$REPO/scripts/01-constants.sh"
 # shellcheck source=_tac-bin-lib.sh
 source "$_SCRIPT_DIR/_tac-bin-lib.sh"
-SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
-LANE="$(_tac_cuda_lane_unit)"
-if [[ -z "$LANE" ]]
+if [[ "${BASALT_ENABLE:-}" == "0" ]]
 then
-    __basalt_warn "basalt-lane: REFUSING — no CUDA lane resolved (host profile not loaded)"
+    __basalt_warn "basalt-lane: REFUSING — BASALT_ENABLE=0 on this box's host profile (Basalt is Spark-only)"
     exit 1
 fi
-
 # ---- arguments ------------------------------------------------------------
+# Parsed, and the binary/pack refusals taken, BEFORE the lane is resolved
+# (v17): every refusal knowable without the card must name itself, never be
+# masked by lane resolution on a box whose profile did not load.
 SMOKE=0
 SERVE=0
 AUTOTUNE=0
@@ -151,6 +161,14 @@ fi
 if [[ -n "${TAC_HOST_PROFILE_MATCHED:-}" && "$TAC_HOST_PROFILE_MATCHED" != "1" ]]
 then
     __basalt_warn "basalt-lane: REFUSING — the host profile did not match; nothing was stood down"
+    exit 1
+fi
+
+SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
+LANE="$(_tac_cuda_lane_unit)"
+if [[ -z "$LANE" ]]
+then
+    __basalt_warn "basalt-lane: REFUSING — no CUDA lane resolved (host profile not loaded)"
     exit 1
 fi
 

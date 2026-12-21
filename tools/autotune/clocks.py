@@ -56,6 +56,45 @@ def _read_lines(path: Path) -> list[str] | None:
         return None
 
 
+_DEFAULT_FLOOR_PCT = 60
+
+
+def _sm_pct(line: str) -> int | None:
+    """SM clock as a percentage of max for one sample row, or ``None`` if unreadable."""
+    parts = line.split(",")
+    if len(parts) < 2:
+        return None
+    raw_sm, raw_mx = parts[0].strip(), parts[1].strip()
+    if not (_INT_RE.match(raw_sm) and _INT_RE.match(raw_mx)):
+        return None
+    mx = int(raw_mx)
+    return (int(raw_sm) * 100) // mx if mx > 0 else None
+
+
+def _working_lines(lines: list[str], floor_pct: int = _DEFAULT_FLOOR_PCT) -> list[str]:
+    """Drop the cold head ONCE, for every window statistic over this sample file.
+
+    The sampler truncates the file when the bench spawns and starts sampling
+    immediately, while the card is still parking at its idle clock (see
+    :func:`clock_low_pct`, v231).  Only the low end trimmed that head, so one
+    window could read low-end 87% while its drift, throttle share, clamp
+    counts and power/bus trends were computed over the parked card — the
+    statistics disagreed about which stretch they described.  Every statistic
+    now starts from this same cut: the first sample at or above *floor_pct*.
+
+    A window that never reaches the floor is returned whole (held low is the
+    finding, not a head to trim), as is one that touches the floor only on its
+    last usable sample (no working stretch follows it).
+    """
+    pcts = [_sm_pct(line) for line in lines]
+    start = next((i for i, v in enumerate(pcts) if v is not None and v >= floor_pct), None)
+    if start is None or start == 0:
+        return lines
+    if sum(1 for v in pcts[start:] if v is not None) < 2:
+        return lines
+    return lines[start:]
+
+
 def clock_state_from_samples(path: Path) -> ClockSampleStats | None:
     """Summarize SM clock drift, pct-of-max, median GPU temp (C), and median SM MHz from CSV rows.
 
@@ -64,6 +103,7 @@ def clock_state_from_samples(path: Path) -> ClockSampleStats | None:
     lines = _read_lines(path)
     if lines is None:
         return None
+    lines = _working_lines(lines)
     sm_vals: list[int] = []
     max_vals: list[int] = []
     temp_vals: list[int] = []
@@ -115,6 +155,7 @@ def clock_throttle_counts_from_samples(path: Path) -> tuple[int, int]:
     lines = _read_lines(path)
     if lines is None:
         return (0, 0)
+    lines = _working_lines(lines)
     total = 0
     throttled = 0
     for line in lines:
@@ -173,6 +214,7 @@ def clock_low_pct(path: Path, *, floor_pct: int = 60) -> int | None:
     lines = _read_lines(path)
     if lines is None:
         return None
+    lines = _working_lines(lines, floor_pct)
     values: list[int] = []
     for line in lines:
         parts = line.split(",")
@@ -188,14 +230,7 @@ def clock_low_pct(path: Path, *, floor_pct: int = 60) -> int | None:
     if len(values) < 2:
         return None
 
-    # Time order matters here: the cold head is the LEADING run, so it is found before sorting.
-    start = next((i for i, v in enumerate(values) if v >= floor_pct), None)
-    working = values[start:] if start is not None else values
-    if len(working) < 2:
-        # The card touched the floor on its very last sample; there is no stretch after it, so
-        # the untrimmed set is the honest answer rather than a one-sample percentile.
-        working = values
-    working.sort()
+    working = sorted(values)
     # The same index the shell's awk used (k = int(n/10) + 1), so an untrimmed window reads
     # exactly as it did before this change.
     return working[len(working) // 10]
@@ -239,6 +274,7 @@ def clamp_evidence(
     lines = _read_lines(path)
     if lines is None:
         return None
+    lines = _working_lines(lines, floor_pct)
 
     seen = 0
     below = 0
@@ -326,7 +362,7 @@ def power_trend(path: Path) -> int | None:
     lines = _read_lines(path)
     if lines is None:
         return None
-    vals = _power_draw_values(lines)
+    vals = _power_draw_values(_working_lines(lines))
     if len(vals) < 2:
         return None
     # Rescale to integers for the shared median helper without losing the tenth of a watt the
@@ -340,6 +376,7 @@ def bus_trend(path: Path) -> int | None:
     lines = _read_lines(path)
     if lines is None:
         return None
+    lines = _working_lines(lines)
     vals: list[int] = []
     for line in lines:
         parts = line.split(",")
@@ -463,6 +500,18 @@ def clock_verdict(
     if ofmax_i < floor_pct and not _INT_RE.match(bus) and _INT_RE.match(low) and int(low) < floor_pct:
         return ClockVerdictResult(verdict="floor")
     if drift_i > tol_pct:
+        # THE TREND ARM MUST BE REFUTABLE (2026-12-21, Dell row 10).  Trend was
+        # the only clock arm the card could never answer: floor honours the
+        # v202 no-clamp evidence, trend ignored it, so a steady low window the
+        # card itself reported unclamped (735/2100, no cap bits, steady bus)
+        # demoted on its level alone.  With clamp == "0" AND a readable steady
+        # bus, the low end is the row's own DVFS response, not a regime change.
+        # Held-low only: a window whose LEVEL cleared the floor but whose low
+        # end crossed it changed regime mid-window and still trends (v226).
+        # Capped (clamp == "1"), unreadable evidence, or a moving bus keeps
+        # trend — the paired falsifier in the tests pins both directions.
+        if ofmax_i < floor_pct and clamp == "0" and _INT_RE.match(bus) and int(bus) <= tol_pct:
+            return ClockVerdictResult(verdict="ok")
         if low == "" or not _INT_RE.match(low) or int(low) < floor_pct:
             return ClockVerdictResult(verdict="trend")
         if _INT_RE.match(bus) and int(bus) > tol_pct:

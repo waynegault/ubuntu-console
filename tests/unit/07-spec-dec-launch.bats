@@ -297,3 +297,40 @@ EOF
     [[ "$output" == *"--spec-draft-n-max"* ]] && [[ "$output" == *"3"* ]]
     [[ "$output" != *"--spec-draft-model"* ]]
 }
+
+@test "spec sampling: probabilistic emits the flag, greedy and ngram do not" {
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        unset LLM_SPEC_TYPE LLM_SPEC_DRAFT_MODEL LLM_SPEC_DRAFT_SAMPLING
+        __spec_launch_flags draft-dflash2 /models/d.gguf 5 999 "" probabilistic
+    ' _ "$REPO_ROOT"
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"--spec-draft-sampling"* ]]
+    [[ "$output" == *"probabilistic"* ]]
+
+    # Greedy is the binary default the sweep measured: no flag, so the row
+    # still launches on a build without --spec-draft-sampling.
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        unset LLM_SPEC_TYPE LLM_SPEC_DRAFT_MODEL LLM_SPEC_DRAFT_SAMPLING
+        __spec_launch_flags draft-dflash2 /models/d.gguf 5 999 "" greedy
+    ' _ "$REPO_ROOT"
+    [[ "$output" != *"--spec-draft-sampling"* ]]
+
+    # ngram has no draft sampler; the mode must not leak onto its argv.
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        unset LLM_SPEC_TYPE LLM_SPEC_DRAFT_MODEL LLM_SPEC_DRAFT_SAMPLING
+        __spec_launch_flags ngram "" 8 "" "" probabilistic
+    ' _ "$REPO_ROOT"
+    [[ "$output" != *"--spec-draft-sampling"* ]]
+
+    # An unrecognised mode warns and launches greedy, never a guessed flag.
+    run bash -c '
+        source "$1/scripts/11d-llm-gpu.sh"
+        unset LLM_SPEC_TYPE LLM_SPEC_DRAFT_MODEL LLM_SPEC_DRAFT_SAMPLING
+        __spec_launch_flags draft-dflash2 /models/d.gguf 5 999 "" bogus
+    ' _ "$REPO_ROOT"
+    [[ "$output" == *"unknown spec_draft_sampling bogus"* ]]
+    [[ "$output" != *"--spec-draft-sampling"* ]]
+}

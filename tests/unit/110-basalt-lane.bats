@@ -59,3 +59,13 @@ teardown() {
     run env HEAVY_JOB_HELD=1 "$SCRIPT" --nonsense
     [ "$status" -eq 2 ]
 }
+
+@test "BASALT_ENABLE=0 is a refusal before anything is stood down" {
+    # Dell audit: BASALT_ENABLE was declared by both confs (1 ASUS, 0 Dell)
+    # and read by nothing, so direct invocation on the Dell proceeded.
+    run env HEAVY_JOB_HELD=1 LLM_HOST_PROFILE=intel-xe-cuda \
+        TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" BASALT_BIN="$STUB_DIR/basalt" \
+        BASALT_PACK="/nonexistent.basalt" "$SCRIPT" --smoke
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"BASALT_ENABLE"* ]] || { echo "the refusal must name BASALT_ENABLE: $output"; return 1; }
+}

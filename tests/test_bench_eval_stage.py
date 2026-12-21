@@ -4,31 +4,50 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Rows 5 and 6 are the selectors these cases exercise.  They are owned here because
+# LLM_REGISTRY otherwise resolves to the box's live store, where row 6 is a Basalt
+# pack (field 15 "basalt", file "*.basalt") and `model eval`/`--eval-only` correctly
+# refuses it by name -- so an inherited registry makes the case assert a different
+# code path on different boxes.  Non-Basalt on purpose: this file tests dispatch.
+_REGISTRY_FIXTURE = (
+    "#|name|file|size_gb\n5|Fixture Row Five|fixture/five.gguf|0.8G\n6|Fixture Row Six|fixture/six.gguf|0.8G\n"
+)
 
 
 def _run(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     run_env = os.environ.copy()
     run_env.pop("LLM_BENCH_EVAL", None)
     run_env.pop("LLM_BENCH_EVAL_ONLY", None)
-    if env is not None:
-        run_env.update(env)
-    return subprocess.run(
-        ["bash", "-c", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="strict",
-        timeout=30,
-        env=run_env,
-        check=False,
-    )
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = Path(tmp) / "models.conf"
+        registry.write_text(_REGISTRY_FIXTURE, encoding="utf-8")
+        run_env["LLM_REGISTRY"] = str(registry)
+        if env is not None:
+            run_env.update(env)
+        return subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="strict",
+            timeout=30,
+            env=run_env,
+            check=False,
+        )
 
 
 def _source() -> str:
-    return f'source "{REPO_ROOT}/scripts/11e-llm-model.sh" >/dev/null 2>&1\n'
+    # __tac_info lives in 05-ui-engine, which this harness does not need to source;
+    # a stub keeps an operator-facing line from reading as `command not found`.
+    return (
+        f'source "{REPO_ROOT}/scripts/11e-llm-model.sh" >/dev/null 2>&1\n'
+        '__tac_info() { printf "INFO:%s\\n" "$*" >&2; }\n'
+    )
 
 
 def test_bench_no_eval_flag_is_consumed_not_matched_as_selector() -> None:

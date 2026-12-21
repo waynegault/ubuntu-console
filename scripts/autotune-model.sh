@@ -1,6 +1,39 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 258
+# Module Version: 266
+#   v266 (2026-12-21): restore executable bit stripped by snapshot push.
+#   v265 (2026-12-21): P1 clock snapshot survives P2's bench. bench_once_multi
+#     deleted /tmp/at-clock-raw-p1-$$ at every launch, so P1 was judged on a
+#     missing file: clamp evidence unreadable, low-clock no-clamp rows VOIDed
+#     as floor (CI e2e low-clock case). Capture now clears any stale snapshot
+#     before copying, so freshness does not depend on the bench deleting it.
+#   v264 (2026-12-21): restore executable bit stripped by snapshot push.
+#   v263 (2026-12-21): recorded-collapse guard is like-for-like across
+#     spec-decode. A recorded spec figure (Glimmer 33.68 draft-dflash2/5)
+#     no longer collapse-halts the pre-spec baseline (16.27, matching the
+#     previous no-spec 16.50) before the sweep can run; the recorded
+#     verdict is deferred and re-judged after the sweep only against a
+#     spec winner. No spec winner -> certified-outranks keeps the row.
+#   v262 (2026-12-21): Dell row-10 clock defects A-C. P1 raw samples are
+#     snapshotted at capture so P1 is judged on P1 evidence (P2's bench
+#     overwrote the shared raw file first); evidence lines name their
+#     window (P1/P2); trend gets floor's lift/re-measure path; the
+#     no-clamp reassurance prints only when the verdict is ok.
+#   v261 (2026-12-21): restore executable bit stripped by snapshot push.
+#   v260 (2026-12-20): merged parallel branches; both entries below.
+#   v259 (2026-12-20): __autotune_clock_signal returns kind+value in
+#     _CLOCK_SIGNAL_KIND/_CLOCK_SIGNAL_VALUE and the judge calls it
+#     directly; capturing it with $( ) discarded the kind in the
+#     subshell, so the log named the "memory bus" default even when
+#     the draw arm had judged the window.
+#   v259 (2026-12-20): probabilistic draft sampling arm.  After a greedy
+#     model-based draft winner, and only when the measuring binary
+#     advertises --spec-draft-sampling in --help (Wayne's ASUS build
+#     does; an unverified build is never handed the flag), probabilistic
+#     is tried at n_max 5 and 7, must beat the greedy winner in a
+#     three-arm same-window recheck (probabilistic / greedy / no-spec,
+#     median-of-3), and the mode is saved in col 53.  Greedy fallback
+#     keeps the greedy winner when probabilistic fails that recheck.
 #   v257 (2026-12-20): spec sweep list-selection and winner draft-path
 #     recording match draft-dflash* (not only draft-dflash): a prefix
 #     drafter sweeping as draft-dflash2 used the generic n_max list and
@@ -1183,7 +1216,7 @@ CPU_COUNT=$(nproc 2>/dev/null || echo 6)
 # asus-n1n-rtx-spark), lift legacy rows whose recorded thread count is below that base so
 # sweeps start on the box's native P-core count instead of an inherited 6-thread default.
 _thr_init="${_thr:-}"
-if [[ "${LLAMA_CPU_THREADS_BASE:-0}" =~ ^[0-9]+$ ]] && (( LLAMA_CPU_THREADS_BASE > 0 )); then
+if [[ "${LLAMA_CPU_THREADS_BASE:-0}" =~ ^[0-9]+$ ]] && (( ${LLAMA_CPU_THREADS_BASE:-0} > 0 )); then
     if [[ ! "$_thr_init" =~ ^[0-9]+$ ]] || (( _thr_init < LLAMA_CPU_THREADS_BASE )); then
         _thr_init="$LLAMA_CPU_THREADS_BASE"
     fi
@@ -1509,7 +1542,7 @@ __autotune_exit_trap() {
     # swallow-ok: the result file is a report; a run that cannot write it has already reported on stderr
     __autotune_write_result "$_rc" 2>/dev/null || true
     local -a _at_tmp_clean=(
-        "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-remedy-$$"
+        "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-clock-raw-p1-$$" "/tmp/at-throttle-$$" "/tmp/at-remedy-$$"
         "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
         "/tmp/at-probe-$$.json" "/tmp/at-save-$$.json"
         "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_AT_PHASE_FILE" "$_CUDA_STALL_SIG_FILE"
@@ -2667,6 +2700,33 @@ __autotune_row_quick_collapsed() {
     __autotune_collapse_verdict "${1:-0}" "${2:-0}"
 }
 
+# __autotune_recorded_spec_active <spec_type> <spec_n_max> — 0 when the registry
+# row's recorded tps was measured WITH spec-decode, so it is not comparable to a
+# pre-spec baseline. Measured 2026-12-21 Glimmer: recorded 33.68 was
+# draft-dflash2/5; the pre-spec certified baseline 16.27 matched the previous
+# run's no-spec 16.50, yet the guard read it as a >=2x collapse and halted
+# before the spec sweep — the one stage that could reproduce the recorded
+# figure. The previous run never fired it because its recorded row was the
+# no-spec 16.31.
+__autotune_recorded_spec_active() {
+    local _st="${1:-}" _sn="${2:-}"
+    [[ -n "$_st" && "$_st" != "off" && "$_st" != "none" && "$_st" != "__CLEAR__" ]] || return 1
+    [[ "$_sn" =~ ^[0-9]+$ ]] && (( _sn > 0 ))
+}
+
+# __autotune_recorded_collapse_applies <recorded> <measured> <spec_type>
+# <spec_n_max> <final_spec_n_max> — 0 when the recorded-collapse verdict may
+# halt the row. A spec-recorded figure compared against a figure with no spec
+# winner standing (pre-sweep, or sweep rejected/off) is not like-for-like and
+# never halts; a spec winner re-judged against the recorded spec figure is.
+__autotune_recorded_collapse_applies() {
+    __autotune_collapse_verdict "${1:-}" "${2:-}" || return 1
+    if __autotune_recorded_spec_active "${3:-}" "${4:-}" && [[ -z "${5:-}" ]]; then
+        return 1
+    fi
+    return 0
+}
+
 # __autotune_certified_outranks <meas_state> <recorded_tps> <measured_tps> — 0 when a
 # CERTIFIED row's recorded figure is faster than this measurement, i.e. the re-tune found
 # no candidate worth replacing it with.  Measured 2026-12-04 on row 5 (73.3 GiB): certified
@@ -2883,6 +2943,16 @@ _at_record_python() {
 
 # __autotune_capture_cert_spread — snapshot the sample count/spread/clock/throttle for BEST_TPS.
 __autotune_capture_cert_spread() {
+    # P1'S EVIDENCE MUST SURVIVE P2 (v262).  The raw sample file is shared:
+    # P2's bench truncates it before __autotune_eval_p1_clock judges P1, so
+    # P1's scalars were judged on P2's clamp/bus/low-end evidence and the
+    # log presented two windows as one (Dell row 10, 2026-12-21).  Snapshot
+    # the certifying window's samples beside its scalars, here, where both
+    # are captured together.
+    rm -f "/tmp/at-clock-raw-p1-$$"
+    if [[ -r "/tmp/at-clock-raw-$$" ]]; then
+        cp "/tmp/at-clock-raw-$$" "/tmp/at-clock-raw-p1-$$"
+    fi
     if declare -F __autotune_read_probe_meta >/dev/null 2>&1; then
         __autotune_read_probe_meta _CERT_SAMPLES_N _CERT_SPREAD_PCT _CERT_SPREAD_VALS \
             _P1_CLOCK_STATE _P1_THROTTLE_SW
@@ -3542,21 +3612,25 @@ __autotune_power_trend() {
 }
 
 # __autotune_clock_signal <raw sample file> — the per-token draw as a percentage, or the bus
-# trend when the bus is readable.  Sets _CLOCK_SIGNAL_KIND to bus|draw so the caller can say
-# which quantity it judged (v228).
+# trend when the bus is readable.  Sets _CLOCK_SIGNAL_KIND (bus|draw) and
+# _CLOCK_SIGNAL_VALUE so the caller can say which quantity it judged (v228).
+# Call it DIRECTLY, never inside $( ): command substitution runs it in a
+# subshell and both variables die there, which is how the judge came to print
+# the "memory bus" default for a window the draw arm had judged (v259).
 __autotune_clock_signal() {
     _CLOCK_SIGNAL_KIND=""
+    _CLOCK_SIGNAL_VALUE=""
     local _bus="" _draw=""
     _bus=$(__autotune_bus_trend "${1:-}") || _bus=""
     if [[ "$_bus" =~ ^[0-9]+$ ]]; then
         _CLOCK_SIGNAL_KIND="bus"
-        printf '%s\n' "$_bus"
+        _CLOCK_SIGNAL_VALUE="$_bus"
         return 0
     fi
     _draw=$(__autotune_power_trend "${1:-}") || _draw=""
     [[ "$_draw" =~ ^[0-9]+$ ]] || return 0
     _CLOCK_SIGNAL_KIND="draw"
-    printf '%s\n' "$_draw"
+    _CLOCK_SIGNAL_VALUE="$_draw"
 }
 
 # __autotune_host_power_evidence — record Modern Standby entries, the last transition, and the
@@ -3723,6 +3797,9 @@ __autotune_floor_miss_note() {
 # clamp evidence, the bus trend and the window's low end all read from the same in-load samples.
 __autotune_judge_clock() {
     local _jc_raw="${1:-}" _jc_drift="${2:-}" _jc_pct="${3:-}" _jc_ev="" _jc_bus=""
+    # NAME THE WINDOW (v262, defect C): every evidence line carries its
+    # window label (P1/P2) so mixed windows are visible in the log.
+    local _jc_win="${4:-window}"
     _jc_ev=""
     # One evidence line per window (v237): the clamp question and the clock verdict both judge
     # this file, and the state lives HERE because the helper runs inside $( ) and loses it.
@@ -3733,15 +3810,16 @@ __autotune_judge_clock() {
         _AUTOTUNE_CLAMP_SHOWN="$_jc_ev_key"
     fi
     _jc_ev=$(__autotune_clamp_evidence "$_jc_raw" "" "$_jc_ev_ask") || _jc_ev=""
-    _jc_bus=$(__autotune_clock_signal "$_jc_raw") || _jc_bus=""
+    __autotune_clock_signal "$_jc_raw"
+    _jc_bus="$_CLOCK_SIGNAL_VALUE"
     _jc_low=$(__autotune_clock_low_pct "$_jc_raw") || _jc_low=""
     _CLOCK_VERDICT=$(__autotune_clock_verdict "$_jc_drift" "$_jc_pct" "$_jc_ev" "$_jc_bus" "$_jc_low")
     # A JUDGEMENT THAT DOES NOT NAME ITS EVIDENCE IS A GUESS (v228, defect (d)).  Every verdict
     # that is not plain `ok` now prints the host's own power state beside it, so "the clock
     # moved" and "Windows put the box in Modern Standby" are one reading instead of a post-mortem.
     if [[ "$_CLOCK_VERDICT" != "ok" ]]; then
-        printf '  host power at this window: %s\n' "$(__autotune_host_power_evidence)"
-        printf '  clock: %s; bus trend %s%%; low end %s%% of max\n' \
+        printf '  %s window host power: %s\n' "$_jc_win" "$(__autotune_host_power_evidence)"
+        printf '  %s window clock: %s; bus trend %s%%; low end %s%% of max\n' "$_jc_win" \
             "${_CLOCK_SIGNAL_KIND:-unreadable}" "${_jc_bus:-unreadable}" "${_jc_low:-unreadable}"
     fi
     if [[ "$_CLOCK_VERDICT" == "ok" && "$_jc_drift" =~ ^[0-9]+$ && "$_jc_bus" =~ ^[0-9]+$ ]] \
@@ -3750,10 +3828,11 @@ __autotune_judge_clock() {
              "${_jc_bus}% — bandwidth-bound DVFS, so the figure stands (the trend term is on the"
         echo "  ${_CLOCK_SIGNAL_KIND:-bus}, v212/v228)."
     fi
-    if [[ "$_CLOCK_VERDICT" != "floor" && "$_jc_pct" =~ ^[0-9]+$ ]] \
+    if [[ "$_CLOCK_VERDICT" == "ok" && "$_jc_pct" =~ ^[0-9]+$ ]] \
         && (( _jc_pct < AUTOTUNE_CLOCK_FLOOR_PCT )) && [[ "$_jc_ev" == "0" ]]; then
-        echo "  clock ${_jc_pct}% of max, and the card reports no clamp — CPU-bound row (not clamped):"
-        echo "  the low clock is this row's own DVFS response, so the measurement stands."
+        echo "  ${_jc_win} window clock ${_jc_pct}% of max, and the card reports no clamp —"
+        echo "  CPU-bound row (not clamped): the low clock is this row's own DVFS response,"
+        echo "  so the measurement stands."
     fi
 }
 
@@ -3763,7 +3842,7 @@ __autotune_eval_p1_clock() {
     local _p1_drift="" _p1_pct="" _p1_rest="" _p1_verdict="" _p1_wait=0
     local _re_p1="" _re_p2="" _served_p1="" _fd="" _fp=""
     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
-    __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
+    __autotune_judge_clock "/tmp/at-clock-raw-p1-$$" "$_p1_drift" "$_p1_pct" "P1"
     _p1_verdict="$_CLOCK_VERDICT"
     # P1's OWN in-window verdict, for the p1-alone decision.  _clk_verdict describes the SECOND
     # position's window, which is the measurement _p1_certifies_without_p2 stands in for when it
@@ -3771,8 +3850,8 @@ __autotune_eval_p1_clock() {
     # replace (v219).
     _P1_CLK_VERDICT="$_p1_verdict"
     case "$_p1_verdict" in
-        floor)
-            if [[ "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
+        floor|trend)
+            if [[ "$_p1_verdict" == "floor" && "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
                 # THE SAME FACT ARRIVES THROUGH A SECOND DOOR (v239).  v238 certified a recorded
                 # thermal share and this arm voided the very same window — measured 2026-12-16
                 # 14:49, "SW Thermal Slowdown held for 98/100 samples (98%) — certified WITH
@@ -3786,10 +3865,19 @@ __autotune_eval_p1_clock() {
                 _p1_verdict="ok"
                 _P1_CLK_VERDICT="ok"
             else
-            echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
+            if [[ "$_p1_verdict" == "floor" ]]; then
+                echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
+            else
+                # TREND GETS FLOOR'S LIFT PATH (v262, defect A; Wayne's ruling
+                # 2026-12-21: re-measure P1 like floor does, never certify
+                # from P2).  Trend was irrefutable and terminal; now the
+                # same wait re-measures P1 and P2 and the new window judges.
+                echo "  P1 clock trend (drift ${_p1_drift}%, ${_p1_pct}% of ceiling) —"
+                echo "  re-measuring P1 and P2 after the lift wait, as floor does"
+            fi
             _p1_wait="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
             if [[ "$_p1_wait" =~ ^[0-9]+$ ]] && (( _p1_wait > 0 )) && _cuda_budget_has_headroom 2; then
-                echo "  waiting ${_p1_wait}s for the host to lift P1 clamp, then re-measuring P1 and P2"
+                echo "  waiting ${_p1_wait}s for the host to lift P1 ${_p1_verdict}, then re-measuring P1 and P2"
                 sleep "$_p1_wait"
                 _P1_WARM_COLD=0
                 _apply_win_spec
@@ -3826,10 +3914,14 @@ __autotune_eval_p1_clock() {
                 fi
                 if [[ -n "${_P1_CLOCK_STATE:-}" ]]; then
                     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
-                    __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
+                    __autotune_judge_clock "/tmp/at-clock-raw-p1-$$" "$_p1_drift" "$_p1_pct" "P1"
                     _p1_verdict="$_CLOCK_VERDICT"
                     _P1_CLK_VERDICT="$_p1_verdict"
                 fi
+            fi
+            if [[ "$_p1_verdict" == "trend" ]]; then
+                _meas_state="indicative"
+                _append_verdict_reason "P1 clock trend (drift ${_p1_drift}%, ${_p1_pct}% of ceiling) after re-measure"
             fi
             if [[ "$_p1_verdict" == "floor" ]]; then
                 _append_verdict_reason "P1 SM clock ${_p1_pct}% < ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor (VOID)"
@@ -3838,10 +3930,6 @@ __autotune_eval_p1_clock() {
                     "P1 card clamped at ${_p1_pct}% of ceiling (drift ${_p1_drift} MHz)"
             fi
             fi
-            ;;
-        trend)
-            _meas_state="indicative"
-            _append_verdict_reason "P1 clock trend (drift ${_p1_drift} MHz, ${_p1_pct}% of ceiling)"
             ;;
         *) ;;
     esac
@@ -4295,6 +4383,12 @@ _bench_spawn() {
             fi
             [[ -n "${BENCH_SPEC_N_MAX:-}" ]] && spec_args+=(--spec-draft-n-max "$BENCH_SPEC_N_MAX")
         fi
+        # Probabilistic draft sampling (col 53): only the non-default arm is
+        # named, and only for a model-based draft — ngram has no draft sampler.
+        if [[ "${BENCH_SPEC_SAMPLING:-}" == "probabilistic" \
+            && "${BENCH_SPEC_TYPE:-off}" == draft-* ]]; then
+            spec_args+=(--spec-draft-sampling probabilistic)
+        fi
         local -a reasoning_args=()
         local _at_r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
         _at_r="${_at_r:-$PWD}"
@@ -4705,10 +4799,12 @@ __autotune_task_quality_check() {
     local _saved_spec_n_max="${BENCH_SPEC_N_MAX:-}"
     local _saved_draft_model="${BENCH_SPEC_DRAFT_MODEL:-}"
     local _saved_spec_ngl="${BENCH_SPEC_NGL:-}"
+    local _saved_spec_sampling="${BENCH_SPEC_SAMPLING:-}"
     BENCH_SPEC_TYPE="${WIN_SPEC_TYPE:-off}"
     BENCH_SPEC_N_MAX="${WIN_SPEC_N_MAX:-}"
     BENCH_SPEC_DRAFT_MODEL="${WIN_SPEC_DRAFT_PATH:-${WIN_SPEC_DRAFT_MODEL:-}}"
     BENCH_SPEC_NGL="${WIN_SPEC_NGL:-}"
+    BENCH_SPEC_SAMPLING="${WIN_SPEC_SAMPLING:-}"
     if ! _bench_spawn "$BEST_CTX" "$BEST_B" "$BEST_U" "$EFFECTIVE_MMAP" \
         "$WIN_NGL" "$WIN_KVK" "$WIN_KVV"; then
         _bench_stop "$_BENCH_PID"
@@ -4716,6 +4812,7 @@ __autotune_task_quality_check() {
         BENCH_SPEC_N_MAX="$_saved_spec_n_max"
         BENCH_SPEC_DRAFT_MODEL="$_saved_draft_model"
         BENCH_SPEC_NGL="$_saved_spec_ngl"
+        BENCH_SPEC_SAMPLING="$_saved_spec_sampling"
         __autotune_quality_error "task-quality probe could not start the winner configuration"
         return 1
     fi
@@ -4754,6 +4851,7 @@ __autotune_task_quality_check() {
     BENCH_SPEC_N_MAX="$_saved_spec_n_max"
     BENCH_SPEC_DRAFT_MODEL="$_saved_draft_model"
     BENCH_SPEC_NGL="$_saved_spec_ngl"
+        BENCH_SPEC_SAMPLING="$_saved_spec_sampling"
     return "$(( _quality_failed == 0 ? 0 : 1 ))"
 }
 
@@ -4906,7 +5004,10 @@ bench_once_multi() {
     local samples="$1" c="$2" b="$3" u="$4" mmap_mode="${5:-auto}" override_ngl="${6:-}"
     local mode="${7:-quick}" kv_k="${8:-q8_0}" kv_v="${9:-q8_0}"
     local tag="/tmp/at-vram-${MODEL}-${c}"
-    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-probe-$$.json"
+    # NOT the P1 snapshot: it must survive this (possibly P2) bench until
+    # __autotune_eval_p1_clock judges P1 on it (v265).
+    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" \
+        "/tmp/at-throttle-$$" "/tmp/at-probe-$$.json"
 
     _BENCH_FAIL_TYPE=""
     # cleanup_gpu failing is NOT an out-of-memory verdict: it means the card could not be
@@ -5220,6 +5321,26 @@ EOF
         if [[ "${BENCH_SPEC_TYPE:-off}" != "off" && -n "${_SELFTEST_SPEC_GAIN:-}" ]]; then
             # swallow-ok: selftest scale fallback preserves unscaled _st_tps cleanly
             _st_tps=$(echo "scale=4; $_st_tps * $_SELFTEST_SPEC_GAIN" | bc -l 2>/dev/null || echo "$_st_tps")
+            # _SELFTEST_SPEC_GAIN_DRAFT scales only model-based draft arms, so
+            # a case can make the draft (not ngram) the greedy winner.
+            if [[ "${BENCH_SPEC_TYPE:-}" == draft-* && -n "${_SELFTEST_SPEC_GAIN_DRAFT:-}" ]]; then
+                # swallow-ok: selftest scale fallback preserves _st_tps cleanly
+                _st_tps=$(echo "scale=4; $_st_tps * $_SELFTEST_SPEC_GAIN_DRAFT" | bc -l 2>/dev/null || echo "$_st_tps")
+            fi
+            # _SELFTEST_PROB_GAIN maps n_max to a further factor for the
+            # probabilistic arm ("5:1.10 7:1.25"); SELECTION_ONLY makes the
+            # factor vanish at recheck samples, modelling a selection win
+            # that does not survive the same window.
+            if [[ "${BENCH_SPEC_SAMPLING:-}" == "probabilistic" && -n "${_SELFTEST_PROB_GAIN:-}" ]] \
+                && ! [[ "${_SELFTEST_PROB_SELECTION_ONLY:-0}" == "1" && "$samples" -gt 1 ]]; then
+                local _pp=""
+                for _pp in $_SELFTEST_PROB_GAIN; do
+                    if [[ "${_pp%%:*}" == "${BENCH_SPEC_N_MAX:-}" ]]; then
+                        # swallow-ok: selftest scale fallback preserves _st_tps cleanly
+                        _st_tps=$(echo "scale=4; $_st_tps * ${_pp##*:}" | bc -l 2>/dev/null || echo "$_st_tps")
+                    fi
+                done
+            fi
             echo "${_st_tps}|500.0||2.5|0.6|${BENCH_SPEC_N_MAX:-8}|${c}" > "/tmp/at-metrics-$$"
         else
             echo "${_st_tps}|500.0|0" > "/tmp/at-metrics-$$"
@@ -6606,9 +6727,18 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # held 42 C.  A regime change says the probes were never comparable; it does not say the
     # GPU failed, and it does not make the model slow.  The arm that saw the clocks records
     # which cause it found (_COLLAPSE_CAUSE), and each cause names its own next step.
+    _RECORDED_COLLAPSE_DEFERRED=0
+    if __autotune_recorded_spec_active "${_stype:-}" "${_snmax:-}" \
+        && __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        _RECORDED_COLLAPSE_DEFERRED=1
+        echo "  note: recorded ${_tps} tps was measured with spec-decode" \
+             "(${_stype}/${_snmax}); pre-spec baseline ${BEST_TPS} tps is not" \
+             "like-for-like — recorded-collapse verdict deferred until after" \
+             "the spec sweep."
+    fi
     if [[ "${_meas_collapse:-0}" == "1" ]] \
         && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
-        && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        && ! __autotune_recorded_collapse_applies "${_tps:-}" "${BEST_TPS:-0}" "${_stype:-}" "${_snmax:-}" ""; then
         echo "  note: transient mid-sweep tps dip recovered by certification" \
              "(certified ${BEST_TPS} tps vs peak ${_ROW_BEST_QUICK_TPS} tps) — keeping row."
         _meas_collapse=0
@@ -6616,7 +6746,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
     if [[ "${_meas_collapse:-0}" == "1" ]] \
         || __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
-        || __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        || __autotune_recorded_collapse_applies "${_tps:-}" "${BEST_TPS:-0}" "${_stype:-}" "${_snmax:-}" ""; then
         _meas_collapse=1
         if [[ -z "${_COLLAPSE_CAUSE:-}" ]]; then
             # Reached only when the BASELINE moved, not a mid-row probe pair.  The certification
@@ -6730,7 +6860,8 @@ fi
 
 # ── SPEC-DEC-004: speculative-decoding sweep (type x block) ─────────────────
 WIN_SPEC_TYPE=""; WIN_SPEC_DRAFT_MODEL=""; WIN_SPEC_DRAFT_PATH=""
-WIN_SPEC_N_MAX=""; WIN_SPEC_NGL=""; WIN_SPEC_ACCEPT_LEN=""
+WIN_SPEC_N_MAX=""; WIN_SPEC_NGL=""; WIN_SPEC_ACCEPT_LEN=""; WIN_SPEC_SAMPLING=""
+BENCH_SPEC_SAMPLING=""
 # Engram verdict (registry col 51): "" = sweep never ran (column untouched),
 # "on"/"off" = the measured winner.  BENCH_ENGRAM carries it into every probe
 # launch after the sweep; EFFECTIVE_MMAP is pinned to "off" when off wins,
@@ -6754,6 +6885,7 @@ _apply_win_spec() {
         BENCH_SPEC_N_MAX="$WIN_SPEC_N_MAX"
         BENCH_SPEC_DRAFT_MODEL="${WIN_SPEC_DRAFT_PATH:-}"
         BENCH_SPEC_NGL="${WIN_SPEC_NGL:-}"
+        BENCH_SPEC_SAMPLING="${WIN_SPEC_SAMPLING:-}"
     else
         _clear_bench_spec
     fi
@@ -6765,6 +6897,7 @@ _clear_bench_spec() {
     BENCH_SPEC_N_MAX=""
     BENCH_SPEC_DRAFT_MODEL=""
     BENCH_SPEC_NGL=""
+    BENCH_SPEC_SAMPLING=""
 }
 
 # _spec_sweep_note <msg> — accumulate spec-sweep provenance for the record line.
@@ -6773,6 +6906,28 @@ _spec_sweep_note() {
     local _m="${1:-}"
     [[ -n "$_m" ]] || return 0
     __AUTOTUNE_SPEC_SWEEP_NOTES="${__AUTOTUNE_SPEC_SWEEP_NOTES:+${__AUTOTUNE_SPEC_SWEEP_NOTES}; }${_m}"
+}
+
+# __autotune_spec_sampling_supported — 0 when the measuring binary advertises
+# --spec-draft-sampling.  The flag is build-specific (Wayne's ASUS llama-server
+# takes {greedy,probabilistic}; the Dell build is unverified), and handing an
+# unknown flag to llama-server is a launch crash, so support is PROBED from
+# --help, never assumed from the host profile.  Cached per row; the opt-out
+# LLM_AUTOTUNE_SPEC_SAMPLING=0 skips the arm entirely.
+__autotune_spec_sampling_supported() {
+    [[ "${LLM_AUTOTUNE_SPEC_SAMPLING:-1}" == "0" ]] && return 1
+    if [[ -n "${_SPEC_SAMPLING_SUPPORTED:-}" ]]; then
+        [[ "$_SPEC_SAMPLING_SUPPORTED" == "1" ]]
+        return
+    fi
+    _SPEC_SAMPLING_SUPPORTED=0
+    if [[ -n "${LLAMA_BIN:-}" && -x "$LLAMA_BIN" ]]; then
+        # swallow-ok: a help probe that fails reads as unsupported; greedy stands
+        if timeout 10 "$LLAMA_BIN" --help 2>&1 | grep -q -- '--spec-draft-sampling'; then
+            _SPEC_SAMPLING_SUPPORTED=1
+        fi
+    fi
+    [[ "$_SPEC_SAMPLING_SUPPORTED" == "1" ]]
 }
 
 # __autotune_spec_monotonic_stop <best_tps> <best_rate> <cur_tps> <cur_rate> — 0 when a
@@ -6985,7 +7140,77 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                echo "  ${_sb_m}"; _spec_sweep_note "$_sb_m" ;;
         esac
     done
+    # ── Probabilistic draft sampling arm ──────────────────────────────────
+    # The sweep above is the GREEDY arm (no --spec-draft-sampling flag: the
+    # binary default).  With a model-based draft winner, probabilistic is a
+    # different acceptance regime, not a different block size, so it is
+    # tried at the two n_max values Wayne named (5 and 7) against the greedy
+    # winner — but only when the measuring binary advertises the flag, and
+    # only with headroom for two selection launches plus the extra recheck
+    # arm.  A candidate must beat the greedy winner's sweep figure to enter
+    # the recheck; the recheck then decides between the modes in one window.
+    _prob_candidate=0; _greedy_n_max=""; _greedy_accept=""; _greedy_tps=""
+    if [[ -n "$WIN_SPEC_N_MAX" && "$WIN_SPEC_TYPE" == draft-* ]]; then
+        WIN_SPEC_SAMPLING="greedy"
+        if [[ "${LLM_AUTOTUNE_SPEC_SAMPLING:-1}" == "0" ]]; then
+            echo "  spec sampling: probabilistic not attempted (LLM_AUTOTUNE_SPEC_SAMPLING=0)"
+            _spec_sweep_note "spec sampling probabilistic: not attempted (opt-out)"
+        elif ! __autotune_spec_sampling_supported; then
+            echo "  spec sampling: probabilistic not attempted — this llama-server"
+            echo "  does not advertise --spec-draft-sampling in --help; greedy stands"
+            _spec_sweep_note "spec sampling probabilistic: not attempted (flag unsupported)"
+        elif ! _cuda_budget_has_headroom "$(( _POST_CERT_RESERVE + 3 ))"; then
+            echo "  spec sampling: probabilistic not attempted — cycle budget tight" \
+                 "($(_cuda_cycles)/${CUDA_CYCLE_BUDGET}); greedy stands"
+            _spec_sweep_note "spec sampling probabilistic: not attempted (cycle budget)"
+        else
+            _greedy_n_max="$WIN_SPEC_N_MAX"; _greedy_accept="$WIN_SPEC_ACCEPT_LEN"
+            _greedy_tps="$_sb_best_tps"
+            _prob_best_tps="0"; _prob_best_n=""; _prob_best_al=""
+            for _prob_n in ${LLM_AUTOTUNE_SPEC_SAMPLING_N_MAX_LIST:-5 7}; do
+                [[ "$_prob_n" =~ ^[0-9]+$ ]] && (( _prob_n > 0 )) || continue
+                _cuda_guard_or_exit
+                BENCH_SPEC_TYPE="$WIN_SPEC_TYPE"; BENCH_SPEC_N_MAX="$_prob_n"
+                BENCH_SPEC_DRAFT_MODEL="${WIN_SPEC_DRAFT_PATH:-}"
+                BENCH_SPEC_NGL="${WIN_SPEC_NGL:-}"
+                BENCH_SPEC_SAMPLING="probabilistic"
+                _prob_t=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 1 "$EFFECTIVE_MMAP" \
+                    "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _prob_t=""
+                # swallow-ok: bc error resets invalid _prob_t to 0 for comparison
+                _prob_t=$(echo "$_prob_t" | bc 2>/dev/null || echo "0")
+                [[ -z "$_prob_t" ]] && _prob_t=0
+                _prob_al="0"; _prob_ar="0"
+                IFS='|' read -r _prob_d _prob_p _prob_f _prob_al _prob_ar _prob_bl \
+                    < "/tmp/at-metrics-$$" 2>/dev/null || true # swallow-ok: metrics may be absent; al/ar stay 0
+                echo "  ${WIN_SPEC_TYPE} probabilistic block ${_prob_n}: ${_prob_t} tps" \
+                     "(accept len ${_prob_al:-0}, rate ${_prob_ar:-0}; greedy winner" \
+                     "${_greedy_tps} tps at block ${_greedy_n_max})"
+                if awk -v t="$_prob_t" -v bt="$_prob_best_tps" 'BEGIN{exit !(t+0 > bt+0)}' \
+                    && __autotune_spec_worth_keeping "${_prob_al:-0}" "${_prob_ar:-0}"; then
+                    _prob_best_tps="$_prob_t"; _prob_best_n="$_prob_n"
+                    _prob_best_al="${_prob_al:-0}"
+                fi
+            done
+            _clear_bench_spec
+            if [[ -n "$_prob_best_n" ]] \
+                && awk -v t="$_prob_best_tps" -v g="$_greedy_tps" 'BEGIN{exit !(t+0 > g+0)}'; then
+                _prob_candidate=1
+                WIN_SPEC_N_MAX="$_prob_best_n"; WIN_SPEC_ACCEPT_LEN="$_prob_best_al"
+                WIN_SPEC_SAMPLING="probabilistic"
+                echo "  spec sampling: probabilistic block ${_prob_best_n} (${_prob_best_tps} tps)" \
+                     "beats the greedy winner — same-window recheck decides"
+                _spec_sweep_note "spec sampling probabilistic/${_prob_best_n}: selection " \
+                    "${_prob_best_tps} vs greedy ${_greedy_tps} tps"
+            else
+                echo "  spec sampling: probabilistic did not beat the greedy winner" \
+                     "(${_prob_best_tps} vs ${_greedy_tps} tps) — greedy stands"
+                _spec_sweep_note "spec sampling probabilistic: selection ${_prob_best_tps} " \
+                    "vs greedy ${_greedy_tps} tps, greedy stands"
+            fi
+        fi
+    fi
     BENCH_SPEC_TYPE="off"; BENCH_SPEC_N_MAX=""; BENCH_SPEC_DRAFT_MODEL=""; BENCH_SPEC_NGL=""
+    BENCH_SPEC_SAMPLING=""
     if [[ -n "$WIN_SPEC_N_MAX" ]]; then
         # v174 same-window recheck: the winning tps is ONE sample taken minutes
         # after certification, on a clock that has drifted, and its margin was never
@@ -6995,7 +7220,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # itself exposes vs the certified BEST_TPS.  BEST_TPS is stamped from the
         # recheck arm figure, not the single sample the sweep recorded.
         _rc_ok=0
-        _rc_tag="${WIN_SPEC_TYPE}/${WIN_SPEC_N_MAX}"
+        _rc_tag="${WIN_SPEC_TYPE}/${WIN_SPEC_N_MAX}${WIN_SPEC_SAMPLING:+/${WIN_SPEC_SAMPLING}}"
         if ! _cuda_budget_has_headroom "$_POST_CERT_RESERVE"; then
             echo "  spec-decode winner ${_rc_tag}: recheck skipped —" \
                  "CUDA budget tight; leaving spec-decode off"
@@ -7010,6 +7235,26 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             _rc_arm_n="" _rc_arm_sp="" _rc_arm_sv="" _rc_arm_clk="" _rc_arm_th=""
             __autotune_read_probe_meta _rc_arm_n _rc_arm_sp _rc_arm_sv _rc_arm_clk _rc_arm_th
             _clear_bench_spec
+            # Three-arm window when probabilistic is the candidate: the greedy
+            # winner is re-measured adjacent too, so the mode decision is made
+            # on figures from one clock regime, not selection-vs-recheck.
+            _rc_greedy=""
+            _rc_greedy_n=""; _rc_greedy_sp=""; _rc_greedy_sv=""
+            _rc_greedy_clk=""; _rc_greedy_th=""
+            if [[ "${_prob_candidate:-0}" == "1" ]]; then
+                _cuda_guard_or_exit
+                BENCH_SPEC_TYPE="$WIN_SPEC_TYPE"; BENCH_SPEC_N_MAX="$_greedy_n_max"
+                BENCH_SPEC_DRAFT_MODEL="${WIN_SPEC_DRAFT_PATH:-}"
+                BENCH_SPEC_NGL="${WIN_SPEC_NGL:-}"; BENCH_SPEC_SAMPLING="greedy"
+                _rc_greedy=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 3 "$EFFECTIVE_MMAP" \
+                    "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _rc_greedy=""
+                # swallow-ok: bc on empty/garbage yields 0, normalized below
+                _rc_greedy=$(echo "$_rc_greedy" | bc 2>/dev/null || echo "0")
+                [[ -z "$_rc_greedy" ]] && _rc_greedy=0
+                __autotune_read_probe_meta _rc_greedy_n _rc_greedy_sp _rc_greedy_sv \
+                    _rc_greedy_clk _rc_greedy_th
+                _clear_bench_spec
+            fi
             _cuda_guard_or_exit
             _rc_base=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 3 "$EFFECTIVE_MMAP" "$WIN_NGL" \
                 "filled" "$WIN_KVK" "$WIN_KVV") || _rc_base=""
@@ -7024,7 +7269,24 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     "BEGIN{printf \"%.4f\", b*(1+m/100)}")
                 _rc_margin_fmt=$(awk -v m="$_rc_margin" 'BEGIN{printf "%.1f", m+0}')
                 _rc_drift_fmt=$(awk -v d="$_rc_drift" 'BEGIN{printf "%.1f", d+0}')
+                _rc_arm_wins=0; _rc_greedy_wins=0
                 if awk -v a="$_rc_arm" -v n="$_rc_need" "BEGIN{exit !(a+0 > n+0)}"; then
+                    _rc_arm_wins=1
+                fi
+                if [[ "${_prob_candidate:-0}" == "1" ]]; then
+                    # Probabilistic takes the row only by beating BOTH the
+                    # no-spec margin and the greedy arm in this window.
+                    if (( _rc_arm_wins == 1 )) \
+                        && ! awk -v a="$_rc_arm" -v g="${_rc_greedy:-0}" \
+                            "BEGIN{exit !(a+0 > g+0)}"; then
+                        _rc_arm_wins=0
+                    fi
+                    if awk -v g="${_rc_greedy:-0}" -v n="$_rc_need" \
+                        "BEGIN{exit !(g+0 > n+0)}"; then
+                        _rc_greedy_wins=1
+                    fi
+                fi
+                if (( _rc_arm_wins == 1 )); then
                     _rc_ok=1
                     BEST_TPS="$_rc_arm"
                     _CERT_SAMPLES_N="${_rc_arm_n:-3}"
@@ -7044,6 +7306,29 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                         'sweep %s confirmed in-window: %s vs %s tps, margin %s%%' \
                         "$_rc_tag" "$_rc_arm" "$_rc_base" "$_rc_margin_fmt"
                     _spec_sweep_note "$_rc_msg"
+                elif (( _rc_greedy_wins == 1 )); then
+                    # Probabilistic failed the window but greedy passed it:
+                    # keep the greedy winner rather than losing spec entirely.
+                    _rc_ok=1
+                    WIN_SPEC_N_MAX="$_greedy_n_max"
+                    WIN_SPEC_ACCEPT_LEN="$_greedy_accept"
+                    WIN_SPEC_SAMPLING="greedy"
+                    BEST_TPS="$_rc_greedy"
+                    _CERT_SAMPLES_N="${_rc_greedy_n:-3}"
+                    _CERT_SPREAD_PCT="${_rc_greedy_sp:-}"
+                    _CERT_SPREAD_VALS="${_rc_greedy_sv:-}"
+                    _P1_CLOCK_STATE="${_rc_greedy_clk:-}"
+                    _P1_THROTTLE_SW="${_rc_greedy_th:-0}"
+                    _P1_THROTTLE_SHARE="${__AUTOTUNE_PROBE_THROTTLE_SHARE:-}"
+                    _P1_WARM_COLD=0
+                    if [[ "${P2_CTX:-0}" == "${BEST_CTX:-0}" ]]; then
+                        P2_TPS="$BEST_TPS"
+                    fi
+                    echo "  spec sampling: probabilistic ${_rc_arm} tps did not beat" \
+                         "greedy ${_rc_greedy} tps in-window — greedy winner" \
+                         "${WIN_SPEC_TYPE}/${WIN_SPEC_N_MAX} confirmed instead"
+                    _spec_sweep_note "spec sampling probabilistic rejected at recheck: " \
+                        "${_rc_arm} vs greedy ${_rc_greedy} tps"
                 else
                     echo "  spec-decode winner ${_rc_tag} FAILED same-window recheck:" \
                          "${_rc_arm} tps < required ${_rc_need} (baseline ${_rc_base} +" \
@@ -7061,10 +7346,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         if [[ $_rc_ok != 1 ]]; then
             WIN_SPEC_TYPE=""; WIN_SPEC_N_MAX=""; WIN_SPEC_DRAFT_MODEL=""
             WIN_SPEC_DRAFT_PATH=""; WIN_SPEC_NGL=""; WIN_SPEC_ACCEPT_LEN=""
+            WIN_SPEC_SAMPLING=""
         fi
         if [[ -n "$WIN_SPEC_N_MAX" ]]; then
             echo "  spec-decode winner: ${WIN_SPEC_TYPE} block ${WIN_SPEC_N_MAX}" \
-                 "(${BEST_TPS} tps, accept len ${WIN_SPEC_ACCEPT_LEN:-0})"
+                 "(${BEST_TPS} tps, accept len ${WIN_SPEC_ACCEPT_LEN:-0}" \
+                 "${WIN_SPEC_SAMPLING:+, sampling ${WIN_SPEC_SAMPLING}})"
             echo "  spec-decode is LOSSLESS (rejects preserve the target distribution) — preferred over"
             echo "  lossy quantization for quality-critical paths; ngram needs no extra model file."
         fi
@@ -7078,6 +7365,23 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     if [[ -n "${__AUTOTUNE_SPEC_SWEEP_NOTES:-}" && "${__AUTOTUNE_SPEC_SWEEP_NOTES}" == *"; "* ]]; then
         echo "  spec sweep record: ${__AUTOTUNE_SPEC_SWEEP_NOTES}"
     fi
+fi
+
+# Deferred recorded-collapse verdict (v263): only a spec winner standing
+# against the recorded spec figure is like-for-like. No winner means the
+# certified-outranks save guard keeps the recorded row; it is not a halt.
+if [[ "${_RECORDED_COLLAPSE_DEFERRED:-0}" == "1" ]] \
+    && __autotune_recorded_collapse_applies "${_tps:-}" "${BEST_TPS:-0}" \
+        "${_stype:-}" "${_snmax:-}" "${WIN_SPEC_N_MAX:-}"; then
+    echo ""
+    echo "  ⚠ WARN: tps collapse — spec-decode ${BEST_TPS} tps vs" \
+         "recorded spec-decode ${_tps} tps (${_stype}/${_snmax}) (>=2x drop)."
+    echo "  ⚠ NOT SAVING this row: a collapsed measurement is not a measurement."
+    _EXIT3_REASON="tps_collapse"
+    _COLLAPSE_CAUSE="${_COLLAPSE_CAUSE:-unattributable}"
+    _COLLAPSE_DETAIL="spec ${BEST_TPS} tps vs recorded spec ${_tps} tps (>=2x drop; cause: ${_COLLAPSE_CAUSE})"
+    # 3 = adapter backstop, same as the pre-spec collapse guard above.
+    exit 3
 fi
 
 # ── Engram offload verdict (registry col 51) ────────────────────────────────
@@ -7503,6 +7807,10 @@ ttft_probe() {
                 spec_args+=(--spec-draft-ngl "${WIN_SPEC_NGL:-999}")
             fi
         fi
+        if [[ "${WIN_SPEC_SAMPLING:-}" == "probabilistic" \
+            && "${WIN_SPEC_TYPE:-}" == draft-* ]]; then
+            spec_args+=(--spec-draft-sampling probabilistic)
+        fi
         local -a reasoning_args=()
         local _at_r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
         _at_r="${_at_r:-$PWD}"
@@ -7922,7 +8230,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             __autotune_window_clock_state
             if (( _clock_rc == 0 )); then
                 IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max"
+                __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max" "P2"
                 _clk_verdict="$_CLOCK_VERDICT"
                 # THE THIRD DOOR, SAME FACT (v240).  Measured 2026-12-16 15:50: this gate voided
                 # a row that had already certified "SW Thermal Slowdown held for 62/81 samples
@@ -7990,7 +8298,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                __autotune_window_clock_state
                                if (( _clock_rc == 0 )); then
                                    IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                                   __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max"
+                                   __autotune_judge_clock "/tmp/at-clock-raw-$$" \
+                                       "$_clock_trend_pct" "$_clock_of_max" "P2"
                                    _clk_verdict="$_CLOCK_VERDICT"
                                else
                                    _clk_verdict="unknown"
@@ -8234,7 +8543,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     "$WIN_SPEC_N_MAX" "$WIN_SPEC_NGL" "$WIN_SPEC_ACCEPT_LEN" "$WORKLOAD" "$TTFT_MS" \
                     "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
                     "$LLAMA_BUILD_ID" "$_save_carve" "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
-                    "$WIN_ENGRAM" "${AUTOTUNE_SAVE_STATE:-yes}" "${LLAMA_THREAD_CAP:-6}" <<'PY' \
+                    "$WIN_ENGRAM" "${AUTOTUNE_SAVE_STATE:-yes}" "${LLAMA_THREAD_CAP:-6}" \
+                    "$WIN_SPEC_SAMPLING" <<'PY' \
                     || { echo "  ERROR: failed to stage typed save payload"; exit 1; }
 import json, sys
 from tools.fsutil import atomic_write_text
@@ -8254,6 +8564,7 @@ payload = {
     "mmap_mode_override": a[32], "flash_attn_override": a[33],
     "engram": a[34], "save_state": "slow" if a[35] == "slow" else "yes",
     "thread_cap": int(a[36]) if a[36].isdigit() else 6,
+    "spec_draft_sampling": a[37] if len(a) > 37 else "",
 }
 atomic_write_text(sys.argv[1], json.dumps(payload, indent=2) + "\n")
 PY
@@ -8267,7 +8578,7 @@ PY
                     "$_row_load" "$_meas_n" "$_meas_spread" "$_meas_drift_pct" "$_meas_state" "$_ctx_policy" \
                     "$LLAMA_BUILD_ID" "$_save_carve" \
                     "$TUNE_THREADS" "$EFFECTIVE_MMAP" "$_win_flash_attn" \
-                    "" "$WIN_ENGRAM" \
+                    "" "$WIN_ENGRAM" "$WIN_SPEC_SAMPLING" \
                     || { echo "  ERROR: registry write not verified - the winner was NOT saved"; exit 1; }
             fi
         fi

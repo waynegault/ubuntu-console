@@ -27,6 +27,7 @@ only hardware-touching part and is not exercised in CI.
 from __future__ import annotations
 
 import json
+import os
 import math
 import shlex
 import subprocess
@@ -102,12 +103,23 @@ def parse_depths(text: str) -> list[int]:
     return _validate_depths(depths)
 
 
+def default_ngl() -> int:
+    """Offload layers when the caller did not state them: the box profile's.
+
+    The shell exports ``LLAMA_GPU_LAYERS`` from ``config/hosts.d/<id>.conf``
+    (999 ASUS, 24 Dell); a hard-coded 99 probed the Dell at full offload
+    whenever --ngl was omitted.  99 remains only the no-profile fallback.
+    """
+    raw = os.environ.get("LLAMA_GPU_LAYERS", "").strip()
+    return int(raw) if raw.isdigit() else 99
+
+
 def build_llama_bench_args(
     model: str,
     *,
     depths: Sequence[int] = DEFAULT_PROBE_DEPTHS,
     reps: int = DEFAULT_REPS,
-    ngl: int = 99,
+    ngl: int | None = None,
     extra: str = "",
 ) -> list[str]:
     """Argv after the ``llama-bench`` executable for a depth probe."""
@@ -116,6 +128,8 @@ def build_llama_bench_args(
         raise ValueError("model must be a non-empty path")
     if isinstance(reps, bool) or not isinstance(reps, int) or reps < 1:
         raise ValueError("reps must be a positive integer")
+    if ngl is None:
+        ngl = default_ngl()
     if isinstance(ngl, bool) or not isinstance(ngl, int) or ngl < 0:
         raise ValueError("ngl must be a non-negative integer")
     args = [
@@ -241,7 +255,7 @@ def run_depth_probe(
     *,
     depths: Sequence[int] = DEFAULT_PROBE_DEPTHS,
     reps: int = DEFAULT_REPS,
-    ngl: int = 99,
+    ngl: int | None = None,
     extra: str = "",
     executable: str = "llama-bench",
     runner: Runner | None = None,

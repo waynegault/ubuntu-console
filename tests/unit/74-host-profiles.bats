@@ -761,18 +761,36 @@ PROFILE
     done
 }
 
-@test "each profile exports its own LLAMA_MAX_PROBE_CTX and clears any inherited value" {
-    run env LLM_HOST_PROFILE="asus-n1n-rtx-spark" LLAMA_MAX_PROBE_CTX="999999" \
+@test "each profile exports its own LLAMA_MAX_PROBE_CTX and lets an explicit ceiling win" {
+    # Criterion (tools/host-profile.sh v24, 2026-12-20): the confs declare the ceiling
+    # with `:=`, so an explicit caller value is honoured and the profile's own default
+    # applies only when none was given.  v19 cleared the inherited value instead, which
+    # made a selftest fixture unable to pin the ceiling once the ASUS profile raised it
+    # to 1,048,576 -- so this case used to assert the clearing and now asserts v24's
+    # contract both ways.
+    run env -u LLAMA_MAX_PROBE_CTX LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
         TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
         bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
     [ "$status" -eq 0 ]
     [ "$output" = "1048576" ]
 
-    run env LLM_HOST_PROFILE="intel-xe-cuda" LLAMA_MAX_PROBE_CTX="262144" \
+    run env LLAMA_MAX_PROBE_CTX="123456" LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "123456" ]
+
+    run env -u LLAMA_MAX_PROBE_CTX LLM_HOST_PROFILE="intel-xe-cuda" \
         TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
         bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
     [ "$status" -eq 0 ]
     [ "$output" = "65536" ]
+
+    run env LLAMA_MAX_PROBE_CTX="123456" LLM_HOST_PROFILE="intel-xe-cuda" \
+        TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
+        bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s\" \"\${LLAMA_MAX_PROBE_CTX:-}\""' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "123456" ]
 }
 
 @test "each profile exports its own LLAMA_CTX_WINDOW and LLAMA_MAX_CTX_SIZE and clears inherited values" {
@@ -791,4 +809,39 @@ PROFILE
         bash -c 'source "$1"; tac_host_profile_apply; bash -c "printf \"%s|%s\" \"\${LLAMA_CTX_WINDOW:-}\" \"\${LLAMA_MAX_CTX_SIZE:-}\""' _ "$LIB"
     [ "$status" -eq 0 ]
     [ "$output" = "20480|65536" ]
+}
+
+@test "applying a profile clears stale Basalt, baseline and CUDA-arch facts" {
+    # Dell audit: the clear/export lists omitted BASALT_*, the baseline model
+    # and the CUDA arch facts, so a parent shell's ASUS values survived the
+    # Dell profile's := and described the wrong box.
+    run env LLM_HOST_PROFILE="intel-xe-cuda" TAC_HOST_FACTS_OVERRIDE="x86_64 1 1" \
+        BASALT_ENABLE=1 BASALT_BIN=/stale/basalt BASALT_PACK=/stale/pack \
+        TAC_HOST_BASELINE_MODEL=cuda-qwen4-35b-a3b/qwen4-35b-a3b \
+        LLAMA_CUDA_ARCH=121a-real LLAMA_CUDA_FA_QUANTS=all \
+        bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s|%s|%s|%s|%s\n" \
+            "$BASALT_ENABLE" "${BASALT_BIN:-}" "${BASALT_PACK:-}" \
+            "$TAC_HOST_BASELINE_MODEL" "$LLAMA_CUDA_ARCH" "${LLAMA_CUDA_FA_QUANTS:-}"' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "0|||cuda-llama32-3b/llama32|86|" ]
+}
+
+@test "explicit BASALT_BIN/BASALT_PACK survive the ASUS profile; defaults otherwise" {
+    # Catches: clearing the caller PATH overrides (v25) so the profile's
+    # real engine/pack silently replaced an explicit value — a missing-
+    # binary refusal case then proceeded toward the window on the ASUS.
+    # The Dell case above still drops them (BASALT_ENABLE=0).
+    run env LLM_HOST_PROFILE="asus-n1n-rtx-spark" TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        BASALT_BIN=/explicit/basalt BASALT_PACK=/explicit/pack.basalt \
+        bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s|%s\n" \
+            "$BASALT_ENABLE" "$BASALT_BIN" "$BASALT_PACK"' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "1|/explicit/basalt|/explicit/pack.basalt" ]
+
+    run env -u BASALT_BIN -u BASALT_PACK \
+        LLM_HOST_PROFILE="asus-n1n-rtx-spark" TAC_HOST_FACTS_OVERRIDE="aarch64 1 0" \
+        bash -c 'source "$1"; tac_host_profile_apply; printf "%s|%s\n" \
+            "${BASALT_BIN##*/}" "${BASALT_PACK##*/}"' _ "$LIB"
+    [ "$status" -eq 0 ]
+    [ "$output" = "basalt|Qwen4-35B-A3B-NVFP4.basalt" ]
 }

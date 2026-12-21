@@ -965,3 +965,21 @@ PY
 }
 
 # end of file
+
+@test "model use: healthy but serving a different model is not ONLINE" {
+    _load_console
+    _stub_killers
+    __llm_server_stop() { : > "$SANDBOX/state/stop-called"; }
+    __llm_wait_for_health() { return 0; }
+    __llm_serving_identity() { printf '/models/other.gguf\n'; return 1; }
+    local size="1.0G" gpu_layers=99 name="Fixture-1B" num=1 ctx=2048 file="fixture.gguf"
+    printf '%s\n' "$file" > "$ACTIVE_LLM_FILE"
+    rm -f "$SANDBOX/state/stop-called"
+    run __model_use_wait_healthy
+    [[ "$status" -ne 0 ]] || { echo "ONLINE-shaped success for the wrong model: $output"; return 1; }
+    [[ "$output" == *"serving '/models/other.gguf', not fixture.gguf"* ]]
+    [[ "$output" != *"ONLINE [Port"* ]]
+    [[ -e "$SANDBOX/state/stop-called" ]] \
+        || { echo "the wrong-model server was left running"; return 1; }
+    [[ ! -f "$ACTIVE_LLM_FILE" ]]
+}

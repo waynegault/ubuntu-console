@@ -132,12 +132,15 @@ profile() {
     # The group is keyed by PR NUMBER: a merged PR's closed event carries
     # refs/heads/main, so a ref-only key would cancel main's run, not the PR's
     # (2026-12-18 queue).  `closed` must be a listed type and every job gated
-    # off it, or the cancelling run would take runner time itself: seven plain
-    # gates plus python-unit's combined one.
+    # off it, or the cancelling run would take runner time itself: seven matrix
+    # consumers, four plainly and three that ALSO skip when the changed-path
+    # classifier says their work is untouched (2026-12-20) — the extra clause may
+    # only ever read the classifier's own outputs, never a second condition.
     grep -qF 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}' "$ci"
     grep -qF 'types: [opened, synchronize, reopened, closed]' "$ci"
-    [ "$(grep -c "^    if: github.event.action != 'closed'$" "$ci")" -eq 7 ]
-    grep -qF "if: github.event_name != 'push' && github.event.action != 'closed'" "$ci"
+    [ "$(grep -cE "^    if: github\.event\.action != 'closed'( && .*)?$" "$ci")" -eq 7 ]
+    [ "$(grep -E "^    if: github\.event\.action != 'closed' && " "$ci" | grep -v 'needs\.boxes\.outputs\.' | wc -l)" -eq 0 ]
+    grep -qE "^    if: github\.event_name != 'push' && github\.event\.action != 'closed'( && .*)?$" "$ci"
     # Secret scan drops superseded full-history scans (a newer tip covers an
     # older one) with the same PR-number key and closed gate; nightly can
     # never stack a dispatch on the schedule.

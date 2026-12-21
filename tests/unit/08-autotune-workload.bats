@@ -1294,6 +1294,39 @@ STUB
     [[ "$status" -ne 0 ]] || { echo "an absent recorded tps must not fabricate a collapse"; return 1; }
 }
 
+
+@test "3c: recorded spec-decode tps does not collapse-halt the pre-spec baseline" {
+    # Glimmer 2026-12-21: recorded 33.68 was draft-dflash2/5, pre-spec
+    # baseline certified 16.27 (previous no-spec 16.50) and the guard halted
+    # before the spec sweep. Like-for-like only after a spec winner stands.
+    eval "$(sed -n '/^__autotune_collapse_verdict()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^__autotune_recorded_spec_active()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    eval "$(sed -n '/^__autotune_recorded_collapse_applies()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh")"
+    declare -f __autotune_recorded_collapse_applies >/dev/null
+
+    # Pre-spec: deferred, must not halt.
+    run __autotune_recorded_collapse_applies "33.68" "16.27" "draft-dflash2" "5" ""
+    [[ "$status" -ne 0 ]] || { echo "spec-recorded vs pre-spec baseline must defer"; return 1; }
+    # Spec winner healthy: no collapse.
+    run __autotune_recorded_collapse_applies "33.68" "33.10" "draft-dflash2" "5" "5"
+    [[ "$status" -ne 0 ]] || { echo "healthy spec winner must not collapse"; return 1; }
+    # Genuine spec collapse: still halts.
+    run __autotune_recorded_collapse_applies "33.68" "10.00" "draft-dflash2" "5" "5"
+    [[ "$status" -eq 0 ]] || { echo "spec winner >=2x below recorded spec must collapse"; return 1; }
+    # No spec winner: not like-for-like, certified-outranks keeps the row.
+    run __autotune_recorded_collapse_applies "33.68" "16.27" "draft-dflash2" "5" ""
+    [[ "$status" -ne 0 ]] || { echo "no spec winner must not halt"; return 1; }
+    # Recorded no-spec collapse unchanged.
+    run __autotune_recorded_collapse_applies "33.68" "16.27" "" "" ""
+    [[ "$status" -eq 0 ]] || { echo "recorded no-spec >=2x drop must still collapse"; return 1; }
+    run __autotune_recorded_collapse_applies "33.68" "16.27" "off" "" ""
+    [[ "$status" -eq 0 ]] || { echo "recorded off spec must still collapse"; return 1; }
+    # Source pins: guard defers and post-sweep verdict exists.
+    local src; src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$src" == *'recorded-collapse verdict deferred until after'* ]]
+    [[ "$src" == *'_RECORDED_COLLAPSE_DEFERRED:-0'* ]]
+}
+
 @test "3c: a within-row >=2x drop collapses a FRESH row (registry tps=0)" {
     # Catches the 2026-11-16 incident: the registry baseline is empty for a first-time
     # model, so the collapse guard had nothing to compare and recorded a degraded
@@ -1601,7 +1634,9 @@ EOF
     # this case went red when the guard changed and no push CI saw it: pin the three.
     [[ "$joined" == *'[[ "${_meas_collapse:-0}" == "1" ]] || __autotune_row_quick_collapsed'* ]] \
         || { echo "the sticky collapse flag must still reach the guard"; return 1; }
-    [[ "$joined" == *'|| __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"'* ]] \
+    # v263: registry term goes through recorded-collapse-applies so a
+    # spec-recorded figure defers until after the sweep (like-for-like).
+    [[ "$joined" == *'|| __autotune_recorded_collapse_applies "${_tps:-}" "${BEST_TPS:-0}"'* ]] \
         || { echo "the REGISTRY comparison must still reach the guard"; return 1; }
     [[ "$src" == *'NOT SAVING this row'* ]]
     # THE GUARD IS THE ECHO, NOT THE FIRST MENTION OF IT (2026-12-12): the phrase also

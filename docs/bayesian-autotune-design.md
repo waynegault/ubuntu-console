@@ -53,12 +53,13 @@ sweep wiring in `tools/autotune/sweep_wire.py`,
   The observations are provisional empty-cache quick probes, never
   certified rows, probe cost is assumed equal per combo because the
   sweep does not time quick probes, and a combo already seen is
-  never re-suggested. Its prior mean is still a baseline pulled
-  toward an external claim — not yet the mechanistic roofline mean,
-  feasibility mask, or residual-from-physics target proposed below,
-  and the search space is batch/ubatch only, not the full flag
-  space. Hardware validation of the Phase 2 suggestions on a real
-  sweep is still outstanding.
+  never re-suggested. In the sweep its prior mean is still a
+  baseline pulled toward an external claim; the mechanistic
+  roofline mean and residual-from-physics target now exist as
+  seams (2026-12-20 update below) but the sweep does not supply
+  them, there is no feasibility mask, and the search space is
+  batch/ubatch only, not the full flag space. Hardware validation
+  of the Phase 2 suggestions on a real sweep is still outstanding.
 - **Collective prior.** `recipe_prior.py` judges external recipe
   records identity-first (a model mismatch zeroes the similarity
   weight) and discounts by hardware/backend/OS/precision/variant
@@ -81,14 +82,48 @@ sweep wiring in `tools/autotune/sweep_wire.py`,
   below a minimum n. It changes no threshold: deriving the sweep's
   spread/convergence constants from that floor is still open.
 
-Still not implemented: warm-start / partial pooling from certified
-rows, baseline A/B/A re-probes between phases, the mechanistic mean
-function and feasibility mask feeding the surrogate, probabilistic
-constraint models, and build-effect estimation on llama.cpp rebuilds
-(depth records carry build provenance, but nothing yet estimates or
-applies a build effect). The three-layer prior, residual-from-physics
-target, noise floor, warm-start and build-effect sections below
-remain the design argument for those steps.
+Update 2026-12-20 (local branch `prog-b`, not merged, not wired into
+the sweep): `tools/autotune/priors.py` implements the mechanistic
+mean and warm-start layers as tested seams feeding the surrogate.
+A candidate may carry a mechanistic mean (caller-stated efficiency
+x roofline ceiling from `estimate.py`; efficiency and its sd are
+never invented, efficiency above 1 is refused) and/or a warm-start
+mean pooled from donor rows by partial pooling on log efficiency
+(tps/ceiling, never raw tps; similarity and certification-state
+discounts, heterogeneity estimated with a floor, shrinkage toward a
+population centre, cross-box donors excluded unless explicitly
+allowed, impossible/unmeasured/unnormalisable donors excluded and
+counted, no usable donor returns no prior). Both layers
+precision-combine with the baseline/recipe prior in
+`surrogate.rank_candidates`, so the GP models the residual from the
+combined prior; absent layers change the ranking not at all. A
+roofline ceiling caps the prior mean and the mean acquisition may
+chase, while a posterior above the ceiling is flagged uncapped —
+an impossible rate falsifies the probe. The same module carries
+the validation falsifier (`validate_surrogate_loo`: leave-one-out
+coverage/RMS-z over certified rows, explicit baseline against
+leakage, `insufficient-data` below a minimum n, never "validated")
+and the certification boundary (`certification_advice`: reporting
+only — the winner comes solely from the depth-confirm gate, and
+surrogate/scoring agreement cannot upgrade a provisional record or
+demote a certified one, falsifier-tested in both directions;
+disagreement recommends re-probing finalists). Honest limits: the
+similarity discounts, heterogeneity floor, shrinkage pseudo-count
+and LOO thresholds are stated heuristics, not calibrated values;
+nothing here is hardware-validated, fed by real registry/history
+rows, or called by the sweep yet, and certification still does not
+depend on the surrogate in any direction.
+
+Still not implemented: baseline A/B/A re-probes between phases, the
+feasibility mask feeding the surrogate (capacity arithmetic exists
+in `sizing.py`; only the ceiling bound above is wired into the
+prior), probabilistic constraint models, sweep wiring and hardware
+validation of the mechanistic/warm-start layers, and build-effect
+estimation on llama.cpp rebuilds (depth records carry build
+provenance, but nothing yet estimates or applies a build effect).
+The three-layer prior, residual-from-physics target, noise floor,
+warm-start and build-effect sections below remain the design
+argument for those steps.
 
 ## Problem
 
@@ -228,17 +263,23 @@ weekly — without paying full re-certification each time, and it turns
    thresholds. Analysis seam implemented (`retro.py`); derived
    thresholds outstanding.
 3. Warm start / partial pooling from certified rows. (Empirical
-   prior.) Not implemented; `recipe_prior.py` covers only the
-   collective layer.
+   prior.) Seam implemented 2026-12-20 (`priors.warm_start_prior`,
+   log-efficiency pooling with shrinkage); feeding it real
+   registry/history rows in the sweep is outstanding.
 4. Mechanistic mean function + feasibility mask from sizing/roofline.
-   Sizing/roofline arithmetic exists (`sizing.py`, `estimate.py`);
-   feeding it to the surrogate as mean/mask is outstanding.
+   Mean seam implemented 2026-12-20 (`priors.mechanistic_mean`,
+   ceiling bound in the surrogate prior); feasibility mask and
+   sweep wiring outstanding.
 5. GP surrogate + cost-aware acquisition, residual-from-physics
    target. GP seam implemented (`surrogate.py`, EI/UCB per probe
    cost) with bounded, fail-soft Phase 2 wiring over batch/ubatch
-   (PR #24); residual-from-physics target, real launch-minute
-   pricing (probe cost is currently assumed equal), the full flag
-   space and hardware validation are outstanding.
+   (PR #24); residual-from-combined-prior target implemented in
+   the seam 2026-12-20, but real launch-minute pricing (probe cost
+   is currently assumed equal), the full flag space, LOO validation
+   on real certified rows (`priors.validate_surrogate_loo`) and
+   hardware validation are outstanding. Certification-deciding
+   remains deliberately unimplemented: `priors.certification_advice`
+   reports agreement only and cannot upgrade or demote.
 6. Build-effect estimation wired into the rebuild path. Not
    implemented.
 

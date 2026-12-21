@@ -1077,6 +1077,7 @@ case "$2" in
     clean)    MODEL_ARRAY=(1 5);       COUNT=1; TOTAL=2; TUNED_COUNT=1; FAILED_ROWS=() ;;
     allfail)  MODEL_ARRAY=(5 7);       COUNT=2; TOTAL=2; TUNED_COUNT=0; FAILED_ROWS=(5 7) ;;
     budget)   MODEL_ARRAY=(5 7);       COUNT=1; TOTAL=2; TUNED_COUNT=0; FAILED_ROWS=(5); HALT_EXIT=4 ;;
+    deferred) MODEL_ARRAY=(a b c);     COUNT=3; TOTAL=3; TUNED_COUNT=3; FAILED_ROWS=(); HALT_EXIT=4; _RAB_DEFERRED_ROWS=(d e) ;;
     stall)    MODEL_ARRAY=(5 7);       COUNT=1; TOTAL=2; TUNED_COUNT=0; FAILED_ROWS=(5); HALT_EXIT=3 ;;
 esac
 __rab_footer "halt" "${3:-0}"
@@ -1126,6 +1127,14 @@ EOS
     rm -f "$TAC_TEST_TMPDIR/resume.rows"
     run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" stall 0 "$TAC_TEST_TMPDIR/resume.rows"
     [ ! -e "$TAC_TEST_TMPDIR/resume.rows" ]
+
+    # Chunk-plan deferred rows join remaining and the plan, even when the
+    # halt itself does not restart: they were promised to the next boot.
+    rm -f "$TAC_TEST_TMPDIR/resume.rows"
+    run bash "$TAC_TEST_TMPDIR/footer-probe.sh" "$TAC_TEST_TMPDIR/footer.sh" deferred 0 "$TAC_TEST_TMPDIR/resume.rows"
+    [[ "$output" == *"REMAINING=d e"* ]]
+    [[ "$output" == *"RC=4"* ]]
+    [ "$(cat "$TAC_TEST_TMPDIR/resume.rows")" = $'d\ne' ]
 }
 
 # The two codes above only mean something if the batch ASSIGNS them where it can, so

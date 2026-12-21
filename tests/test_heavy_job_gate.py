@@ -218,17 +218,18 @@ def test_a_queued_run_says_so_instead_of_costing_silence(
     assert "still held after 1s" in str(excinfo.value)
 
 
-def test_the_queue_bound_is_an_hour_for_a_terminal_run_and_short_for_the_panel(
+def test_the_queue_bound_is_an_hour_for_every_runner_including_the_panel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The panel FAILS FAST, the terminal still waits (Wayne, 2026-12-07).
+    """The panel WAITS like a terminal run; it is never turned into a zero.
 
-    This case used to pin the opposite — "the panel WAITS, it does not get a shorter
-    leash" (2026-11-04) — and existed to catch a fail-fast edit.  That edit is the ruling
-    now: measured 2026-12-07, a live `model bench` held the heavy-job lock and every BATS
-    selection in the Testing panel sat silent until the hour ran out, which reads as a
-    hung panel rather than a queued run.  What must NOT change is the other half: the
-    panel still never competes with the heavy job, it only stops waiting for it.
+    This case pinned the opposite from 2026-12-07 — a two-minute panel leash that
+    exited 3 without running a test — after Wayne measured a silent hour-long panel
+    queue behind a live `model bench`.  He overruled it on 2026-12-21 ("dont allow
+    tests to skip"): a named selection that executes nothing is a skip, and the
+    queue line now names the runner and the holder, so the wait is not silent.
+    What must NOT change is the other half: the panel still never competes with the
+    heavy job, it only waits for it, bounded.
     """
     monkeypatch.delenv("TAC_HEAVY_JOB_WAIT_S", raising=False)
     monkeypatch.delenv("TAC_HEAVY_JOB_WAIT_S_PANEL", raising=False)
@@ -236,12 +237,12 @@ def test_the_queue_bound_is_an_hour_for_a_terminal_run_and_short_for_the_panel(
     monkeypatch.delenv("RUN_TEST_IDS_PIPE", raising=False)
     # A terminal or CI run keeps the hour: it is not watching a panel.
     assert conftest.heavy_job_wait_s() == 3600
-    # ...and either panel marker switches the short leash on.
+    # ...and a panel marker now keeps the same hour, on either marker.
     monkeypatch.setenv("TEST_RUN_PIPE", "/run/user/1000/python-test-results-test")
-    assert conftest.heavy_job_wait_s() == 120
+    assert conftest.heavy_job_wait_s() == 3600
     monkeypatch.delenv("TEST_RUN_PIPE")
     monkeypatch.setenv("RUN_TEST_IDS_PIPE", "/run/user/1000/test-ids-test.txt")
-    assert conftest.heavy_job_wait_s() == 120
+    assert conftest.heavy_job_wait_s() == 3600
     # The panel bound is tunable on its own, and the global override outranks both.
     monkeypatch.setenv("TAC_HEAVY_JOB_WAIT_S_PANEL", "45")
     assert conftest.heavy_job_wait_s() == 45
@@ -277,7 +278,7 @@ def test_a_dash_k_python_selection_does_not_queue_behind_a_held_lock(tmp_path: P
                 "pytest",
                 "tests",
                 "-k",
-                "test_the_queue_bound_is_an_hour_for_a_terminal_run_and_short_for_the_panel",
+                "test_the_queue_bound_is_an_hour_for_every_runner_including_the_panel",
                 "-q",
                 "--no-header",
                 "-p",
@@ -398,7 +399,7 @@ def test_a_busy_box_skips_only_the_bats_cases_and_still_runs_the_rest(tmp_path: 
         [
             "tests",
             "-k",
-            "dxg_tight_budget or test_the_queue_bound_is_an_hour_for_a_terminal_run_and_short_for_the_panel",
+            "dxg_tight_budget or test_the_queue_bound_is_an_hour_for_every_runner_including_the_panel",
         ],
     )
     assert rc == 0, f"a mixed selection was cancelled instead of narrowed (rc={rc}):\n{combined}"

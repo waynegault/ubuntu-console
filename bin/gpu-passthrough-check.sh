@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 7
+#   v7 (2026-12-21): v6's hunk indented its block with TABS, which the core-script hygiene
+#     case forbids (tests/tactical-console.bats, "no tabs in core scripts"), reddening both
+#     the full and fast tactical suites on whitespace alone. Same lines, four-space indent.
 # Module Version: 6
 #   v6 (2026-12-20): the cache reader defaulted to the bare name `ldconfig`, which is NOT on
 #     PATH for this user or under systemd (no /sbin). `"$LDCONFIG" -p` then returned rc=127,
@@ -84,18 +88,18 @@ WINDOW_MIN="${GPU_CHECK_WINDOW_MIN:-30}"
 # which keeps the not-checked branch honest rather than inventing a winner.
 LDCONFIG="${GPU_LDCONFIG:-}"
 if [[ -z "$LDCONFIG" ]]; then
-	# No swallow here on purpose: this script runs `set -uo pipefail` without -e, and
-	# `command -v` writes nothing to stderr when the name is absent, so an empty result
-	# is already the failure signal the next test reads.
-	LDCONFIG=$(command -v ldconfig)
-	if [[ -z "$LDCONFIG" ]]; then
-		for _ldconfig_cand in /sbin/ldconfig /usr/sbin/ldconfig; do
-			if [[ -x "$_ldconfig_cand" ]]; then
-				LDCONFIG="$_ldconfig_cand"
-				break
-			fi
-		done
-	fi
+    # No swallow here on purpose: this script runs `set -uo pipefail` without -e, and
+    # `command -v` writes nothing to stderr when the name is absent, so an empty result
+    # is already the failure signal the next test reads.
+    LDCONFIG=$(command -v ldconfig)
+    if [[ -z "$LDCONFIG" ]]; then
+        for _ldconfig_cand in /sbin/ldconfig /usr/sbin/ldconfig; do
+            if [[ -x "$_ldconfig_cand" ]]; then
+                LDCONFIG="$_ldconfig_cand"
+                break
+            fi
+        done
+    fi
 fi
 WSL_LIBCUDA="${GPU_WSL_LIBCUDA:-/usr/lib/wsl/lib/libcuda.so.1}"
 WSL_LIBDIR="${GPU_WSL_LIBDIR:-/usr/lib/wsl/lib}"

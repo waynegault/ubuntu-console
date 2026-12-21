@@ -128,6 +128,7 @@ class RegistryUpdate(BaseModel):
     flash_attn_override: Literal["", "on", "off"] = ""
     moe_placement: str = ""
     engram: Literal["", "on", "off"] = ""
+    spec_draft_sampling: Literal["", "greedy", "probabilistic"] = ""
     save_state: Literal["yes", "slow"] = "yes"
     thread_cap: int = Field(default=6, ge=0)
 
@@ -271,6 +272,8 @@ def update_registry_file(
             if clear_spec:
                 for idx in range(27, 33):
                     row[idx] = ""
+                if len(row) > 52:
+                    row[52] = ""
             else:
                 if spec_type:
                     row[27] = spec_type
@@ -306,6 +309,8 @@ def update_registry_file(
                 row[49] = moe_placement
             if update.engram:
                 row[50] = update.engram
+            if update.spec_draft_sampling and len(row) > 52:
+                row[52] = update.spec_draft_sampling
             if threads_override > 0:
                 row[9] = str(threads_override)
 
@@ -352,6 +357,8 @@ def verify_registry_file(
         if ctx_policy and cols[45] != ctx_policy:
             return False
         if expect_spec_cleared and any(cols[idx] != "" for idx in range(27, 33)):
+            return False
+        if expect_spec_cleared and len(cols) > 52 and cols[52] != "":
             return False
         return True
     return False

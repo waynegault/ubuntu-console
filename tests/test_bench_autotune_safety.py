@@ -413,3 +413,103 @@ def test_run_autotune_batch_display_row_for_bare_number_and_unknown_file(tmp_pat
     assert "[1/2] model 9 (row 9, cyc 33/60)" in res.stdout
     assert "[2/2] model missing.gguf (row ?, cyc 33/60)" in res.stdout
     assert "(row , " not in res.stdout
+
+
+def test_model_bench_aggregates_row_failures_into_exit_code(tmp_path: Path) -> None:
+    """A sweep with a failed row must not exit 0 over a saved TSV.
+
+    Row 1's runner fails (rc=2, never healthy), row 2 measures 42 tps.
+    The aggregated verdict is the first failure (2), the TSV still saves
+    both rows, and the summary names the failed-row count.  The control
+    run (both rows measure) exits 0, so the aggregate is not a constant.
+    """
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "fail.gguf").write_bytes(b"GGUF")
+    (models_dir / "ok.gguf").write_bytes(b"GGUF")
+    registry = tmp_path / "models.conf"
+    registry.write_text(
+        "1|FailModel|fail.gguf|1.0G|Q4_K_M|llama|4096|4096|99|512|128|1|128|native|1|1|50.0|yes\n"
+        "2|OkModel|ok.gguf|1.0G|Q4_K_M|llama|4096|4096|99|512|128|1|128|native|1|1|50.0|yes\n",
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    env = os.environ.copy()
+    env.update(
+        {
+            "HEAVY_JOB_HELD": "1",
+            "LLM_REGISTRY": str(registry),
+            "LLAMA_MODEL_DIR": str(models_dir),
+            "LLM_STATE_DIR": str(state_dir),
+            "TAC_CACHE_DIR": str(tmp_path / "cache"),
+            "LLM_BENCH_PID_FILE": str(tmp_path / "bench.pid"),
+            "LLM_BENCH_LOCK_FILE": str(tmp_path / "bench.lock"),
+            "LLM_BENCH_WATCHDOG_TIMER": "nonexistent-test-timer.timer",
+            "LLAMA_WATCHDOG_CUDA_SUSPEND_FILE": str(tmp_path / "cuda.suspend"),
+            "LLM_BENCH_COOLDOWN_SEC": "0",
+            "LLM_BENCH_EVAL": "0",
+            "LLM_TPS_CACHE": str(tmp_path / "tps.cache"),
+            "LLM_WINDOW_MISMATCH_CACHE": str(tmp_path / "win.cache"),
+            "LLM_LOG_FILE": str(tmp_path / "llama.log"),
+            "ACTIVE_LLM_FILE": str(tmp_path / "active_llm"),
+            "UIWidth": "80",
+            "TAC_BENCH_HERMETIC": "1",
+        }
+    )
+    script = f"""
+source "{REPO_ROOT}/scripts/11e-llm-model.sh" >/dev/null 2>&1
+__tac_info() {{ printf '%s: %s\\n' "$1" "$2"; }}
+__tac_header() {{ :; }}
+__tac_footer() {{ :; }}
+__tac_cleanup_stale_locks() {{ return 0; }}
+_tac_adapter_health_check() {{ return 0; }}
+_tac_suspend_acquire() {{ return 0; }}
+_tac_suspend_release() {{ return 0; }}
+_tac_cleanroom_enter() {{ return 0; }}
+_tac_cleanroom_restore() {{ return 0; }}
+__llm_backend_normalize() {{ printf '%s\\n' "${{1:-native}}"; }}
+__llm_autotune_done_for_model() {{ return 0; }}
+__llm_quant_rating() {{ printf 'good\\n'; }}
+__llm_health_timeout() {{ printf '30\\n'; }}
+__llm_burn_request_timeout() {{ printf '30\\n'; }}
+__bench_build_identity() {{ printf 'drv\\tcuda\\tbuild\\tarch\\n'; }}
+__model_stop() {{ return 0; }}
+__bench_run_with_timeout() {{
+    if [[ "$3" == "fail.gguf" && "${{FAIL_FIRST:-1}}" == "1" ]]; then return 2; fi
+    printf '42.0' > "$LLM_TPS_CACHE"; return 0
+}}
+__model_bench 1 2
+"""
+    res = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        timeout=90,
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 2, (
+        f"failed row vanished from the exit code: rc={res.returncode}: {res.stdout} {res.stderr}"
+    )
+    assert "1 row(s) failed — aggregated exit rc=2" in res.stdout, res.stdout
+    tsvs = list(state_dir.glob("bench_*.tsv"))
+    assert len(tsvs) == 1, f"bench TSV not saved: {list(state_dir.iterdir())}"
+    tsv = tsvs[0].read_text(encoding="utf-8")
+    assert "FAIL" in tsv and "42.0" in tsv, tsv
+
+    env["FAIL_FIRST"] = "0"
+    res_ok = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        timeout=90,
+        env=env,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"clean sweep must exit 0: {res_ok.stdout} {res_ok.stderr}"
+    assert "row(s) failed" not in res_ok.stdout, res_ok.stdout

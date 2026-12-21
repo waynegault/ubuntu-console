@@ -263,3 +263,48 @@ def test_update_and_verify_registry_including_spec_clear_and_tamper_detection(tm
     payload_file = tmp_path / "update.json"
     payload_file.write_text(json.dumps(update.model_dump()), encoding="utf-8")
     assert payload_file.is_file()
+
+
+def test_spec_draft_sampling_written_to_col53_and_cleared_with_spec(tmp_path: Path) -> None:
+    """Col 53 carries the certified sampling mode; __CLEAR__ clears it too."""
+    header53 = HEADER_52 + "|spec_draft_sampling"
+    reg = tmp_path / "models.conf"
+    tmp_out = tmp_path / "models.conf.tmp"
+    reg.write_text(
+        header53 + "\n" + _blank_row_52(1, "Model One", "dir/m1.gguf", spec=True) + "|\n",
+        encoding="utf-8",
+    )
+    update = RegistryUpdate(
+        model_ref="1",
+        ctx_size=32768,
+        batch=2048,
+        ubatch=512,
+        parallel=1,
+        fit_target_mb=256,
+        tps="48.50",
+        spec_type="draft-dflash2",
+        spec_draft_model="dflash-m1.gguf",
+        spec_n_max="7",
+        spec_draft_sampling="probabilistic",
+    )
+    update_registry_file(reg, tmp_out, update, header53)
+    tmp_out.replace(reg)
+    cols = reg.read_text(encoding="utf-8").splitlines()[1].split("|")
+    assert len(cols) == 53
+    assert cols[52] == "probabilistic"
+
+    clear = RegistryUpdate(
+        model_ref="1",
+        ctx_size=32768,
+        batch=2048,
+        ubatch=512,
+        parallel=1,
+        fit_target_mb=256,
+        tps="48.50",
+        spec_type="__CLEAR__",
+    )
+    update_registry_file(reg, tmp_out, clear, header53)
+    tmp_out.replace(reg)
+    cols = reg.read_text(encoding="utf-8").splitlines()[1].split("|")
+    assert cols[52] == ""
+    assert verify_registry_file(reg, "dir/m1.gguf", "48.5", expect_spec_cleared=True)

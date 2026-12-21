@@ -115,8 +115,14 @@ basalt_num() { awk -F'|' '$15 == "basalt" {print $1; exit}' "$LLM_REGISTRY"; }
     [ "$status" -eq 0 ] || { echo "scan failed: $output"; return 1; }
     local row; row="$(basalt_row)"
     [ -n "$row" ] || { echo "no basalt row: $(cat "$LLM_REGISTRY")"; return 1; }
-    [ "$(awk -F'|' '{print NF}' <<< "$row")" -eq 52 ] \
-        || { echo "row is not 52 fields: $row"; return 1; }
+    # Full schema width is the header's width (53 since spec_draft_sampling
+    # joined as col 53; pack_sha256 stays col 52) — derive it from the one
+    # definition so the next column cannot strand a stale literal here.
+    [ "$(awk -F'|' '{print NF}' <<< "$LLM_REGISTRY_HEADER")" -eq 53 ] \
+        || { echo "header is not 53 fields: $LLM_REGISTRY_HEADER"; return 1; }
+    [ "$(awk -F'|' '{print NF}' <<< "$row")" \
+        -eq "$(awk -F'|' '{print NF}' <<< "$LLM_REGISTRY_HEADER")" ] \
+        || { echo "row is not full schema width: $row"; return 1; }
     [ "$(awk -F'|' '{print $3}' <<< "$row")" = "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt" ]
     [ "$(awk -F'|' '{print $6}' <<< "$row")" = "basalt" ]
     # The GGUF row is untouched and still llama.
@@ -575,4 +581,148 @@ STUB
     run curl -s "http://127.0.0.1:$BASALT_PORT/health"
     [[ "$output" == *'"max_context": 65536'* ]] \
         || { echo "health does not report 65536: $output"; return 1; }
+}
+
+# _fake_outcome_tool — a stand-in llm_outcome_cases.py that records its
+# argv and writes a scored artefact, so the eval dispatch/artefact/report
+# wiring is proved without asking a fake pack 13 questions.
+_fake_outcome_tool() {
+    mkdir -p "$TMP/fake-repo/tools"
+    cat > "$TMP/fake-repo/tools/llm_outcome_cases.py" <<'PY'
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["OUTCOME_ARGV"], "w", encoding="utf-8") as fh:
+    fh.write("\n".join(args) + "\n")
+write = args[args.index("--write") + 1]
+artefact = {
+    "tool": "llm_outcome_cases",
+    "model": args[args.index("--model") + 1],
+    "summary": {"cases": 13, "accuracy": 0.5,
+                "counts": {"correct": 6, "incorrect": 4, "abstain": 2, "invalid": 1}},
+    "results": [],
+}
+with open(write, "w", encoding="utf-8") as fh:
+    json.dump(artefact, fh)
+print(json.dumps(artefact))
+PY
+    export TACTICAL_REPO_ROOT="$TMP/fake-repo"
+    export TAC_PYTHON="$(command -v python3)"
+    export OUTCOME_ARGV="$TMP/outcome-argv.txt"
+}
+
+@test "basalt eval: outcome cases run against the lane, artefacts and report land, lane stops" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n; n="$(basalt_num)"
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    [[ "$output" == *"evaluated"* ]] || { echo "not evaluated: $output"; return 1; }
+    grep -qx -- "--run" "$OUTCOME_ARGV"
+    grep -A1 -x -- "--base-url" "$OUTCOME_ARGV" | grep -qx "http://127.0.0.1:$BASALT_PORT/v1" \
+        || { echo "outcome tool not pointed at the Basalt lane: $(cat "$OUTCOME_ARGV")"; return 1; }
+    local safe="qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt"
+    [ -f "$LLM_STATE_DIR/evals/latest/${safe}.outcomes.json" ] \
+        || { echo "latest outcomes artefact missing"; return 1; }
+    [ -f "$LLM_STATE_DIR/outcomes/${safe}.json" ] \
+        || { echo "outcomes/ artefact missing"; return 1; }
+    local report="$LLM_STATE_DIR/evals/latest/${safe}.capability.json"
+    grep -q '"status": "evaluated"' "$report" || { echo "report: $(cat "$report")"; return 1; }
+    grep -q '"accuracy": 0.5' "$report"
+    grep -q '"host_supported": true' "$report"
+    # The lane this eval started is stopped; nothing was active before.
+    [ ! -f "$ACTIVE_LLM_FILE" ] || { echo "active pointer left behind"; return 1; }
+    run curl -s --max-time 2 "http://127.0.0.1:$BASALT_PORT/health"
+    [ "$status" -ne 0 ] || { echo "lane left serving after eval: $output"; return 1; }
+}
+
+@test "basalt eval: a lane already serving the pack is left serving" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n; n="$(basalt_num)"
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "use failed: $output"; return 1; }
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    [[ "$output" == *"evaluated"* ]]
+    run curl -s --max-time 2 "http://127.0.0.1:$BASALT_PORT/health"
+    [[ "$output" == *'"loaded": true'* ]] \
+        || { echo "pre-existing lane was stopped by eval: $output"; return 1; }
+    [ "$(cat "$ACTIVE_LLM_FILE")" = "qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt" ]
+}
+
+@test "basalt eval: the previously active model is restored afterwards" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n alpha_num
+    n="$(basalt_num)"
+    alpha_num="$(awk -F'|' '$3 == "alpha.gguf" {print $1; exit}' "$LLM_REGISTRY")"
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    # Record the restore call instead of launching the fake GGUF; the
+    # Basalt arm delegates to the real __model_use.
+    eval "$(declare -f __model_use | sed '1s/__model_use/__model_use_real/')"
+    __model_use() {
+        if [[ "$1" == "$alpha_num" ]]
+        then
+            printf 'restored %s\n' "$1" > "$TMP/restore-call"
+            return 0
+        fi
+        __model_use_real "$@"
+    }
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    grep -qx "restored $alpha_num" "$TMP/restore-call" \
+        || { echo "prior model not restored: $output"; return 1; }
+}
+
+@test "basalt eval: identity mismatch fails and scores nothing" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    __llm_serving_identity() { printf 'Other-Pack.basalt\n'; return 1; }
+    run model eval "$(basalt_num)"
+    [ "$status" -eq 1 ] || { echo "rc=$status: $output"; return 1; }
+    [[ "$output" == *"failed_identity_mismatch"* ]]
+    [ ! -f "$OUTCOME_ARGV" ] || { echo "outcome tool ran against the wrong model"; return 1; }
+    local report="$LLM_STATE_DIR/evals/latest/qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt.capability.json"
+    grep -q '"status": "failed_identity_mismatch"' "$report"
+    grep -q '"identity": "mismatch"' "$report"
+}
+
+@test "basalt eval: missing binary is a structured skip, not a refusal" {
+    __model_scan >/dev/null
+    export BASALT_BIN="$TMP/no-such-binary"
+    run model eval "$(basalt_num)"
+    [ "$status" -eq 0 ] || { echo "rc=$status: $output"; return 1; }
+    [[ "$output" == *"skipped_missing_binary"* ]]
+    [ ! -f "$BASALT_STUB_ARGV" ] || { echo "lane was started for a skipped eval"; return 1; }
+    grep -q '"status": "skipped_missing_binary"' \
+        "$LLM_STATE_DIR/evals/latest/qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt.capability.json"
+}
+
+@test "status: serving identity mismatch is named in plain and json (basalt and GGUF)" {
+    __model_scan >/dev/null
+    run __model_use "$(basalt_num)"
+    [ "$status" -eq 0 ] || { echo "use failed: $output"; return 1; }
+    __llm_serving_identity() { printf 'Other-Pack.basalt\n'; return 1; }
+    run __model_status --plain
+    [[ "$output" == *"identity=mismatch"* && "$output" == *"serving_file=Other-Pack.basalt"* ]] \
+        || { echo "basalt plain status hides mismatch: $output"; return 1; }
+    run __model_status --json
+    [[ "$output" == *'"health":"MISMATCH"'* && "$output" == *'"identity":"mismatch"'* ]] \
+        || { echo "basalt json status hides mismatch: $output"; return 1; }
+    run __model_stop
+    [ "$status" -eq 0 ]
+    # GGUF arm: healthy port, wrong file serving.
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    export LLM_PORT=18098
+    __llm_server_running() { return 0; }
+    __test_port() { return 0; }
+    __llm_is_healthy() { return 0; }
+    __llm_serving_identity() { printf '/models/other.gguf\n'; return 1; }
+    run __model_status --plain
+    [[ "$output" == *"health=MISMATCH"* && "$output" == *"identity=mismatch"* \
+        && "$output" == *"serving_file=/models/other.gguf"* ]] \
+        || { echo "GGUF plain status hides mismatch: $output"; return 1; }
+    run __model_status --json
+    [[ "$output" == *'"health":"MISMATCH"'* && "$output" == *'"identity":"mismatch"'* ]] \
+        || { echo "GGUF json status hides mismatch: $output"; return 1; }
 }

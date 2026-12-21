@@ -607,10 +607,16 @@ EOF
     # certified "98/100 samples (98%) — certified WITH THAT SHARE ATTACHED" and three lines later
     # voided the same window as "P1 card clamped at 54%".  Catches: one of the two doors into the
     # verdict refusing a fact the other has already accepted, which wastes the row AND the wait.
+    # v262 merged floor and trend into one lift/re-measure arm (floor|trend); the thermal
+    # acceptance inside it remains floor-only, so extract that combined arm.
     awk '/^    case "\$_p1_verdict" in$/{inselect=1; next}
-         inselect && /^        floor\)$/{inside=1; next}
+         inselect && /^        floor\|trend\)$/{inside=1; next}
          inside && /^            ;;$/{exit}
          inside' "$src" > "$SANDBOX/floor_arm.txt"
+    [ -s "$SANDBOX/floor_arm.txt" ] \
+        || { echo "the P1 floor|trend arm was not found"; return 1; }
+    grep -q 're-measuring P1 and P2 after the lift wait' "$SANDBOX/floor_arm.txt" \
+        || { echo "P1 trend no longer gets the lift/re-measure path"; return 1; }
     grep -q '_THERMAL_EXPLAINS:-0' "$SANDBOX/floor_arm.txt" \
         || { echo "the P1 floor arm still refuses a recorded thermal share"; return 1; }
     grep -q 'no clamp wait' "$SANDBOX/floor_arm.txt" \
@@ -1057,4 +1063,33 @@ EOF
     grep -q '^outcome=indicative$' "$res"
     grep -q '^classification=indicative$' "$res"
     grep -q '^registry_state=kept_certified$' "$res"
+}
+
+@test "clock signal kind survives to the judge (no subshell loss)" {
+    # __autotune_clock_signal set _CLOCK_SIGNAL_KIND, but its only caller captured
+    # it with $( ), so the kind died in the subshell and the judge printed the
+    # "memory bus"/"unreadable" defaults even on the draw arm.  The pair must
+    # travel in variables the caller reads after a direct call.  Both arms are
+    # asserted: bus-readable and draw-fallback.
+    local fn="$SANDBOX/signal.sh"
+    {
+        echo 'AUTOTUNE_PLATEAU_TOL_PCT=10'
+        echo 'AUTOTUNE_CLOCK_FLOOR_PCT=60'
+        echo '__autotune_bus_trend() { printf "%s\n" "${STUB_BUS:-}"; }'
+        echo '__autotune_power_trend() { printf "%s\n" "${STUB_DRAW:-}"; }'
+        echo '__autotune_clamp_evidence() { printf "0\n"; }'
+        echo '__autotune_clock_low_pct() { printf "87\n"; }'
+        echo '__autotune_clock_verdict() { printf "ok\n"; }'
+        echo '__autotune_host_power_evidence() { printf "stub\n"; }'
+        sed -n '/^__autotune_clock_signal()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        sed -n '/^__autotune_judge_clock()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        echo 'STUB_BUS=3 STUB_DRAW= __autotune_judge_clock raw.csv 47 82'
+        echo 'STUB_BUS= STUB_DRAW=4 __autotune_judge_clock raw.csv 47 82'
+    } > "$fn"
+
+    run bash "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"but the bus held within"* ]]
+    [[ "$output" == *"but the draw held within"* ]]
+    [[ "$output" != *"memory bus"* ]]
 }

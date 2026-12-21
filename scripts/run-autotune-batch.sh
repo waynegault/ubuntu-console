@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 49
+# Module Version: 51
+#   v51 (2026-12-21): restore executable bit stripped by snapshot push.
+#   v50 (2026-12-20): chunk-plan deferred rows (AUTOTUNE_DEFERRED_ROWS from
+#     bin/autotune-rows.sh) join the footer's remaining/resume-plan list,
+#     and a clean chunk with rows deferred exits 4 (budget-for-planning
+#     spent) so the wrapper arms the restart for the next boot instead of
+#     reporting a finished sweep with rows silently unrun.
 #   v47 (2026-12-19): heavy-job entry is class-aware — pass through only
 #     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
 #     inside batch/serve it re-execs through `heavy-job --class measure`,
@@ -257,6 +263,13 @@ else
     read -r -a MODEL_ARRAY <<< "$MODELS"
 fi
 TOTAL=${#MODEL_ARRAY[@]}
+# Rows the wrapper's chunk plan deferred to the next boot (newline-separated;
+# file names may carry spaces).  They are not this batch's to run, but they
+# ARE owed, so the footer counts them in remaining and the resume plan.
+_RAB_DEFERRED_ROWS=()
+if [[ -n "${AUTOTUNE_DEFERRED_ROWS:-}" ]]; then
+    mapfile -t _RAB_DEFERRED_ROWS <<< "$AUTOTUNE_DEFERRED_ROWS"
+fi
 COUNT=0
 HALT_REASON=""
 # Only an exhausted adapter (cycle budget) or a degraded paravirtualization is
@@ -380,6 +393,9 @@ else
     echo "  models: ${TOTAL} untuned"
 fi
 echo "  cycle budget: ${CUDA_CYCLE_BUDGET} (current $(cuda_cycles))"
+if (( ${#_RAB_DEFERRED_ROWS[@]} > 0 )); then
+    echo "  deferred by chunk plan to the next boot (${#_RAB_DEFERRED_ROWS[@]}): ${_RAB_DEFERRED_ROWS[*]}"
+fi
 echo "  start:  $(date '+%H:%M')"
 echo ""
 
@@ -717,6 +733,20 @@ __rab_footer() {
     local _halt_reason="$1" _needs_restart="$2" _plan="" _resume_root=""
     # Failed rows FIRST: they are owed a run.
     REMAINING=("${FAILED_ROWS[@]}" "${MODEL_ARRAY[@]:COUNT}")
+    # Chunk-plan deferred rows are owed too, after this chunk's own remainder.
+    # The extraction harness sets _RAB_DEFERRED_ROWS directly; a footer driven
+    # without it must not trip nounset.
+    if declare -p _RAB_DEFERRED_ROWS >/dev/null 2>&1; then
+        local _def _seen
+        for _def in ${_RAB_DEFERRED_ROWS[@]+"${_RAB_DEFERRED_ROWS[@]}"}; do
+            _seen=0
+            local _rem
+            for _rem in ${REMAINING[@]+"${REMAINING[@]}"}; do
+                [[ "$_rem" == "$_def" ]] && _seen=1
+            done
+            (( _seen == 1 )) || REMAINING+=("$_def")
+        done
+    fi
 
     # STATE OF THIS RUN'S TUNED ROWS — a tally that counts an INDICATIVE row as "tuned"
     # cannot be compared with another run: "1/1 tuned, 0 failed" read the same on a certified
@@ -784,7 +814,15 @@ __rab_footer() {
     # A batch that ends cleanly leaves any existing plan alone: deleting the campaign's plan
     # from here could discard rows this batch was never asked to run.
     _plan="${TAC_RESUME_PLAN:-${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}/autotune-resume.rows}"
-    if [[ "$_needs_restart" == 1 && ${#REMAINING[@]} -gt 0 ]]; then
+    # Deferred rows force the plan write even when this chunk itself halted
+    # for a reason that does not restart: they were promised to the next
+    # boot by the chunk plan, and only the plan carries that promise.
+    local _has_deferred=0
+    if declare -p _RAB_DEFERRED_ROWS >/dev/null 2>&1 \
+        && (( ${#_RAB_DEFERRED_ROWS[@]} > 0 )); then
+        _has_deferred=1
+    fi
+    if [[ ( "$_needs_restart" == 1 || "$_has_deferred" == 1 ) && ${#REMAINING[@]} -gt 0 ]]; then
         # swallow-ok: an unwritable state dir is reported by the WARN below, not hidden
         if mkdir -p "$(dirname "$_plan")" 2>/dev/null && printf '%s\n' "${REMAINING[@]}" > "$_plan"; then
             echo "  resume plan: ${_plan} (${#REMAINING[@]} row(s) for the next boot)"
@@ -800,6 +838,17 @@ __rab_footer() {
     return 0
 }
 
+# A clean chunk with rows deferred is NOT a finished sweep: the planning
+# budget for this boot is spent, which is exit 4's meaning, and 4 is the
+# code the wrapper arms the restart on.  Without this the batch exited 0,
+# the wrapper armed nothing, and the deferred rows waited for a human to
+# notice the plan.  A halt with its own reason (adapter, tenant, failures)
+# keeps that reason and code; the footer still plans the deferred rows.
+if (( ${#_RAB_DEFERRED_ROWS[@]} > 0 )) && [[ -z "$HALT_REASON" && "$HALT_EXIT" == "0" ]]; then
+    HALT_REASON="chunk complete — ${#_RAB_DEFERRED_ROWS[@]} row(s) deferred to the next boot by the cycle chunk plan"
+    HALT_EXIT="$EXIT_BUDGET"
+    HALT_NEEDS_WSL_RESTART=1
+fi
 __rab_footer "$HALT_REASON" "$HALT_NEEDS_WSL_RESTART"
 rc=$?
 exit "$rc"

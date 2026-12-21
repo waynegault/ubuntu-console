@@ -44,6 +44,17 @@ def test_hardware_profiles_registry_contains_target_boxes() -> None:
     assert DELL_XPS_PROFILE.serving.thread_cap == 6
     assert DELL_XPS_PROFILE.serving.primary_port == 18081
     assert DELL_XPS_PROFILE.autotune_max_probe_ctx == 65536
+    # Dell audit: the Python profile must not inherit ASUS memory thresholds
+    # (3500 MiB free/gap on a 4 GiB card) or the ASUS build-cuda tree; the
+    # Dell conf declares build/ and no census/thresholds, so undeclared
+    # thresholds read 0 (absent), never the other box's number.
+    assert DELL_XPS_PROFILE.gpu_free_threshold_mib == 0
+    assert DELL_XPS_PROFILE.autotune_baseline_gap_max == 0
+    assert DELL_XPS_PROFILE.autotune_census in (None, "")
+    assert DELL_XPS_PROFILE.build_dir is not None
+    assert DELL_XPS_PROFILE.build_dir.endswith("llama.cpp/build")
+    assert DELL_XPS_PROFILE.server_bin is not None
+    assert DELL_XPS_PROFILE.server_bin.endswith("llama.cpp/build/bin/llama-server")
 
 
 def test_hardware_profile_is_frozen_and_validates_strictly() -> None:

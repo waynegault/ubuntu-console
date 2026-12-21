@@ -272,9 +272,12 @@ test_integration_model_bench_autoruns_autotune_when_row_autotuned_no() {
     # The condition was SPLIT when the bench moved to scripts/11g-llm-bench.sh (v1): the
     # clamp arm returns 1 and the halt arm returns its own rc, in two branches.  Both must
     # still be present — a halt that fell through to the save rc would return 0, which is
-    # the success-message-without-a-write shape this case exists for.
+    # the success-message-without-a-write shape this case exists for.  Since 11g v18 the
+    # halt arm returns the AGGREGATED rc (first row failure wins over the halt rc), so the
+    # pin follows that shape: the halt rc still feeds the return, through the aggregator.
     [[ "$fn_src" == *"if (( _bench_clamped ))"* ]]
-    [[ "$fn_src" == *'return "${_bench_halt_rc:-1}"'* ]]
+    [[ "$fn_src" == *'__bench_aggregate_rc "$_bench_row_rc" "${_bench_halt_rc:-1}"'* ]]
+    [[ "$fn_src" == *'return "$_bench_final_rc"'* ]]
     # The success path must clear the streak, or a console bench of 18 rows halts at the
     # second failure no matter how many rows in between were measured.
     [[ "$fn_src" == *"_bench_fail_streak=0"* ]]
