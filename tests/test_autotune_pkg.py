@@ -1156,3 +1156,36 @@ def test_a_clock_trend_must_cross_a_regime_to_demote(tmp_path: Path) -> None:
     assert clock_verdict("15", "87", "0", "40", "87", floor_pct=60, tol_pct=10).verdict == "trend"
     # and an in-tolerance window is still ok
     assert clock_verdict("3", "87", "0", "5", "85", floor_pct=60, tol_pct=10).verdict == "ok"
+
+
+def test_trend_arm_is_refutable_by_no_clamp_evidence_dell_row10(tmp_path: Path) -> None:
+    """Paired falsifier, Dell row 10 shapes (2026-12-21).
+
+    P1 held steady at 735/2100 (35%) and was demoted by the trend arm, which
+    never consulted the card's throttle bits — floor honoured the v202
+    no-clamp evidence, trend could not be refuted by anything.  Criterion:
+    the held-low shape with NO cap bits and a steady bus must not read
+    trend; the identical shape with 0x20 on most samples must still demote
+    (floor).  Only the pair distinguishes "evidence honoured" from "arm
+    disabled".
+    """
+    held_low = tmp_path / "held_low_no_cap.csv"
+    held_low.write_text("735,2100,75,0x1,12,60\n" * 48, encoding="utf-8")
+    ev = clamp_evidence(held_low)
+    assert ev is not None and ev.clamped is False
+    tr = bus_trend(held_low)
+    assert tr is not None and tr <= 10
+    low = clock_low_pct(held_low)
+    assert low == 35
+    # P1's drift figure (37) against its OWN evidence: no clamp, steady bus.
+    assert clock_verdict("37", "35", "0", str(tr), str(low)).verdict == "ok"
+    # A moving bus still trends even with no cap bits.
+    assert clock_verdict("37", "35", "0", "18", "35").verdict == "trend"
+    # Unreadable evidence keeps the strict refuse.
+    assert clock_verdict("37", "35", "", "5", "35").verdict == "floor"
+
+    capped = tmp_path / "held_low_capped.csv"
+    capped.write_text("735,2100,75,0x20,12,60\n" * 48, encoding="utf-8")
+    ev2 = clamp_evidence(capped)
+    assert ev2 is not None and ev2.clamped is True
+    assert clock_verdict("37", "35", "1", str(tr), "35").verdict == "floor"

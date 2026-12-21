@@ -500,6 +500,18 @@ def clock_verdict(
     if ofmax_i < floor_pct and not _INT_RE.match(bus) and _INT_RE.match(low) and int(low) < floor_pct:
         return ClockVerdictResult(verdict="floor")
     if drift_i > tol_pct:
+        # THE TREND ARM MUST BE REFUTABLE (2026-12-21, Dell row 10).  Trend was
+        # the only clock arm the card could never answer: floor honours the
+        # v202 no-clamp evidence, trend ignored it, so a steady low window the
+        # card itself reported unclamped (735/2100, no cap bits, steady bus)
+        # demoted on its level alone.  With clamp == "0" AND a readable steady
+        # bus, the low end is the row's own DVFS response, not a regime change.
+        # Held-low only: a window whose LEVEL cleared the floor but whose low
+        # end crossed it changed regime mid-window and still trends (v226).
+        # Capped (clamp == "1"), unreadable evidence, or a moving bus keeps
+        # trend — the paired falsifier in the tests pins both directions.
+        if ofmax_i < floor_pct and clamp == "0" and _INT_RE.match(bus) and int(bus) <= tol_pct:
+            return ClockVerdictResult(verdict="ok")
         if low == "" or not _INT_RE.match(low) or int(low) < floor_pct:
             return ClockVerdictResult(verdict="trend")
         if _INT_RE.match(bus) and int(bus) > tol_pct:

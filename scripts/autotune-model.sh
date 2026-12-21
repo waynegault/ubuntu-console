@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 261
+# Module Version: 262
+#   v262 (2026-12-21): Dell row-10 clock defects A-C. P1 raw samples are
+#     snapshotted at capture so P1 is judged on P1 evidence (P2's bench
+#     overwrote the shared raw file first); evidence lines name their
+#     window (P1/P2); trend gets floor's lift/re-measure path; the
+#     no-clamp reassurance prints only when the verdict is ok.
 #   v261 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v260 (2026-12-20): merged parallel branches; both entries below.
 #   v259 (2026-12-20): __autotune_clock_signal returns kind+value in
@@ -1524,7 +1529,7 @@ __autotune_exit_trap() {
     # swallow-ok: the result file is a report; a run that cannot write it has already reported on stderr
     __autotune_write_result "$_rc" 2>/dev/null || true
     local -a _at_tmp_clean=(
-        "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-remedy-$$"
+        "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-clock-raw-p1-$$" "/tmp/at-throttle-$$" "/tmp/at-remedy-$$"
         "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
         "/tmp/at-probe-$$.json" "/tmp/at-save-$$.json"
         "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_AT_PHASE_FILE" "$_CUDA_STALL_SIG_FILE"
@@ -2898,6 +2903,15 @@ _at_record_python() {
 
 # __autotune_capture_cert_spread — snapshot the sample count/spread/clock/throttle for BEST_TPS.
 __autotune_capture_cert_spread() {
+    # P1'S EVIDENCE MUST SURVIVE P2 (v262).  The raw sample file is shared:
+    # P2's bench truncates it before __autotune_eval_p1_clock judges P1, so
+    # P1's scalars were judged on P2's clamp/bus/low-end evidence and the
+    # log presented two windows as one (Dell row 10, 2026-12-21).  Snapshot
+    # the certifying window's samples beside its scalars, here, where both
+    # are captured together.
+    if [[ -r "/tmp/at-clock-raw-$$" ]]; then
+        cp "/tmp/at-clock-raw-$$" "/tmp/at-clock-raw-p1-$$"
+    fi
     if declare -F __autotune_read_probe_meta >/dev/null 2>&1; then
         __autotune_read_probe_meta _CERT_SAMPLES_N _CERT_SPREAD_PCT _CERT_SPREAD_VALS \
             _P1_CLOCK_STATE _P1_THROTTLE_SW
@@ -3742,6 +3756,9 @@ __autotune_floor_miss_note() {
 # clamp evidence, the bus trend and the window's low end all read from the same in-load samples.
 __autotune_judge_clock() {
     local _jc_raw="${1:-}" _jc_drift="${2:-}" _jc_pct="${3:-}" _jc_ev="" _jc_bus=""
+    # NAME THE WINDOW (v262, defect C): every evidence line carries its
+    # window label (P1/P2) so mixed windows are visible in the log.
+    local _jc_win="${4:-window}"
     _jc_ev=""
     # One evidence line per window (v237): the clamp question and the clock verdict both judge
     # this file, and the state lives HERE because the helper runs inside $( ) and loses it.
@@ -3760,8 +3777,8 @@ __autotune_judge_clock() {
     # that is not plain `ok` now prints the host's own power state beside it, so "the clock
     # moved" and "Windows put the box in Modern Standby" are one reading instead of a post-mortem.
     if [[ "$_CLOCK_VERDICT" != "ok" ]]; then
-        printf '  host power at this window: %s\n' "$(__autotune_host_power_evidence)"
-        printf '  clock: %s; bus trend %s%%; low end %s%% of max\n' \
+        printf '  %s window host power: %s\n' "$_jc_win" "$(__autotune_host_power_evidence)"
+        printf '  %s window clock: %s; bus trend %s%%; low end %s%% of max\n' "$_jc_win" \
             "${_CLOCK_SIGNAL_KIND:-unreadable}" "${_jc_bus:-unreadable}" "${_jc_low:-unreadable}"
     fi
     if [[ "$_CLOCK_VERDICT" == "ok" && "$_jc_drift" =~ ^[0-9]+$ && "$_jc_bus" =~ ^[0-9]+$ ]] \
@@ -3770,10 +3787,11 @@ __autotune_judge_clock() {
              "${_jc_bus}% — bandwidth-bound DVFS, so the figure stands (the trend term is on the"
         echo "  ${_CLOCK_SIGNAL_KIND:-bus}, v212/v228)."
     fi
-    if [[ "$_CLOCK_VERDICT" != "floor" && "$_jc_pct" =~ ^[0-9]+$ ]] \
+    if [[ "$_CLOCK_VERDICT" == "ok" && "$_jc_pct" =~ ^[0-9]+$ ]] \
         && (( _jc_pct < AUTOTUNE_CLOCK_FLOOR_PCT )) && [[ "$_jc_ev" == "0" ]]; then
-        echo "  clock ${_jc_pct}% of max, and the card reports no clamp — CPU-bound row (not clamped):"
-        echo "  the low clock is this row's own DVFS response, so the measurement stands."
+        echo "  ${_jc_win} window clock ${_jc_pct}% of max, and the card reports no clamp —"
+        echo "  CPU-bound row (not clamped): the low clock is this row's own DVFS response,"
+        echo "  so the measurement stands."
     fi
 }
 
@@ -3783,7 +3801,7 @@ __autotune_eval_p1_clock() {
     local _p1_drift="" _p1_pct="" _p1_rest="" _p1_verdict="" _p1_wait=0
     local _re_p1="" _re_p2="" _served_p1="" _fd="" _fp=""
     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
-    __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
+    __autotune_judge_clock "/tmp/at-clock-raw-p1-$$" "$_p1_drift" "$_p1_pct" "P1"
     _p1_verdict="$_CLOCK_VERDICT"
     # P1's OWN in-window verdict, for the p1-alone decision.  _clk_verdict describes the SECOND
     # position's window, which is the measurement _p1_certifies_without_p2 stands in for when it
@@ -3791,8 +3809,8 @@ __autotune_eval_p1_clock() {
     # replace (v219).
     _P1_CLK_VERDICT="$_p1_verdict"
     case "$_p1_verdict" in
-        floor)
-            if [[ "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
+        floor|trend)
+            if [[ "$_p1_verdict" == "floor" && "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
                 # THE SAME FACT ARRIVES THROUGH A SECOND DOOR (v239).  v238 certified a recorded
                 # thermal share and this arm voided the very same window — measured 2026-12-16
                 # 14:49, "SW Thermal Slowdown held for 98/100 samples (98%) — certified WITH
@@ -3806,10 +3824,19 @@ __autotune_eval_p1_clock() {
                 _p1_verdict="ok"
                 _P1_CLK_VERDICT="ok"
             else
-            echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
+            if [[ "$_p1_verdict" == "floor" ]]; then
+                echo "  VOID: P1 card clamped at ${_p1_pct}% of max clock (floor ${AUTOTUNE_CLOCK_FLOOR_PCT}%)"
+            else
+                # TREND GETS FLOOR'S LIFT PATH (v262, defect A; Wayne's ruling
+                # 2026-12-21: re-measure P1 like floor does, never certify
+                # from P2).  Trend was irrefutable and terminal; now the
+                # same wait re-measures P1 and P2 and the new window judges.
+                echo "  P1 clock trend (drift ${_p1_drift}%, ${_p1_pct}% of ceiling) —"
+                echo "  re-measuring P1 and P2 after the lift wait, as floor does"
+            fi
             _p1_wait="${AUTOTUNE_CLAMP_WAIT_SECONDS:-300}"
             if [[ "$_p1_wait" =~ ^[0-9]+$ ]] && (( _p1_wait > 0 )) && _cuda_budget_has_headroom 2; then
-                echo "  waiting ${_p1_wait}s for the host to lift P1 clamp, then re-measuring P1 and P2"
+                echo "  waiting ${_p1_wait}s for the host to lift P1 ${_p1_verdict}, then re-measuring P1 and P2"
                 sleep "$_p1_wait"
                 _P1_WARM_COLD=0
                 _apply_win_spec
@@ -3846,10 +3873,14 @@ __autotune_eval_p1_clock() {
                 fi
                 if [[ -n "${_P1_CLOCK_STATE:-}" ]]; then
                     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
-                    __autotune_judge_clock "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}" "$_p1_drift" "$_p1_pct"
+                    __autotune_judge_clock "/tmp/at-clock-raw-p1-$$" "$_p1_drift" "$_p1_pct" "P1"
                     _p1_verdict="$_CLOCK_VERDICT"
                     _P1_CLK_VERDICT="$_p1_verdict"
                 fi
+            fi
+            if [[ "$_p1_verdict" == "trend" ]]; then
+                _meas_state="indicative"
+                _append_verdict_reason "P1 clock trend (drift ${_p1_drift}%, ${_p1_pct}% of ceiling) after re-measure"
             fi
             if [[ "$_p1_verdict" == "floor" ]]; then
                 _append_verdict_reason "P1 SM clock ${_p1_pct}% < ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor (VOID)"
@@ -3858,10 +3889,6 @@ __autotune_eval_p1_clock() {
                     "P1 card clamped at ${_p1_pct}% of ceiling (drift ${_p1_drift} MHz)"
             fi
             fi
-            ;;
-        trend)
-            _meas_state="indicative"
-            _append_verdict_reason "P1 clock trend (drift ${_p1_drift} MHz, ${_p1_pct}% of ceiling)"
             ;;
         *) ;;
     esac
@@ -4936,7 +4963,8 @@ bench_once_multi() {
     local samples="$1" c="$2" b="$3" u="$4" mmap_mode="${5:-auto}" override_ngl="${6:-}"
     local mode="${7:-quick}" kv_k="${8:-q8_0}" kv_v="${9:-q8_0}"
     local tag="/tmp/at-vram-${MODEL}-${c}"
-    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-throttle-$$" "/tmp/at-probe-$$.json"
+    rm -f "/tmp/at-clock-$$" "/tmp/at-clock-raw-$$" "/tmp/at-clock-raw-p1-$$" \
+        "/tmp/at-throttle-$$" "/tmp/at-probe-$$.json"
 
     _BENCH_FAIL_TYPE=""
     # cleanup_gpu failing is NOT an out-of-memory verdict: it means the card could not be
@@ -8133,7 +8161,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             __autotune_window_clock_state
             if (( _clock_rc == 0 )); then
                 IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max"
+                __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max" "P2"
                 _clk_verdict="$_CLOCK_VERDICT"
                 # THE THIRD DOOR, SAME FACT (v240).  Measured 2026-12-16 15:50: this gate voided
                 # a row that had already certified "SW Thermal Slowdown held for 62/81 samples
@@ -8201,7 +8229,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                __autotune_window_clock_state
                                if (( _clock_rc == 0 )); then
                                    IFS=, read -r _clock_trend_pct _clock_of_max <<< "$_clock_state"
-                                   __autotune_judge_clock "/tmp/at-clock-raw-$$" "$_clock_trend_pct" "$_clock_of_max"
+                                   __autotune_judge_clock "/tmp/at-clock-raw-$$" \
+                                       "$_clock_trend_pct" "$_clock_of_max" "P2"
                                    _clk_verdict="$_CLOCK_VERDICT"
                                else
                                    _clk_verdict="unknown"

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 56
+# Module Version: 57
+#   v57 (2026-12-21): one log writer (Dell defect E). The log is opened
+#     once on fd 3 (O_APPEND) and every line tees through that single
+#     handle; previously several `tee -a "$LOG"` processes plus a
+#     `>> "$LOG"` writer appended through separate buffered handles and
+#     interleaved mid-word in the file.
 #   v56 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v55 (2026-12-20): wrap the resume-plan path assignment (count ratchet).
 #   v54 (2026-12-20): chunk planning by estimated cycles
@@ -130,7 +135,7 @@
 #     was `>> "$LOG" 2>&1` where every other line in this wrapper tees, so after "baseline
 #     cleared" the operator saw a frozen screen for 30-50 minutes across three rows and
 #     reasonably asked whether it was stuck — measured this evening, twice.  It is now
-#     `| tee -a "$LOG"` (same log, live output) plus a once-a-minute heartbeat to /dev/tty
+#     `| _log_tee` (same log, live output) plus a once-a-minute heartbeat to /dev/tty
 #     naming elapsed time, the ledger and the running row's pid, because the batch prints in
 #     bursts and a gap between two of its lines is still silence.
 #   v26 (2026-11-17): the ledger is READ AT THE START, and a spent one RESTARTS the box.
@@ -477,6 +482,13 @@ LOG="$LOGDIR/autotune-$(date +%Y%m%d-%H%M%S)-rows-$(_log_name_part "${ROWS[0]}")
 LOG+="${ROWS[*]:+_to_$(_log_name_part "${ROWS[-1]}")}.log"
 cd "$REPO" || exit 1
 
+# ONE LOG WRITER (v57, defect E): open the log once, append-mode, on fd 3.
+# Every log line below pipes through _log_tee onto that single handle, so
+# no second buffered writer can interleave mid-word in the file.
+exec 3>>"$LOG"
+# _log_tee — copy stdin to the terminal and to the one log handle (fd 3).
+_log_tee() { tee -a /dev/fd/3; }
+
 {
     echo "=== autotune ${#ROWS[@]} row(s): ${ROWS[*]}"
     echo "=== started $(date -Iseconds)"
@@ -488,7 +500,7 @@ cd "$REPO" || exit 1
     # 2026-12-03 10:48:13).
     echo "=== lane to hold down: $LANE   suspend: $SUSPEND"
     echo "=== log: $LOG"
-} | tee -a "$LOG"
+} | _log_tee
 
 if ! _tac_suspend_acquire "$SUSPEND"; then
     _owner_pid="$(_tac_suspend_pid "$SUSPEND")"
@@ -539,10 +551,10 @@ _autotune_write_resume_plan() {
     fi
     # swallow-ok: an unwritable state dir is reported by the WARN below, not hidden
     if mkdir -p "$(dirname "$_plan")" 2>/dev/null && printf '%s\n' "$@" > "$_plan"; then
-        echo "=== resume plan: ${_plan} ($# row(s) for the next boot)" | tee -a "$LOG"
+        echo "=== resume plan: ${_plan} ($# row(s) for the next boot)" | _log_tee
         return 0
     fi
-    echo "=== WARN: could not write the resume plan ${_plan} — the next boot has nothing to claim" | tee -a "$LOG"
+    echo "=== WARN: could not write the resume plan ${_plan} — the next boot has nothing to claim" | _log_tee
     return 1
 }
 if (( _cycles_left < _row_cycles_min )); then
@@ -551,7 +563,7 @@ if (( _cycles_left < _row_cycles_min )); then
         echo "    ${_cycles_left} cycle(s) left, below the ${_row_cycles_min} a row needs minimum."
         echo "    Nothing was stood down and nothing was measured."
         echo "    All ${#ROWS[@]} requested row(s) are deferred to the next boot: ${ROWS[*]}"
-    } | tee -a "$LOG"
+    } | _log_tee
     # The plan is written HERE, not only by a batch footer this refusal never
     # reaches: arming the restart without it woke autotune-resume with
     # nothing to claim and the requested rows dropped out of the campaign.
@@ -593,7 +605,7 @@ else
             echo "    When this chunk ends, the restart arms and autotune-resume claims"
             echo "    the resume plan on the next boot (AUTOTUNE_AUTO_RESTART=0 opts out;"
             echo "    the plan is still written for a hand restart)."
-        } | tee -a "$LOG"
+        } | _log_tee
         _autotune_write_resume_plan "${ROWS[@]}"
         AUTOTUNE_DEFERRED_ROWS="$(printf '%s\n' "${_deferred_rows[@]}")"
         export AUTOTUNE_DEFERRED_ROWS
@@ -601,7 +613,7 @@ else
     elif (( _row_cycles_est > _cycles_left && ${#ROWS[@]} == 1 )); then
         echo "=== CHUNK PLAN: one row at ~${_row_cycles_est} cycles estimated," \
              "${_cycles_left} left — it may not finish this boot; if the budget" \
-             "halts it, the resume plan carries it to the next boot." | tee -a "$LOG"
+             "halts it, the resume plan carries it to the next boot." | _log_tee
     fi
 fi
 
@@ -623,7 +635,7 @@ if [[ "${_autotune_preflight_ok:-0}" == "1" ]] && _tac_gpu_foreign_owner; then
              "(investigator GPU lock, pid ${_gpu_foreign_holder:-unknown}) —"
         echo "    nothing was stood down and nothing was measured.  This is not a halt a restart fixes;"
         echo "    re-run when the holder exits."
-    } | tee -a "$LOG"
+    } | _log_tee
     _tac_suspend_release "$SUSPEND"
     rc=5
     _autotune_preflight_ok=0
@@ -643,7 +655,7 @@ _autotune_wait_ci_idle() {
     _tac_ci_gate || _rc=$?
     if (( _rc == 0 ))
     then
-        echo "=== CI gate: idle — proceeding with the clean-room" | tee -a "$LOG"
+        echo "=== CI gate: idle — proceeding with the clean-room" | _log_tee
     fi
     return "$_rc"
 }
@@ -670,12 +682,12 @@ trap '_autotune_exit_prologue' EXIT
 # (measured 2026-11-03: `pkill -TERM` on this script left the log ending on a probe result,
 # with no verdict).  Say it, then exit through the EXIT trap so the hold is still released.
 trap '{ echo "=== WRAPPER KILLED by a signal — the rows were NOT measured to a verdict" \
-            | tee -a "$LOG"
+            | _log_tee
         exit 130; }' TERM INT
 if ! _autotune_wait_ci_idle
 then
     echo "=== ABORT: CI is in flight on this box (rc=7) — NOT launching the batch; a row taken" \
-         "beside a CI job is CONTENDED and cannot certify.  Nothing was measured." | tee -a "$LOG"
+         "beside a CI job is CONTENDED and cannot certify.  Nothing was measured." | _log_tee
     exit 7   # 7 = CI in flight; nothing was measured and nothing stood down
 fi
 _cleanroom_rc=0
@@ -689,7 +701,7 @@ if (( _cleanroom_rc == 7 )) && [[ -z "${_autotune_barred_ci:-}" ]]; then
     if ! _autotune_wait_ci_idle
     then
         echo "=== ABORT: CI is STILL in flight after the clean-room refused (rc=7) — nothing was" \
-             "measured, and nothing was stood down" | tee -a "$LOG"
+             "measured, and nothing was stood down" | _log_tee
         exit 7   # 7 = CI still in flight after the clean-room's own refusal
     fi
     _cleanroom_rc=0
@@ -703,10 +715,10 @@ if (( _cleanroom_rc != 0 )); then
     # else owns the card", and the exit status carries which one it was.
     if (( _cleanroom_rc == 7 )); then
         echo "=== ABORT: a CI job is IN FLIGHT on this box (rc=7) — NOT launching the batch;" \
-             "a row beside it would be CONTENDED" | tee -a "$LOG"
+             "a row beside it would be CONTENDED" | _log_tee
     else
         echo "=== ABORT: the clean-room refused (rc=${_cleanroom_rc}) — NOT launching the batch" \
-            | tee -a "$LOG"
+            | _log_tee
         _cleanroom_rc=5
     fi
     _tac_suspend_release "$SUSPEND"
@@ -728,19 +740,19 @@ if (( _cleanroom_rc == 0 )); then
 # always was.  An unreadable card still fails CLOSED.
 _baseline_rc=0
 _baseline_out="$(_tac_gpu_wait_baseline 90 2)" || _baseline_rc=$?
-printf '%s\n' "$_baseline_out" | tee -a "$LOG"
+printf '%s\n' "$_baseline_out" | _log_tee
 if (( _baseline_rc != 0 )); then
     _baseline_reason=$(sed -n 's/^reason=//p' <<< "$_baseline_out" | head -1)
     if (( _baseline_rc == 2 )); then
         echo "=== ABORT: LLM_AUTOTUNE_CENSUS is set but LLM_AUTOTUNE_CENSUS_MAX_MIB is not" \
-             "a positive integer — a census with no bound is not a gate" | tee -a "$LOG"
+             "a positive integer — a census with no bound is not a gate" | _log_tee
     else
         echo "=== ABORT: the VRAM baseline is not clear (${_baseline_reason:-unknown})" \
-             "— NOT launching the batch" | tee -a "$LOG"
+             "— NOT launching the batch" | _log_tee
     fi
     exit 1
 fi
-echo "=== card at start: $(_tac_gpu_used_mib) MiB used" | tee -a "$LOG"
+echo "=== card at start: $(_tac_gpu_used_mib) MiB used" | _log_tee
 
 # LIVE OUTPUT, not log-only (v27).  This line used `>> "$LOG" 2>&1`, so the terminal showed
 # nothing at all from here until the batch ended — measured 2026-11-17: after "baseline
@@ -795,7 +807,7 @@ _HEARTBEAT_PID=$!
 # both — see `tests/unit/68-autotune-rows-quiet-gate.bats`, which asserts the count AND that
 # the release functions actually run.
 
-bash "$REPO/scripts/run-autotune-batch.sh" "${ROWS[@]}" 2>&1 | tee -a "$LOG"
+bash "$REPO/scripts/run-autotune-batch.sh" "${ROWS[@]}" 2>&1 | _log_tee
 rc=${PIPESTATUS[0]}
 # swallow-ok: a heartbeat already gone is the state sought, and the EXIT trap stops it again
 kill "$_HEARTBEAT_PID" 2>/dev/null || :
@@ -821,7 +833,7 @@ fi   # end: _autotune_preflight_ok (a pre-flight refusal skips the batch, not th
     # swallow-ok: the boot-scoped ledger again — an absent file reports zero cycles, which is its true value
     echo "=== ledger after: $(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)"
     echo "=== log: $LOG"
-} | tee -a "$LOG"
+} | _log_tee
 
 # ── A SPENT LEDGER RESTARTS THE BOX (v26, 2026-11-17) ─────────────────────
 # The ledger is boot-scoped, so "this boot's measuring is done" has exactly one
@@ -851,26 +863,27 @@ if (( rc == 4 )); then
     # default cannot know whether anyone is still sitting at it.  Opting OUT stays available and
     # explicit (AUTOTUNE_AUTO_RESTART=0), and the CI refusal below is untouched.
     if [[ "${AUTOTUNE_AUTO_RESTART:-$_auto_restart_def}" != "1" ]]; then
-        echo "=== restart NOT armed: AUTOTUNE_AUTO_RESTART=0 (spent ledger; restart by hand)" | tee -a "$LOG"
+        echo "=== restart NOT armed: AUTOTUNE_AUTO_RESTART=0 (spent ledger; restart by hand)" | _log_tee
     # -x is the right test for an absolute path; `command -v` only finds things on PATH,
     # and this is a full path by default — requiring BOTH failed the arm even when the
     # tool was present (measured 2026-11-17: "restart FAILED to arm" with wsl-restart.sh
     # executable at the default path).
     elif [[ ! -x "$RESTART_TOOL" ]]; then
-        echo "=== restart NOT armed: $RESTART_TOOL is not executable — restart WSL by hand" | tee -a "$LOG"
+        echo "=== restart NOT armed: $RESTART_TOOL is not executable — restart WSL by hand" | _log_tee
     elif _tac_cleanroom_runners_in_flight; then
-        echo "=== restart NOT armed: CI job in flight on this box — a restart would kill it" | tee -a "$LOG"
-        echo "    re-arm by hand when the queue is empty:" | tee -a "$LOG"
-        echo "      $RESTART_TOOL --restart --delay ${AUTOTUNE_RESTART_DELAY:-3}" | tee -a "$LOG"
+        echo "=== restart NOT armed: CI job in flight on this box — a restart would kill it" | _log_tee
+        echo "    re-arm by hand when the queue is empty:" | _log_tee
+        echo "      $RESTART_TOOL --restart --delay ${AUTOTUNE_RESTART_DELAY:-3}" | _log_tee
     else
         # swallow-ok: a failed release must not block the reboot; the EXIT trap releases again
         _tac_suspend_release "$SUSPEND" 2>/dev/null || true
         _tac_cleanroom_restore
-        echo "=== spent ledger: arming a WSL restart (the next boot resumes the remainder)" | tee -a "$LOG"
-        if "$RESTART_TOOL" --restart --delay "${AUTOTUNE_RESTART_DELAY:-3}" >> "$LOG" 2>&1; then
-            echo "=== restart ARMED via $RESTART_TOOL" | tee -a "$LOG"
+        echo "=== spent ledger: arming a WSL restart (the next boot resumes the remainder)" | _log_tee
+        "$RESTART_TOOL" --restart --delay "${AUTOTUNE_RESTART_DELAY:-3}" 2>&1 | _log_tee
+        if (( PIPESTATUS[0] == 0 )); then
+            echo "=== restart ARMED via $RESTART_TOOL" | _log_tee
         else
-            echo "=== restart FAILED to arm (see log) — restart WSL by hand" | tee -a "$LOG"
+            echo "=== restart FAILED to arm (see log) — restart WSL by hand" | _log_tee
         fi
     fi
 fi
