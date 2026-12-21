@@ -665,9 +665,18 @@ _hold_class() {
     # Busy lock whose record names a dead pid: named stale, not holder.
     printf 'class=measure pid=%s started=2026-12-19T23:48:31+00:00 cmd=bench-spec-ab.sh\n' \
         "$dead_pid" > "$HLOCK.serve"
-    flock "$HLOCK.serve" sleep 2 &
+    flock "$HLOCK.serve" sleep 5 &
     local flock_pid=$!
-    sleep 0.3
+    # Poll until the flock is demonstrably held, as _hold_lock does: a
+    # fixed sleep races the holder's startup on a loaded CI runner, and
+    # the probe then meets a free lock and runs (status 0, not 3) —
+    # measured on main CI 2026-12-21, run 50872990849.
+    local _i
+    for _i in $(seq 1 60); do
+        flock -n "$HLOCK.serve" true 2>/dev/null || break
+        sleep 0.1
+    done
+    flock -n "$HLOCK.serve" true 2>/dev/null && return 1
     run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
         "$HJ" --timeout 0 echo ran
     [ "$status" -eq 3 ]
