@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 262
+# Module Version: 263
+#   v263 (2026-12-21): recorded-collapse guard is like-for-like across
+#     spec-decode. A recorded spec figure (Glimmer 33.68 draft-dflash2/5)
+#     no longer collapse-halts the pre-spec baseline (16.27, matching the
+#     previous no-spec 16.50) before the sweep can run; the recorded
+#     verdict is deferred and re-judged after the sweep only against a
+#     spec winner. No spec winner -> certified-outranks keeps the row.
 #   v262 (2026-12-21): Dell row-10 clock defects A-C. P1 raw samples are
 #     snapshotted at capture so P1 is judged on P1 evidence (P2's bench
 #     overwrote the shared raw file first); evidence lines name their
@@ -2685,6 +2691,33 @@ __autotune_collapse_verdict() {
 __autotune_row_quick_collapsed() {
     [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] || return 1
     __autotune_collapse_verdict "${1:-0}" "${2:-0}"
+}
+
+# __autotune_recorded_spec_active <spec_type> <spec_n_max> — 0 when the registry
+# row's recorded tps was measured WITH spec-decode, so it is not comparable to a
+# pre-spec baseline. Measured 2026-12-21 Glimmer: recorded 33.68 was
+# draft-dflash2/5; the pre-spec certified baseline 16.27 matched the previous
+# run's no-spec 16.50, yet the guard read it as a >=2x collapse and halted
+# before the spec sweep — the one stage that could reproduce the recorded
+# figure. The previous run never fired it because its recorded row was the
+# no-spec 16.31.
+__autotune_recorded_spec_active() {
+    local _st="${1:-}" _sn="${2:-}"
+    [[ -n "$_st" && "$_st" != "off" && "$_st" != "none" && "$_st" != "__CLEAR__" ]] || return 1
+    [[ "$_sn" =~ ^[0-9]+$ ]] && (( _sn > 0 ))
+}
+
+# __autotune_recorded_collapse_applies <recorded> <measured> <spec_type>
+# <spec_n_max> <final_spec_n_max> — 0 when the recorded-collapse verdict may
+# halt the row. A spec-recorded figure compared against a figure with no spec
+# winner standing (pre-sweep, or sweep rejected/off) is not like-for-like and
+# never halts; a spec winner re-judged against the recorded spec figure is.
+__autotune_recorded_collapse_applies() {
+    __autotune_collapse_verdict "${1:-}" "${2:-}" || return 1
+    if __autotune_recorded_spec_active "${3:-}" "${4:-}" && [[ -z "${5:-}" ]]; then
+        return 1
+    fi
+    return 0
 }
 
 # __autotune_certified_outranks <meas_state> <recorded_tps> <measured_tps> — 0 when a
@@ -6684,9 +6717,18 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     # held 42 C.  A regime change says the probes were never comparable; it does not say the
     # GPU failed, and it does not make the model slow.  The arm that saw the clocks records
     # which cause it found (_COLLAPSE_CAUSE), and each cause names its own next step.
+    _RECORDED_COLLAPSE_DEFERRED=0
+    if __autotune_recorded_spec_active "${_stype:-}" "${_snmax:-}" \
+        && __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        _RECORDED_COLLAPSE_DEFERRED=1
+        echo "  note: recorded ${_tps} tps was measured with spec-decode" \
+             "(${_stype}/${_snmax}); pre-spec baseline ${BEST_TPS} tps is not" \
+             "like-for-like — recorded-collapse verdict deferred until after" \
+             "the spec sweep."
+    fi
     if [[ "${_meas_collapse:-0}" == "1" ]] \
         && ! __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
-        && ! __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        && ! __autotune_recorded_collapse_applies "${_tps:-}" "${BEST_TPS:-0}" "${_stype:-}" "${_snmax:-}" ""; then
         echo "  note: transient mid-sweep tps dip recovered by certification" \
              "(certified ${BEST_TPS} tps vs peak ${_ROW_BEST_QUICK_TPS} tps) — keeping row."
         _meas_collapse=0
@@ -6694,7 +6736,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
     if [[ "${_meas_collapse:-0}" == "1" ]] \
         || __autotune_row_quick_collapsed "${_ROW_BEST_QUICK_TPS:-0}" "${BEST_TPS:-0}" \
-        || __autotune_collapse_verdict "${_tps:-}" "${BEST_TPS:-0}"; then
+        || __autotune_recorded_collapse_applies "${_tps:-}" "${BEST_TPS:-0}" "${_stype:-}" "${_snmax:-}" ""; then
         _meas_collapse=1
         if [[ -z "${_COLLAPSE_CAUSE:-}" ]]; then
             # Reached only when the BASELINE moved, not a mid-row probe pair.  The certification
@@ -7313,6 +7355,23 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     if [[ -n "${__AUTOTUNE_SPEC_SWEEP_NOTES:-}" && "${__AUTOTUNE_SPEC_SWEEP_NOTES}" == *"; "* ]]; then
         echo "  spec sweep record: ${__AUTOTUNE_SPEC_SWEEP_NOTES}"
     fi
+fi
+
+# Deferred recorded-collapse verdict (v263): only a spec winner standing
+# against the recorded spec figure is like-for-like. No winner means the
+# certified-outranks save guard keeps the recorded row; it is not a halt.
+if [[ "${_RECORDED_COLLAPSE_DEFERRED:-0}" == "1" ]] \
+    && __autotune_recorded_collapse_applies "${_tps:-}" "${BEST_TPS:-0}" \
+        "${_stype:-}" "${_snmax:-}" "${WIN_SPEC_N_MAX:-}"; then
+    echo ""
+    echo "  ⚠ WARN: tps collapse — spec-decode ${BEST_TPS} tps vs" \
+         "recorded spec-decode ${_tps} tps (${_stype}/${_snmax}) (>=2x drop)."
+    echo "  ⚠ NOT SAVING this row: a collapsed measurement is not a measurement."
+    _EXIT3_REASON="tps_collapse"
+    _COLLAPSE_CAUSE="${_COLLAPSE_CAUSE:-unattributable}"
+    _COLLAPSE_DETAIL="spec ${BEST_TPS} tps vs recorded spec ${_tps} tps (>=2x drop; cause: ${_COLLAPSE_CAUSE})"
+    # 3 = adapter backstop, same as the pre-spec collapse guard above.
+    exit 3
 fi
 
 # ── Engram offload verdict (registry col 51) ────────────────────────────────
