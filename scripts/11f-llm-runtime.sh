@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11f-llm-runtime ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-12-22): chat/burn post to __llm_chat_url so a loaded
+#     Basalt pack is reached on BASALT_PORT, not the stood-down llama lane.
 #   v18 (2026-12-04): the burn-row read binds gguf_ctx (8) beside gpu_layers so ctx
 #     (now 9), threads (10), batch (11) and ubatch (12) keep their positions.
 #   v17 (2026-11-09): `serve --idle-timeout S` passes the release window through to
@@ -463,7 +465,7 @@ function burn() {
     while true
     do
         start_ns=$(date +%s%N)
-        response=$(curl -sS --max-time "$request_timeout" "$LOCAL_LLM_URL" \
+        response=$(curl -sS --max-time "$request_timeout" "$(__llm_chat_url)" \
             -H "Content-Type: application/json" \
             -d "$payload" 2>/dev/null)
         curl_rc=$?
@@ -644,7 +646,7 @@ function __llm_sse_core() {
         local srv_tok
         srv_tok=$(printf '%s' "$payload_data" | jq -r '.usage.completion_tokens // empty' 2>/dev/null)
         [[ -n "$srv_tok" && "$srv_tok" != "null" ]] && server_tokens=$srv_tok
-    done < <(curl -s --no-buffer --max-time 300 -X POST "$LOCAL_LLM_URL" \
+    done < <(curl -s --no-buffer --max-time 300 -X POST "$(__llm_chat_url)" \
         -H "Content-Type: application/json" \
         -d "$payload" 2>/dev/null | tr -d '\r')
 

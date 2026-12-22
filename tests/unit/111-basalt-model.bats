@@ -726,3 +726,21 @@ PY
     [[ "$output" == *'"health":"MISMATCH"'* && "$output" == *'"identity":"mismatch"'* ]] \
         || { echo "GGUF json status hides mismatch: $output"; return 1; }
 }
+
+@test "chat routing: loaded Basalt pack passes __require_llm and owns the chat URL" {
+    # Catches: chat: probing only LLM_PORT (stood down for Basalt) and
+    # reporting a serving pack OFFLINE (2026-12-22, model use 6).
+    printf 'qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt\n' > "$ACTIVE_LLM_FILE"
+    __llm_basalt_lane_loaded() { return 0; }
+    __test_port() { return 1; }
+    run __require_llm
+    [ "$status" -eq 0 ] || { echo "loaded Basalt must pass require: $output"; return 1; }
+    run __llm_chat_url
+    [ "$output" = "http://127.0.0.1:${BASALT_PORT:-18095}/v1/chat/completions" ] \
+        || { echo "chat URL must route to Basalt lane: $output"; return 1; }
+    __llm_basalt_lane_loaded() { return 1; }
+    run __require_llm
+    [ "$status" -ne 0 ] || { echo "no lane serving must still refuse"; return 1; }
+    run __llm_chat_url
+    [ "$output" = "$LOCAL_LLM_URL" ] || { echo "GGUF lane keeps LOCAL_LLM_URL: $output"; return 1; }
+}

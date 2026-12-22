@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 28
+# Module Version: 29
+#   v29 (2026-12-22): __require_llm accepts a loaded Basalt lane and
+#     __llm_chat_url routes chat to BASALT_PORT; chat: probed only LLM_PORT
+#     (8081, stood down for Basalt) and read a serving pack as OFFLINE.
 #   v28 (2026-12-21): sync_state's width list accepts EVERY post-gguf_ctx width
 #     (50..ncols), not only ncols-1/ncols.  Columns since gguf_ctx arrived one
 #     trailing field at a time (50 moe_placement, 51 engram, 52 pack_sha256,
@@ -167,12 +170,31 @@ function __require_llm() {
         printf '%s\n' "${C_Error}[jq missing]${C_Reset} Install: sudo apt install -y jq"
         return 1
     fi
+    # A loaded Basalt pack is a serving local LLM on BASALT_PORT; it never
+    # binds LLM_PORT, so the llama probe alone reads it as OFFLINE.
+    if __llm_basalt_lane_loaded
+    then
+        return 0
+    fi
     if ! __test_port "$LLM_PORT" >/dev/null 2>&1
     then
         __tac_info "Llama Server" "[OFFLINE]" "$C_Error"
         return 1
     fi
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# __llm_chat_url — chat-completions URL for the ACTIVE lane: Basalt pack
+# loaded -> BASALT_PORT, otherwise the llama lane (LOCAL_LLM_URL).
+# ---------------------------------------------------------------------------
+function __llm_chat_url() {
+    if __llm_basalt_lane_loaded
+    then
+        printf 'http://127.0.0.1:%s/v1/chat/completions\n' "${BASALT_PORT:-18095}"
+    else
+        printf '%s\n' "$LOCAL_LLM_URL"
+    fi
 }
 
 # ---------------------------------------------------------------------------
