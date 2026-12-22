@@ -36,6 +36,11 @@ setup() {
     REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/../.." && pwd)"
     HJ="$REPO_ROOT/bin/heavy-job"
     HLOCK="$BATS_TEST_TMPDIR/heavy-job.lock"
+    # Power-scheme switching is OFF for the lock cases: they clear
+    # HEAVY_JOB_HELD and would otherwise flip the real box's scheme (and
+    # pay a powershell.exe AC probe) on every invocation.  The power cases
+    # below opt back in explicitly against a stubbed powercfg.
+    export TAC_POWER_SCHEME=off
 }
 
 # Hold the lock with a real second heavy-job until it is demonstrably held.  Polling
@@ -705,4 +710,248 @@ _hold_class() {
         "$HJ" --class serve --timeout 0 echo serve-ran
     [ "$status" -eq 0 ]
     [[ "$output" == *"serve-ran"* ]]
+}
+
+# ── Power scheme: AlwaysOn-LLM for finite jobs, previous restored ───────────
+# Wayne, 2026-12-22: switch into AlwaysOn-LLM for investigator / autotune /
+# bench runs and back out afterwards, after Modern Standby clamped the GPU
+# during a Glimmer autotune.  The seam is this wrapper (measure/batch) plus
+# the hand-rolled measure lock in scripts/11g-llm-bench.sh; serve does not
+# switch, because a long-lived lane would pin the scheme and block every
+# overlapping finite job's restore.  The stub powercfg below carries FAKE
+# GUIDs and a decoy AlwaysOn-LLM-Extra scheme listed first, so a pass proves
+# name discovery from `powercfg /list` — a hardcoded real GUID, or a
+# substring name match, would switch to the wrong scheme and fail here.
+
+_POWER_PREV="bbbbbbbb-1111-2222-3333-444444444444"
+_POWER_TARGET="aaaaaaaa-1111-2222-3333-444444444444"
+_POWER_DECOY="cccccccc-1111-2222-3333-444444444444"
+
+# Build stub powercfg.exe/powershell.exe and export the seams the helper
+# reads.  The active scheme lives in $ACTIVE_FILE so a wrapped command can
+# observe it mid-job; every /setactive is logged to $ACTIVE_FILE.log.
+_make_power_stub() {
+    ACTIVE_FILE="$BATS_TEST_TMPDIR/power-active"
+    POWER_STATE="$BATS_TEST_TMPDIR/power-state"
+    printf '%s\n' "$_POWER_PREV" > "$ACTIVE_FILE"
+    cat > "$BATS_TEST_TMPDIR/powercfg.exe" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+    /list)
+        printf 'Existing Power Schemes (* Active)\n'
+        printf 'Power Scheme GUID: cccccccc-1111-2222-3333-444444444444  (AlwaysOn-LLM-Extra)\n'
+        printf 'Power Scheme GUID: bbbbbbbb-1111-2222-3333-444444444444  (Performance)\n'
+        printf 'Power Scheme GUID: aaaaaaaa-1111-2222-3333-444444444444  (AlwaysOn-LLM)\n'
+        ;;
+    /getactivescheme)
+        printf 'Power Scheme GUID: %s  (Stub)\n' "$(cat "$ACTIVE_FILE")"
+        ;;
+    /setactive)
+        printf '%s\n' "$2" > "$ACTIVE_FILE"
+        printf 'setactive %s\n' "$2" >> "$ACTIVE_FILE.log"
+        ;;
+    *) echo "stub powercfg: unknown $*" >&2; exit 1 ;;
+esac
+STUB
+    cat > "$BATS_TEST_TMPDIR/powershell.exe" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "${STUB_AC:-ac}"
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/powercfg.exe" "$BATS_TEST_TMPDIR/powershell.exe"
+    export ACTIVE_FILE
+}
+
+# Run heavy-job with the stubbed power seams opted back in.
+_power_run() {
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        TAC_POWER_SCHEME=on \
+        TAC_POWERCFG="$BATS_TEST_TMPDIR/powercfg.exe" \
+        TAC_POWERSHELL="$BATS_TEST_TMPDIR/powershell.exe" \
+        TAC_POWER_SCHEME_STATE="$POWER_STATE" \
+        "$@"
+}
+
+@test "power-scheme: measure switches to AlwaysOn-LLM by name and restores the previous scheme" {
+    _make_power_stub
+    _power_run "$HJ" --class measure bash -c 'echo child-stderr >&2; cat "$ACTIVE_FILE"'
+    [ "$status" -eq 0 ]
+    # The child's stderr survives: an early cut opened the state lock with
+    # `exec {fd}>>file 2>/dev/null`, which redirects the WRAPPER's stderr
+    # to /dev/null for good and silenced every wrapped command.
+    [[ "$output" == *"child-stderr"* ]]
+    [[ "$output" == *"AlwaysOn-LLM active for this job"* ]]
+    # During the job the target was active (discovered by name: the stub's
+    # GUIDs are fake and the decoy scheme is listed first).
+    [[ "$output" == *"$_POWER_TARGET"* ]]
+    [[ "$output" != *"$_POWER_DECOY"* ]]
+    # After it, the RECORDED previous scheme is back — never a hardcoded one.
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+    [ ! -e "$POWER_STATE" ]
+    grep -q "setactive $_POWER_TARGET" "$ACTIVE_FILE.log"
+    grep -q "setactive $_POWER_PREV" "$ACTIVE_FILE.log"
+}
+
+@test "power-scheme: nested measure inside batch does not restore early (refcount)" {
+    _make_power_stub
+    # Inner measure takes the serve lock and a second power reference; its
+    # exit must not restore while the batch ancestor still holds.  Both
+    # observations (inside inner, inside outer after inner) read target.
+    _power_run "$HJ" --class batch bash -c \
+        '"$1" --class measure cat "$ACTIVE_FILE"; cat "$ACTIVE_FILE"' _ "$HJ"
+    [ "$status" -eq 0 ]
+    [ "$(printf '%s\n' "$output" | grep -c "^$_POWER_TARGET\$")" -eq 2 ]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: concurrent holders — first release does not restore, last does" {
+    _make_power_stub
+    export TAC_POWER_SCHEME=on
+    export TAC_POWERCFG="$BATS_TEST_TMPDIR/powercfg.exe"
+    export TAC_POWERSHELL="$BATS_TEST_TMPDIR/powershell.exe"
+    export TAC_POWER_SCHEME_STATE="$POWER_STATE"
+    bash -c 'source "$1"; _tac_power_scheme_acquire; sleep 3; _tac_power_scheme_release' \
+        _ "$REPO_ROOT/bin/_tac-power-scheme.sh" &
+    local _bg=$!
+    local _i
+    for _i in $(seq 1 60); do
+        [[ "$(cat "$ACTIVE_FILE")" == "$_POWER_TARGET" ]] && break
+        sleep 0.1
+    done
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_TARGET" ]
+    # A second holder acquires and releases while the first still holds.
+    run bash -c 'source "$1"; _tac_power_scheme_acquire; _tac_power_scheme_release' \
+        _ "$REPO_ROOT/bin/_tac-power-scheme.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"still held by 1 other"* ]]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_TARGET" ]
+    wait "$_bg"
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: absent powercfg fails open with a warning, job still runs" {
+    _make_power_stub
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        TAC_POWER_SCHEME=on TAC_POWERCFG=/nonexistent/powercfg.exe \
+        TAC_POWER_SCHEME_STATE="$POWER_STATE" \
+        "$HJ" --class measure echo ran-anyway
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ran-anyway"* ]]
+    [[ "$output" == *"powercfg.exe unavailable"* ]]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+}
+
+@test "power-scheme: on battery the switch is skipped with a warning, job still runs" {
+    _make_power_stub
+    export STUB_AC=battery
+    _power_run "$HJ" --class measure cat "$ACTIVE_FILE"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"on battery"* ]]
+    [[ "$output" == *"$_POWER_PREV"* ]]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: SIGTERM to the wrapper still restores the previous scheme" {
+    _make_power_stub
+    env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        TAC_POWER_SCHEME=on \
+        TAC_POWERCFG="$BATS_TEST_TMPDIR/powercfg.exe" \
+        TAC_POWERSHELL="$BATS_TEST_TMPDIR/powershell.exe" \
+        TAC_POWER_SCHEME_STATE="$POWER_STATE" \
+        "$HJ" --class measure sleep 30 &
+    local _wrapper=$!
+    local _i
+    for _i in $(seq 1 60); do
+        [[ "$(cat "$ACTIVE_FILE")" == "$_POWER_TARGET" ]] && break
+        sleep 0.1
+    done
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_TARGET" ]
+    kill -TERM "$_wrapper"
+    local _rc=0
+    wait "$_wrapper" || _rc=$?
+    # The forwarded TERM kills the sleep (143); the wrapper reports it and
+    # the restore has still run.
+    [ "$_rc" -eq 143 ]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: serve does not switch (a lane must not pin the scheme)" {
+    _make_power_stub
+    _power_run "$HJ" --class serve cat "$ACTIVE_FILE"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$_POWER_PREV"* ]]
+    [[ "$output" != *"$_POWER_TARGET"* ]]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: TAC_POWER_SCHEME=off opts out even with powercfg present" {
+    _make_power_stub
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        TAC_POWER_SCHEME=off \
+        TAC_POWERCFG="$BATS_TEST_TMPDIR/powercfg.exe" \
+        TAC_POWERSHELL="$BATS_TEST_TMPDIR/powershell.exe" \
+        TAC_POWER_SCHEME_STATE="$POWER_STATE" \
+        "$HJ" --class measure cat "$ACTIVE_FILE"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$_POWER_PREV"* ]]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: already on AlwaysOn-LLM is left exactly as found" {
+    _make_power_stub
+    printf '%s\n' "$_POWER_TARGET" > "$ACTIVE_FILE"
+    _power_run "$HJ" --class batch cat "$ACTIVE_FILE"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$_POWER_TARGET"* ]]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_TARGET" ]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: a leaked switch from a dead holder is healed on the next job" {
+    _make_power_stub
+    # The SIGKILL shape: target still active, state names a dead holder and
+    # the scheme Wayne had before the leak.  The next job must restore THAT
+    # scheme on exit, not record the target as its own previous and leave
+    # the box on AlwaysOn-LLM for ever.
+    printf '%s\n' "$_POWER_TARGET" > "$ACTIVE_FILE"
+    local _dead
+    _dead="$(bash -c 'echo $$')"
+    {
+        printf 'previous=%s\n' "$_POWER_PREV"
+        printf 'target=%s\n' "$_POWER_TARGET"
+        printf 'holder=%s 1\n' "$_dead"
+    } > "$POWER_STATE"
+    _power_run "$HJ" --class measure cat "$ACTIVE_FILE"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"recovering a leaked switch"* ]]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+    [ ! -e "$POWER_STATE" ]
+}
+
+@test "power-scheme: TAC_POWER_SCHEME_GUID overrides name discovery" {
+    _make_power_stub
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        TAC_POWER_SCHEME=on TAC_POWER_SCHEME_GUID="$_POWER_DECOY" \
+        TAC_POWERCFG="$BATS_TEST_TMPDIR/powercfg.exe" \
+        TAC_POWERSHELL="$BATS_TEST_TMPDIR/powershell.exe" \
+        TAC_POWER_SCHEME_STATE="$POWER_STATE" \
+        "$HJ" --class measure cat "$ACTIVE_FILE"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$_POWER_DECOY"* ]]
+    [ "$(cat "$ACTIVE_FILE")" = "$_POWER_PREV" ]
+}
+
+@test "power-scheme: the 11g bench lock takes and releases the same hold" {
+    # 11g is the one measure entry that does not exec bin/heavy-job; if its
+    # hand-rolled lock stops taking the power hold, `model bench` becomes
+    # the one bench Modern Standby can still clamp.  Behaviour of the hold
+    # itself is proven above; this pins the wiring at both ends.
+    grep -q '__bench_power_acquire' "$REPO_ROOT/scripts/11g-llm-bench.sh"
+    grep -q '_tac_power_scheme_acquire' "$REPO_ROOT/scripts/11g-llm-bench.sh"
+    grep -q '_tac_power_scheme_release' "$REPO_ROOT/scripts/11g-llm-bench.sh"
+    grep -q '_tac-power-scheme.sh' "$REPO_ROOT/bin/heavy-job"
 }

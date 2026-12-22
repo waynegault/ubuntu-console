@@ -1,5 +1,20 @@
 #!/usr/bin/env bash
 # heavy-job — serialise the box's HEAVY lane jobs behind classed locks.
+# Version: 1.4.0 (2026-12-22: measure/batch jobs switch the Windows power
+#          scheme to AlwaysOn-LLM for their duration and restore the
+#          previous scheme on exit, via bin/_tac-power-scheme.sh — Modern
+#          Standby clamped the GPU during a Glimmer autotune, and the
+#          scheme's display/sleep-never settings are the defence Wayne
+#          asked to have applied automatically rather than by hand.
+#          Serve does not switch: a long-lived lane would pin AlwaysOn-LLM
+#          and block every overlapping finite job's restore.  Refcounted
+#          across concurrent/nested holders, AC-only, fail-open with a
+#          warning when powercfg.exe or the scheme is unavailable, and
+#          TAC_POWER_SCHEME=off opts out.  Acquired AFTER the heavy locks
+#          (a queued or refused job must not flip the scheme) and released
+#          after the command child exits, so the signal-forwarding path
+#          restores too.  This is also the investigator seam: its entries
+#          reach this file through ~/.local/bin/heavy-job.)
 # Version: 1.3.4 (2026-12-22: a background grandchild inherited the lock
 #          fds through exec "$@" and held both locks after the wrapper
 #          exited — Basalt lane refused on a BUSY serve lock whose holder
@@ -126,6 +141,9 @@
 # ENV
 #   HEAVY_JOB_LOCK        main lock path (default /tmp/heavy-job.lock)
 #   HEAVY_JOB_SERVE_LOCK  serve lock path (default $HEAVY_JOB_LOCK.serve)
+#   TAC_POWER_SCHEME=off  do not switch power schemes for measure/batch
+#                         (see bin/_tac-power-scheme.sh for the full set:
+#                         TAC_POWER_SCHEME_NAME/_GUID/_STATE, TAC_POWERCFG)
 
 set -euo pipefail
 
@@ -142,6 +160,40 @@ warn() { printf '%s\n' "$*" >&2; }
 # usage — print the USAGE block from this file's header.
 usage() {
     sed -n 's/^# \{0,1\}//p' "$0" | sed -n '/^USAGE/,/^$/p'
+}
+
+# The power-scheme helper lives beside this file; resolve through the
+# symlink (~/.local/bin/heavy-job) so the investigator seam finds it too.
+# A missing helper is fail-open with a warning, never a refused job: this
+# wrapper may be copied alone, and serialisation must not depend on it.
+_POWER_HELPER="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_tac-power-scheme.sh"
+if [[ -r "$_POWER_HELPER" ]]; then
+    # shellcheck source=bin/_tac-power-scheme.sh
+    source "$_POWER_HELPER"
+fi
+
+# power_acquire — switch to AlwaysOn-LLM for a finite (measure/batch) job.
+# Serve never acquires (a long-lived lane would pin the scheme and block
+# overlapping jobs' restores; see the helper header).  Nested calls that
+# take a missing lock DO acquire a second reference; pure pass-through
+# nesting execs before reaching here, under an ancestor that already holds
+# one.  Always returns 0: the helper is fail-open by contract.
+power_acquire() {
+    [[ "$CLASS" == "serve" ]] && return 0
+    if declare -F _tac_power_scheme_acquire >/dev/null; then
+        _tac_power_scheme_acquire
+    else
+        warn "heavy-job: $_POWER_HELPER missing — running without the power-scheme switch"
+    fi
+}
+
+# power_release — drop this wrapper's power-scheme hold; the last holder
+# out restores the previous scheme.  Idempotent and always returns 0, so
+# it can sit on every exit path after power_acquire.
+power_release() {
+    if declare -F _tac_power_scheme_release >/dev/null; then
+        _tac_power_scheme_release
+    fi
 }
 
 while (( $# )); do
@@ -354,6 +406,10 @@ if [[ "$HELD" == "batch" || "$HELD" == "serve" ]] && [[ "$HELD" != "$CLASS" ]]; 
     EXPORT_HELD="measure"
 fi
 export HEAVY_JOB_HELD="$EXPORT_HELD"
+# Locks held, command about to run: now switch the power scheme.  Earlier
+# would flip it for a job still queued behind (or refused by) another
+# holder; later would race the command's first GPU work.
+power_acquire
 # Run the command as a child with the lock fds CLOSED (1.3.4): exec "$@"
 # handed them to the command, whose background children inherited them
 # and held the locks past the wrapper's exit.  This wrapper stays alive
@@ -380,6 +436,9 @@ while :; do
     # swallow-ok: kill -0 failing is the answer — the child is reaped
     kill -0 "$CHILD" 2>/dev/null || break
 done
+# The child has exited (including via a forwarded INT/TERM/HUP): restore
+# the previous power scheme if this was the last holder.
+power_release
 exit "$STATUS"
 
 # end of file

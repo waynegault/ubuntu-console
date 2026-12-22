@@ -1,7 +1,21 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 20
+# Module Version: 21
+#   v21 (2026-12-22): the hand-rolled measure lock also takes the
+#     power-scheme hold (bin/_tac-power-scheme.sh): AlwaysOn-LLM for the
+#     bench's duration, previous scheme restored on release, refcounted
+#     against concurrent/nested heavy-job holders.  This bench is the one
+#     measure entry that does not exec bin/heavy-job, so without this it
+#     would be the one bench Modern Standby could still clamp.  Acquired
+#     only when this bench takes (or completes) the measure locks — a
+#     pass-through inside a measure session rides the ancestor's hold —
+#     and released at the top of __bench_heavy_lock_release, which every
+#     cleanup path already calls.  Fail-open and TAC_POWER_SCHEME=off
+#     behave as they do under heavy-job.  Also fixes two pre-existing
+#     `exec {fd}>&- 2>/dev/null` sites in this file: an exec redirection
+#     persists in the calling shell, so each bench left the interactive
+#     shell's stderr pointing at /dev/null; the group form restores it.
 #   v20 (2026-12-21): the privileged VRAM clear honours the HERMETIC seam.  All four
 #     `sudo -n clear_vram.sh` sites ran in a HERMETIC bench, which stubs the server and the smi
 #     because there is no VRAM to reclaim.  Measured on the XPS: one call takes 22.1 s and a row
@@ -356,8 +370,18 @@ function __bench_heavy_lock_acquire() {
     local _wait="${LLM_BENCH_HEAVY_LOCK_WAIT_SECONDS:-120}"
     local _held="${HEAVY_JOB_HELD:-}"
     [[ "$_held" == "1" ]] && _held="measure"
-    if [[ "$_held" == "measure" ]] || ! command -v flock >/dev/null 2>&1
+    if [[ "$_held" == "measure" ]]
     then
+        # Pass-through: the ancestor measure session holds the locks and
+        # the power-scheme reference; acquiring here would double-count a
+        # hold this shell does not own the release of.
+        return 0
+    fi
+    if ! command -v flock >/dev/null 2>&1
+    then
+        # No flock: the bench runs unlocked (the pre-existing behaviour),
+        # but the power-scheme hold does not depend on flock, so take it.
+        __bench_power_acquire
         return 0
     fi
     if [[ "$_held" == "serve" ]]
@@ -410,7 +434,35 @@ function __bench_heavy_lock_acquire() {
     done
     export HEAVY_JOB_HELD=measure
     _bench_acquired_heavy=1
+    # Locks held: switch to AlwaysOn-LLM for the bench (v21).  After the
+    # locks, so a bench refused or queued behind another holder never
+    # flips the scheme; the release rides __bench_heavy_lock_release.
+    __bench_power_acquire
     return 0
+}
+
+# __bench_power_acquire — take the AlwaysOn-LLM power-scheme hold for this
+# bench, sourcing bin/_tac-power-scheme.sh lazily on first use.  Lazy
+# because this module is sourced into interactive shells that may never
+# bench, and fail-open because a missing helper must not refuse a bench:
+# the helper itself warns and returns 0 on every unavailable path.
+function __bench_power_acquire() {
+    if ! declare -F _tac_power_scheme_acquire >/dev/null
+    then
+        local _helper=""
+        _helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/_tac-power-scheme.sh"
+        if [[ -r "$_helper" ]]
+        then
+            # shellcheck source=/dev/null
+            source "$_helper"
+        fi
+    fi
+    if declare -F _tac_power_scheme_acquire >/dev/null
+    then
+        _tac_power_scheme_acquire
+    else
+        __tac_info "Bench" "[power-scheme helper missing — benching without AlwaysOn-LLM]" "$C_Warning"
+    fi
 }
 
 # __bench_heavy_lock_release — release the locks this bench acquired, and
@@ -418,6 +470,14 @@ function __bench_heavy_lock_acquire() {
 # after the bench gives serve back; unsetting would invite a descendant to
 # queue on the main lock that ancestor holds).
 function __bench_heavy_lock_release() {
+    # The power-scheme hold first, and unconditionally: it is idempotent
+    # and keyed to this shell, and the no-flock acquire path took it
+    # without setting _bench_acquired_heavy, so gating it on that flag
+    # would leak the hold (and the scheme) on exactly that path.
+    if declare -F _tac_power_scheme_release >/dev/null
+    then
+        _tac_power_scheme_release
+    fi
     if (( ${_bench_acquired_heavy:-0} == 1 )) || [[ -n "${_bench_heavy_serve_fd:-}" ]]
     then
         local _fd
@@ -427,7 +487,7 @@ function __bench_heavy_lock_release() {
             # swallow-ok: releasing the heavy-job lock; releasing twice is harmless
             flock -u "$_fd" 2>/dev/null || true
             # swallow-ok: closing the heavy-job lock fd; closing twice is harmless
-            exec {_fd}>&- 2>/dev/null || true
+            { exec {_fd}>&-; } 2>/dev/null || true
         done
         _bench_heavy_serve_fd=""
         if [[ -n "${_bench_heavy_prior_held:-}" ]]
@@ -711,7 +771,7 @@ function __model_bench() {
             # swallow-ok: releasing the bench lock; releasing it twice is harmless
             flock -u "$bench_lock_fd" 2>/dev/null || true
             # swallow-ok: closing the bench lock fd; closing it twice is harmless
-            exec {bench_lock_fd}>&- 2>/dev/null || true
+            { exec {bench_lock_fd}>&-; } 2>/dev/null || true
         fi
         rm -f "$bench_lock_file"
         __bench_heavy_lock_release

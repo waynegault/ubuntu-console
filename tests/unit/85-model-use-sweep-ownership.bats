@@ -417,6 +417,10 @@ EOF
     local _lock="$SANDBOX/heavy-job.lock"
     run bash -c '
         export HEAVY_JOB_LOCK="$1"
+        # The measure lock now also takes the AlwaysOn-LLM power-scheme
+        # hold; this case is about the fd, and must not flip the real
+        # box scheme (or add its warnings to the exact output below).
+        export TAC_POWER_SCHEME=off
         unset HEAVY_JOB_HELD
         source "$2/env.sh" >/dev/null
         _bench_heavy_fd=""
