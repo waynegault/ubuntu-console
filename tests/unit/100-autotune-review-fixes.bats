@@ -1093,3 +1093,24 @@ EOF
     [[ "$output" == *"but the draw held within"* ]]
     [[ "$output" != *"memory bus"* ]]
 }
+
+@test "host power evidence strips the powershell CRLF carriage return" {
+    # powershell.exe emits CRLF; read kept the CR at the end of LAST=, so
+    # the terminal returned to column 0 and "; lowest draw 0.5W" overwrote
+    # the line head, leaving "iting Modern Standby..." (ASUS 2026-12-22).
+    local fn="$SANDBOX/hostpower.sh" ps="$SANDBOX/powershell.exe"
+    {
+        echo '#!/usr/bin/env bash'
+        echo 'printf "S0=2\r\nLAST=Exiting Modern Standby Reason: Input Touchpad.\r\n"'
+    } > "$ps"
+    chmod +x "$ps"
+    {
+        echo 'warn() { printf "%s\n" "$*" >&2; }'
+        sed -n '/^__autotune_host_power_evidence()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh"
+        echo '__autotune_host_power_evidence'
+    } > "$fn"
+    run env TAC_POWERSHELL_BIN="$ps" STANDBY_KEEPER_LOG="$SANDBOX/absent.log" bash "$fn"
+    [ "$status" -eq 0 ]
+    [[ "$output" == "S0 entries (6h) 2; Exiting Modern Standby Reason: Input Touchpad.; lowest draw unreadable" ]]
+    [[ "$output" != *$'\r'* ]]
+}

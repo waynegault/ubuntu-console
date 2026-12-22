@@ -687,3 +687,22 @@ _hold_class() {
     # inherits the lock fd and would hold it past a kill.
     wait "$flock_pid" 2>/dev/null || true # swallow-ok: reaping the flock holder
 }
+
+@test "heavy-job: a background grandchild cannot hold the locks past the wrapper" {
+    # Measured ASUS 2026-12-22: exec "$@" handed the lock fds to the
+    # command; a background child inherited them and held both locks
+    # after the wrapper exited, so the Basalt lane refused on a BUSY
+    # serve lock naming dead pid 932228.  The wrapper now holds the
+    # locks itself and the command child closes them.
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure bash -c 'sleep 5 & echo started'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"started"* ]]
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class measure --status
+    [[ "$output" == "heavy-job: free"* ]]
+    run timeout 5 env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$HLOCK" \
+        "$HJ" --class serve --timeout 0 echo serve-ran
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"serve-ran"* ]]
+}

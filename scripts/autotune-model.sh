@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 266
+# Module Version: 267
+#   v267 (2026-12-22): host-power line garble was a carriage return, not a
+#     second writer. powershell.exe emits CRLF; read strips the LF and kept
+#     the CR at the end of LAST=, so the terminal returned to column 0 and
+#     "; lowest draw 0.5W" overwrote the line's head, leaving "iting Modern
+#     Standby..." visible (ASUS 2026-12-22; Dell "; unreadable; lowest draw
+#     4.14Wict:"). Strip the trailing CR from every evidence line read.
 #   v266 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v265 (2026-12-21): P1 clock snapshot survives P2's bench. bench_once_multi
 #     deleted /tmp/at-clock-raw-p1-$$ at every launch, so P1 was judged on a
@@ -3672,6 +3678,7 @@ __autotune_host_power_evidence() {
         warn "  host power: no powershell on this box — Modern Standby cannot be ruled out"
     fi
     while IFS= read -r _line; do
+        _line="${_line%$'\r'}"  # powershell CRLF: a kept CR overwrites the line head on the terminal (v267)
         case "$_line" in
             S0=[0-9]*) _s0="${_line#S0=}" ;;
             LAST=*) _last="${_line#LAST=}" ;;

@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # heavy-job — serialise the box's HEAVY lane jobs behind classed locks.
+# Version: 1.3.4 (2026-12-22: a background grandchild inherited the lock
+#          fds through exec "$@" and held both locks after the wrapper
+#          exited — Basalt lane refused on a BUSY serve lock whose holder
+#          record named dead pid 932228 (ASUS autotune 2026-12-22).
+#          The wrapper now stays alive holding the locks, the command
+#          runs as its child with the lock fds closed, and signals are
+#          forwarded; grandchildren inherit nothing to hold.)
 # Version: 1.3.3 (2026-12-21: --timeout 0 on a busy lock could RUN the command.
 #          remaining was DEADLINE - now; with --timeout 0 it reads -1 whenever
 #          the wall-clock second rolls between the two date calls, which was
@@ -73,7 +80,7 @@
 # lock to clean up and no pid file to reconcile.  The lock file's BODY is advisory only — a
 # "last holder" record written for --status — and ownership is decided by the flock, never by
 # that body.  The body PERSISTS after a run by design: `exec "$@"` replaces this shell, so
-# nothing runs afterwards; a non-empty body with a free lock therefore means the last run
+# the wrapper exits with it; a non-empty body with a free lock therefore means the last run
 # finished, and --status says "last holder" rather than implying a live one.
 #
 # NEVER NEST IT INSIDE A JOB THAT HOLDS ANOTHER BOX-WIDE LOCK.  In particular, do not take it
@@ -286,9 +293,11 @@ esac
 # the previous holder.
 DEADLINE=""
 [ -n "$TIMEOUT" ] && DEADLINE=$(( $(date +%s) + TIMEOUT ))
+LOCK_FDS=()
 take_lock() {
     local fd lock="$1" holder remaining acquired=0
-    exec {fd}>>"$lock"  # append: > would truncate the live holder record before flock
+    exec {fd}>>"$lock"
+    LOCK_FDS+=("$fd")  # append: > would truncate the live holder record before flock
     if [ -n "$TIMEOUT" ]; then
         remaining=$(( DEADLINE - $(date +%s) ))
         # --timeout 0 is llm-build's default: try once, do not queue.  An
@@ -345,6 +354,32 @@ if [[ "$HELD" == "batch" || "$HELD" == "serve" ]] && [[ "$HELD" != "$CLASS" ]]; 
     EXPORT_HELD="measure"
 fi
 export HEAVY_JOB_HELD="$EXPORT_HELD"
-exec "$@"
+# Run the command as a child with the lock fds CLOSED (1.3.4): exec "$@"
+# handed them to the command, whose background children inherited them
+# and held the locks past the wrapper's exit.  This wrapper stays alive
+# as the holder — the record's pid is this process — forwards signals,
+# and exits with the command's status.
+(
+    for _fd in "${LOCK_FDS[@]}"; do
+        eval "exec ${_fd}>&-"
+    done
+    exec "$@"
+) &
+CHILD=$!
+# forward_signal — pass a termination signal to the command child.
+forward_signal() {
+    # swallow-ok: child may have just exited; wait below reaps it either way
+    kill -"$1" "$CHILD" 2>/dev/null || true
+}
+trap 'forward_signal INT' INT
+trap 'forward_signal TERM' TERM
+trap 'forward_signal HUP' HUP
+STATUS=0
+while :; do
+    wait "$CHILD" && STATUS=0 || STATUS=$?
+    # swallow-ok: kill -0 failing is the answer — the child is reaped
+    kill -0 "$CHILD" 2>/dev/null || break
+done
+exit "$STATUS"
 
 # end of file
