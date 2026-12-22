@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 60
+# Module Version: 61
+#   v61 (2026-12-22): re-arm clears the stale transient unit first. Measured
+#     18:26 GMT: the fired timer/service was still loaded, so systemd-run
+#     refused 'already loaded or has a fragment file', the service failed and
+#     no restart ever landed. Stop/reset-failed before every arm.
 #   v60 (2026-12-22): the deferred restart timer re-runs the CI wait at FIRE time
 #     (--deferred-restart-arm) instead of calling wsl-restart.sh blind — a job that
 #     started during the deferral would have been cut. Still busy re-arms the timer.
@@ -297,6 +301,15 @@ fi
 # predicate at fire time and waits the same bound; still busy re-arms the timer
 # rather than cutting a job that started during the deferral. Before heavy-job:
 # arming a restart is not a measurement and must not queue behind one.
+# Clear any stale transient arm unit before systemd-run reuses the name: a fired
+# timer (and its failed service) stays loaded, and systemd-run then refuses
+# "already loaded or has a fragment file" (measured 2026-12-22 18:26 GMT).
+_clear_restart_arm_unit() {
+    systemctl --user stop autotune-restart-arm.timer 2>/dev/null || true # swallow-ok: absent is normal
+    systemctl --user reset-failed autotune-restart-arm.timer \
+        autotune-restart-arm.service 2>/dev/null || true # swallow-ok: nothing failed is fine
+}
+
 if [[ "${1:-}" == "--deferred-restart-arm" ]]; then
     _d_tool="${TAC_RESUME_RESTART_TOOL:-${TAC_HARNESS_ORIG_REPO:-$_SCRIPT_REPO}/bin/wsl-restart.sh}"
     _d_self="${TAC_HARNESS_ORIG_REPO:-$_SCRIPT_REPO}/bin/autotune-rows.sh"
@@ -311,6 +324,7 @@ if [[ "${1:-}" == "--deferred-restart-arm" ]]; then
     if _tac_cleanroom_runners_in_flight; then
         _d_retry="${AUTOTUNE_RESTART_RETRY_S:-900}"; [[ "$_d_retry" =~ ^[0-9]+$ ]] || _d_retry=900
         echo "=== deferred restart: queue still busy — re-arming on a ${_d_retry}s timer"
+        _clear_restart_arm_unit
         systemd-run --user --on-active="${_d_retry}s" --unit=autotune-restart-arm --collect \
             --setenv="AUTOTUNE_CI_WAIT_S=$_d_bound" --setenv="AUTOTUNE_CI_POLL_S=$_d_poll" \
             --setenv="AUTOTUNE_RESTART_RETRY_S=$_d_retry" \
@@ -957,6 +971,7 @@ if (( rc == 4 )); then
             _msg="=== restart DEFERRED: the queue is still busy after ${_waited}s"
             _msg+=" — arming it on a ${_retry_s}s timer"
             echo "$_msg" | _log_tee
+            _clear_restart_arm_unit
             systemd-run --user --on-active="${_retry_s}s" --unit=autotune-restart-arm --collect \
                 --setenv="AUTOTUNE_CI_WAIT_S=$_ci_bound" --setenv="AUTOTUNE_CI_POLL_S=$_ci_poll" \
                 --setenv="AUTOTUNE_RESTART_RETRY_S=$_retry_s" \

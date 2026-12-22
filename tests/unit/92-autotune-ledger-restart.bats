@@ -253,6 +253,12 @@ run_scope() {
     [ "$status" -eq 0 ] || { echo "status=$status output=$output"; return 1; }
     grep -q -- '--on-active=120s' "$SYSTEMD_RUN_LOG" \
         || { echo "busy queue did not re-arm: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
+    # v61 falsifier: the stale fired unit must be cleared before systemd-run
+    # reuses the name, or the re-arm refuses "already loaded" (2026-12-22).
+    grep -q -- '--user stop autotune-restart-arm.timer' "$SYSTEMCTL_LOG" \
+        || { echo "stale timer not stopped before re-arm: $(cat "$SYSTEMCTL_LOG")"; return 1; }
+    grep -q -- '--user reset-failed autotune-restart-arm.timer autotune-restart-arm.service' "$SYSTEMCTL_LOG" \
+        || { echo "stale unit not reset-failed before re-arm: $(cat "$SYSTEMCTL_LOG")"; return 1; }
     ! grep -q -- '--restart' "$CALLS" \
         || { echo "restart ran beside a CI job: $(cat "$CALLS")"; return 1; }
 }
