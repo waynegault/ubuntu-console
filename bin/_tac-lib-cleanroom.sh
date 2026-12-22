@@ -6,7 +6,11 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-22): enter preserves runner stops already owed (the CI
+#     gate's local cancel stops a busy runner before clean-room entry;
+#     resetting the record here would strand it stopped), and restore
+#     relaunches unit-less runners the local cancel stopped.
 #   v8 (2026-12-22): measurement-window exit releases the suspend marker
 #     BEFORE clean-room restore restarts tenants. Restore-first was refused
 #     by the lane arbiter (exec-condition skip, systemctl rc 0) and only
@@ -264,7 +268,8 @@ _tac_cleanroom_enter() {
     fi
     _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
     _TAC_CLEANROOM_TENANTS_STOPPED=()
-    _TAC_CLEANROOM_RUNNERS_STOPPED=()
+    # Runner stops already recorded are OWED a restart (the CI gate's
+    # local cancel, before entry): preserve them, never reset the debt.
     _TAC_CLEANROOM_RUNNERS_HELD=()
     _TAC_CLEANROOM_RUNNERS_BUSY=()
     _TAC_CLEANROOM_FLEET_SWITCHED=0
@@ -391,6 +396,7 @@ _tac_cleanroom_restore() {
     if (( ${#_TAC_CLEANROOM_TENANTS_STOPPED[@]} > 0 )); then _owed=1; fi
     if (( ${#_TAC_CLEANROOM_RUNNERS_STOPPED[@]} > 0 )); then _owed=1; fi
     if (( ${#_TAC_CLEANROOM_RUNNERS_HELD[@]} > 0 )); then _owed=1; fi
+    if (( ${#_TAC_CI_RUNNER_DIRS_STOPPED[@]} > 0 )); then _owed=1; fi
     (( _owed == 1 )) || return 0
     # Inherited clean-room: the ancestor owns every hold; releasing here
     # would let queued CI start beside the next row.
@@ -468,6 +474,7 @@ _tac_cleanroom_restore() {
     done
     _TAC_CLEANROOM_RUNNERS_HELD=()
     _TAC_CLEANROOM_RUNNERS_BUSY=()
+    _tac_ci_relaunch_stopped_dirs
     if (( ${_TAC_CLEANROOM_FLEET_SWITCHED:-0} == 1 )); then
         _TAC_CLEANROOM_FLEET_SWITCHED=0
         local _fleet_script="${_TAC_CLEANROOM_REPO:-}/bin/fleet-model.sh"

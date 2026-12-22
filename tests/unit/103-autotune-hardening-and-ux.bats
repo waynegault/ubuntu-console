@@ -742,6 +742,7 @@ STUB
     run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c bash -c '
         source "$1/bin/_tac-bin-lib.sh"
         _tac_cleanroom_runners_in_flight() { return 0; }
+        _tac_ci_cancel_local() { return 1; }
         _tac_ci_busy_runner_detail() { printf "runner pid 999 (/tmp/runner) is executing a job\n"; }
         _tac_ci_gate
     ' _ "$REPO_ROOT"
@@ -749,6 +750,45 @@ STUB
     [[ "$output" == *"gh named no run"* ]] || { echo "out: $output"; return 1; }
     [[ "$output" == *"runner pid 999"* ]] || { echo "out: $output"; return 1; }
     [[ "$output" == *"gh run cancel <run-id>"* ]] || { echo "out: $output"; return 1; }
+}
+
+@test "ci gate: 'c' cancels locally when gh is unauthenticated (2026-12-22)" {
+    # Measured on the ASUS: gh is not logged in, so [c] was offered and
+    # then REFUSED with 'gh named no run'. An offered arm must work: the
+    # busy runner unit is stopped locally, recorded for restore, and the
+    # gate proceeds once idle. Stubbed gh (unauthed) and systemctl: the
+    # real runner is never touched.
+    local _gh="$SANDBOX/stub-gh-unauthed"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+echo "You are not logged into any GitHub hosts." >&2
+exit 1
+STUB
+    chmod +x "$_gh"
+    export STOP_LOG="$BATS_TEST_TMPDIR/stopped.txt"
+    : > "$STOP_LOG"
+    run env TAC_GH_BIN="$_gh" TAC_CI_GATE_CHOICE=c \
+        TAC_CLEANROOM_ALLOW_STOPS=1 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() {
+            printf "%s\n" "$*" >> "$STOP_LOG"
+            case "$*" in *"is-active"*) return 0 ;; *) return 0 ;; esac
+        }
+        _tac_cleanroom_runner_units() { printf "user|github-actions-runner-ubuntu-console.service\n"; }
+        _tac_cleanroom_runner_busy() { return 0; }
+        _tac_cleanroom_runner_pids() { return 0; }
+        _n=0
+        _tac_cleanroom_runners_in_flight() { _n=$((_n + 1)); (( _n == 1 )); }
+        _tac_ci_gate
+        printf "RECORDED=%s\n" "${_TAC_CLEANROOM_RUNNERS_STOPPED[*]}"
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"cancelled locally"* ]] || { echo "out: $output"; return 1; }
+    [[ "$output" != *"REFUSING"* ]] || { echo "out: $output"; return 1; }
+    grep -q "stop github-actions-runner-ubuntu-console.service" "$STOP_LOG" \
+        || { echo "stop not issued: $(cat "$STOP_LOG")"; return 1; }
+    [[ "$output" == *"RECORDED=user|github-actions-runner-ubuntu-console.service"* ]] \
+        || { echo "not recorded for restore: $output"; return 1; }
 }
 
 @test "ci gate: a control sequence before the answer still cancels" {

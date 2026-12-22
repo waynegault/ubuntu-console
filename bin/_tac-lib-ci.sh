@@ -6,7 +6,15 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 22
+# Module Version: 23
+#   v23 (2026-12-22): [c] cancels locally when gh cannot. gh is not
+#     authenticated on the ASUS, so the prompt offered cancel and then
+#     REFUSED with 'gh named no run' — an offered arm that cannot work.
+#     _tac_ci_cancel_local stops the busy runner unit (journalled and
+#     recorded for clean-room restore, like a hold) or TERMs a unit-less
+#     listener/worker (dir recorded for relaunch at restore), so [c]
+#     clears this box and the settle/wait-idle path proceeds. gh stays
+#     first choice when it can name and cancel the run.
 #   v21 (2026-12-20): cancelled-job runner lag drains instead of refusing.
 #     GitHub showed no running/queued run while the local runner still
 #     executed the cancelled job; autotune aborted rc=7 twice. When gh
@@ -668,6 +676,76 @@ _tac_ci_busy_runner_detail() {
 # level so a sourcing caller under `set -u` reads an empty array before the first cancel.
 _TAC_CI_CANCELLED_RUNS=()
 
+_TAC_CI_RUNNER_DIRS_STOPPED=()
+
+# _tac_ci_cancel_local — cancel this box's in-flight CI job without gh:
+# stop the busy runner unit, or TERM a unit-less listener and its worker.
+# Every stop is journalled (ci-runner-guard recovery) and recorded for
+# clean-room restore, so the runner comes back after the measurement.
+# Returns 0 when at least one busy runner was stopped.
+_tac_ci_cancel_local() {
+    if ! _tac_cleanroom_stops_allowed; then
+        _tac_cleanroom_warn \
+            "=== local CI cancel refused: stops are not allowed in this context"
+        return 1
+    fi
+    local _scope _r _pid _dir _child _stopped=0
+    while IFS='|' read -r _scope _r; do
+        [[ -n "$_r" ]] || continue
+        # swallow-ok: an inactive unit has no job to cancel
+        _tac_cleanroom_runner_ctl "$_scope" is-active --quiet "$_r" 2>/dev/null || continue
+        _tac_cleanroom_runner_busy "$_r" "$_scope" || continue
+        _tac_cleanroom_msg "clean-room: runner-hold-request $_r pid=$$ ts=$(date +%s)"
+        # swallow-ok: a failed stop is warned on the else branch below
+        if _tac_cleanroom_runner_ctl "$_scope" stop "$_r" >/dev/null 2>&1; then
+            _TAC_CLEANROOM_RUNNERS_STOPPED+=("$_scope|$_r")
+            _stopped=$(( _stopped + 1 ))
+            _tac_cleanroom_msg \
+                "=== CI cancelled locally on your choice: stopped runner unit $_r" \
+                "($_scope scope; it restarts at clean-room restore)"
+        else
+            _tac_cleanroom_warn "=== FAILED to stop busy runner unit $_r locally"
+        fi
+    done < <(_tac_cleanroom_runner_units)
+    while IFS='|' read -r _pid _dir; do
+        [[ "${_pid:-}" =~ ^[0-9]+$ ]] || continue
+        _tac_cleanroom_runner_busy_dir "$_dir" || continue
+        # Unit-less runner: TERM the worker(s) first, then the listener,
+        # so the job dies with its supervisor rather than orphaning.
+        # swallow-ok: pgrep exit 1 means no worker children; listener TERM still applies
+        for _child in $(pgrep -P "$_pid" 2>/dev/null); do
+            # swallow-ok: a worker that already exited is the state sought
+            kill -TERM "$_child" 2>/dev/null || true
+        done
+        # swallow-ok: a listener that already exited is the state sought
+        if kill -TERM "$_pid" 2>/dev/null; then
+            _TAC_CI_RUNNER_DIRS_STOPPED+=("$_dir")
+            _stopped=$(( _stopped + 1 ))
+            _tac_cleanroom_msg \
+                "=== CI cancelled locally on your choice: stopped runner pid $_pid" \
+                "($_dir; it relaunches at clean-room restore)"
+        fi
+    done < <(_tac_cleanroom_runner_pids)
+    (( _stopped > 0 ))
+}
+
+# _tac_ci_relaunch_stopped_dirs — bring back unit-less runners the local
+# cancel stopped. Called from clean-room restore; clears the record.
+_tac_ci_relaunch_stopped_dirs() {
+    local _rdir
+    for _rdir in "${_TAC_CI_RUNNER_DIRS_STOPPED[@]:-}"; do
+        [[ -n "$_rdir" ]] || continue
+        if [[ -x "$_rdir/run.sh" ]]; then
+            ( setsid "$_rdir/run.sh" >/dev/null 2>&1 </dev/null & )
+            _tac_cleanroom_msg "clean-room: relaunched unit-less runner $_rdir"
+        else
+            _tac_cleanroom_warn \
+                "clean-room: FAILED to relaunch runner $_rdir - start $_rdir/run.sh by hand"
+        fi
+    done
+    _TAC_CI_RUNNER_DIRS_STOPPED=()
+}
+
 # _tac_ci_cancel_in_flight — cancel the CI runs in flight on this repo/box, and say which.
 #
 # Only ever reached from _tac_ci_gate's explicit "c" choice: cancelling a peer's job is a
@@ -683,12 +761,22 @@ _tac_ci_cancel_in_flight() {
     if ! command -v "$_gh" >/dev/null 2>&1
     then
         _tac_cleanroom_warn \
-            "=== cannot cancel CI: $_gh is not on PATH — REFUSING rather than measuring beside it"
+            "=== $_gh is not on PATH — cancelling this box's CI job locally instead"
+        _tac_ci_cancel_local && return 0
+        _tac_cleanroom_warn \
+            "=== local cancel stopped no busy runner — REFUSING rather than measuring beside it"
         return 1
     fi
     _ids="$(_tac_ci_runs_running_jobs "$_gh")" || _ids=""
     if [[ -z "$_ids" ]]
     then
+        # gh unauthenticated/offline names no run (measured 2026-12-22 on
+        # the ASUS: 'You are not logged into any GitHub hosts'). The [c]
+        # arm was offered, so it must work: cancel locally, and only
+        # refuse when no busy runner could be stopped either.
+        _tac_cleanroom_warn \
+            "=== gh named no run (unauthenticated or offline?) — cancelling locally"
+        _tac_ci_cancel_local && return 0
         _tac_cleanroom_warn \
             "=== CI reads in flight on this box but gh named no run — REFUSING; cancel it by hand."
         local _detail=""
@@ -721,6 +809,9 @@ _tac_ci_cancel_in_flight() {
         fi
     done <<< "$_ids"
     (( _cancelled > 0 )) && return 0
+    _tac_cleanroom_warn \
+        "=== gh cancelled nothing on this box — cancelling locally instead"
+    _tac_ci_cancel_local && return 0
     _tac_cleanroom_warn \
         "=== CI reads in flight on this box but no matching run was cancelled — REFUSING;" \
         "the run(s) holding it were named above; stop one with: gh run cancel <run-id>"

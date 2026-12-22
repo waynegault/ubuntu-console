@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 236
+# Module Version: 237
+#   v237 (2026-12-22): model use Basalt output tidied. The lane launch
+#     leaked raw job-control lines into Wayne's shell ('[1] <pid>' and
+#     '[1]+ Done setsid ...' with the full command); launching from a
+#     subshell keeps the job out of the interactive shell's table. The
+#     load wait now prints a clean heartbeat (elapsed, health percent
+#     when the engine reports one) instead of silence, then the final
+#     active line. Falsifier in tests/unit/111-basalt-model.bats.
 #   v236 (2026-12-22): restore report witnesses /health, not just a
 #     listening port: acceptance run 1 printed 'production lane serving'
 #     while 18091 answered 503 Loading model for over two minutes. A
@@ -1758,6 +1765,19 @@ function __model_basalt_already_active() {
     return 1
 }
 
+# __model_basalt_health_percent — load percent the engine reports on
+# /health while loading, or empty when it reports none (percent is null
+# once loaded, and absent before the server binds).
+function __model_basalt_health_percent() {
+    local _health="" _pct=""
+    # swallow-ok: no health answer yet means no percent to report
+    _health=$(curl -s --max-time 1 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
+    _pct=$(printf '%s' "$_health" \
+        | sed -n 's/.*"percent"[[:space:]]*:[[:space:]]*\([0-9][0-9.]*\).*/\1/p')
+    [[ -n "$_pct" ]] && printf '%s\n' "$_pct"
+    return 0
+}
+
 # __model_use_basalt — serve the resolved Basalt row through bin/basalt-lane.sh.
 # Uses dynamic scope from __model_use: num, name, file, ctx.  Validation runs
 # before the active pointer or any lane is touched, so a refusal leaves the
@@ -1808,11 +1828,16 @@ function __model_use_basalt() {
     # heavy-job wrapper was orphaned.  The session leader writes its OWN
     # pid, then execs the lane (same pid, group == pid for stop/timeout).
     rm -f "$(__model_basalt_lane_pid_file)"
-    setsid "${BASH:-bash}" -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
+    # Launch from a SUBSHELL: a background job started directly in an
+    # interactive shell leaks job-control lines ('[1] <pid>', then
+    # '[1]+ Done setsid ...' with the full command) into model use
+    # output. The subshell owns the job and exits at once; the lane is
+    # setsid-detached either way, and the pid file names it.
+    ( setsid "${BASH:-bash}" -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
         _ "$(__model_basalt_lane_pid_file)" "${_lane_cmd[@]}" \
         --pack "$LLAMA_MODEL_DIR/$file" \
         --serve --port "${BASALT_PORT:-18095}" --ctx "$_ctx" \
-        --kv "${BASALT_KV:-$(__model_basalt_row_kv "$file")}" >> "$_log" 2>&1 </dev/null &
+        --kv "${BASALT_KV:-$(__model_basalt_row_kv "$file")}" >> "$_log" 2>&1 </dev/null & )
     local _pid="" _pw=0
     while (( _pw < 50 ))
     do
@@ -1822,7 +1847,9 @@ function __model_use_basalt() {
     done
     # swallow-ok: a missing pid file reads empty and the wait below ends on it
     read -r _pid < "$(__model_basalt_lane_pid_file)" 2>/dev/null || _pid="" # swallow-ok: see note above
-    [[ "$_pid" =~ ^[0-9]+$ ]] || _pid=$!
+    # No $! fallback: the launch subshell is gone by design, so the pid
+    # file is the only name the lane has. Empty ends the wait below.
+    [[ "$_pid" =~ ^[0-9]+$ ]] || _pid=""
 
     local _bound="${BASALT_LOAD_TIMEOUT_S:-240}" _poll="${BASALT_HEALTH_POLL_S:-1}" _waited=0
     [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=240
@@ -1845,9 +1872,18 @@ function __model_use_basalt() {
             return 0
         fi
         # swallow-ok: a dead lane pid ends the wait; the log tail below names why
-        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
+        if [[ -z "$_pid" ]] || ! kill -0 "$_pid" 2>/dev/null; then break; fi
         sleep "$_poll"
         ((++_waited))
+        local _heartbeat="${BASALT_LOAD_HEARTBEAT_S:-10}"
+        [[ "$_heartbeat" =~ ^[0-9]+$ ]] && (( _heartbeat > 0 )) || _heartbeat=10
+        if (( _waited % _heartbeat == 0 )); then
+            local _pct="" _progress="[loading #${num} ${name} — ${_waited}s"
+            _pct=$(__model_basalt_health_percent)
+            [[ -n "$_pct" ]] && _progress+=", ${_pct}%"
+            _progress+="]"
+            __tac_info "Basalt" "$_progress" "$C_Dim"
+        fi
     done
     local _lock_note=""
     # Diagnostic only, not a measurement entry point: inside any heavy

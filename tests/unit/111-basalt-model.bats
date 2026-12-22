@@ -852,6 +852,62 @@ PY
         || { echo "default mark lost when nothing loaded: $output"; return 1; }
 }
 
+@test "basalt: model use output has no job-control leakage, shows heartbeat" {
+    # Wayne, 2026-12-22: model use 6 worked but raw setsid job-control
+    # lines leaked into his interactive shell ('[1] <pid>', '[1]+ Done
+    # setsid ...' with the full command). Catches: launching the lane as
+    # a direct background job of the interactive shell, and a silent
+    # load wait. Driven through a real interactive bash so job control
+    # is actually on; the lane stub is delayed so the heartbeat fires.
+    __model_scan >/dev/null
+    local n; n="$(basalt_num)"
+    local slow_lane="$TMP/slow-lane.sh"
+    cat > "$slow_lane" <<STUB
+#!/usr/bin/env bash
+sleep 3
+exec "$BASALT_LANE_BIN" "\$@"
+STUB
+    chmod +x "$slow_lane"
+    export BASALT_LANE_BIN="$slow_lane"
+    export BASALT_LOAD_HEARTBEAT_S=1
+    run bash --rcfile /dev/null -i -c '
+        source "$1/scripts/01-constants.sh"
+        source "$1/scripts/11a-llm-registry.sh"
+        source "$1/scripts/03-design-tokens.sh"
+        source "$1/scripts/05-ui-engine.sh"
+        source "$1/scripts/_startup-env.sh"
+        source "$1/scripts/prompt-sets.sh"
+        source "$1/scripts/11c-llm-server.sh"
+        source "$1/scripts/11d-llm-gpu.sh"
+        source "$1/scripts/11e-llm-model.sh"
+        # 01-constants re-derives these from the sandbox HOME; point them
+        # back at the test registry/store the parent scan wrote.
+        export LLM_REGISTRY="$3/models.conf"
+        export LLAMA_MODEL_DIR="$3/active"
+        export LLAMA_DRIVE_ROOT="$3"
+        export LLM_STATE_DIR="$3/state"
+        export TAC_STATE_DIR="$3/tac-state"
+        export ACTIVE_LLM_FILE="$3/active_llm"
+        export LLM_DEFAULT_FILE="$3/default_model.conf"
+        __llm_server_running() { return 1; }
+        __test_port() { return 1; }
+        __model_use "$2"
+        sleep 1
+        echo USE-DONE
+    ' _ "$REPO_ROOT" "$n" "$TMP"
+    [ "$status" -eq 0 ] || { echo "interactive model use failed: $output"; return 1; }
+    [[ "$output" == *"is the active model"* ]] \
+        || { echo "final active line missing: $output"; return 1; }
+    [[ "$output" == *"loading #"* ]] \
+        || { echo "loading heartbeat missing: $output"; return 1; }
+    [[ "$output" != *"setsid"* ]] \
+        || { echo "setsid command leaked into output: $output"; return 1; }
+    ! grep -qE '^\[[0-9]+\][+-]? ' <<< "$output" \
+        || { echo "job-control line leaked into output: $output"; return 1; }
+    run __model_stop
+    [ "$status" -eq 0 ]
+}
+
 @test "basalt: a stop clears a server the pid file does not name, and names it" {
     # Measured 2026-12-22 on the ASUS: `model use 6` printed "stopping the
     # Basalt lane (pid 2845363)" while the server answering on 18095 was pid
