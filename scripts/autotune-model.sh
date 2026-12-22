@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 268
+# Module Version: 269
+#   v269 (2026-12-22): mmproj detection uses the serve builder's candidate
+#     list (__model_mmproj_candidates, 11e v238), so a projector in a
+#     sibling quant directory (Nemotron VL: Q8_0/ beside Q4_0/ weights)
+#     is measured with the same projector serve launches.  The local
+#     same-directory glob remains only for a standalone run with no
+#     console sourced.
 #   v268 (2026-12-22): Nightly e2e clean-certification row stamped INDICATIVE
 #     (run 50963414016). The hermetic sandbox stubbed smi/server/pgrep but the
 #     contention verdict read the REAL /proc/loadavg and /proc/pressure/cpu,
@@ -2130,25 +2136,25 @@ if [[ -z "${_AT_WINDOW_USER_SET:-}" ]] && (( MODEL_MB >= 40960 )); then
     (( _scaled_window > AT_WINDOW_S )) && AT_WINDOW_S="$_scaled_window"
 fi
 
-# _detect_mmproj_flag — detect compatible sibling mmproj*.gguf for VL models.
+# _detect_mmproj_flag — detect a compatible mmproj*.gguf for VL models.
 _detect_mmproj_flag() {
     BENCH_MMPROJ_FLAG=()
-    local _mmproj="${LLAMA_MMPROJ:-}" _mmdir _cand
+    local _mmproj="${LLAMA_MMPROJ:-}" _cand
     if [[ -z "$_mmproj" ]]; then
-        _mmdir="$(dirname "$MODEL_PATH")"
-        # Model-specific first, generic last — the serve builder's order.
-        # Generic-first certified with a different projector than serve
-        # launched in a shared directory.
-        local -a _mm_specific=() _mm_generic=()
-        for _cand in "$_mmdir"/*mmproj*.gguf; do
-            [[ -f "$_cand" ]] || continue
-            if [[ "${_cand##*/}" =~ ^mmproj-(BF16|F16|F32)\.gguf$ ]]; then
-                _mm_generic+=("$_cand")
-            else
-                _mm_specific+=("$_cand")
-            fi
-        done
-        for _cand in "${_mm_specific[@]}" "${_mm_generic[@]}"; do
+        # The serve builder's candidate list, in its order: beside the
+        # weights and in sibling quant directories, model-named before
+        # generic.  Generic-first certified with a different projector
+        # than serve launched in a shared directory, and a same-directory
+        # search missed a mixed-quant VL pair's projector entirely.
+        local -a _mm_ordered=()
+        if declare -F __model_mmproj_candidates >/dev/null 2>&1; then
+            mapfile -t _mm_ordered < <(__model_mmproj_candidates "$MODEL_PATH")
+        else
+            for _cand in "$(dirname "$MODEL_PATH")"/*mmproj*.gguf; do
+                [[ -f "$_cand" ]] && _mm_ordered+=("$_cand")
+            done
+        fi
+        for _cand in "${_mm_ordered[@]}"; do
             if [[ -f "$_cand" ]] && {
                 ! declare -F __model_mmproj_compatible >/dev/null 2>&1 \
                 || __model_mmproj_compatible "$MODEL_PATH" "$_cand"

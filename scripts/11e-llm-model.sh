@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 237
+# Module Version: 238
+#   v238 (2026-12-22): mmproj discovery follows the store layout.  The
+#     convention is <model>/<QUANT>/ and a mixed-quant download is refused,
+#     so a VL pair lands in two quant directories (Nemotron 3.5 Super VL:
+#     weights in Q4_0/, mmproj-...-Q8_0.gguf in Q8_0/); the same-directory
+#     search launched that row with no projector, only the vision warning.
+#     __model_mmproj_candidates also tries the model directory and its
+#     sibling quant directories, ascending only from a quant-named
+#     directory so a flat row never borrows another model's projector.
+#     Falsifiers in tests/unit/90-model-mmproj.bats (real captured
+#     nemotron_h_moe/clip metadata, projection_dim = embedding = 4096).
 #   v237 (2026-12-22): model use Basalt output tidied. The lane launch
 #     leaked raw job-control lines into Wayne's shell ('[1] <pid>' and
 #     '[1]+ Done setsid ...' with the full command); launching from a
@@ -1018,7 +1028,8 @@
 # @uses: llm-runtime
 # @exports: model, __model_scan, __model_list, __model_default, __model_use,
 #   __model_stop, __model_doctor, __model_recommend,
-#   __model_download, __model_register_trained, __model_split_shards_missing
+#   __model_download, __model_register_trained, __model_split_shards_missing,
+#   __model_mmproj_candidates
 
 # Idempotent include guard: sub-modules are sourced both by their thin
 # loader and directly by the profile/env loaders, so run the body once.
@@ -4799,6 +4810,91 @@ function __model_use_fit_preflight() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_mmproj_candidates <model_path> — projector candidates in the order
+# the launcher should try them, one per line.
+#
+# Beside the weights is only ONE of the places a projector lands.  The store
+# convention is <model>/<QUANT>/ (tools/hf_local.py) and a mixed-quant
+# download is refused, so a VL pair whose projector is a different quant
+# from its weights lands in a SIBLING quant directory — measured 2026-12-22:
+# NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf in Q4_0/ and
+# mmproj-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q8_0.gguf in Q8_0/, and a
+# same-directory search launched that row with no projector at all.
+#
+# Ascending is licensed by the quant-directory shape alone: only when the
+# model's own directory names a quant (Q4_0, UD-Q8_K_XL, BF16 — the token
+# hf_local derives) is its parent a model directory whose other quant
+# subdirectories belong to this model.  A flat row's parent is the store
+# root, and so is a plain model directory's; their siblings are other
+# models, and a projector found there must never attach here.
+#
+# Order: a MODEL-NAMED projector (mmproj-<model>-<quant>.gguf) before a
+# GENERIC one (mmproj-BF16.gguf / mmproj-Q8_0.gguf names no model, and in a
+# shared store may belong to another row), beside the weights before a
+# sibling directory within each.  Compatibility still decides admission.
+# ---------------------------------------------------------------------------
+function __model_mmproj_candidates() {
+    local _dir _parent _sub _cand _cb _quant_re
+    local -a _far_dirs=()
+    local -a _near_specific=() _far_specific=() _near_generic=() _far_generic=()
+    _dir="$(dirname "$1")"
+    _quant_re='^([Uu][Dd]-)?([Ii][Qq]|[Qq])[0-9]+(_[A-Za-z0-9]+)*$'
+    _quant_re+='|^([Bb][Ff]16|[Ff]16|[Ff]32)(_[A-Za-z0-9]+)*$'
+    _quant_re+='|^([Mm][Xx][Ff][Pp]4|[Nn][Vv][Ff][Pp]4|[Ff][Pp]8)(_[A-Za-z0-9]+)*$'
+    if [[ "${_dir##*/}" =~ $_quant_re ]]
+    then
+        _parent="$(dirname "$_dir")"
+        _far_dirs+=("$_parent")
+        for _sub in "$_parent"/*/
+        do
+            [[ -d "$_sub" ]] || continue
+            [[ "${_sub%/}" == "$_dir" ]] && continue
+            # Sibling QUANT directories only: a plain subdirectory of the
+            # model directory is not a download destination this pair
+            # could have landed in.
+            _cb="${_sub%/}"
+            [[ "${_cb##*/}" =~ $_quant_re ]] || continue
+            _far_dirs+=("${_sub%/}")
+        done
+    fi
+    for _cand in "$_dir"/*mmproj*.gguf
+    do
+        [[ -f "$_cand" ]] || continue
+        _cb="${_cand##*/}"
+        # Generic is matched on the LOWERCASED basename: the store's own
+        # generic files are spelled mmproj-BF16.gguf / mmproj-F16.gguf and
+        # =~ is case-sensitive, so an uppercase pattern classified them as
+        # model-specific and the ordering did nothing (90-model-mmproj).
+        if [[ "${_cb,,}" =~ ^mmproj-(bf16|f16|f32|q[0-9][^/-]*)\.gguf$ ]]
+        then
+            _near_generic+=("$_cand")
+        else
+            _near_specific+=("$_cand")
+        fi
+    done
+    for _sub in "${_far_dirs[@]}"
+    do
+        for _cand in "$_sub"/*mmproj*.gguf
+        do
+            [[ -f "$_cand" ]] || continue
+            _cb="${_cand##*/}"
+            if [[ "${_cb,,}" =~ ^mmproj-(bf16|f16|f32|q[0-9][^/-]*)\.gguf$ ]]
+            then
+                _far_generic+=("$_cand")
+            else
+                _far_specific+=("$_cand")
+            fi
+        done
+    done
+    if (( ${#_near_specific[@]} + ${#_far_specific[@]} \
+          + ${#_near_generic[@]} + ${#_far_generic[@]} > 0 ))
+    then
+        printf '%s\n' "${_near_specific[@]}" "${_far_specific[@]}" \
+            "${_near_generic[@]}" "${_far_generic[@]}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # __model_mmproj_compatible
 # @description Verify a sibling mmproj*.gguf matches the target model GGUF
 #   by projection_dim vs embedding_length and general.basename/name when both
@@ -4906,42 +5002,19 @@ function __model_use_build_command() {
         cmd+=("--model" "$model_path" "--port" "$LLM_PORT" "--host" "127.0.0.1")
         # Multimodal projector (v106).  A vision row launched without one is HEALTHY
         # and answers text while every image request fails, so the failure is silent.
-        # The download places mmproj*.gguf beside the weights; LLAMA_MMPROJ names
-        # another file deliberately.  Bench mode passes neither, because the autotune
-        # certifies an argv without a projector and this builder must reproduce it.
+        # Candidates come from __model_mmproj_candidates: beside the weights, and —
+        # for a <model>/<QUANT>/ row — the model directory and its sibling quant
+        # directories, where a mixed-quant VL pair's projector actually lands.
+        # LLAMA_MMPROJ names another file deliberately.  Bench mode passes neither,
+        # because the autotune certifies an argv without a projector and this
+        # builder must reproduce it.
         if [[ -z "${__BENCH_MODE:-}" ]]
         then
-            local _mmproj="${LLAMA_MMPROJ:-}" _mmdir _cand _vision_like=0
+            local _mmproj="${LLAMA_MMPROJ:-}" _cand _vision_like=0
             if [[ -z "$_mmproj" ]]
             then
-                _mmdir="$(dirname "$model_path")"
-                # A MODEL-NAMED projector wins over a GENERIC one.  The store is shared, so
-                # `mmproj-BF16.gguf` / `mmproj-F16.gguf` name no model at all and were tried
-                # FIRST for every row: the 931 MB `mmproj-BF16.gguf` sat ahead of every
-                # sibling, and a candidate the compatibility check cannot parse reads as
-                # compatible, so a generic projector could be attached to a model it was
-                # never built for — /health and text completions still answer, and only an
-                # image request fails.  `mmproj-<quant>.gguf` is the generic form;
-                # `mmproj-<model>-<quant>.gguf` is model-specific and goes first.
-                local -a _mm_specific=() _mm_generic=() _mm_ordered=()
-                local _mm_cb
-                for _cand in "$_mmdir"/*mmproj*.gguf
-                do
-                    [[ -f "$_cand" ]] || continue
-                    # Match on the LOWERCASED basename: the store's own generic files are
-                    # spelled `mmproj-BF16.gguf` / `mmproj-F16.gguf`, and `=~` is
-                    # case-sensitive, so an uppercase pattern here classified them as
-                    # model-specific and the ordering above did nothing (measured: the
-                    # new case in 90-model-mmproj.bats failed with mmproj-BF16.gguf chosen).
-                    _mm_cb="${_cand##*/}"
-                    if [[ "${_mm_cb,,}" =~ ^mmproj-(bf16|f16|f32|q[0-9][^/-]*)\.gguf$ ]]
-                    then
-                        _mm_generic+=("$_cand")
-                    else
-                        _mm_specific+=("$_cand")
-                    fi
-                done
-                _mm_ordered=("${_mm_specific[@]}" "${_mm_generic[@]}")
+                local -a _mm_ordered=()
+                mapfile -t _mm_ordered < <(__model_mmproj_candidates "$model_path")
                 for _cand in "${_mm_ordered[@]}"
                 do
                     if [[ -f "$_cand" ]] && {
@@ -4996,9 +5069,10 @@ function __model_use_build_command() {
                 if (( _vision_like ))
                 then
                     local _vis_msg
-                    _vis_msg="[this row reads as a vision model but no mmproj*.gguf sits"
-                    _vis_msg+=" beside it - image input will fail; place mmproj-F16.gguf"
-                    _vis_msg+=" beside the model or set LLAMA_MMPROJ]"
+                    _vis_msg="[this row reads as a vision model but no mmproj*.gguf was"
+                    _vis_msg+=" found beside it or in a sibling quant directory - image"
+                    _vis_msg+=" input will fail; place mmproj-F16.gguf beside the model"
+                    _vis_msg+=" or set LLAMA_MMPROJ]"
                     __tac_info "Warning" "$_vis_msg" "$C_Warning"
                 fi
             fi

@@ -68,8 +68,10 @@ teardown() {
 _build() {
     local _dir="$1" _arch="$2" _bench="${3:-}" _mmproj="${4:-}" \
           _model_name="${5:-model.gguf}"
-    awk '/^function __model_mmproj_compatible\(\)/,/^}/' "$LAUNCHER" \
+    awk '/^function __model_mmproj_candidates\(\)/,/^}/' "$LAUNCHER" \
         > "$SANDBOX/builder.sh"
+    awk '/^function __model_mmproj_compatible\(\)/,/^}/' "$LAUNCHER" \
+        >> "$SANDBOX/builder.sh"
     awk '/^function __model_use_build_command\(\)/,/^}/' "$LAUNCHER" \
         >> "$SANDBOX/builder.sh"
     grep -q -- '--mmproj' "$SANDBOX/builder.sh" \
@@ -289,6 +291,82 @@ PY
     [[ "$status" -eq 0 ]]
     _has_flag_value "$output" "--mmproj" "$SANDBOX/shared/mmproj-BF16.gguf" \
         || { echo "matching projector was not attached to Qwen3.8-27B; argv:"; printf '%s\n' "$output"; return 1; }
+}
+
+@test "mmproj: a projector in a sibling quant directory is passed as --mmproj" {
+    # Criterion: the store convention is <model>/<QUANT>/ (tools/hf_local.py) and a
+    # mixed-quant download is refused, so a VL pair lands in TWO quant directories:
+    # measured 2026-12-22, NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf in Q4_0/
+    # and mmproj-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q8_0.gguf in Q8_0/.  A
+    # same-directory-only search launched that row with NO projector and only the
+    # vision warning.  Fixture metadata is captured from those two real files
+    # (arch nemotron_h_moe / clip, embedding_length = projection_dim = 4096, the
+    # same general.name on both, projector_type nemotron_omni), so the shipped
+    # compatibility check is what admits the sibling, not a stub pass-through.
+    mkdir -p "$SANDBOX/nemotron/Q4_0" "$SANDBOX/nemotron/Q8_0"
+    PY="$(_py)" || { echo "FAIL: no usable python3 to build the fixture"; return 1; }
+    "$PY" - "$SANDBOX/nemotron" <<'PYEOF'
+import struct, sys
+from pathlib import Path
+
+def write_gguf(path, kvs):
+    buf = bytearray()
+    buf += b"GGUF" + struct.pack("<IQQ", 3, 0, len(kvs))
+    def pstr(s):
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+    for k, vt, v in kvs:
+        buf += pstr(k) + struct.pack("<I", vt)
+        if vt == 8:
+            buf += pstr(v)
+        elif vt == 4:
+            buf += struct.pack("<I", v)
+    Path(path).write_bytes(bytes(buf))
+
+d = Path(sys.argv[1])
+write_gguf(d / "Q4_0" / "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf", [
+    ("general.architecture", 8, "nemotron_h_moe"),
+    ("general.type", 8, "model"),
+    ("general.name", 8, "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B"),
+    ("nemotron_h_moe.block_count", 4, 88),
+    ("nemotron_h_moe.context_length", 4, 1048576),
+    ("nemotron_h_moe.embedding_length", 4, 4096),
+    ("general.file_type", 4, 2),
+])
+write_gguf(d / "Q8_0" / "mmproj-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q8_0.gguf", [
+    ("general.architecture", 8, "clip"),
+    ("general.type", 8, "mmproj"),
+    ("general.name", 8, "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B"),
+    ("general.file_type", 4, 7),
+    ("clip.vision.projection_dim", 4, 4096),
+    ("clip.projector_type", 8, "nemotron_omni"),
+])
+PYEOF
+    run _build nemotron/Q4_0 nemotron_h_moe "" "" \
+        "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf"
+    [[ "$status" -eq 0 ]]
+    _has_flag_value "$output" "--mmproj" \
+        "$SANDBOX/nemotron/Q8_0/mmproj-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q8_0.gguf" \
+        || { echo "the sibling-quant projector was not passed; argv:"; printf '%s\n' "$output"; return 1; }
+    [[ "$(printf '%s\n' "$output" | grep -c -x -- '--mmproj')" -eq 1 ]]
+    [[ "$output" != *"reads as a vision model"* ]] \
+        || { echo "warned about a missing projector it had just attached"; return 1; }
+}
+
+@test "mmproj: a non-quant directory does not ascend to sibling directories" {
+    # The sibling search is licensed by the <model>/<QUANT>/ shape alone.  A model
+    # in a plain directory (muse-glimmer-1.5-30b/, or flat in the store root) has
+    # the STORE as its parent, whose other subdirectories are other models: a
+    # projector found there belongs to one of them and must not attach here.
+    mkdir -p "$SANDBOX/store/modeldir" "$SANDBOX/store/other/Q8_0"
+    : > "$SANDBOX/store/modeldir/Some-VL-Model.gguf"
+    : > "$SANDBOX/store/other/Q8_0/mmproj-Some-VL-Model-Q8_0.gguf"
+    run _build store/modeldir llama "" "" "Some-VL-Model.gguf"
+    [[ "$status" -eq 0 ]]
+    [[ "$output" != *"--mmproj"* ]] \
+        || { echo "a projector from an unrelated sibling attached; argv:"; printf '%s\n' "$output"; return 1; }
+    [[ "$output" == *"reads as a vision model"* ]] \
+        || { echo "the missing projector was silent; argv:"; printf '%s\n' "$output"; return 1; }
 }
 
 # end of file

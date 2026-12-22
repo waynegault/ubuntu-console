@@ -214,7 +214,8 @@ setup() {
 # autotune's in the "bench-mode build omits --cache-ram" case below.
 _build_argv() {
     local _cache_ram="${1:-}" _bench="${2:-}" _port="${3:-18083}" _moe="${4:-}"
-    awk '/^function __model_use_build_command\(\)/,/^}/' "$LAUNCHER" > "$SANDBOX/builder.sh"
+    awk '/^function __model_mmproj_candidates\(\)/,/^}/' "$LAUNCHER" > "$SANDBOX/builder.sh"
+    awk '/^function __model_use_build_command\(\)/,/^}/' "$LAUNCHER" >> "$SANDBOX/builder.sh"
     grep -q -- '--cache-ram' "$SANDBOX/builder.sh" \
         || { echo "FAIL: builder not extracted"; return 1; }
 

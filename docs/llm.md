@@ -334,8 +334,14 @@ answers, text completions work, and every image request fails on its own, so not
 in the lane's state says the projector is missing. `model use` therefore passes a
 projector when one is present:
 
-- `mmproj*.gguf` beside the model is used automatically (`mmproj-F16.gguf`, then
-  `mmproj-BF16.gguf`, then any other `mmproj*.gguf`).
+- `mmproj*.gguf` beside the model is used automatically, model-named
+  (`mmproj-<model>-<quant>.gguf`) before generic (`mmproj-F16.gguf`,
+  `mmproj-BF16.gguf`, `mmproj-Q8_0.gguf`). For a `<model>/<QUANT>/` row the
+  model directory and its sibling quant directories are searched too: a
+  mixed-quant download is refused, so a vision pair lands in two quant
+  directories (Nemotron 3.5 Super VL weights in `Q4_0/`, its projector in
+  `Q8_0/`). A flat row never ascends — its parent is the store root, whose
+  other directories are other models.
 - `LLAMA_MMPROJ=/path/to/mmproj.gguf` names a different file and wins over a sibling.
   A named file that does not exist warns and launches **without** a projector; it does
   not silently substitute the sibling.
