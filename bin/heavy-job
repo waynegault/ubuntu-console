@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # heavy-job — serialise the box's HEAVY lane jobs behind classed locks.
+# Version: 1.3.3 (2026-12-21: --timeout 0 on a busy lock could RUN the command.
+#          remaining was DEADLINE - now; with --timeout 0 it reads -1 whenever
+#          the wall-clock second rolls between the two date calls, which was
+#          also the value the "acquired" sentinel used — so take_lock treated a
+#          busy lock as held.  A separate acquired flag decides now.  Measured
+#          on main CI 2026-12-21 run 50907168936 (38-heavy-job.bats:33) and
+#          reproduced locally 4/300 under load.)
 # Version: 1.3.2 (2026-12-20: --timeout 0 means try once, not refuse always.
 #          The deadline arithmetic computed remaining=0 and exited busy
 #          BEFORE attempting flock, so llm-build (lock_wait default 0)
@@ -280,19 +287,22 @@ esac
 DEADLINE=""
 [ -n "$TIMEOUT" ] && DEADLINE=$(( $(date +%s) + TIMEOUT ))
 take_lock() {
-    local fd lock="$1" holder remaining
+    local fd lock="$1" holder remaining acquired=0
     exec {fd}>>"$lock"  # append: > would truncate the live holder record before flock
     if [ -n "$TIMEOUT" ]; then
         remaining=$(( DEADLINE - $(date +%s) ))
         # --timeout 0 is llm-build's default: try once, do not queue.  An
         # expired deadline must still make that one non-blocking attempt —
         # refusing on arithmetic alone reported a free lock as busy.
+        # Decided by a flag, never a numeric sentinel: remaining is -1 when
+        # the clock rolls between DEADLINE and now, which the first version
+        # read as "acquired" and ran the command on a busy lock.
         if (( remaining > 0 )); then
-            flock -x -w "$remaining" "$fd" && remaining=-1
+            flock -x -w "$remaining" "$fd" && acquired=1
         else
-            flock -n "$fd" && remaining=-1
+            flock -n "$fd" && acquired=1
         fi
-        if (( remaining != -1 )); then
+        if (( ! acquired )); then
             warn "heavy-job: $CLASS lock still busy after ${TIMEOUT}s — giving up rather than queueing"
             holder="$(read_holder "$lock")"
             [[ -n "$holder" ]] && warn "heavy-job: $(holder_note "$holder")"

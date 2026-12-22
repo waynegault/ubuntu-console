@@ -667,10 +667,11 @@ _hold_class() {
         "$dead_pid" > "$HLOCK.serve"
     flock "$HLOCK.serve" sleep 5 &
     local flock_pid=$!
-    # Poll until the flock is demonstrably held, as _hold_lock does: a
-    # fixed sleep races the holder's startup on a loaded CI runner, and
-    # the probe then meets a free lock and runs (status 0, not 3) —
-    # measured on main CI 2026-12-21, run 50872990849.
+    # Poll until the flock is demonstrably held, as _hold_lock does, so the
+    # probe never races the holder's startup.  The status 0 seen here was a
+    # BUSY lock read as acquired: remaining was -1 when the clock rolled
+    # between DEADLINE and now (bin/heavy-job 1.3.2; fixed in 1.3.3) —
+    # measured on main CI 2026-12-21 runs 50872990849 and 50907168936.
     local _i
     for _i in $(seq 1 60); do
         flock -n "$HLOCK.serve" true 2>/dev/null || break
