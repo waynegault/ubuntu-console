@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 235
+# Module Version: 236
+#   v236 (2026-12-22): restore report witnesses /health, not just a
+#     listening port: acceptance run 1 printed 'production lane serving'
+#     while 18091 answered 503 Loading model for over two minutes. A
+#     listening-but-loading lane now reports STARTING.
 #   v235 (2026-12-22): model list marker shows both facts when the loaded
 #     row is also the default ('>*'); loaded used to shadow default, so
 #     row 6 lost its '*' exactly when it was serving. Legend names it.
@@ -5915,9 +5919,20 @@ function __model_basalt_report_restore() {
         done
         if __test_port "$_port"
         then
-            __tac_info "Basalt" \
-                "[STOPPED — production lane serving on port $_port${_unit:+ ($_unit)}]" "$C_Success"
-            return 0
+            local _health=""
+            # swallow-ok: no health answer is the not-serving-yet answer
+            _health=$(curl -s --max-time 2 "http://127.0.0.1:$_port/health" 2>/dev/null)
+            if [[ "$_health" == *'"status":"ok"'* \
+                || "$_health" == *'"status": "ok"'* ]]
+            then
+                __tac_info "Basalt" \
+                    "[STOPPED — production lane serving on port $_port${_unit:+ ($_unit)}]" "$C_Success"
+                return 0
+            fi
+            # Listening is not serving: llama-server binds the port, then
+            # answers 503 Loading model while the weights load (measured
+            # over two minutes for the 58G production row). Fall through
+            # to the STARTING report below.
         fi
     fi
     if [[ -n "$_unit" ]]

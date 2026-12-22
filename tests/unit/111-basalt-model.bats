@@ -960,7 +960,14 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' \
         || { echo "unwitnessed restore not named: $output"; return 1; }
     # A serving port is the witness the message must follow.
     __test_port() { [[ "$1" == "18098" ]]; }
+    curl() { printf '{"status":"ok"}\n'; }
     run __model_basalt_report_restore
     [[ "$output" == *"production lane serving on port 18098"* ]] \
         || { echo "serving lane not reported: $output"; return 1; }
+    # Listening but still loading (503) is STARTING, not serving.
+    curl() { printf '{"error":{"message":"Loading model","code":503}}\n'; }
+    systemctl() { printf 'active\n'; return 0; }
+    run __model_basalt_report_restore
+    [[ "$output" == *"STARTING"* && "$output" != *"lane serving"* ]] \
+        || { echo "loading lane claimed serving: $output"; return 1; }
 }
