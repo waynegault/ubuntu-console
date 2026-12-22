@@ -23,6 +23,12 @@ def _run(script: str, *, env: dict[str, str] | None = None) -> subprocess.Comple
     run_env = os.environ.copy()
     run_env.pop("LLM_BENCH_EVAL", None)
     run_env.pop("LLM_BENCH_EVAL_ONLY", None)
+    # jq is a required dependency (13-init) but on this box it lives in
+    # ~/.local/bin, which non-interactive/CI PATHs omit; eval-artefact
+    # identity scans shell out to it, so pin the user bin like qwen-gate.
+    _user_bin = str(Path.home() / ".local" / "bin")
+    if _user_bin not in run_env.get("PATH", "").split(os.pathsep):
+        run_env["PATH"] = _user_bin + os.pathsep + run_env.get("PATH", "")
     with tempfile.TemporaryDirectory() as tmp:
         registry = Path(tmp) / "models.conf"
         registry.write_text(_REGISTRY_FIXTURE, encoding="utf-8")
