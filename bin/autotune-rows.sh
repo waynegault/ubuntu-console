@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 58
+# Module Version: 59
+#   v59 (2026-12-22): a busy CI queue DELAYS the spent-ledger reset, never cancels it
+#     (Wayne: "we should be resetting wsl").  Measured 15:20 GMT: ledger 57/60, a CI
+#     job in flight, every row deferred to a next boot that nothing was going to
+#     produce — the arm refused outright and handed back a command to type, pointing
+#     at the FROZEN SNAPSHOT (/tmp/llm-harness-snap.*).  Now: wait for the queue up to
+#     AUTOTUNE_CI_WAIT_S (900 s), then arm; still busy at the bound arms the restart on
+#     a systemd-run timer (AUTOTUNE_RESTART_RETRY_S, default 900 s) so the reset lands
+#     when the queue drains and no running job is cut.  RESTART_TOOL resolves to
+#     TAC_HARNESS_ORIG_REPO when frozen, so the arm and any hand-back name the repo.
+#     Falsifiers in tests/unit/92-autotune-ledger-restart.bats.
 #   v58 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v57 (2026-12-21): one log writer (Dell defect E). The log is opened
 #     once on fd 3 (O_APPEND) and every line tees through that single
@@ -296,7 +306,10 @@ fi
 REPO="${REPO:-$_SCRIPT_REPO}"
 # The restart method this repo owns (bin/wsl-restart.sh), overridable so a test can
 # substitute a recorder — the same seam autotune-resume.sh uses for its own arming.
-RESTART_TOOL="${TAC_RESUME_RESTART_TOOL:-$REPO/bin/wsl-restart.sh}"
+# TAC_HARNESS_ORIG_REPO is the REPO, not the frozen copy: under tac-freeze $REPO is
+# /tmp/llm-harness-snap.*, and an arm (or a hand-back) that named that path is a
+# command Wayne cannot type once the snapshot is gone (measured 2026-12-22).
+RESTART_TOOL="${TAC_RESUME_RESTART_TOOL:-${TAC_HARNESS_ORIG_REPO:-$REPO}/bin/wsl-restart.sh}"
 # Resolve the host profile so the registry, store and lane are THIS box's (a box
 # whose store moved off ~/.llm, or whose CUDA lane is not the old box's, names its
 # own).  01-constants exports LLM_REGISTRY / LLM_STATE_DIR / LLAMA_MODEL_DIR /
@@ -862,20 +875,62 @@ if (( rc == 4 )); then
     # until morning with rows 6-18 undone.  The guard was right about the risk and wrong about the
     # remedy: the wrapper already offers a 10 s cancel popup, so the human has a stop, and a TTY
     # default cannot know whether anyone is still sitting at it.  Opting OUT stays available and
-    # explicit (AUTOTUNE_AUTO_RESTART=0), and the CI refusal below is untouched.
+    # explicit (AUTOTUNE_AUTO_RESTART=0).
+    #
+    # A BUSY QUEUE DELAYS THE RESET, NEVER CANCELS IT (v59, Wayne 2026-12-22: "we should be
+    # resetting wsl").  Until v58 a CI job in flight refused the arm outright and handed back a
+    # command to type — measured 2026-12-22 15:20 GMT: ledger 57/60, three cycles short of a row,
+    # every row deferred to the next boot, and nothing was going to produce that boot.  The
+    # sibling autotune-resume.sh already solved this shape (arm_restart: wait, then retry), so
+    # this waits for the queue and, if it is still busy at the bound, ARMS ON A TIMER: the reset
+    # lands when the queue drains, and no running job is cut in half.
+    _arm_now=1
     if [[ "${AUTOTUNE_AUTO_RESTART:-$_auto_restart_def}" != "1" ]]; then
+        _arm_now=0
         echo "=== restart NOT armed: AUTOTUNE_AUTO_RESTART=0 (spent ledger; restart by hand)" | _log_tee
     # -x is the right test for an absolute path; `command -v` only finds things on PATH,
     # and this is a full path by default — requiring BOTH failed the arm even when the
     # tool was present (measured 2026-11-17: "restart FAILED to arm" with wsl-restart.sh
     # executable at the default path).
     elif [[ ! -x "$RESTART_TOOL" ]]; then
+        _arm_now=0
         echo "=== restart NOT armed: $RESTART_TOOL is not executable — restart WSL by hand" | _log_tee
     elif _tac_cleanroom_runners_in_flight; then
-        echo "=== restart NOT armed: CI job in flight on this box — a restart would kill it" | _log_tee
-        echo "    re-arm by hand when the queue is empty:" | _log_tee
-        echo "      $RESTART_TOOL --restart --delay ${AUTOTUNE_RESTART_DELAY:-3}" | _log_tee
-    else
+        _ci_bound="${AUTOTUNE_CI_WAIT_S:-900}"
+        [[ "$_ci_bound" =~ ^[0-9]+$ ]] || _ci_bound=900
+        _msg="=== spent ledger: a CI job is in flight — waiting up to ${_ci_bound}s"
+        _msg+=" for the queue to clear, then arming"
+        echo "$_msg" | _log_tee
+        _ci_poll="${AUTOTUNE_CI_POLL_S:-15}"
+        [[ "$_ci_poll" =~ ^[0-9]+$ ]] && (( _ci_poll > 0 )) || _ci_poll=15
+        _waited=0
+        while (( _waited < _ci_bound )) && _tac_cleanroom_runners_in_flight
+        do
+            sleep "$_ci_poll" # intentional-sleep: the queue's own tail; _ci_bound is the gate, not this step
+            _waited=$(( _waited + _ci_poll ))
+            # a silent 15-minute wait is indistinguishable from a hang; say the clock is moving
+            echo "=== spent ledger: CI job still in flight (${_waited}s of ${_ci_bound}s waited)" | _log_tee
+        done
+        if _tac_cleanroom_runners_in_flight
+        then
+            _arm_now=0
+            _retry_s="${AUTOTUNE_RESTART_RETRY_S:-900}"
+            [[ "$_retry_s" =~ ^[0-9]+$ ]] || _retry_s=900
+            _msg="=== restart DEFERRED: the queue is still busy after ${_waited}s"
+            _msg+=" — arming it on a ${_retry_s}s timer"
+            echo "$_msg" | _log_tee
+            systemd-run --user --on-active="${_retry_s}s" --unit=autotune-restart-arm --collect \
+                "$RESTART_TOOL" --restart --delay "${AUTOTUNE_RESTART_DELAY:-3}" 2>&1 | _log_tee
+            if (( PIPESTATUS[0] == 0 )); then
+                _msg="=== restart ARMED (deferred ${_retry_s}s as autotune-restart-arm)"
+                _msg+=" — the next boot resumes the remainder"
+                echo "$_msg" | _log_tee
+            else
+                echo "=== restart FAILED to schedule — restart WSL by hand: $RESTART_TOOL --restart" | _log_tee
+            fi
+        fi
+    fi
+    if (( _arm_now )); then
         # swallow-ok: a failed release must not block the reboot; the EXIT trap releases again
         _tac_suspend_release "$SUSPEND" 2>/dev/null || true
         _tac_cleanroom_restore

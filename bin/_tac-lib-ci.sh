@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 23
+# Module Version: 24
+#   v24 (2026-12-22): STUB_CI_WORKERS_FILE — the STUB_CI_WORKERS seam, but REREAD on
+#     every call, so a case can prove that a bounded wait ends the moment the queue
+#     clears.  A fixed variable cannot change mid-run, and the wait's early-exit arm
+#     (autotune-rows v59: a busy queue delays the spent-ledger reset, then arms) was
+#     otherwise unfalsifiable without live runner state.  Falsifier in suite 92.
 #   v23 (2026-12-22): [c] cancels locally when gh cannot. gh is not
 #     authenticated on the ASUS, so the prompt offered cancel and then
 #     REFUSED with 'gh named no run' — an offered arm that cannot work.
@@ -405,13 +410,21 @@ _tac_cleanroom_runner_busy() {
 # the job ended, printed "CI runner idle after 105s", and the clean-room then refused for the
 # two minutes its Worker-log window stays hot — the batch exited 5 having measured nothing.
 _tac_cleanroom_runners_in_flight() {
-    local _scope _r _pid _dir
+    local _scope _r _pid _dir _stub_now=""
     # STUB_CI_WORKERS — the TEST seam, "1" = in flight, "0" = idle, unset = ask the box.
     # tests/unit/92 already passed STUB_CI_WORKERS=1 to its deferral case, but nothing
     # honoured it: that case passed only because this box happened to be busy, and its
     # ARM case failed on CI because the runner's own job made the answer "in flight"
     # (measured 2026-12-11, run 48887091342).  Both arms now read the declaration, not the
     # machine, and an unset value keeps the real survey.
+    # STUB_CI_WORKERS_FILE — the same seam, REREAD on every call, so a case can prove that a
+    # bounded wait ends the moment the queue clears; a fixed variable cannot change mid-run.
+    if [[ -n "${STUB_CI_WORKERS_FILE:-}" ]]; then
+        # swallow-ok: an unreadable file yields the empty value, i.e. the idle answer
+        read -r _stub_now < "${STUB_CI_WORKERS_FILE}" 2>/dev/null || _stub_now=""
+        [[ "$_stub_now" == "1" ]]
+        return
+    fi
     if [[ -n "${STUB_CI_WORKERS:-}" ]]; then
         [[ "$STUB_CI_WORKERS" == "1" ]]
         return

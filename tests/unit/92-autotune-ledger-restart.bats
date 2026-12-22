@@ -13,7 +13,10 @@
 # checks at the beginning of autotune ... and fix the wiring"):
 #   * the ledger is read BEFORE the clean-room, so a doomed run costs nothing;
 #   * a spent ledger arms bin/wsl-restart.sh, it does not merely refuse;
-#   * a CI job executing on this box DEFERS the arm (a restart would kill it);
+#   * a CI job executing on this box DELAYS the arm, it does not cancel the reset: the
+#     wrapper waits for the queue and arms on a timer when it is still busy (v59, after
+#     Wayne 2026-12-22 "we should be resetting wsl" — the earlier refusal left a spent
+#     boot with a resume plan and nothing that would ever produce the next boot);
 #   * AUTOTUNE_AUTO_RESTART=0 opts out;
 #   * a HEALTHY ledger never arms anything.
 #
@@ -63,6 +66,12 @@ printf '%s\n' "$_c"
 exit 0
 EOS
     chmod +x "$SANDBOX/bin/pgrep"
+    # THE PREDICATE'S OWN SEAM, not the pgrep stub.  _tac_cleanroom_runners_in_flight
+    # short-circuits on STUB_CI_WORKERS, so an unset value surveyed THIS box — where the
+    # runner is live — and v59's bounded wait then sat through its whole 900 s bound
+    # (measured after the arm learned to wait, 2026-12-22).  Exported, so a case that wants
+    # "in flight" still says so with `env STUB_CI_WORKERS=1`, which wins over this default.
+    export STUB_CI_WORKERS="${STUB_CI_WORKERS:-0}"
     # A systemctl that RECORDS every call and changes nothing.  The clean-room guard
     # refuses the stops under TAC_TEST_TMPDIR, but a guard is a claim until something
     # counts the calls: this stub is what makes "no production unit was stopped" an
@@ -78,6 +87,17 @@ case "$*" in *is-active*) exit 0 ;; esac
 exit 0
 EOS
     chmod +x "$SANDBOX/bin/systemctl"
+    # A systemd-run that RECORDS its argv and schedules nothing: the deferred arm must be
+    # counted, and a case must never create a real transient timer on this box.
+    SYSTEMD_RUN_LOG="$SANDBOX/systemd-run.log"
+    export SYSTEMD_RUN_LOG
+    : > "$SYSTEMD_RUN_LOG"
+    cat > "$SANDBOX/bin/systemd-run" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SYSTEMD_RUN_LOG"
+exit 0
+EOS
+    chmod +x "$SANDBOX/bin/systemd-run"
     # Fixture registry: row 999 absent, so a healthy ledger fails fast in the
     # batch instead of reading the operator registry (clone has none).
     printf '1|Chat|chat.gguf|1.0G|Q4/q8_0/q8_0|qwen2|999|8192|8192\n' > "$SANDBOX/models.conf"
@@ -182,14 +202,44 @@ run_scope() {
     grep -q -- '--restart' "$CALLS"
 }
 
-@test "ledger: a CI job executing on this box DEFERS the arm" {
-    # A restart kills the job, and a killed run is not a cancelled one — the same bound
-    # autotune-resume's own arm_restart applies before it arms.  The variable is passed
-    # to `env` explicitly: `STUB_CI_WORKERS=1 run run_wrapper` would set it on the `run`
-    # builtin, not on the wrapper.
-    run run_wrapper 63 env STUB_CI_WORKERS=1
-    [[ "$output" == *"restart NOT armed"* ]]
-    ! grep -q -- '--restart' "$CALLS"
+@test "ledger: a CI job in flight DEFERS the arm to a timer, never cancels the reset" {
+    # Wayne, 2026-12-22: "we should be resetting wsl".  A restart kills the job, and a
+    # killed run is not a cancelled one, so the arm WAITS — bounded — and then arms on a
+    # systemd-run timer, instead of refusing and handing back a command (measured 15:20
+    # GMT: ledger 57/60, every row deferred to a boot nothing would produce).  AUTOTUNE_
+    # CI_WAIT_S=0 skips the wait; the TIMER is what this case counts.
+    : > "$SYSTEMD_RUN_LOG"
+    run run_wrapper 63 env STUB_CI_WORKERS=1 AUTOTUNE_CI_WAIT_S=0 AUTOTUNE_RESTART_RETRY_S=120
+    [[ "$output" == *"restart DEFERRED"* ]] \
+        || { echo "deferral not named: $output"; return 1; }
+    [[ "$output" == *"restart ARMED (deferred 120s"* ]] \
+        || { echo "deferred arm not reported as ARMED: $output"; return 1; }
+    grep -q -- '--on-active=120s' "$SYSTEMD_RUN_LOG" \
+        || { echo "no deferred arm scheduled: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
+    grep -q -- "$RECORDER --restart" "$SYSTEMD_RUN_LOG" \
+        || { echo "the timer does not name the restart tool: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
+    ! grep -q -- '--restart' "$CALLS" \
+        || { echo "the restart ran NOW beside a CI job: $(cat "$CALLS")"; return 1; }
+}
+
+@test "ledger: a queue that clears DURING the wait still arms immediately" {
+    # The other half of v59: waiting must end in an arm the moment the queue empties, not in
+    # a timer.  Catches: a wait that can only ever defer, and a probe that cannot see the
+    # queue clear.  STUB_CI_WORKERS_FILE is REREAD on every probe, so this case can change
+    # the answer mid-wait; a fixed STUB_CI_WORKERS cannot.
+    local _workers="$SANDBOX/ci-workers"
+    printf '1\n' > "$_workers"
+    ( sleep 1; printf '0\n' > "$_workers" ) &
+    local _flip=$!
+    run run_wrapper 63 env STUB_CI_WORKERS_FILE="$_workers" \
+        AUTOTUNE_CI_WAIT_S=60 AUTOTUNE_CI_POLL_S=1
+    wait "$_flip" 2>/dev/null || true
+    grep -q -- '--restart' "$CALLS" \
+        || { echo "a cleared queue must arm now; output: $output"; return 1; }
+    [[ "$output" == *"restart ARMED via"* ]] \
+        || { echo "immediate arm not reported: $output"; return 1; }
+    ! grep -q -- '--on-active' "$SYSTEMD_RUN_LOG" \
+        || { echo "a cleared queue must not arm a timer: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
 }
 
 @test "ledger: AUTOTUNE_AUTO_RESTART=0 opts out" {
