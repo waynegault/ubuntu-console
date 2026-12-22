@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 233
+# Module Version: 234
+#   v234 (2026-12-22): `model stop` claimed "production lane restored by the lane
+#     trap" while the unit was inactive and 18091 was empty.  `systemctl start`
+#     returns 0 for a unit the arbiter SKIPS by exec-condition (12:50:00 GMT:
+#     "REFUSED start ... suspend is HELD" -> "Skipped due to 'exec-condition'"),
+#     so the call's status was never a witness.  __model_basalt_report_restore
+#     watches the PORT (bounded, BASALT_RESTORE_WAIT_S default 15 s) and reports
+#     serving / STARTING / NOT serving, naming the suspend hold that refused the
+#     start and the retry timer.  Falsifier in tests/unit/111-basalt-model.bats.
 #   v233 (2026-12-22): shorten five refusal lines under the 120-char ratchet.
 #   v232 (2026-12-22): `model use 6` reported "stopping the Basalt lane (pid N)"
 #     while a DIFFERENT pid still answered on 18095, and only basalt-lane's own
@@ -5874,7 +5882,57 @@ function __model_stop_basalt_if_active() {
     rm -f "$ACTIVE_LLM_FILE"
     # swallow-ok: best-effort registry sync: the lane stop above is the witness
     __llm_registry_sync_state >/dev/null 2>&1 || true
-    __tac_info "Basalt" "[STOPPED — production lane restored by the lane trap]" "$C_Success"
+    __model_basalt_report_restore
+    return 0
+}
+
+# __model_basalt_report_restore — report the production lane's ACTUAL state after
+# the lane trap was asked to restore it.  The request's own status is not a
+# witness: `systemctl start` returns 0 for a unit the arbiter SKIPS by
+# exec-condition (measured 2026-12-22 12:50:00 GMT — "REFUSED start … suspend is
+# HELD", "Skipped due to 'exec-condition'", exit 0), so `model stop` printed
+# "production lane restored" while the unit was inactive and 18091 was empty.
+# Watch the PORT, and name the hold that refused the start when it is still up.
+function __model_basalt_report_restore() {
+    local _port="${LLM_SERVICE_PORT:-}" _unit="${TAC_HOST_PRIMARY_LANE:-}"
+    local _bound="${BASALT_RESTORE_WAIT_S:-15}" _i=0 _state=""
+    [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=15
+    if [[ -n "$_port" ]]
+    then
+        while (( _i < _bound ))
+        do
+            __test_port "$_port" && break
+            sleep 1
+            ((++_i))
+        done
+        if __test_port "$_port"
+        then
+            __tac_info "Basalt" \
+                "[STOPPED — production lane serving on port $_port${_unit:+ ($_unit)}]" "$C_Success"
+            return 0
+        fi
+    fi
+    if [[ -n "$_unit" ]]
+    then
+        # swallow-ok: a unit systemd cannot report is named "unknown" below
+        _state=$(systemctl --user is-active "$_unit" 2>/dev/null) || true
+    fi
+    [[ -n "$_state" ]] || _state="unknown"
+    if [[ "$_state" == "active" ]]
+    then
+        __tac_info "Basalt" \
+            "[STOPPED — production lane is STARTING ($_unit active, port ${_port:-?} not answering yet)]" "$C_Highlight"
+        return 0
+    fi
+    local _marker="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
+    local _hold=""
+    if [[ -e "$_marker" ]]
+    then
+        _hold=", and the CUDA suspend hold ($_marker) is still up — the arbiter refuses a start while it is"
+    fi
+    __tac_info "Basalt" \
+        "[STOPPED — but the production lane is NOT serving: ${_unit:-the lane} is $_state, port ${_port:-?} does not answer${_hold}; llama-lane-retry.timer retries within 5 min]" \
+        "$C_Warning"
     return 0
 }
 

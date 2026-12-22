@@ -824,15 +824,45 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' \
         sleep 0.1
     done
     local num name file _ctx
+    # The row must EXIST: without a scan the registry holds only the header, and
+    # num/name/file all read empty — "" == "" then satisfies the pointer check and
+    # the case passes on a fixture that names no model at all (measured here).
+    __model_scan >/dev/null
     num="$(basalt_num)"
     name="$(awk -F'|' -v n="$num" '$1 == n {print $2}' "$LLM_REGISTRY")"
     file="$(awk -F'|' -v n="$num" '$1 == n {print $3}' "$LLM_REGISTRY")"
+    [ -n "$num" ] && [ -n "$file" ] \
+        || { echo "fixture registered no pack row: $(cat "$LLM_REGISTRY")"; return 1; }
     _ctx=32768
     printf '%s\n' "$file" > "$ACTIVE_LLM_FILE"
     printf '%s\n' "$srv_pid" > "$LLM_STATE_DIR/basalt-lane.pid"
     run __model_basalt_already_active
     kill -TERM "$srv_pid" 2>/dev/null || true
     [ "$status" -eq 1 ] || { echo "degraded lane treated as active: $output"; return 1; }
-    [[ "$output" == *"does not report loaded"* ]] \
-        || { echo "degradation not named: $output"; return 1; }
+    [[ "$output" == *"not loaded"* && "$output" == *"#$num"* && "$output" == *"$name"* ]] \
+        || { echo "degradation not named with its row: $output"; return 1; }
+}
+
+@test "basalt: model stop reports the production lane it can WITNESS, not the request" {
+    # 2026-12-22 12:50:00 GMT: `systemctl start` returned 0 while the arbiter
+    # SKIPPED the unit by exec-condition (our own suspend hold was still up), and
+    # model stop printed "production lane restored" with 18091 empty.  Catches:
+    # reporting the start CALL instead of the port.
+    export LLM_SERVICE_PORT=18098
+    export TAC_HOST_PRIMARY_LANE="stub-production-lane.service"
+    export BASALT_RESTORE_WAIT_S=1
+    export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$TMP/hold.suspend"
+    printf '1\n' > "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+    __test_port() { return 1; }
+    systemctl() { printf 'inactive\n'; return 3; }
+    run __model_basalt_report_restore
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NOT serving"* && "$output" == *"inactive"* \
+        && "$output" == *"suspend hold"* && "$output" == *"llama-lane-retry.timer"* ]] \
+        || { echo "unwitnessed restore not named: $output"; return 1; }
+    # A serving port is the witness the message must follow.
+    __test_port() { [[ "$1" == "18098" ]]; }
+    run __model_basalt_report_restore
+    [[ "$output" == *"production lane serving on port 18098"* ]] \
+        || { echo "serving lane not reported: $output"; return 1; }
 }
