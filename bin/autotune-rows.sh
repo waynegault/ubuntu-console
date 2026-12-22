@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 59
+# Module Version: 60
+#   v60 (2026-12-22): the deferred restart timer re-runs the CI wait at FIRE time
+#     (--deferred-restart-arm) instead of calling wsl-restart.sh blind — a job that
+#     started during the deferral would have been cut. Still busy re-arms the timer.
+#     Also one quiet-gate producer: the gate prints its own verdict; rows no longer
+#     repeats it (duplicate lines measured 2026-12-22).
 #   v59 (2026-12-22): a busy CI queue DELAYS the spent-ledger reset, never cancels it
 #     (Wayne: "we should be resetting wsl").  Measured 15:20 GMT: ledger 57/60, a CI
 #     job in flight, every row deferred to a next boot that nothing was going to
@@ -288,6 +293,37 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     exit 0
 fi
 
+# --deferred-restart-arm: the systemd-run timer's target (v60). Re-asks the CI
+# predicate at fire time and waits the same bound; still busy re-arms the timer
+# rather than cutting a job that started during the deferral. Before heavy-job:
+# arming a restart is not a measurement and must not queue behind one.
+if [[ "${1:-}" == "--deferred-restart-arm" ]]; then
+    _d_tool="${TAC_RESUME_RESTART_TOOL:-${TAC_HARNESS_ORIG_REPO:-$_SCRIPT_REPO}/bin/wsl-restart.sh}"
+    _d_self="${TAC_HARNESS_ORIG_REPO:-$_SCRIPT_REPO}/bin/autotune-rows.sh"
+    _d_bound="${AUTOTUNE_CI_WAIT_S:-900}"; [[ "$_d_bound" =~ ^[0-9]+$ ]] || _d_bound=900
+    _d_poll="${AUTOTUNE_CI_POLL_S:-15}"; [[ "$_d_poll" =~ ^[0-9]+$ ]] && (( _d_poll > 0 )) || _d_poll=15
+    _d_waited=0
+    while (( _d_waited < _d_bound )) && _tac_cleanroom_runners_in_flight; do
+        sleep "$_d_poll" # intentional-sleep: the queue tail; _d_bound is the gate
+        _d_waited=$(( _d_waited + _d_poll ))
+        echo "=== deferred restart: CI job still in flight (${_d_waited}s of ${_d_bound}s waited)"
+    done
+    if _tac_cleanroom_runners_in_flight; then
+        _d_retry="${AUTOTUNE_RESTART_RETRY_S:-900}"; [[ "$_d_retry" =~ ^[0-9]+$ ]] || _d_retry=900
+        echo "=== deferred restart: queue still busy — re-arming on a ${_d_retry}s timer"
+        systemd-run --user --on-active="${_d_retry}s" --unit=autotune-restart-arm --collect \
+            --setenv="AUTOTUNE_CI_WAIT_S=$_d_bound" --setenv="AUTOTUNE_CI_POLL_S=$_d_poll" \
+            --setenv="AUTOTUNE_RESTART_RETRY_S=$_d_retry" \
+            --setenv="AUTOTUNE_RESTART_DELAY=${AUTOTUNE_RESTART_DELAY:-3}" \
+            ${TAC_RESUME_RESTART_TOOL:+--setenv="TAC_RESUME_RESTART_TOOL=$TAC_RESUME_RESTART_TOOL"} \
+            ${TAC_HARNESS_ORIG_REPO:+--setenv="TAC_HARNESS_ORIG_REPO=$TAC_HARNESS_ORIG_REPO"} \
+            "$_d_self" --deferred-restart-arm
+        exit $?
+    fi
+    echo "=== deferred restart: queue clear — arming the WSL restart"
+    exec "$_d_tool" --restart --delay "${AUTOTUNE_RESTART_DELAY:-3}"
+fi
+
 # warn - the script's ONE stderr path, so every refusal and warning has the same shape
 # and a caller can grep it (10.7).  Nothing below writes to stderr by hand.
 warn() { printf '%s\n' "$*" >&2; }
@@ -470,8 +506,10 @@ if (( FORCE_LIVE_FLEET )); then
 elif [[ -n "${AUTOTUNE_QUIET_GATE_PASSED:-}" ]]; then
     warn "quiet-fleet gate: already passed by the resume loop (AUTOTUNE_QUIET_GATE_PASSED=1)"
 elif [[ -f "$GATE" ]]; then
+    # The gate prints its own verdict (the quiet verdict); rows does not
+    # repeat it — two producers printed the same fact twice (2026-12-22).
     if "$GATE" --check; then
-        warn "quiet-fleet gate: fleet is quiet"
+        :
     else
         _gate_rc=$?
         {
@@ -920,7 +958,12 @@ if (( rc == 4 )); then
             _msg+=" — arming it on a ${_retry_s}s timer"
             echo "$_msg" | _log_tee
             systemd-run --user --on-active="${_retry_s}s" --unit=autotune-restart-arm --collect \
-                "$RESTART_TOOL" --restart --delay "${AUTOTUNE_RESTART_DELAY:-3}" 2>&1 | _log_tee
+                --setenv="AUTOTUNE_CI_WAIT_S=$_ci_bound" --setenv="AUTOTUNE_CI_POLL_S=$_ci_poll" \
+                --setenv="AUTOTUNE_RESTART_RETRY_S=$_retry_s" \
+                --setenv="AUTOTUNE_RESTART_DELAY=${AUTOTUNE_RESTART_DELAY:-3}" \
+                ${TAC_RESUME_RESTART_TOOL:+--setenv="TAC_RESUME_RESTART_TOOL=$TAC_RESUME_RESTART_TOOL"} \
+                ${TAC_HARNESS_ORIG_REPO:+--setenv="TAC_HARNESS_ORIG_REPO=$TAC_HARNESS_ORIG_REPO"} \
+                "${TAC_HARNESS_ORIG_REPO:-$REPO}/bin/autotune-rows.sh" --deferred-restart-arm 2>&1 | _log_tee
             if (( PIPESTATUS[0] == 0 )); then
                 _msg="=== restart ARMED (deferred ${_retry_s}s as autotune-restart-arm)"
                 _msg+=" — the next boot resumes the remainder"

@@ -216,8 +216,10 @@ run_scope() {
         || { echo "deferred arm not reported as ARMED: $output"; return 1; }
     grep -q -- '--on-active=120s' "$SYSTEMD_RUN_LOG" \
         || { echo "no deferred arm scheduled: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
-    grep -q -- "$RECORDER --restart" "$SYSTEMD_RUN_LOG" \
-        || { echo "the timer does not name the restart tool: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
+    grep -q -- '--deferred-restart-arm' "$SYSTEMD_RUN_LOG" \
+        || { echo "the timer does not re-run the CI wait at fire time: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
+    ! grep -q -- "$RECORDER --restart" "$SYSTEMD_RUN_LOG" \
+        || { echo "the timer calls the restart tool blind: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
     ! grep -q -- '--restart' "$CALLS" \
         || { echo "the restart ran NOW beside a CI job: $(cat "$CALLS")"; return 1; }
 }
@@ -240,6 +242,28 @@ run_scope() {
         || { echo "immediate arm not reported: $output"; return 1; }
     ! grep -q -- '--on-active' "$SYSTEMD_RUN_LOG" \
         || { echo "a cleared queue must not arm a timer: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
+}
+
+@test "ledger: deferred arm at fire time RE-ARMS while CI is still busy" {
+    # v60: a job that started during the deferral must not be cut by the timer.
+    : > "$SYSTEMD_RUN_LOG"
+    run env PATH="$SANDBOX/bin:$PATH" STUB_CI_WORKERS=1 AUTOTUNE_CI_WAIT_S=0 \
+        AUTOTUNE_RESTART_RETRY_S=120 TAC_RESUME_RESTART_TOOL="$RECORDER" \
+        RESTART_CALLS="$CALLS" bash "$REPO_ROOT/bin/autotune-rows.sh" --deferred-restart-arm
+    [ "$status" -eq 0 ] || { echo "status=$status output=$output"; return 1; }
+    grep -q -- '--on-active=120s' "$SYSTEMD_RUN_LOG" \
+        || { echo "busy queue did not re-arm: $(cat "$SYSTEMD_RUN_LOG")"; return 1; }
+    ! grep -q -- '--restart' "$CALLS" \
+        || { echo "restart ran beside a CI job: $(cat "$CALLS")"; return 1; }
+}
+
+@test "ledger: deferred arm at fire time restarts once CI is clear (control)" {
+    run env PATH="$SANDBOX/bin:$PATH" STUB_CI_WORKERS=0 AUTOTUNE_CI_WAIT_S=0 \
+        TAC_RESUME_RESTART_TOOL="$RECORDER" RESTART_CALLS="$CALLS" \
+        bash "$REPO_ROOT/bin/autotune-rows.sh" --deferred-restart-arm
+    [ "$status" -eq 0 ] || { echo "status=$status output=$output"; return 1; }
+    grep -q -- '--restart' "$CALLS" \
+        || { echo "clear queue did not restart; output: $output"; return 1; }
 }
 
 @test "ledger: AUTOTUNE_AUTO_RESTART=0 opts out" {

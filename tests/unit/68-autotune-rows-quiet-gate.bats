@@ -286,3 +286,10 @@ EOF
         }
     done
 }
+
+@test "gate: the quiet verdict has ONE producer" {
+    # 2026-12-22: "[quiet-gate] fleet is quiet" and "quiet-fleet gate: fleet is
+    # quiet" printed back to back. The gate owns its verdict; rows must not repeat.
+    run grep -c 'fleet is quiet' "$REPO_ROOT/bin/autotune-rows.sh"
+    [ "$output" = "0" ] || { echo "rows repeats the gate verdict ($output lines)"; return 1; }
+}
