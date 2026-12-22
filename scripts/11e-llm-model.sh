@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 232
+# Module Version: 233
+#   v233 (2026-12-22): shorten five refusal lines under the 120-char ratchet.
 #   v232 (2026-12-22): `model use 6` reported "stopping the Basalt lane (pid N)"
 #     while a DIFFERENT pid still answered on 18095, and only basalt-lane's own
 #     clear removed it — in a log the operator never reads.  __model_basalt_stop_lane
@@ -1549,14 +1550,14 @@ function __model_basalt_stop_lane() {
         if [[ "$_h" == "unknown" ]]
         then
             __tac_info "Error" \
-                "[port ${BASALT_PORT:-18095} is LISTENing but its holder is not visible to this user — nothing was stopped and no lane was started]" \
+                "[port ${BASALT_PORT:-18095} LISTENing, holder not visible — nothing stopped, no lane started]" \
                 "$C_Error"
             return 1
         fi
         if (( ! _ours )) && ! __model_basalt_pid_is_lane "$_h"
         then
             __tac_info "Error" \
-                "[port ${BASALT_PORT:-18095} is held by pid $_h, which is not a Basalt server — nothing was stopped and no lane was started]" \
+                "[port ${BASALT_PORT:-18095} held by pid $_h, not a Basalt server — nothing stopped]" \
                 "$C_Error"
             return 1
         fi
@@ -1606,7 +1607,7 @@ function __model_basalt_stop_lane() {
         _bs_joined+="${_bs_joined:+ }$_h"
     done
     __tac_info "Error" \
-        "[port ${BASALT_PORT:-18095} is still held by pid $_bs_joined after SIGKILL — refusing to start a lane over it]" \
+        "[port ${BASALT_PORT:-18095} still held by pid $_bs_joined after SIGKILL — refusing]" \
         "$C_Error"
     return 1
 }
@@ -1709,11 +1710,11 @@ function __model_basalt_already_active() {
         if [[ -n "$_health" ]]
         then
             __tac_info "Basalt" \
-                "[#${num} ${name} is recorded active on http://127.0.0.1:${BASALT_PORT:-18095}/v1 but its /health does not report loaded — restarting the lane]" \
+                "[#${num} ${name} recorded active but /health not loaded — restarting the lane]" \
                 "$C_Warning"
         else
             __tac_info "Basalt" \
-                "[#${num} ${name} is recorded active on http://127.0.0.1:${BASALT_PORT:-18095}/v1 but /health does not answer — restarting the lane]" \
+                "[#${num} ${name} recorded active but /health does not answer — restarting]" \
                 "$C_Warning"
         fi
         return 1

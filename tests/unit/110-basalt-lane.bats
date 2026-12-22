@@ -28,6 +28,11 @@ setup() {
 }
 
 teardown() {
+    if [[ -f "$STUB_DIR/fake.pid" ]]
+    then
+        # swallow-ok: the fake may already be dead — that is the assertion
+        kill "$(cat "$STUB_DIR/fake.pid")" 2>/dev/null || true
+    fi
     rm -rf "$STUB_DIR"
 }
 
@@ -68,4 +73,34 @@ teardown() {
         BASALT_PACK="/nonexistent.basalt" "$SCRIPT" --smoke
     [ "$status" -eq 1 ]
     [[ "$output" == *"BASALT_ENABLE"* ]] || { echo "the refusal must name BASALT_ENABLE: $output"; return 1; }
+}
+
+@test "--clear-stale kills a verified orphan Basalt server on the port" {
+    # Falsifier for 2026-12-22: the engine python outlived its lane wrapper
+    # holding the port unloaded; the replacement died "port in use" and the
+    # lane polled the orphan's health for 240 s.  A fake serve.server naming
+    # the port must be cleared by identity, before any window.
+    bash -c 'exec -a "python -m serve.server --port 18195" sleep 60' &
+    echo $! > "$STUB_DIR/fake.pid"
+    run env HEAVY_JOB_HELD=1 "$SCRIPT" --clear-stale --port 18195
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"clearing stale Basalt server"* ]] || { echo "must name the clear: $output"; return 1; }
+    # swallow-ok: rc 1 is the dead-fake answer this case asserts
+    ! kill -0 "$(cat "$STUB_DIR/fake.pid")" 2>/dev/null
+}
+
+@test "--clear-stale refuses a foreign holder and leaves it alive" {
+    # The clear must never signal a pid whose cmdline does not prove it is a
+    # Basalt server for the port.
+    python3 -m http.server 18196 --bind 127.0.0.1 >/dev/null 2>&1 &
+    echo $! > "$STUB_DIR/fake.pid"
+    for _i in 1 2 3 4 5 6 7 8 9 10
+    do
+        curl -s --max-time 1 http://127.0.0.1:18196/ >/dev/null && break
+        sleep 0.5
+    done
+    run env HEAVY_JOB_HELD=1 "$SCRIPT" --clear-stale --port 18196
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"foreign pid"* ]] || { echo "must name the foreign holder: $output"; return 1; }
+    kill -0 "$(cat "$STUB_DIR/fake.pid")"
 }

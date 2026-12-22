@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-12-22): lane restart semantics — a Basalt python server that
+#     outlived its lane wrapper (own session, PPID 1) held the port
+#     unloaded, the replacement died 'port in use', and wait-loaded polled
+#     the ORPHAN's health for the full 240 s.  Now: a verified stale
+#     Basalt server on the port is cleared before the window stands
+#     production down (foreign holder refused by name), stop kills the
+#     actual server pids as well as the launcher group so no orphan is
+#     created, wait-loaded fails fast when the started server died, and
+#     --clear-stale does the verified clear on its own.
 #   v18 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v17 (2026-12-21): cheap refusals (unknown argument, missing binary,
 #     missing pack, unmatched profile) precede lane resolution, so they
@@ -52,7 +61,8 @@
 # the returning lane sit at 503 "Loading model" for five minutes.  This script starts the pair in
 # its own session and signals the GROUP.
 #
-# usage: basalt-lane.sh [--smoke] [--serve] [--autotune] [--hold SECONDS]
+# usage: basalt-lane.sh [--smoke] [--serve] [--autotune] [--hold SECONDS] [--clear-stale]
+#   --clear-stale    clear a verified stale Basalt server on --port and exit
 #        [--pack PATH] [--port N] [--ctx N] [--kv TYPE] [--out RECORD.json]
 #   --serve          serving, not measuring: no CI contention gate/prompt
 #   --smoke          load, run ONE generation, print its timings, and restore
@@ -72,6 +82,88 @@ esac
 
 __basalt_warn() { printf '%s\n' "$*" >&2; }
 
+# __basalt_port_pids — pids listening on $PORT plus any serve.server naming
+# it; the union catches a server that is up but not yet listening.
+__basalt_port_pids() {
+    local _pids=""
+    # swallow-ok: absent ss just means the pgrep term alone names the server
+    if command -v ss >/dev/null 2>&1
+    then
+        # swallow-ok: ss without process permission prints no pid= fields
+        _pids=$(ss -ltnpH "sport = :$PORT" 2>/dev/null \
+            | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p') # swallow-ok: see note above
+    fi
+    # swallow-ok: pgrep rc 1 means no serve.server names this port
+    _pids="$_pids $(pgrep -f "serve\.server.*--port $PORT( |$)" 2>/dev/null || true)"
+    # swallow-ok: grep rc 1 on an empty list is the free-port answer
+    printf '%s\n' "$_pids" | tr ' ' '\n' | sort -un | grep -vx "$$" || true
+}
+
+# __basalt_pid_is_basalt <pid> — true only when the cmdline proves this pid
+# is a Basalt server for $PORT; a recycled or foreign pid is never signalled.
+__basalt_pid_is_basalt() {
+    local _cmd=""
+    [[ -r "/proc/$1/cmdline" ]] || return 1
+    _cmd=$(tr '\0' ' ' < "/proc/$1/cmdline")
+    [[ "$_cmd" == *serve.server* && "$_cmd" == *"--port $PORT"* ]] && return 0
+    [[ "$_cmd" == *basalt* && "$_cmd" == *"--model "* ]]
+}
+
+# __basalt_clear_stale_server [reason] — clear a verified Basalt server
+# holding $PORT whose lane wrapper is gone, or refuse a foreign holder by
+# name.  The engine python runs in its own session and outlives the
+# launcher group, so group signalling alone strands it (2026-12-22).
+__basalt_clear_stale_server() {
+    local _reason="${1:-stale}" _pids _pid _i _health _pgid
+    _pids=$(__basalt_port_pids)
+    [[ -n "$_pids" ]] || return 0
+    for _pid in $_pids
+    do
+        if ! __basalt_pid_is_basalt "$_pid"
+        then
+            __basalt_warn "basalt-lane: REFUSING — port $PORT is held by foreign pid $_pid" \
+                "(not a Basalt server); nothing was stood down"
+            return 1
+        fi
+    done
+    # swallow-ok: unreachable health is reported as such in the clear line
+    _health=$(curl -s --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
+    __basalt_warn "basalt-lane: clearing $_reason Basalt server on port $PORT (health: ${_health:-unreachable})"
+    for _pid in $_pids
+    do
+        # swallow-ok: a pid that already exited is the state sought
+        _pgid=$(ps -o pgid= -p "$_pid" 2>/dev/null | tr -d ' ' || true)
+        if [[ "$_pgid" == "$_pid" ]]
+        then
+            # swallow-ok: group already gone is the desired end state
+            kill -TERM -- "-$_pid" 2>/dev/null || true
+        else
+            # swallow-ok: pid already gone is the desired end state
+            kill -TERM "$_pid" 2>/dev/null || true
+        fi
+    done
+    for (( _i = 1; _i <= 15; _i++ ))
+    do
+        [[ -z "$(__basalt_port_pids)" ]] && return 0
+        sleep 1
+    done
+    __basalt_warn "basalt-lane: stale server outlived SIGTERM — sending SIGKILL"
+    for _pid in $(__basalt_port_pids)
+    do
+        __basalt_pid_is_basalt "$_pid" || continue
+        # swallow-ok: pid already gone is the desired end state
+        kill -KILL "$_pid" 2>/dev/null || true
+    done
+    for (( _i = 1; _i <= 5; _i++ ))
+    do
+        [[ -z "$(__basalt_port_pids)" ]] && return 0
+        sleep 1
+    done
+    __basalt_warn "basalt-lane: REFUSING — port $PORT still held after SIGKILL; nothing was stood down"
+    return 1
+}
+
+
 # TAC_HARNESS_SNAPSHOT support, then shared helpers — the same preamble as bench-rows.sh, by
 # realpath so the ~/.local/bin symlink, worktrees and secondary clones all resolve.
 # shellcheck source=_tac-freeze.sh
@@ -87,9 +179,11 @@ _SCRIPT_REPO="$(cd "$_SCRIPT_DIR/.." && pwd)"
 # so both take the measure lock, which excludes batch and serve alike.
 # Re-entrant through HEAVY_JOB_HELD (heavy-job decides pass-through).
 _BASALT_CLASS=serve
+_BASALT_CLEAR_STALE=0
 for _arg in "$@"; do
     case "$_arg" in
         --smoke|--autotune) _BASALT_CLASS=measure ;;
+        --clear-stale) _BASALT_CLEAR_STALE=1 ;;
         *) ;;  # every other flag leaves the serve class standing
     esac
 done
@@ -99,7 +193,7 @@ done
 # refuses measure-inside-serve by name rather than deadlocking).
 _BASALT_HELD="${HEAVY_JOB_HELD:-}"
 [[ "$_BASALT_HELD" == "1" ]] && _BASALT_HELD=measure
-if [[ "$_BASALT_HELD" != "measure" && "$_BASALT_HELD" != "$_BASALT_CLASS" ]]
+if (( _BASALT_CLEAR_STALE == 0 )) && [[ "$_BASALT_HELD" != "measure" && "$_BASALT_HELD" != "$_BASALT_CLASS" ]]
 then
     exec "$_SCRIPT_REPO/bin/heavy-job" --class "$_BASALT_CLASS" \
         --timeout "${BASALT_LOCK_WAIT_S:-120}" \
@@ -122,6 +216,7 @@ fi
 # (v17): every refusal knowable without the card must name itself, never be
 # masked by lane resolution on a box whose profile did not load.
 SMOKE=0
+CLEAR_STALE=0
 SERVE=0
 AUTOTUNE=0
 OUT=""
@@ -135,6 +230,7 @@ while (( $# ))
 do
     case "$1" in
         --smoke) SMOKE=1; shift ;;
+        --clear-stale) CLEAR_STALE=1; shift ;;
         --autotune) AUTOTUNE=1; shift ;;
         --kv) KV="${2:?--kv needs a type}"; shift 2 ;;
         --out) OUT="${2:?--out needs a path}"; shift 2 ;;
@@ -146,6 +242,12 @@ do
         *) __basalt_warn "basalt-lane: unknown argument: $1"; exit 2 ;;   # 2 = usage error
     esac
 done
+
+if (( CLEAR_STALE == 1 ))
+then
+    __basalt_clear_stale_server "stale"
+    exit $?
+fi
 
 BASALT_BIN="${BASALT_BIN:-$HOME/basalt/current/bin/basalt}"
 if [[ ! -x "$BASALT_BIN" ]]
@@ -194,6 +296,8 @@ __basalt_stop() {
     local _i
     if [[ -z "$_BASALT_PGID" ]]
     then
+        # No launcher group, but the engine python may still hold the port.
+        __basalt_clear_stale_server "leftover" || __basalt_warn "basalt-lane: WARNING — leftover server not cleared"
         return 0
     fi
     # swallow-ok: the group may already be gone; that IS the state this function seeks
@@ -212,6 +316,10 @@ __basalt_stop() {
         kill -9 -- "-$_BASALT_PGID" 2>/dev/null
     fi
     _BASALT_PGID=""
+    # The engine python runs in its own session and survives the launcher
+    # group; clearing the verified server pids is what actually frees the
+    # port and the card for the returning production lane.
+    __basalt_clear_stale_server "leftover" || __basalt_warn "basalt-lane: WARNING — leftover server not cleared"
 }
 
 # __basalt_release — undo everything in reverse order: server, keeper, window (which restores
@@ -246,6 +354,21 @@ __basalt_wait_loaded() {
     for (( _i = 1; _i <= _bound; _i++ ))
     do
         __basalt_health >/dev/null && return 0
+        # Fail fast, not at the bound: the started group is gone AND no
+        # server pid names the port, so nothing can still load (the
+        # port-in-use death, 2026-12-22).  The grace covers a launcher
+        # that forks the python server into its own session.
+        local _group_dead=0
+        if [[ -n "$_BASALT_PGID" ]]
+        then
+            # swallow-ok: kill rc 1 means the started group is gone
+            kill -0 -- "-$_BASALT_PGID" 2>/dev/null || _group_dead=1
+        fi
+        if (( _i > 10 && _group_dead == 1 )) && [[ -z "$(__basalt_port_pids)" ]]
+        then
+            __basalt_warn "basalt-lane: the started server died before loading — see $SERVER_LOG"
+            return 1
+        fi
         sleep 1
     done
     return 1
@@ -280,6 +403,13 @@ PY
     rm -f "$_out"
     return "$_rc"
 }
+
+# A stale server from a dead wrapper is cleared (foreign holder refused)
+# BEFORE the window stands production down — never poll its health.
+if ! __basalt_clear_stale_server "stale"
+then
+    exit 1
+fi
 
 trap '__basalt_release' EXIT
 trap 'exit 143' TERM   # 143 = 128 + SIGTERM: run the EXIT restore trap, then die
