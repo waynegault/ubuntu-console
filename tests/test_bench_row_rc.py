@@ -40,7 +40,12 @@ def _function(name: str) -> str:
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
     run_env = os.environ.copy()
-    for var in ("LLM_BENCH_EVAL", "LLM_BENCH_CLOCK_FLOOR_PCT", "LLM_BENCH_EVAL_PERF_TIMEOUT"):
+    for var in (
+        "LLM_BENCH_EVAL",
+        "LLM_BENCH_CLOCK_FLOOR_PCT",
+        "LLM_BENCH_EVAL_PERF_TIMEOUT",
+        "LLM_BENCH_CLOCK_MIN_LOADED_SAMPLES",
+    ):
         run_env.pop(var, None)
     return subprocess.run(
         ["bash", "-c", script],
@@ -93,10 +98,29 @@ def test_runner_rc_reaches_the_caller_and_a_sane_card_has_no_note() -> None:
 
 def test_zero_rc_survives_and_a_clamped_card_keeps_its_void_verdict() -> None:
     """A 19 %-of-max clock is VOID even though the runner exited 0."""
-    res = _run(_harness(runner_rc=0, clock_samples="600, 3003, 90\n600, 3003, 91\n"))
+    res = _run(_harness(runner_rc=0, clock_samples="600, 3003, 90\n" * 20))
     assert res.returncode == 0, res.stderr
     assert "RC=[0]" in res.stdout, res.stdout
     assert "NOTE=[VOID: card clamped at 19% of max clock]" in res.stdout, res.stdout
+
+
+def test_one_loaded_sample_cannot_call_a_clamp() -> None:
+    """Dell 2026-12-22: one loaded sample at 22% among ~100 CPU-bound
+    samples (util 38-40%) skipped the eval perf profile; the full log
+    median was 71% (n=20).  A median of one must judge nothing."""
+    samples = "460, 2100, 55\n" + "900, 2100, 39\n" * 99
+    res = _run(_harness(runner_rc=0, clock_samples=samples))
+    assert res.returncode == 0, res.stderr
+    assert "NOTE=[]" in res.stdout, res.stdout
+    assert "clamped" not in res.stdout, res.stdout
+
+
+def test_full_window_median_above_floor_is_sane() -> None:
+    """The same row's full log: 20 loaded samples, median 71% — sane."""
+    samples = "1491, 2100, 60\n" * 20 + "900, 2100, 39\n" * 80
+    res = _run(_harness(runner_rc=0, clock_samples=samples))
+    assert res.returncode == 0, res.stderr
+    assert "NOTE=[]" in res.stdout, res.stdout
 
 
 def test_an_empty_rc_names_itself_instead_of_rendering_blank() -> None:

@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 70
+# Module Version: 71
+#   v71 (2026-12-22): depth-confirm killed by signal (130/143) is
+#     reported as killed, not 'could not run', and the rc propagates
+#     so the advisory caller can name it.  Provisional stands.
 #   v70 (2026-12-20): profile_save takes spec_draft_sampling as slot 39 and
 #     writes col 53 (greedy|probabilistic only; __CLEAR__ clears it with
 #     the other spec columns).
@@ -797,6 +800,9 @@ function __autotune_depth_confirm_finalists() {
     local _rc=$?
     if [[ $_rc -eq 3 ]]; then
         warn "autotune: depth confirmation PROVISIONAL (see $_out) — do not certify on empty-context probes alone"
+    elif [[ $_rc -eq 130 || $_rc -eq 143 ]]; then
+        warn "autotune: depth confirmation KILLED by signal (rc=$_rc) — result stays provisional; saved row unchanged"
+        return $_rc
     elif [[ $_rc -ne 0 ]]; then
         warn "autotune: depth confirmation could not run (rc=$_rc) — result stays provisional"
         return 1

@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -362,7 +363,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_dc.add_argument("--model", required=True)
     p_dc.add_argument(
-        "--finalist", action="append", required=True,
+        "--finalist",
+        action="append",
+        required=True,
         help="NAME[=EXTRA llama-bench args], repeatable, e.g. 'q8kv=-ctk q8_0 -ctv q8_0'",
     )
     p_dc.add_argument("--depths", default="0,8192")
@@ -372,16 +375,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--llama-bench", default="", help="default: $AUTOTUNE_LLAMA_BENCH, PATH, ~/llama.cpp builds")
     p_dc.add_argument("--out", default="", help="also write the JSON record to this file")
     p_dc.add_argument(
-        "--telemetry", action="append", default=[],
+        "--telemetry",
+        action="append",
+        default=[],
         help="NAME=samples.csv clock samples for a finalist, repeatable; clamped forces provisional",
     )
     p_dc.add_argument(
-        "--sample-telemetry", action="store_true",
+        "--sample-telemetry",
+        action="store_true",
         help="sample nvidia-smi clocks during each finalist probe (fail-soft unknown)",
     )
     p_dc.add_argument("--smi", default="nvidia-smi", help="nvidia-smi binary for --sample-telemetry")
     p_dc.add_argument(
-        "--score", action="store_true",
+        "--score",
+        action="store_true",
         help="embed multi-objective per-depth scoring (pp/tg/headroom/load) in the record",
     )
     p_dc.add_argument("--headroom", default="", help="NAME=bytes,... measured memory headroom")
@@ -410,8 +417,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "basalt-confirm",
         help="Depth-confirm Basalt KV candidates from probe JSON files",
     )
-    p_bc.add_argument("--candidate", action="append", required=True,
-                      help="KV=probe.json[,samples.csv], repeatable")
+    p_bc.add_argument("--candidate", action="append", required=True, help="KV=probe.json[,samples.csv], repeatable")
     p_bc.add_argument("--ctx", type=int, default=32768)
     p_bc.add_argument("--out", default="")
 
@@ -774,13 +780,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             measure = None
             telemetry_for = None
             if args.sample_telemetry:
+
                 def measure(finalist: Finalist) -> list[DepthProbeRecord]:
                     sampler = ClockSampler(smi=args.smi)
                     try:
                         with sampler:
                             return run_depth_probe(
-                                args.model, depths=depths, reps=args.reps,
-                                ngl=args.ngl, extra=finalist.extra,
+                                args.model,
+                                depths=depths,
+                                reps=args.reps,
+                                ngl=args.ngl,
+                                extra=finalist.extra,
                                 executable=executable,
                             )
                     finally:
@@ -788,6 +798,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 def telemetry_for(finalist: Finalist) -> ProbeTelemetry | None:
                     return sampled.get(finalist.name)
+
+            _dc_started = time.monotonic()
+
+            def _dc_progress(message: str) -> None:
+                print(
+                    f"[autotune] {message} (elapsed {time.monotonic() - _dc_started:.0f}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             depth_record = confirm_finalists_at_depth(
                 args.model,
@@ -800,15 +819,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 measure=measure,
                 telemetry=supplied_telemetry or None,
                 telemetry_for=telemetry_for,
+                progress=_dc_progress,
             )
             if args.score:
                 try:
                     depth_record["scoring"] = score_depth_record(
                         depth_record,
-                        headroom_bytes=parse_name_float_spec(
-                            args.headroom, label="headroom") or None,
-                        load_time_s=parse_name_float_spec(
-                            args.load_time, label="load-time") or None,
+                        headroom_bytes=parse_name_float_spec(args.headroom, label="headroom") or None,
+                        load_time_s=parse_name_float_spec(args.load_time, label="load-time") or None,
                         fits_memory=parse_fits_spec(args.fits) or None,
                     )
                 except ValueError as exc:
@@ -830,7 +848,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             records = probe_endpoint(
                 f"http://127.0.0.1:{args.port}",
-                depths=parse_depths(args.depths), reps=args.reps,
+                depths=parse_depths(args.depths),
+                reps=args.reps,
             )
         except (BasaltBenchError, ValueError) as exc:
             print(f"[autotune] basalt-probe failed: {exc}", file=sys.stderr)
@@ -852,7 +871,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 candidates[kv] = [DepthProbeRecord(**row) for row in rows]
                 telemetry[kv] = telemetry_from_samples(samples or None)
             basalt_record = confirm_basalt_candidates(
-                candidates, ctx=args.ctx, telemetry=telemetry,
+                candidates,
+                ctx=args.ctx,
+                telemetry=telemetry,
             )
         except Exception as exc:  # noqa: BLE001 - named refusal, never a basalt_record
             print(f"[autotune] basalt-confirm failed: {exc}", file=sys.stderr)

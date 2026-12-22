@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 21
+# Module Version: 22
+#   v22 (2026-12-22): __bench_clock_level needs a minimum loaded-sample
+#     count before it may call a clamp.  Dell CPU-bound MoE eval: ONE
+#     loaded sample (util>=50) at 22% among the first ~100 samples
+#     (util ~38-40%) skipped the perf profile, while the full log's
+#     median was 71% (n=20).  Same shape as the trend-arm defect: a
+#     verdict no evidence could refute.  Below the minimum the level
+#     is empty (nothing to judge), so low utilisation on a CPU-bound
+#     row is not clamp evidence; sustained loaded samples still VOID.
 #   v21 (2026-12-22): the hand-rolled measure lock also takes the
 #     power-scheme hold (bin/_tac-power-scheme.sh): AlwaysOn-LLM for the
 #     bench's duration, previous scheme restored on release, refcounted
@@ -1044,16 +1052,25 @@ function __bench_clock_stop() {
 }
 
 # __bench_clock_level <log> — median SM clock as a percentage of max over LOADED samples.
-# Echoes an integer, or nothing when the row never loaded the card (nothing to judge).
+# Echoes an integer, or nothing when too few loaded samples exist to judge.
+# MINIMUM EVIDENCE (v22): the sampler ticks every 0.5 s, so the default
+# minimum of 10 loaded samples is ~5 s of genuinely loaded card.  One
+# loaded sample at 22% on a CPU-bound MoE row (util ~38-40%, Dell
+# 2026-12-22) skipped the eval perf profile while the full log median
+# was 71% (n=20) — a median of one is not a clamp verdict, and low
+# utilisation is not clamp evidence.  LLM_BENCH_CLOCK_MIN_LOADED_SAMPLES
+# overrides; a non-numeric/zero value falls back to the default.
 function __bench_clock_level() {
     local _log="$1"
     local -a _pct=()
+    local _min="${LLM_BENCH_CLOCK_MIN_LOADED_SAMPLES:-10}"
+    [[ "$_min" =~ ^[0-9]+$ ]] && (( _min >= 1 )) || _min=10
     if [[ -f "$_log" ]]
     then
         mapfile -t _pct < <(awk -F', *' '$3 + 0 >= 50 && $2 + 0 > 0 { printf "%d\n", ($1 * 100) / $2 }' \
             "$_log" | sort -n)
     fi
-    (( ${#_pct[@]} )) || return 0
+    (( ${#_pct[@]} >= _min )) || return 0
     printf '%s\n' "${_pct[$((${#_pct[@]} / 2))]}"
 }
 

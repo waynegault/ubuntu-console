@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 269
+# Module Version: 270
+#   v270 (2026-12-22): depth-confirm advisory names a signal kill
+#     (130/143) distinctly; progress now prints to stderr from the
+#     Python probe so a healthy llama-bench wait is not killed as hung.
 #   v269 (2026-12-22): mmproj detection uses the serve builder's candidate
 #     list (__model_mmproj_candidates, 11e v238), so a projector in a
 #     sibling quant directory (Nemotron VL: Q8_0/ beside Q4_0/ weights)
@@ -2826,6 +2829,9 @@ _autotune_depth_confirm_advisory() {
                 "${_dc_finalists[@]}" >/dev/null || _dc_rc=$?
             if (( _dc_rc == 0 )); then
                 echo "  depth-confirm: certified at depth (record: $LLM_STATE_DIR/autotune-depth-confirm.json)"
+            elif (( _dc_rc == 130 || _dc_rc == 143 )); then
+                echo "  depth-confirm: KILLED (rc=$_dc_rc) — result stays provisional, saved row unchanged"
+                echo "    (re-running autotune re-probes depth; the probe prints progress while it waits)"
             elif (( _dc_rc == 3 )); then
                 echo "  depth-confirm: PROVISIONAL at depth — see $LLM_STATE_DIR/autotune-depth-confirm.json"
                 echo "    (saved row unchanged; depth verdict is advisory, not a demotion)"

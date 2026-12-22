@@ -43,6 +43,24 @@ def _measure(table):
     return measure
 
 
+def test_progress_names_each_finalist_before_probing() -> None:
+    """A healthy wait must not look hung (Dell 2026-12-22 kill)."""
+    seen: list[str] = []
+    table = {
+        "a": [_rec(0, 100.0, 1.0), _rec(8192, 90.0, 1.0)],
+        "b": [_rec(0, 80.0, 1.0), _rec(8192, 70.0, 1.0)],
+    }
+    confirm_finalists_at_depth(
+        "m.gguf",
+        [Finalist("a"), Finalist("b")],
+        measure=_measure(table),
+        progress=seen.append,
+    )
+    assert len(seen) == 2
+    assert "finalist 1/2" in seen[0] and "'a'" in seen[0]
+    assert "finalist 2/2" in seen[1] and "llama-bench" in seen[1]
+
+
 def test_parse_finalist() -> None:
     assert parse_finalist("base") == Finalist("base", "")
     assert parse_finalist("q8kv=-ctk q8_0 -ctv q8_0") == Finalist("q8kv", "-ctk q8_0 -ctv q8_0")

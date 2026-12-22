@@ -134,6 +134,7 @@ def confirm_finalists_at_depth(
     measure: Callable[[Finalist], Sequence[DepthProbeRecord]] | None = None,
     telemetry: Mapping[str, ProbeTelemetry] | None = None,
     telemetry_for: Callable[[Finalist], ProbeTelemetry | None] | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Probe finalists at each depth and confirm a winner per depth.
 
@@ -169,7 +170,19 @@ def confirm_finalists_at_depth(
         )
 
     sampled_telemetry: dict[str, ProbeTelemetry] = {}
-    for finalist in finalists:
+    for index, finalist in enumerate(finalists, start=1):
+        # A healthy depth-confirm looks hung without this: the Python
+        # parent sits at ~0% CPU waiting on its llama-bench child, and
+        # the advisory caller discards stdout.  Progress goes to the
+        # caller's stderr so a wait is named, not mistaken for a hang
+        # (Dell 2026-12-22: killed at 0.1% CPU, row left provisional).
+        if progress is not None:
+            progress(
+                f"depth-confirm: probing finalist {index}/{len(finalists)} "
+                f"{finalist.name!r} at depths {checked_depths} x{reps} reps "
+                f"via llama-bench (parent waits on the child; low parent "
+                f"CPU is expected)"
+            )
         try:
             records[finalist.name] = list(_measure(finalist))
         except Exception as exc:  # noqa: BLE001 - unmeasured, never zero; forces provisional
