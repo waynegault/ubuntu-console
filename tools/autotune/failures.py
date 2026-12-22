@@ -133,6 +133,12 @@ _STATIC_LABELS: dict[str, str] = {
     "adapter_degraded": "WSL2 GPU adapter degraded (CUDA cycle budget, stalls, a tps collapse, or kernel dxgkrnl errors; restart WSL)",
     "missing_dependency": "missing required autotune components or shell functions",
     "certified": "certified",
+    # A saved-but-unverified row, NOT a launch failure: the result writer stamps
+    # classification=<meas_state> on rc 0, so without this entry an indicative row's
+    # reason fell through to the unclassified-launch label (Nightly 2026-12-22,
+    # run 50963414016: outcome=indicative, reason="unclassified (the launch output
+    # matched no known signature)" — the launch was fine; contention demoted it).
+    "indicative": "indicative (measured and saved, but not certified — see detail)",
 }
 
 

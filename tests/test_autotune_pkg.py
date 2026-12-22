@@ -469,6 +469,11 @@ def test_classify_failure_priority_and_labels(tmp_path: Path) -> None:
     clamped_lbl = failure_label("card_clamped", clock_floor_pct=65)
     assert "65% clock floor" in clamped_lbl and "standby-keeper" in clamped_lbl
 
+    # An indicative save is not a launch failure (Nightly 2026-12-22): its label
+    # must not fall through to the unclassified-launch text.
+    indicative_lbl = failure_label("indicative")
+    assert indicative_lbl.startswith("indicative") and "unclassified" not in indicative_lbl
+
 
 # ── verdicts.py & sizing.py ─────────────────────────────────────────────────
 

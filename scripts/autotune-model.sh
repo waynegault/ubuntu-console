@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 267
+# Module Version: 268
+#   v268 (2026-12-22): Nightly e2e clean-certification row stamped INDICATIVE
+#     (run 50963414016). The hermetic sandbox stubbed smi/server/pgrep but the
+#     contention verdict read the REAL /proc/loadavg and /proc/pressure/cpu,
+#     so the nightly box's own load demoted a fake-server row. Load/pressure
+#     paths are now overridable (TAC_LOADAVG_FILE / TAC_PRESSURE_CPU_FILE,
+#     TAC_UPTIME_FILE precedent) and the sandbox pins them quiet. The result
+#     file also carries detail=<verdict reason> on an indicative save, so the
+#     demotion names its term instead of reading as an unclassified launch.
 #   v267 (2026-12-22): host-power line garble was a carriage return, not a
 #     second writer. powershell.exe emits CRLF; read strips the LF and kept
 #     the CR at the end of LAST=, so the terminal returned to column 0 and
@@ -1482,6 +1490,10 @@ __autotune_write_result() {
             printf 'detail=%s\n' "$_PREFLIGHT_DETAIL"
         elif [[ -n "${_COLLAPSE_DETAIL:-}" ]]; then
             printf 'detail=%s\n' "$_COLLAPSE_DETAIL"
+        elif [[ "$_cls" == "indicative" && -n "${__AUTOTUNE_VERDICT_REASON:-}" ]]; then
+            # The demotion term (contention, drift, spread...) — without it an
+            # indicative result named no cause (Nightly 2026-12-22).
+            printf 'detail=%s\n' "$__AUTOTUNE_VERDICT_REASON"
         fi
         if [[ -n "${_EXIT3_REASON:-}" ]]; then
             printf 'exit3_reason=%s\n' "$_EXIT3_REASON"
@@ -2666,7 +2678,7 @@ __autotune_measurement_verdict() {
 # the old `$(<file 2>/dev/null)` substituted EMPTY for every file (the fast path only
 # matches the literal `$(<file)`), which read as "no instrument" on every box.
 __autotune_cpu_pressure_pct() {
-    local line="" _file="${1:-/proc/pressure/cpu}"
+    local line="" _file="${1:-${TAC_PRESSURE_CPU_FILE:-/proc/pressure/cpu}}"
     # swallow-ok: a kernel without CONFIG_PSI yields nothing, and the caller reads empty as no evidence
     IFS= read -r line < "$_file" 2>/dev/null
     # A line without some/avg10 yields EMPTY — "no instrument", the same reading as an
@@ -8114,7 +8126,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
     fi
     # Measurement context (2b/3c): the box's load is read ONCE, BEFORE the selftest and
     # swallow-ok: unreadable loadavg falls back to unknown marker '?'
-    _row_load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo "?")
+    _row_load=$(cut -d' ' -f1 "${TAC_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null || echo "?")
     # swallow-ok: missing nproc binary falls back to unknown marker '?'
     _row_cores=$(nproc 2>/dev/null || echo "?")
     # AUTOTUNE_SELFTEST never persists — the canned curve is a decision-logic

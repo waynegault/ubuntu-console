@@ -268,6 +268,17 @@ esac
     holders_file.write_text("", encoding="utf-8")
     uptime_file = sandbox / "uptime"
     uptime_file.write_text("1000.00 1000.00\n", encoding="utf-8")
+    # CONTENTION INSTRUMENTS ARE BOX FACTS TOO (Nightly 2026-12-22, run 50963414016):
+    # the verdict read the real /proc/loadavg and /proc/pressure/cpu, so the nightly
+    # runner's own load stamped this fake-server row INDICATIVE. Pin both quiet.
+    loadavg_file = sandbox / "loadavg"
+    loadavg_file.write_text("0.10 0.10 0.10 1/100 1234\n", encoding="utf-8")
+    pressure_file = sandbox / "pressure-cpu"
+    pressure_file.write_text(
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        encoding="utf-8",
+    )
     result_file = sandbox / "autotune.result"
 
     env = _clean_env()
@@ -310,6 +321,8 @@ esac
             "TAC_DMESG_BIN": str(dmesg_stub),
             "TAC_JOURNALCTL_BIN": str(journalctl_stub),
             "TAC_UPTIME_FILE": str(uptime_file),
+            "TAC_LOADAVG_FILE": str(loadavg_file),
+            "TAC_PRESSURE_CPU_FILE": str(pressure_file),
             "LLM_AUTOTUNE_VRAM_HOLDERS_FILE": str(holders_file),
             "LLM_REGISTRY": str(reg_path),
             "LLM_STATE_DIR": str(sandbox / ".llm"),
