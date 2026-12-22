@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 231
+# Module Version: 232
+#   v232 (2026-12-22): `model use 6` reported "stopping the Basalt lane (pid N)"
+#     while a DIFFERENT pid still answered on 18095, and only basalt-lane's own
+#     clear removed it — in a log the operator never reads.  __model_basalt_stop_lane
+#     now reads the PORT back once the recorded lane is gone, names the server
+#     still holding it, clears it by the lane's own rule (SIGTERM, 15 s,
+#     SIGKILL) and REFUSES by pid when the holder is not a Basalt server,
+#     instead of launching over it.  __model_basalt_already_active names a
+#     degraded lane (recorded active, /health not loaded) instead of leaving a
+#     bare stop/start pair.  Falsifiers in tests/unit/111-basalt-model.bats.
 #   v231 (2026-12-20): merged parallel branches; both entries below.
 #   v230 (2026-12-20): chunk-stop Basalt deferral (below) merged with v229.
 #   v229 (2026-12-20): Basalt capability eval is real (outcomes against the
@@ -1427,49 +1436,179 @@ function __model_basalt_health_ctx() {
     fi
 }
 
-# __model_basalt_stop_lane — stop the lane `model use` started and wait for
-# its restore trap to put the production lane back.  No lane is success.
-function __model_basalt_stop_lane() {
-    local _pid
-    _pid=$(__model_basalt_lane_pid)
-    if [[ -z "$_pid" ]]
+# __model_basalt_port_pids — pids LISTENing on the Basalt port, one per line,
+# empty when the port is free.  The pid FILE names the launcher; the engine
+# runs in its own session and can outlive it, so a stop that trusts only the
+# file reports an effect it never checked (measured 2026-12-22: `model use 6`
+# said "stopping the Basalt lane (pid 2845363)" while the server answering on
+# 18095 was pid 2054959, and only basalt-lane's own clear removed it).
+function __model_basalt_port_pids() {
+    local _port="${BASALT_PORT:-18095}" _line="" _listing=""
+    local -a _found=()
+    # swallow-ok: no ss yields no listing, which is the free-port answer
+    _listing=$(ss -H -ltnp "sport = :$_port" 2>/dev/null) || _listing=""
+    [[ -n "$_listing" ]] || return 0
+    while IFS= read -r _line
+    do
+        [[ "$_line" =~ pid=([0-9]+) ]] && _found+=("${BASH_REMATCH[1]}")
+    done <<< "$_listing"
+    if (( ${#_found[@]} ))
     then
-        rm -f "$(__model_basalt_lane_pid_file)"
+        printf '%s\n' "${_found[@]}" | sort -u
         return 0
     fi
-    __tac_info "Basalt" "[stopping the Basalt lane (pid $_pid); its trap restores the production lane]" "$C_Dim"
-    # The lane is a session leader (setsid), so signal its GROUP: the leader
-    # execs heavy-job, which execs the lane again, and a wrapper still
-    # waiting on the lock must die with it — signalling one pid orphaned
-    # exactly that wrapper on the ASUS (2026-12-18).
-    # swallow-ok: a lane/group that already exited is the state sought
-    if ! kill -TERM -- "-$_pid" 2>/dev/null # swallow-ok: see note above
+    # LISTENing with no visible pid: the holder belongs to another user or
+    # another namespace, so it can be neither named nor signalled.  Say THAT
+    # rather than "free" — a lane launched over it burns its whole load
+    # timeout and then reports the wrong cause.
+    printf 'unknown\n'
+}
+
+# __model_basalt_pid_is_lane <pid> — true when the pid's cmdline names a
+# Basalt server, mirroring bin/basalt-lane.sh's __basalt_pid_is_basalt.  A
+# holder that is NOT one is refused by name and never signalled: 18095 is a
+# port, and another program may legitimately own it.
+function __model_basalt_pid_is_lane() {
+    local _pid="${1:-}" _cmd=""
+    [[ "$_pid" =~ ^[0-9]+$ ]] || return 1
+    # swallow-ok: a dead pid has no cmdline, which is the not-a-lane answer
+    _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null) || return 1
+    [[ "$_cmd" == *basalt* ]]
+}
+
+# __model_basalt_health_is_ours — true when the port's own /health answers in
+# Basalt's shape (service name, or the loaded/loading pair).  Identity from the
+# SERVICE's answer, not from argv alone: the engine is launched in ways whose
+# command line does not spell "basalt" (the suite's stub runs `python3 - PORT
+# CTX`), and refusing those would block a stop that is entirely legitimate.
+function __model_basalt_health_is_ours() {
+    local _h=""
+    # An unreachable health is not evidence either way: the caller then falls
+    # back to the argv test and refuses by pid when that is silent too.
+    # swallow-ok: no answer from the port is the not-ours answer here
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
+    [[ -n "$_h" ]] || return 1
+    [[ "$_h" == *'"service": "basalt"'* || "$_h" == *'"service":"basalt"'* ]] && return 0
+    [[ "$_h" == *'"loaded"'* && "$_h" == *'"loading"'* ]]
+}
+
+# __model_basalt_stop_lane — stop the lane `model use` started and wait for
+# its restore trap to put the production lane back.  No lane is success, and
+# so is a port already free — but a server the pid file does not name is
+# NAMED and cleared, or refused when it is not ours.
+function __model_basalt_stop_lane() {
+    local _pid _bs_joined="" _h _pgid _i
+    local -a _bs_pids=() _bs_alive=()
+    _pid=$(__model_basalt_lane_pid)
+    if [[ -n "$_pid" ]]
     then
-        # swallow-ok: single-pid fallback for a leader that is not a group
-        kill -TERM "$_pid" 2>/dev/null || true # swallow-ok: see note above
-    fi
-    local _bound="${BASALT_STOP_TIMEOUT_S:-120}" _i=0
-    [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=120
-    while (( _i < _bound ))
-    do
-        # swallow-ok: rc 1 from this probe means the lane is gone, which ends the wait
-        kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
-        sleep 1
-        ((++_i))
-    done
-    # swallow-ok: this probe decides only whether a SIGKILL is needed
-    if kill -0 "$_pid" 2>/dev/null # swallow-ok: see note above
-    then
-        __tac_info "Basalt" "[lane pid $_pid outlived SIGTERM — sending SIGKILL]" "$C_Warning"
-        # swallow-ok: an already-dead lane/group is the desired end state
-        if ! kill -KILL -- "-$_pid" 2>/dev/null # swallow-ok: see note above
+        __tac_info "Basalt" "[stopping the Basalt lane (pid $_pid); its trap restores the production lane]" "$C_Dim"
+        # The lane is a session leader (setsid), so signal its GROUP: the leader
+        # execs heavy-job, which execs the lane again, and a wrapper still
+        # waiting on the lock must die with it — signalling one pid orphaned
+        # exactly that wrapper on the ASUS (2026-12-18).
+        # swallow-ok: a lane/group that already exited is the state sought
+        if ! kill -TERM -- "-$_pid" 2>/dev/null # swallow-ok: see note above
         then
             # swallow-ok: single-pid fallback for a leader that is not a group
-            kill -KILL "$_pid" 2>/dev/null || true # swallow-ok: see note above
+            kill -TERM "$_pid" 2>/dev/null || true # swallow-ok: see note above
+        fi
+        local _bound="${BASALT_STOP_TIMEOUT_S:-120}"
+        _i=0
+        [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=120
+        while (( _i < _bound ))
+        do
+            # swallow-ok: rc 1 from this probe means the lane is gone, which ends the wait
+            kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
+            sleep 1
+            ((++_i))
+        done
+        # swallow-ok: this probe decides only whether a SIGKILL is needed
+        if kill -0 "$_pid" 2>/dev/null # swallow-ok: see note above
+        then
+            __tac_info "Basalt" "[lane pid $_pid outlived SIGTERM — sending SIGKILL]" "$C_Warning"
+            # swallow-ok: an already-dead lane/group is the desired end state
+            if ! kill -KILL -- "-$_pid" 2>/dev/null # swallow-ok: see note above
+            then
+                # swallow-ok: single-pid fallback for a leader that is not a group
+                kill -KILL "$_pid" 2>/dev/null || true # swallow-ok: see note above
+            fi
         fi
     fi
     rm -f "$(__model_basalt_lane_pid_file)"
-    return 0
+    # READ THE PORT BACK (2026-12-22).  "The lane is gone" was reported while a
+    # server the pid file never named still answered on the port; the operator
+    # saw a clean stop and only basalt-lane's log recorded the clear.  Name the
+    # holder, refuse it when it is not ours, and clear it when it is.
+    mapfile -t _bs_pids < <(__model_basalt_port_pids)
+    (( ${#_bs_pids[@]} )) || return 0
+    local _ours=0
+    __model_basalt_health_is_ours && _ours=1
+    for _h in "${_bs_pids[@]}"
+    do
+        if [[ "$_h" == "unknown" ]]
+        then
+            __tac_info "Error" \
+                "[port ${BASALT_PORT:-18095} is LISTENing but its holder is not visible to this user — nothing was stopped and no lane was started]" \
+                "$C_Error"
+            return 1
+        fi
+        if (( ! _ours )) && ! __model_basalt_pid_is_lane "$_h"
+        then
+            __tac_info "Error" \
+                "[port ${BASALT_PORT:-18095} is held by pid $_h, which is not a Basalt server — nothing was stopped and no lane was started]" \
+                "$C_Error"
+            return 1
+        fi
+        _bs_joined+="${_bs_joined:+ }$_h"
+    done
+    __tac_info "Basalt" \
+        "[server pid $_bs_joined still holds port ${BASALT_PORT:-18095} after the lane stop — clearing it]" \
+        "$C_Warning"
+    for _h in "${_bs_pids[@]}"
+    do
+        _pgid=""
+        # swallow-ok: a pid that already exited has no pgid, which is the single-pid path
+        _pgid=$(ps -o pgid= -p "$_h" 2>/dev/null | tr -d ' ') || _pgid=""
+        if [[ "$_pgid" == "$_h" ]]
+        then
+            # swallow-ok: a group already gone is the desired end state
+            kill -TERM -- "-$_h" 2>/dev/null || true
+        else
+            # swallow-ok: a pid already gone is the desired end state
+            kill -TERM "$_h" 2>/dev/null || true
+        fi
+    done
+    for (( _i = 0; _i < 15; _i++ ))
+    do
+        [[ -z "$(__model_basalt_port_pids)" ]] && return 0
+        sleep 1
+    done
+    __tac_info "Basalt" "[server pid $_bs_joined outlived SIGTERM — sending SIGKILL]" "$C_Warning"
+    mapfile -t _bs_alive < <(__model_basalt_port_pids)
+    for _h in "${_bs_alive[@]}"
+    do
+        # Every pid here was verified as the port's own above; a numeric one is
+        # the only thing to signal ("unknown" never reaches this line).
+        [[ "$_h" =~ ^[0-9]+$ ]] || continue
+        # swallow-ok: a pid already gone is the desired end state
+        kill -KILL "$_h" 2>/dev/null || true
+    done
+    for (( _i = 0; _i < 5; _i++ ))
+    do
+        [[ -z "$(__model_basalt_port_pids)" ]] && return 0
+        sleep 1
+    done
+    _bs_joined=""
+    mapfile -t _bs_alive < <(__model_basalt_port_pids)
+    for _h in "${_bs_alive[@]}"
+    do
+        _bs_joined+="${_bs_joined:+ }$_h"
+    done
+    __tac_info "Error" \
+        "[port ${BASALT_PORT:-18095} is still held by pid $_bs_joined after SIGKILL — refusing to start a lane over it]" \
+        "$C_Error"
+    return 1
 }
 
 # __model_basalt_lock_preflight — refuse BEFORE launching when a measure
@@ -1558,7 +1697,27 @@ function __model_basalt_already_active() {
     local _active_now=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
     [[ "$_active_now" == "$file" && -n "$(__model_basalt_lane_pid)" ]] || return 1
-    __model_basalt_health_ok || return 1
+    if ! __model_basalt_health_ok
+    then
+        # Name the reason.  Recorded active + a live lane pid + a server that
+        # does not report loaded is a DEGRADED lane: restarting it is the fix,
+        # but the operator was told only "stopping ..." then "starting ..." with
+        # no term at all (measured 2026-12-22: 18095 answered {"loaded": false}).
+        local _health=""
+        # swallow-ok: an unreachable health is named as such in the lines below
+        _health=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
+        if [[ -n "$_health" ]]
+        then
+            __tac_info "Basalt" \
+                "[#${num} ${name} is recorded active on http://127.0.0.1:${BASALT_PORT:-18095}/v1 but its /health does not report loaded — restarting the lane]" \
+                "$C_Warning"
+        else
+            __tac_info "Basalt" \
+                "[#${num} ${name} is recorded active on http://127.0.0.1:${BASALT_PORT:-18095}/v1 but /health does not answer — restarting the lane]" \
+                "$C_Warning"
+        fi
+        return 1
+    fi
     local _serving_ctx=""
     _serving_ctx="$(__model_basalt_health_ctx)"
     if [[ -z "$_serving_ctx" ]]

@@ -753,3 +753,86 @@ PY
     [ "$output" = "http://127.0.0.1:18091/v1/chat/completions" ] \
         || { echo "chat URL must route to service lane: $output"; return 1; }
 }
+
+@test "basalt: a stop clears a server the pid file does not name, and names it" {
+    # Measured 2026-12-22 on the ASUS: `model use 6` printed "stopping the
+    # Basalt lane (pid 2845363)" while the server answering on 18095 was pid
+    # 2054959, and only basalt-lane's own clear removed it — in a log the
+    # operator never reads.  Catches: a stop that trusts the pid FILE, reports
+    # an effect it never checked, and leaves the port to the next launcher.
+    __model_scan >/dev/null
+    local n lane_pid; n="$(basalt_num)"
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "use failed: $output"; return 1; }
+    lane_pid="$(cat "$LLM_STATE_DIR/basalt-lane.pid")"
+    # The launcher is gone; its engine still answers on the port.
+    printf '999999\n' > "$LLM_STATE_DIR/basalt-lane.pid"
+    run __model_basalt_stop_lane
+    kill -TERM "$lane_pid" 2>/dev/null || true
+    [ "$status" -eq 0 ] || { echo "stop refused an orphan it should clear: $output"; return 1; }
+    [[ "$output" == *"still holds port"* ]] \
+        || { echo "orphan holder not named to the operator: $output"; return 1; }
+    run __model_basalt_port_pids
+    [ -z "$output" ] || { echo "port still held by $output after the stop"; return 1; }
+}
+
+@test "basalt: a stop refuses a foreign holder by pid and never signals it" {
+    # 18095 is a PORT, not a Basalt-only socket: another program may own it.
+    # Catches: a clear that signals whatever holds the port.
+    python3 -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$BASALT_PORT" &
+    local fpid=$!
+    local _i; for _i in $(seq 1 50); do
+        ss -H -ltn "sport = :$BASALT_PORT" | grep -q . && break
+        sleep 0.1
+    done
+    printf '999999\n' > "$LLM_STATE_DIR/basalt-lane.pid"
+    run __model_basalt_stop_lane
+    local survived=0
+    kill -0 "$fpid" 2>/dev/null && survived=1
+    kill -TERM "$fpid" 2>/dev/null || true
+    [ "$status" -ne 0 ] || { echo "foreign holder accepted as ours: $output"; return 1; }
+    [[ "$output" == *"not a Basalt server"* && "$output" == *"$fpid"* ]] \
+        || { echo "foreign holder not refused by pid: $output"; return 1; }
+    [ "$survived" -eq 1 ] || { echo "the foreign process was signalled"; return 1; }
+}
+
+@test "basalt: a recorded lane whose health stopped reporting loaded is NAMED" {
+    # 2026-12-22: a lane recorded active whose server answered
+    # {"loaded": false} was restarted with only "stopping ..." then
+    # "starting ..." — the operator could not tell a degraded lane from a
+    # routine swap.  Catches: the bare stop/start pair with no term.
+    python3 -c '
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"status": "ok", "loaded": False, "loading": False,
+                           "max_context": 32768}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' \
+        "$BASALT_PORT" basalt-lane-stub.sh &
+    local srv_pid=$!
+    local _i; for _i in $(seq 1 50); do
+        ss -H -ltn "sport = :$BASALT_PORT" | grep -q . && break
+        sleep 0.1
+    done
+    local num name file _ctx
+    num="$(basalt_num)"
+    name="$(awk -F'|' -v n="$num" '$1 == n {print $2}' "$LLM_REGISTRY")"
+    file="$(awk -F'|' -v n="$num" '$1 == n {print $3}' "$LLM_REGISTRY")"
+    _ctx=32768
+    printf '%s\n' "$file" > "$ACTIVE_LLM_FILE"
+    printf '%s\n' "$srv_pid" > "$LLM_STATE_DIR/basalt-lane.pid"
+    run __model_basalt_already_active
+    kill -TERM "$srv_pid" 2>/dev/null || true
+    [ "$status" -eq 1 ] || { echo "degraded lane treated as active: $output"; return 1; }
+    [[ "$output" == *"does not report loaded"* ]] \
+        || { echo "degradation not named: $output"; return 1; }
+}
