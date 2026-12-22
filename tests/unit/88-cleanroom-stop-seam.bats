@@ -515,6 +515,50 @@ STUB
     grep -qx 'start llama-cuda-qwen4-35b-a3b-chat.service rc=0' "$SYSTEMCTL_LOG"
 }
 
+@test "window exit: suspend marker cleared BEFORE tenant restart, arbiter allows it" {
+    # Measured 2026-12-22 12:50 GMT: model stop after Basalt, the lane trap
+    # restored tenants while its own suspend marker was still up, the arbiter
+    # refused (exec-condition skip, rc 0), and production stayed down until
+    # the 5-minute retry timer. Catches: _tac_measurement_window_exit
+    # restoring before releasing the marker (the F7 ordering, on the window
+    # path every Basalt/bench exit actually takes).
+    export TAC_CLEANROOM_TEST_STOPS=1
+    export LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$BATS_TEST_TMPDIR/cuda.suspend"
+    export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/window-arbiter.log"
+    export TAC_SUSPEND_RELEASE_WAIT_S=0
+    : > "$SYSTEMCTL_LOG"
+    mkdir -p "$SANDBOX/stub-win-arb"
+    cat > "$SANDBOX/stub-win-arb/systemctl" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "--user" && "$2" == "start" ]]; then
+    "$ARB_BIN" check --lane "${3:-}"
+    rc=$?
+    printf 'start %s rc=%s\n' "${3:-}" "$rc" >> "$SYSTEMCTL_LOG"
+    exit "$rc"
+fi
+exit 0
+STUB
+    chmod +x "$SANDBOX/stub-win-arb/systemctl"
+    export ARB_BIN="$REPO_ROOT/bin/llama-lane-arbiter.sh"
+    export PATH="$SANDBOX/stub-win-arb:/usr/bin:/bin"
+
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _tac_suspend_acquire "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" || exit 90
+        _TAC_WINDOW_SUSPEND="$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+        _TAC_WINDOW_SUSPEND_HELD=1
+        _TAC_WINDOW_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_TENANTS_STOPPED=("llama-cuda-qwen4-35b-a3b-chat.service")
+        _tac_measurement_window_exit
+    ' _ "$REPO_ROOT"
+
+    [ "$status" -eq 0 ] || { echo "window exit rc=$status: $output"; return 1; }
+    [ ! -e "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE" ]
+    grep -qx 'start llama-cuda-qwen4-35b-a3b-chat.service rc=0' "$SYSTEMCTL_LOG" \
+        || { echo "tenant start was refused: $(cat "$SYSTEMCTL_LOG")"; return 1; }
+}
+
 @test "restore: a start refused once is retried, and the warning is not printed (2026-12-14)" {
     # Measured 2026-12-14 23:28 GMT: model bench's teardown printed
     #   clean-room: FAILED to restore llama-cuda-llama32-3b-chat.service - start it by hand

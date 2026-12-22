@@ -754,6 +754,104 @@ PY
         || { echo "chat URL must route to service lane: $output"; return 1; }
 }
 
+@test "chat routing matrix: orphan-unloaded, model-use port, and honest OFFLINE" {
+    # Catches: an orphan Basalt server answering loaded:false (or a stale
+    # active pointer naming a pack) capturing chat, the model-use port
+    # losing to production, and a bare OFFLINE that names no lane probed.
+    printf 'qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt\n' > "$ACTIVE_LLM_FILE"
+    export LLM_SERVICE_PORT=18091
+    # Orphan-unloaded: pack not loaded, production serving -> production.
+    __llm_basalt_lane_loaded() { return 1; }
+    __test_port() { [[ "$1" == "18091" ]]; }
+    run __require_llm
+    [ "$status" -eq 0 ] || { echo "orphan must not block production chat: $output"; return 1; }
+    run __llm_chat_url
+    [ "$output" = "http://127.0.0.1:18091/v1/chat/completions" ] \
+        || { echo "orphan-unloaded must route to production: $output"; return 1; }
+    # Model-use port serving (8081 shape): it wins over production.
+    __test_port() { return 0; }
+    run __require_llm
+    [ "$status" -eq 0 ] || { echo "model-use lane must pass require: $output"; return 1; }
+    run __llm_chat_url
+    [ "$output" = "$LOCAL_LLM_URL" ] \
+        || { echo "model-use lane keeps LOCAL_LLM_URL: $output"; return 1; }
+    # Nothing serving: refusal names every lane probed.
+    __test_port() { return 1; }
+    run __require_llm
+    [ "$status" -ne 0 ] || { echo "nothing serving must refuse"; return 1; }
+    [[ "$output" == *"OFFLINE"* && "$output" == *"Basalt"* \
+        && "$output" == *"$LLM_PORT"* && "$output" == *"18091"* ]] \
+        || { echo "OFFLINE must name the lanes probed: $output"; return 1; }
+}
+
+@test "model list loaded marker: Basalt, production, model-use, orphan, none" {
+    # Catches: production serving on LLM_SERVICE_PORT with no '>' row
+    # (2026-12-22: row 6 '* default', production row loaded unmarked), a
+    # loaded default losing its '*', and an orphan pack pointer marking
+    # the pack loaded while production actually serves.
+    __model_scan >/dev/null
+    local basalt_file alpha_num basalt_n
+    basalt_file="qwen4-35b-a3b/basalt-NVFP4/Qwen4-35B-A3B-NVFP4.basalt"
+    alpha_num=$(awk -F'|' '$3 == "alpha.gguf" {print $1; exit}' "$LLM_REGISTRY")
+    basalt_n="$(basalt_num)"
+    [ -n "$alpha_num" ] && [ -n "$basalt_n" ]
+    printf '%s\n' "$basalt_file" > "$LLM_DEFAULT_FILE"
+    export LLM_SERVICE_PORT=18091
+    in_vram_of() { awk -F'|' -v n="$1" '$1 == n {print $21; exit}' "$LLM_REGISTRY"; }
+
+    # Production serving alpha, no active pointer: alpha gets '>'.
+    rm -f "$ACTIVE_LLM_FILE"
+    __llm_basalt_lane_loaded() { return 1; }
+    __llm_server_running() { return 1; }
+    __test_port() { [[ "$1" == "18091" ]]; }
+    __llm_serving_identity() { printf '%s\n' "$LLAMA_MODEL_DIR/alpha.gguf"; return 0; }
+    __llm_registry_sync_state
+    [ "$(in_vram_of "$alpha_num")" = "yes" ] \
+        || { echo "production row not marked loaded: $(cat "$LLM_REGISTRY")"; return 1; }
+    [ "$(in_vram_of "$basalt_n")" = "no" ]
+    run __model_list
+    [[ "$output" == *"> loaded now"* ]] || { echo "legend lost: $output"; return 1; }
+
+    # Orphan pack pointer, pack unloaded, production still serving alpha.
+    printf '%s\n' "$basalt_file" > "$ACTIVE_LLM_FILE"
+    __llm_registry_sync_state
+    [ "$(in_vram_of "$alpha_num")" = "yes" ] \
+        || { echo "orphan pointer stole the loaded mark"; return 1; }
+    [ "$(in_vram_of "$basalt_n")" = "no" ]
+
+    # Basalt loaded and default: '>*' keeps both facts.
+    __llm_basalt_lane_loaded() { return 0; }
+    __test_port() { return 1; }
+    __llm_registry_sync_state
+    [ "$(in_vram_of "$basalt_n")" = "yes" ]
+    [ "$(in_vram_of "$alpha_num")" = "no" ]
+    run __model_list
+    grep -q '>\* [0-9]' <<< "$output" \
+        || { echo "loaded default must show >*: $output"; return 1; }
+
+    # Model-use port serving alpha (identity unreported: pointer record).
+    printf 'alpha.gguf\n' > "$ACTIVE_LLM_FILE"
+    __llm_basalt_lane_loaded() { return 1; }
+    __llm_server_running() { return 0; }
+    __test_port() { [[ "$1" == "$LLM_PORT" ]]; }
+    __llm_serving_identity() { return 2; }
+    __llm_registry_sync_state
+    [ "$(in_vram_of "$alpha_num")" = "yes" ]
+    [ "$(in_vram_of "$basalt_n")" = "no" ]
+
+    # Nothing serving: no row loaded, default still marked.
+    __llm_server_running() { return 1; }
+    __test_port() { return 1; }
+    __llm_registry_sync_state
+    [ "$(in_vram_of "$alpha_num")" = "no" ]
+    [ "$(in_vram_of "$basalt_n")" = "no" ]
+    run __model_list
+    ! grep -qE '>[ *][0-9]' <<< "$output" \
+        || { echo "nothing serving but a row claims loaded: $output"; return 1; }
+    grep -qE '\* +[0-9]' <<< "$output" \
+        || { echo "default mark lost when nothing loaded: $output"; return 1; }
+}
+
 @test "basalt: a stop clears a server the pid file does not name, and names it" {
     # Measured 2026-12-22 on the ASUS: `model use 6` printed "stopping the
     # Basalt lane (pid 2845363)" while the server answering on 18095 was pid

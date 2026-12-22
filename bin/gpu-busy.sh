@@ -200,7 +200,9 @@
 #          on the EXECUTING artefact, never on a word like "grpo" or "unsloth": the
 #          false-BUSY regressions recorded below are exactly that mistake, and a false
 #          BUSY stops a serving lane.)
-# Module Version: 32
+# Module Version: 33
+#   v33 (2026-12-22): --help/-h prints usage, exit 0, before any probe
+#     (it used to run the busy probe and answer with its verdict rc).
 #   v32 (2026-12-01): the CUDA-tree copy now follows 01-constants.sh's order.  This file carries
 #     a COPY of "which build serves the card", and it had drifted from the exporter on the Dell
 #     XPS 15: it DROPPED the declared LLAMA_BUILD_DIR when that equalled "$HOME/llama.cpp", and
@@ -305,6 +307,12 @@
 # Env: GPU_BUSY_UTIL_THRESHOLD (default 15 %), GPU_BUSY_SAMPLES (default 5),
 #      GPU_BUSY_SAMPLE_INTERVAL (default 0.5 s), GPU_BUSY_LOG (default none)
 set -u
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    echo "usage: gpu-busy.sh [--json|--wait SECONDS]"
+    echo "exit: 0 = GPU free, 1 = GPU busy"
+    exit 0
+fi
 
 UTIL_THRESHOLD="${GPU_BUSY_UTIL_THRESHOLD:-15}"
 # A lane's VRAM footprint in MiB, used ONLY by utilisation_arm()'s admittance test. There

@@ -148,7 +148,9 @@
 # not by this script; this script recovers process death / start-limit states.
 # AI: Do not add streaming, partial-offload, or auto-download logic to this script.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 36
+# Module Version: 37
+#   v37 (2026-12-22): --help/-h prints usage, exit 0, before the lock
+#     and any supervision (it used to run a watchdog tick).
 #   v36 (2026-12-16): the production port comes from the box profile, and a profile that declares
 #     none stops the watchdog.  It carried `:-18081` — the XPS's lane — in code both boxes run;
 #     with the profile unmatched that left the Dell's port on the ASUS and `so` reported a false
@@ -305,6 +307,10 @@ VERSION="3.19"
 # --version works without taking the lock (diagnostic; also keeps VERSION used).
 if [[ "${1:-}" == "--version" || "${1:-}" == "-V" ]]; then
     echo "llama-watchdog $VERSION"
+    exit 0
+fi
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    echo "usage: llama-watchdog.sh [--version]  (no argument: one supervision tick)"
     exit 0
 fi
 set -uo pipefail

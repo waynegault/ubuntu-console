@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 234
+# Module Version: 235
+#   v235 (2026-12-22): model list marker shows both facts when the loaded
+#     row is also the default ('>*'); loaded used to shadow default, so
+#     row 6 lost its '*' exactly when it was serving. Legend names it.
 #   v234 (2026-12-22): `model stop` claimed "production lane restored by the lane
 #     trap" while the unit was inactive and 18091 was empty.  `systemctl start`
 #     returns 0 for a unit the arbiter SKIPS by exec-condition (12:50:00 GMT:
@@ -3473,7 +3476,11 @@ function __model_list() {
         [[ "$num" == "#" || -z "$num" ]] && continue
         local marker="  "
         local color=""
-        if [[ "${in_vram:-no}" == "yes" ]]
+        if [[ "${in_vram:-no}" == "yes" && "${is_default:-no}" == "yes" ]]
+        then
+            marker=">*"
+            color="$C_Success"
+        elif [[ "${in_vram:-no}" == "yes" ]]
         then
             marker="> "
             color="$C_Success"
@@ -3605,6 +3612,7 @@ function __model_list() {
         ""
         "> loaded now"
         "*  default"
+        ">* loaded now and default"
     )
     local _leg_line
     for _leg_line in "${_leg[@]}"
@@ -5930,9 +5938,11 @@ function __model_basalt_report_restore() {
     then
         _hold=", and the CUDA suspend hold ($_marker) is still up — the arbiter refuses a start while it is"
     fi
-    __tac_info "Basalt" \
-        "[STOPPED — but the production lane is NOT serving: ${_unit:-the lane} is $_state, port ${_port:-?} does not answer${_hold}; llama-lane-retry.timer retries within 5 min]" \
-        "$C_Warning"
+    local _not_serving="[STOPPED — but the production lane is NOT serving: "
+    _not_serving+="${_unit:-the lane} is $_state, port ${_port:-?} "
+    _not_serving+="does not answer${_hold}; "
+    _not_serving+="llama-lane-retry.timer retries within 5 min]"
+    __tac_info "Basalt" "$_not_serving" "$C_Warning"
     return 0
 }
 

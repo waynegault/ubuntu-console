@@ -18,7 +18,8 @@
 #        tools/docs-sync-check.sh --fix    (rewrite the phrases it derives, then re-check)
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-22): --help/-h prints usage, exit 0 (was exit 2).
 #   v11 (2026-11-11): resolve python via tools/python-runtime.sh so --fix uses the repo's
 #   .venv/bin/python3 instead of failing when TAC_PYTHON names a stale external path.
 # Module Version: 10
@@ -71,6 +72,7 @@ fixed_count=0
 case "${1:-}" in
     "")    ;;
     --fix) FIX=1 ;;
+    -h|--help) printf 'usage: %s [--fix]\n' "${0##*/}"; exit 0 ;;
     *)     printf 'usage: %s [--fix]\n' "${0##*/}"; exit 2 ;;
 esac
 

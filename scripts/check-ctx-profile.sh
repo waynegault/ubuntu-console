@@ -9,13 +9,15 @@
 # VRAM-ceiling + TPS-floor answer, not an answer about what the caller actually
 # sends: a row can hold 32K while the observed prompt is 1.2K, or hold 2K while
 # the observed prompt already needs 5K.  This check reports that relationship
-# from bench_avg_prompt_tokens (col 37) plus LLM_CTX_OUTPUT_RESERVE of generation
+# from bench_avg_prompt_tokens (col 38) plus LLM_CTX_OUTPUT_RESERVE of generation
 # room, rounded up to a 1024-token boundary.  It NEVER changes a certification.
 #
 # THE ONE FORMULA LIVES IN __autotune_window_policy (11b-llm-autotune.sh), so
-# this checker and the autotune's saved ctx_policy (col 45) cannot disagree.
+# this checker and the autotune's saved ctx_policy (col 46) cannot disagree.
 #
-# profile-missing IS NOT A PASS.  At HEAD all 28 rows have cols 35-37 empty; a
+# profile-missing IS NOT A PASS.  On the ASUS registry (2026-12-22) all
+# 6 rows have bench_avg_prompt_tokens empty, so every row reads
+# profile-missing; a
 # run where NO row has a measurable profile exits 2 unless --allow-unmeasured is
 # given, so "nothing was measured" cannot read as success.
 #
@@ -35,7 +37,10 @@
 #      registry, or a usage error
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-22): header column numbers and row census re-derived
+#     (bench_avg_prompt_tokens is col 38, ctx_policy col 46; the ASUS
+#     registry is 6 rows, not the 28 of the Dell-era census).
 # ==============================================================================
 
 set -uo pipefail

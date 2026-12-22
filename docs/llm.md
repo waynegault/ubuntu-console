@@ -84,6 +84,20 @@ insight ids `TDS-ollama-context-window-ram#2` and `TDS-ollama-context-window-ram
 Run it as `tac-exec model ctx-check` (the script's options are forwarded). It is
 opt-in rather than a CI gate because an all-missing profile exits 2 by design.
 
+**`profile-missing` on a certified row is benign, and it is not derivable away**
+(measured 2026-12-22 on the ASUS registry: rows 1–5 `certified` with
+`ctx_policy=profile-missing`, row 6 `indicative` with it empty, and
+`bench_avg_prompt_tokens` empty on all six). The verdict needs an *observed*
+input profile; no other column carries one, so backfilling a
+`profile-fits/over/under` value would be inventing the observation. It does not
+weaken the certification, which is a MAX-ctx claim (highest window holding
+`LLM_MIN_TPS` at a filled cache) and never depended on the profile. The value
+changes only when an autotune save runs with a measured
+`bench_avg_prompt_tokens` on the row, at which point col 46 records the real
+verdict. Until then `profile-missing` is the honest record, and
+`check-ctx-profile.sh` exiting 2 on this registry is that honesty working, not
+a defect to silence.
+
 ## Hardware Tuning
 
 | Parameter | Value | Rationale |

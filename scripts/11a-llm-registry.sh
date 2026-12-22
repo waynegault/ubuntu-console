@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 30
+# Module Version: 31
+#   v31 (2026-12-22): loaded-now witness covers every lane. sync_state
+#     counted only Basalt-loaded and the model-use port, so production
+#     serving on LLM_SERVICE_PORT showed no '>' row in model list while
+#     the legend promised one (row 6 '* default', production row 5 loaded
+#     and unmarked). __llm_loaded_file resolves Basalt > model-use >
+#     production, by serving identity (/props model_path) where the lane
+#     reports one; an orphan Basalt pointer with loaded:false marks the
+#     production row, not the pack. __require_llm OFFLINE now names the
+#     lanes it probed. Falsifiers in tests/unit/111-basalt-model.bats.
 #   v30 (2026-12-22): chat falls back to the production service lane
 #     (LLM_SERVICE_PORT) when neither a loaded Basalt pack nor the
 #     model-use llama port serves; Basalt unloaded + production restored
@@ -192,7 +201,13 @@ function __require_llm() {
     then
         return 0
     fi
-    __tac_info "Llama Server" "[OFFLINE]" "$C_Error"
+    local _svc_note="no production service port on this box"
+    if [[ -n "${LLM_SERVICE_PORT:-}" ]]; then
+        _svc_note="nothing on production port $LLM_SERVICE_PORT"
+    fi
+    local _offline="[OFFLINE — no Basalt pack loaded, "
+    _offline+="nothing on model-use port $LLM_PORT, $_svc_note]"
+    __tac_info "Llama Server" "$_offline" "$C_Error"
     return 1
 }
 
@@ -421,6 +436,67 @@ function __llm_basalt_lane_loaded() {
         && ! [[ "$_health" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
 }
 
+# __llm_registry_file_for_identity <identity> — registry file an endpoint
+# identity (full path, path suffix, or unique basename) names, or empty.
+function __llm_registry_file_for_identity() {
+    local _id="${1:-}"
+    [[ -n "$_id" && -f "$LLM_REGISTRY" ]] || return 0
+    local _hit=""
+    _hit=$(awk -F'|' -v id="$_id" '
+        $1 != "#" && $3 != "" {
+            if ($3 == id || substr(id, length(id) - length($3)) == "/" $3) {
+                print $3; exit
+            }
+        }' "$LLM_REGISTRY")
+    if [[ -n "$_hit" ]]; then printf '%s\n' "$_hit"; return 0; fi
+    # Basename only when it names exactly one row: two quants of one model
+    # share a basename shape often enough that guessing would mark the
+    # wrong row loaded.
+    awk -F'|' -v base="${_id##*/}" '
+        $1 != "#" && $3 != "" {
+            n = split($3, parts, "/")
+            if (parts[n] == base) { hit = $3; count++ }
+        }
+        END { if (count == 1) print hit }' "$LLM_REGISTRY"
+}
+
+# __llm_loaded_file <active-file> — the registry file loaded NOW, witnessed
+# per lane in chat-routing order: Basalt pack loaded, model-use port,
+# production service port. Empty when nothing serves (or production serves
+# a file no registry row names — no '>' is the honest mark then).
+function __llm_loaded_file() {
+    local _active="${1:-}"
+    if __llm_basalt_lane_loaded; then
+        printf '%s\n' "$_active"
+        return 0
+    fi
+    local _port="" _identity="" _mapped=""
+    if __llm_server_running && __test_port "$LLM_PORT"; then
+        _port="$LLM_PORT"
+    elif [[ -n "${LLM_SERVICE_PORT:-}" && "$LLM_SERVICE_PORT" != "$LLM_PORT" ]] \
+        && __test_port "$LLM_SERVICE_PORT"; then
+        _port="$LLM_SERVICE_PORT"
+    else
+        return 0
+    fi
+    # swallow-ok: declare probe; absent helper means no identity witness
+    if declare -F __llm_serving_identity >/dev/null 2>&1; then
+        local _expected="${_active:-identity-probe}"
+        # swallow-ok: identity rc is match/mismatch/unknown; the printed
+        # identity is the witness either way, mapped against the registry
+        _identity=$(__llm_serving_identity "$_port" "$_expected" 2>/dev/null) || true # swallow-ok: see above
+        _mapped=$(__llm_registry_file_for_identity "$_identity")
+    fi
+    if [[ -n "$_mapped" ]]; then
+        printf '%s\n' "$_mapped"
+    elif [[ "$_port" == "$LLM_PORT" ]]; then
+        # Model-use serving with no mappable identity: the active pointer
+        # is the record model use wrote when it loaded that row.
+        printf '%s\n' "$_active"
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # __llm_registry_sync_state — Persist default and active flags into registry.
 # Keeps models.conf as canonical state for default selection and in-VRAM model.
@@ -434,14 +510,9 @@ function __llm_registry_sync_state() {
 
     local default_file=""
     local active_file=""
-    local running=0
+    local loaded_file=""
 
     default_file=$(__llm_default_file 2>/dev/null || true)
-    if __llm_server_running && __test_port "$LLM_PORT"
-    then
-        running=1
-    fi
-    __llm_basalt_lane_loaded && running=1
 
     # The pointer holds the model FILE name — the row's identity — so the default/in-VRAM
     # flags below land on the right row whatever the numbering does.  It used to hold a row
@@ -451,8 +522,12 @@ function __llm_registry_sync_state() {
     then
         active_file=$(< "$ACTIVE_LLM_FILE")
     fi
+    # Loaded-now is witnessed per lane (Basalt / model-use / production),
+    # not read off the pointer alone: production serves with no pointer
+    # written, and an orphan pack pointer outlives its unloaded server.
+    loaded_file=$(__llm_loaded_file "$active_file")
 
-    awk -F'|' -v def="$default_file" -v af="$active_file" -v run="$running" \
+    awk -F'|' -v def="$default_file" -v af="$loaded_file" \
         -v header="$LLM_REGISTRY_HEADER" 'BEGIN {
             OFS="|"
             # Always emit the canonical header first, even if the input
@@ -489,7 +564,7 @@ function __llm_registry_sync_state() {
             # arrival made every live 50-field row this case).
             if (NF <= 49) { for (i = ncols; i > 8; i--) $i = $(i-1); $8 = "" }
             d = ($3 == def ? "yes" : "no")
-            a = (run == 1 && af != "" && $3 == af ? "yes" : "no")
+            a = (af != "" && $3 == af ? "yes" : "no")
             $20=d; $21=a
             if ($16 == "") $16="auto"
             if ($17 == "") $17="on"

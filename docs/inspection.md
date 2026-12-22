@@ -13,15 +13,16 @@ The following file classes are in-scope for every audit pass:
 
 - `tactical-console.bashrc` — thin loader
 - `scripts/[0-9][0-9]-*.sh` — the numbered profile modules. The CANONICAL list is
-  `scripts/_module-list.sh`; measured 2026-11-03 it names **16** modules while **28**
-  numbered scripts exist on disk, because several are sub-modules sourced by a parent
-  (`11a`-`11f` under `11e`, `09a`-`09e` under `09-openclaw`), not loader entries.
-  `18-lint.sh` is a numbered UTILITY, not a module.
+  `scripts/_module-list.sh`; re-derived 2026-12-22 it still names **16** modules while
+  **29** numbered scripts exist on disk, because several are sub-modules sourced by a
+  parent (`11a`-`11f` under `11e`, `09a`-`09e` under `09-openclaw`), not loader
+  entries. `18-lint.sh` is a numbered UTILITY, not a module.
 - `scripts/09b-gog.sh` — a profile module with a non-numeric name, listed in the same
   canonical list
 - `tools/*.sh` — utility scripts. Enumerated by the DIRECTORY, not by a hand-list: the
-  hand-list that used to sit here had drifted (21 named against **28** on disk, re-derived
-  2026-11-28; it was 27 on 2026-11-21). Read `ls tools/*.sh` for the current set; the ones
+  hand-list that used to sit here had drifted (21 named against 28 on disk at
+  2026-11-28; **35** on disk re-derived 2026-12-22). Read `ls tools/*.sh` for the
+  current set; the ones
   an audit pass is most likely to need are `lint.sh`, `run-tests.sh`, `check-contracts.sh`
   (which dispatches to `tools/contracts_check.py`), `check-module-versions.sh`,
   `count-ratchet.sh`, `docs-sync-check.sh`, `check-swallows-staged.sh` and
@@ -53,12 +54,12 @@ The following file classes are in-scope for every audit pass:
 - `tests/test_<module>.py` — per-module kgraph tests (call_flow, update, life_index, benchmark, mcp_server, pr_dashboard, validate, server, report, cli, memory_import, projection, ast_extractor, source_import), split out of the former `test_untested_modules.py` (card 842f2b93); `tests/_kgraph_fixtures.py` holds the shared graph fixtures
 - `tests/conftest.py` — Pytest fixtures (BATS serialization via flock)
 
-Inventory re-derived 2026-11-28: 59 `tests/*.py` files (plus 7 `tests/e2e/test_*.py`),
-3 root `.bats`, 116 `tests/unit/*.bats` and 6 `tests/integration/*.bats`. The per-file list
+Inventory re-derived 2026-12-22: 90 `tests/*.py` files (plus 7 `tests/e2e/test_*.py`),
+3 root `.bats`, 130 `tests/unit/*.bats` and 6 `tests/integration/*.bats`. The per-file list
 above is illustrative, not exhaustive — a new suite in any of those directories
-joins the audit even when it is not named here. (The 2026-11-21 figures — 66 Python
-files, 4 e2e, 112 unit — are superseded; the unit count rose because suites were split,
-not because coverage moved.)
+joins the audit even when it is not named here. (Superseded censuses: 2026-11-28 read
+59 Python, 116 unit; 2026-11-21 read 66 Python, 4 e2e, 112 unit. The counts rose
+because suites were split and added, not because coverage moved.)
 
 - `pytest.ini` — Pytest configuration (markers, testpaths)
 - `scripts/kgraph/models.py` — Pydantic models (GraphNode, GraphEdge, Graph, GraphBuilder, ConfidenceLevel)

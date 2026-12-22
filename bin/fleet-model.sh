@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-22): --help/-h prints usage, exit 0 (was EX_USAGE 64).
 #   v15 (2026-12-10): resolve SWEEP_PRIMARY AFTER tac_host_profile_apply (preserving any
 #     caller-supplied TAC_SWEEP_PRIMARY).  Previously SWEEP_PRIMARY bound before the profile
 #     loaded, so boot-time `fleet-model-reconcile.service` (which has no env.sh) saw the repo
@@ -190,6 +191,9 @@ PY
 }
 
 case "${1:-status}" in
+    -h|--help)
+        echo "usage: fleet-model.sh sweep|restore|status|reconcile"
+        ;;
     sweep)
         _cur="$(_current_primary)"
         if [[ -z "$_cur" ]]; then

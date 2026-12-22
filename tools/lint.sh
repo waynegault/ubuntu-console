@@ -14,7 +14,9 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 39
+# Module Version: 40
+#   v40 (2026-12-22): --help/-h prints usage and exits 0 instead of
+#     running the whole-tree lint (bare-PATH entry-point audit).
 #   v39 (2026-12-16): the whole-tree gate also runs tools/check-box-literals.sh, so AGENTS.md §1
 #     ("no single-box literal in shared code") is enforced rather than only written down.  On its
 #     first run it caught the Dell's 18081 in bin/gpu-passthrough-check.sh's impact message.
@@ -133,6 +135,10 @@ set -euo pipefail
 # --version (diagnostic; also keeps VERSION referenced, so no SC2034 suppression).
 if [[ "${1:-}" == "--version" || "${1:-}" == "-V" ]]; then
     echo "lint.sh $VERSION"
+    exit 0
+fi
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    echo "usage: lint.sh [--staged|--files FILE...]  (no argument: whole repo)"
     exit 0
 fi
 

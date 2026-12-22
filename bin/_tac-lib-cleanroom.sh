@@ -6,7 +6,14 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-22): measurement-window exit releases the suspend marker
+#     BEFORE clean-room restore restarts tenants. Restore-first was refused
+#     by the lane arbiter (exec-condition skip, systemctl rc 0) and only
+#     the 5-minute retry timer recovered production (measured 12:50 GMT,
+#     model stop after Basalt). Same ordering the runner refusal (F7) and
+#     autotune-rows/bench teardowns already used; the window was the one
+#     path that had it backwards.
 #   v6 (2026-12-20): ownership token exported on enter; a child row must
 #     not release the parent clean-room runner hold mid-batch (F1).
 #   v4 (2026-12-18): TAC_WINDOW_PURPOSE=serve (model use) is serving, not a
@@ -559,15 +566,22 @@ _tac_measurement_window_enter() {
     return 0
 }
 
-# _tac_measurement_window_exit — idempotently restore clean-room and release suspend hold.
+# _tac_measurement_window_exit — idempotently release the suspend hold, then
+# restore the clean-room. ORDER IS THE FIX (v8): the arbiter refuses a tenant
+# start while our own suspend marker is up, and systemd reports that refusal
+# as an exec-condition skip with rc 0, so restore-first left production down
+# until the retry timer. Releasing first is safe here because the measured /
+# served server is already stopped by the caller (basalt-lane __basalt_stop,
+# bench teardown) and _tac_suspend_release itself waits (bounded) for the
+# card to clear before dropping the marker.
 _tac_measurement_window_exit() {
-    if (( ${_TAC_WINDOW_CLEANROOM_ENTERED:-0} == 1 )); then
-        _tac_cleanroom_restore
-        _TAC_WINDOW_CLEANROOM_ENTERED=0
-    fi
     if (( ${_TAC_WINDOW_SUSPEND_HELD:-0} == 1 )) && [[ -n "${_TAC_WINDOW_SUSPEND:-}" ]]; then
         _tac_suspend_release "$_TAC_WINDOW_SUSPEND"
         _TAC_WINDOW_SUSPEND_HELD=0
+    fi
+    if (( ${_TAC_WINDOW_CLEANROOM_ENTERED:-0} == 1 )); then
+        _tac_cleanroom_restore
+        _TAC_WINDOW_CLEANROOM_ENTERED=0
     fi
 }
 

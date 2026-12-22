@@ -420,6 +420,17 @@ REPLY:
 
 ---
 
+## ASUS-side re-verification (2026-12-22)
+
+Items 6B and 7 above are still `open` and still Dell-only — nothing here answers
+them from the wrong box. What the ASUS session re-checked on 2026-12-22, so the
+asks are not stale when the Dell session picks them up: `.vscode/extensions.json`
+still does not recommend `kherring.bats-test-runner` (item 6B's premise holds),
+and `systemd/runner-stop-budget.conf` / `systemd/runner-stop-signal.conf` still
+exist in the repo, each carrying five `# install-dropin:` destinations (item 7's
+tracked-copy route holds). The 2026-12-12 test-count table in item 6B is kept as
+dated evidence, not a current census.
+
 ## Returning the answers
 
 Leave the replies in this file and commit them under your own identity, so the git history names

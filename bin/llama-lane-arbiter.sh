@@ -57,7 +57,8 @@
 #   llama-lane-arbiter.sh scope <unit>          print in-scope / out-of-scope
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-22): --help/-h prints usage, exit 0 (was EX_USAGE 64).
 
 set -uo pipefail
 
@@ -223,6 +224,9 @@ start() {
 }
 
 case "${1:-}" in
+    -h|--help)
+        sed -n '/^# USAGE$/,/^# AI INSTRUCTION/p' "$_BIN_PATH" | sed 's/^# \{0,1\}//'
+        ;;
     check)
         [[ $# -ge 2 ]] || _usage
         check "$2"
