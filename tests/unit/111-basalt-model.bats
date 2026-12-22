@@ -739,8 +739,17 @@ PY
     [ "$output" = "http://127.0.0.1:${BASALT_PORT:-18095}/v1/chat/completions" ] \
         || { echo "chat URL must route to Basalt lane: $output"; return 1; }
     __llm_basalt_lane_loaded() { return 1; }
+    export LLM_SERVICE_PORT=18091
     run __require_llm
     [ "$status" -ne 0 ] || { echo "no lane serving must still refuse"; return 1; }
     run __llm_chat_url
     [ "$output" = "$LOCAL_LLM_URL" ] || { echo "GGUF lane keeps LOCAL_LLM_URL: $output"; return 1; }
+    # Production service lane restored while model-use port closed and
+    # Basalt unloaded: chat must route there, not read OFFLINE.
+    __test_port() { [[ "$1" == "18091" ]]; }
+    run __require_llm
+    [ "$status" -eq 0 ] || { echo "service lane must pass require: $output"; return 1; }
+    run __llm_chat_url
+    [ "$output" = "http://127.0.0.1:18091/v1/chat/completions" ] \
+        || { echo "chat URL must route to service lane: $output"; return 1; }
 }

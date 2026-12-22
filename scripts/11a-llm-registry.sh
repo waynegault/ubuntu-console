@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 29
+# Module Version: 30
+#   v30 (2026-12-22): chat falls back to the production service lane
+#     (LLM_SERVICE_PORT) when neither a loaded Basalt pack nor the
+#     model-use llama port serves; Basalt unloaded + production restored
+#     on the service port still read OFFLINE in chat:.
 #   v29 (2026-12-22): __require_llm accepts a loaded Basalt lane and
 #     __llm_chat_url routes chat to BASALT_PORT; chat: probed only LLM_PORT
 #     (8081, stood down for Basalt) and read a serving pack as OFFLINE.
@@ -176,12 +180,20 @@ function __require_llm() {
     then
         return 0
     fi
-    if ! __test_port "$LLM_PORT" >/dev/null 2>&1
+    if __test_port "$LLM_PORT" >/dev/null 2>&1
     then
-        __tac_info "Llama Server" "[OFFLINE]" "$C_Error"
-        return 1
+        return 0
     fi
-    return 0
+    # Production service lane (host profile port): after a Basalt lane is
+    # stood down/restored, this is the serving chat server even though the
+    # model-use port is closed.
+    if [[ -n "${LLM_SERVICE_PORT:-}" && "$LLM_SERVICE_PORT" != "$LLM_PORT" ]] \
+        && __test_port "$LLM_SERVICE_PORT" >/dev/null 2>&1
+    then
+        return 0
+    fi
+    __tac_info "Llama Server" "[OFFLINE]" "$C_Error"
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -192,6 +204,13 @@ function __llm_chat_url() {
     if __llm_basalt_lane_loaded
     then
         printf 'http://127.0.0.1:%s/v1/chat/completions\n' "${BASALT_PORT:-18095}"
+    elif __test_port "$LLM_PORT" >/dev/null 2>&1
+    then
+        printf '%s\n' "$LOCAL_LLM_URL"
+    elif [[ -n "${LLM_SERVICE_PORT:-}" && "$LLM_SERVICE_PORT" != "$LLM_PORT" ]] \
+        && __test_port "$LLM_SERVICE_PORT" >/dev/null 2>&1
+    then
+        printf 'http://127.0.0.1:%s/v1/chat/completions\n' "$LLM_SERVICE_PORT"
     else
         printf '%s\n' "$LOCAL_LLM_URL"
     fi
