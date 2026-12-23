@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-23): shellcheck source directive + swallow marker on the site line (lint/contract gates).
 #   v4 (2026-12-23): P1 locking.  --plan/--run/--clear serialise on a
 #     non-blocking flock ("<plan>.lock") with a named refusal (rc 3), the
 #     plan is CLAIMED BY RENAME before the bench runs, and success removes
@@ -94,9 +95,8 @@ registry_path() {
     fi
     local _const="$SELF_DIR/../scripts/01-constants.sh"
     [[ -r "$_const" ]] || return 1
-    # swallow-ok: a profile that cannot resolve leaves the path empty and
-    # the caller refuses by name; the subshell keeps its exports contained
-    ( source "$_const" >/dev/null 2>&1; printf '%s\n' "${LLM_REGISTRY:-}" )
+    # shellcheck source=/dev/null
+    ( source "$_const" >/dev/null 2>&1; printf '%s\n' "${LLM_REGISTRY:-}" ) # swallow-ok: unresolvable profile leaves path empty; caller refuses by name
 }
 
 # resolve_row_number <n> — print the model FILE name row <n> names today,

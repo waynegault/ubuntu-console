@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-23): export the log-silence vars the library reads (SC2034).
 #   v4 (2026-12-23): the marker signal now asks _tac_suspend_held (owner
 #     pid + start-time liveness, bin/_tac-bin-lib.sh) instead of testing
 #     existence.  A marker left by a SIGKILLed holder kept the keeper —
@@ -67,6 +68,7 @@ if [[ -r "$_lib" ]]; then
   # per-tick verdict line is exactly the spam the header forbids.  This
   # script logs state CHANGES through awake_log instead.
   TAC_LOG_TO_FILE=1; TAC_LOG_FILE=""
+  export TAC_LOG_TO_FILE TAC_LOG_FILE
 fi
 if declare -F _tac_suspend_held >/dev/null; then
   _tac_suspend_held "$MARKER" && why="marker"
