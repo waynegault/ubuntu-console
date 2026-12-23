@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 280
+# Module Version: 281
+#   v281 (2026-12-23): a sustained SW-thermal certification is
+#     meas_state=thermal-limited, not certified-unclamped and not VOID
+#     solely for being thermal.  v238's ruling stands in substance —
+#     the figure is saved with its share attached instead of refused —
+#     but the registry state now says what the figure is: measured
+#     under a sustained thermal clamp, not comparable to an unclamped
+#     certification.  The 60% clock floor is unchanged; a standby/
+#     unexplained floor still VOIDs, and a prior certified row is kept
+#     over a thermal-limited re-measure exactly as over indicative.
 #   v280 (2026-12-23): __autotune_live_forget stops the recorded server, not just
 #     its record.  Mismatch/mainline callers forget then cleanup_gpu, whose
 #     hermetic arm skips the CUDA kill and waits on the port our own live
@@ -4046,7 +4055,7 @@ __autotune_eval_p1_clock() {
                 # pointless too: the collapse is inside each decode, so it only costs cycles.
                 echo "  P1 read ${_p1_pct}% of max clock, below the ${AUTOTUNE_CLOCK_FLOOR_PCT}%"
                 echo "  floor, and the thermal share recorded above accounts for it — the figure"
-                echo "  stands with that share attached (v239); no clamp wait."
+                echo "  stands thermal-limited with that share attached (v239/v281); no clamp wait."
                 _p1_verdict="ok"
                 _P1_CLK_VERDICT="ok"
             else
@@ -8533,28 +8542,32 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 _th_share=$(__autotune_throttle_share_text "${AUTOTUNE_RAW_CLOCK_FILE:-/tmp/at-clock-raw-$$}")
             fi
             if [[ "${_P1_THROTTLE_SW:-0}" == "1" && -n "$_th_share" ]]; then
-                # CERTIFY WITH THE SHARE ATTACHED (v238, Wayne 2026-12-16).  A sustained thermal
-                # share used to stamp the row INDICATIVE, so a real measurement was discarded:
-                # row 4 read 34.65 tps — 2.9x the certified 12.11 — with the card at 73% and 74 C,
-                # and nothing was saved.  Wayne's ruling: "a row measured at a recorded thermal
-                # share should certify with that share attached, rather than being refused."
-                # The share travels into the measurement record (history --thermal-pct) and into
-                # the summary, so the reader knows what was traded for the figure.  A HOST CLAMP
-                # still refuses — that is the box not being able to run, not the card getting hot.
+                # SAVE WITH THE SHARE ATTACHED, AS thermal-limited (v238 ruling,
+                # v277 label).  A sustained thermal share used to stamp the row
+                # INDICATIVE, so a real measurement was discarded: row 4 read
+                # 34.65 tps — 2.9x the certified 12.11 — with the card at 73%
+                # and 74 C, and nothing was saved.  The figure is saved with
+                # its share attached (history --thermal-pct, summary tag),
+                # but meas_state=thermal-limited: not certified-unclamped
+                # (it is not comparable to one) and not VOID solely for
+                # being thermal.  A HOST CLAMP still refuses — that is the
+                # box not being able to run, not the card getting hot.
                 _THERMAL_PCT="$(printf '%s' "$_th_share" | sed -n 's/.*(\([0-9][0-9]*\)%).*/\1/p')"
                 if [[ "$_THERMAL_PCT" =~ ^[0-9]+$ ]]; then
                     _THERMAL_EXPLAINS=1
-                    _THERMAL_TAG="  [thermal ${_THERMAL_PCT}%]"
+                    _THERMAL_TAG="  [thermal-limited ${_THERMAL_PCT}%]"
+                    [[ "${_meas_state:-}" == "certified" ]] && _meas_state="thermal-limited"
                     echo "  SW Thermal Slowdown held for ${_th_share} of the measurement —" \
-                         "certified WITH THAT SHARE ATTACHED (v238)"
-                    _append_verdict_reason "certified with SW Thermal Slowdown for ${_th_share}"
+                         "thermal-limited WITH THAT SHARE ATTACHED (not certified-unclamped, not VOID)"
+                    _append_verdict_reason "thermal-limited: SW Thermal Slowdown for ${_th_share}"
                 else
                     # The share string did not parse, so the percentage cannot be attached.  The
                     # row is still certified, but the reason says the figure is missing rather
                     # than implying a share was recorded.
+                    [[ "${_meas_state:-}" == "certified" ]] && _meas_state="thermal-limited"
                     echo "  SW Thermal Slowdown was flagged for this row, but its sample share" \
-                         "could not be parsed — certifying WITHOUT a share attached"
-                    _append_verdict_reason "certified; SW Thermal Slowdown share unparseable"
+                         "could not be parsed — thermal-limited WITHOUT a share attached"
+                    _append_verdict_reason "thermal-limited; SW Thermal Slowdown share unparseable"
                 fi
             elif [[ "${_P1_THROTTLE_SW:-0}" == "1" ]]; then
                 # THE FLAG ARRIVED WITHOUT ITS EVIDENCE (v230).  This printed "held for an
@@ -8602,8 +8615,8 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 if [[ "${_THERMAL_EXPLAINS:-0}" == "1" && "$_clk_verdict" == "floor" ]]; then
                     echo "  card at ${_clock_of_max}% of max clock, below the"
                     echo "  ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor, and the thermal share recorded above"
-                    echo "  accounts for it — the figure stands with that share attached (v240);"
-                    echo "  no clamp wait."
+                    echo "  accounts for it — the figure stands thermal-limited with that share"
+                    echo "  attached (v240/v281); no clamp wait."
                     _clk_verdict="ok"
                     _CLOCK_VERDICT="ok"
                 fi
@@ -8672,7 +8685,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                               # condemning the figure (v238).
                                               echo "  the clamp lifted; the clock trends" \
                                                    "${_clock_trend_pct}%, accounted for by the" \
-                                                   "thermal share recorded above — certified"
+                                                   "thermal share recorded above — thermal-limited"
                                           else
                                               echo "  the clamp lifted, but the clock now trends" \
                                                    "${_clock_trend_pct}% — stamping this row INDICATIVE"
@@ -8711,7 +8724,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                # trend refused instead, since the slide IS the throttling (v238).
                                echo "  SM clock slid ${_clock_trend_pct}% between the halves of its" \
                                     "window — accounted for by the thermal share recorded above;"
-                               echo "  the figure stands with that share attached (v238)."
+                               echo "  the figure stands thermal-limited with that share attached."
                            else
                                echo "  SM clock still trending ${_clock_trend_pct}% between the halves of its sample"
                                echo "  window (tolerance ${AUTOTUNE_PLATEAU_TOL_PCT}%) — stamping this row INDICATIVE:"
@@ -8923,8 +8936,9 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         # comparison is cross-coordinate as well as slower.  The collapse guard catches
         # only a >=2x drop; this is the ordinary band where a re-tune silently loses
         # throughput.  Keep the certified figure and name what this run measured.
-        if [[ "${_row_meas_state:-}" == "certified" && "${_meas_state:-}" == "indicative" ]]; then
-            echo "  keeping the certified row: this run is INDICATIVE" \
+        if [[ "${_row_meas_state:-}" == "certified" \
+            && ( "${_meas_state:-}" == "indicative" || "${_meas_state:-}" == "thermal-limited" ) ]]; then
+            echo "  keeping the certified row: this run is ${_meas_state}" \
                  "(${__AUTOTUNE_VERDICT_REASON:-unstated}) — not overwriting certified ${_tps} tps"
             _ROW_KEPT_CERTIFIED=1
         elif __autotune_certified_outranks "$_row_meas_state" "$_tps" "$BEST_TPS"; then
@@ -9070,6 +9084,10 @@ PY
         && awk -v l="$_row_load" -v c="$_row_cores" 'BEGIN{exit !(l > c)}'
     then
         echo "  WARNING: measured at load ${_row_load} on ${_row_cores} cores — the box was CONTENDED, so this row's tps is indicative, not certified (retuning advised on a quiet box)."
+    elif [[ "${_meas_state:-}" == "thermal-limited" ]]; then
+        echo "  WARNING: ${__AUTOTUNE_VERDICT_REASON:-sustained SW thermal clamp} — this row's tps is"
+        echo "  THERMAL-LIMITED, not certified-unclamped and not comparable to an unclamped figure."
+        echo "  Load was ${_row_load} on ${_row_cores} cores."
     elif [[ "${_meas_state:-}" == "indicative" ]]; then
         # DEFAULT THE PARAMETER.  `_meas_state` is assigned only inside the save branch, so
         # NAME THE ACTUAL CONSTRAINT (v236).  Measured 2026-12-16 00:08: load was 1.64 on 12

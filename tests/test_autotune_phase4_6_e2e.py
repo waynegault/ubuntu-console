@@ -275,8 +275,7 @@ esac
     loadavg_file.write_text("0.10 0.10 0.10 1/100 1234\n", encoding="utf-8")
     pressure_file = sandbox / "pressure-cpu"
     pressure_file.write_text(
-        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
         encoding="utf-8",
     )
     result_file = sandbox / "autotune.result"
@@ -373,8 +372,8 @@ def test_e2e_clean_certification_writes_verified_certified_row(tmp_path: Path) -
     assert row[44] == "certified"
 
 
-def test_e2e_thermal_throttle_0x20_certifies_at_the_new_figure(tmp_path: Path) -> None:
-    """A throttled re-run certifies at its own figure, superseding the unthrottled row.
+def test_e2e_thermal_throttle_0x20_is_thermal_limited_and_keeps_certified(tmp_path: Path) -> None:
+    """A throttled re-run is thermal-limited and does not supersede a certified row.
 
     CRITERION: Wayne's ruling of 2026-12-16 (scripts/autotune-model.sh v238), verbatim — "a row
     measured at a recorded thermal share should certify with that share attached, rather than
@@ -387,12 +386,15 @@ def test_e2e_thermal_throttle_0x20_certifies_at_the_new_figure(tmp_path: Path) -
     2026-12-16 and failed every run after, with reason=certified.  Rewritten to the ruling, not
     to the implementation: every expectation below was measured at this revision.
 
-    MEASURED 2026-12-16 at this tip, second run with FAKE_SERVER_TPS=60 under a constant 0x20:
-      autotune.result  outcome=certified classification=certified meas_state=certified
-      registry row 1   tps=60 (was 55) autotuned=yes meas_state=certified
-    So the throttled figure does not merely "keep" the prior row — being higher, it supersedes
-    it, which is what certifying means.  The share itself travels into the measurement record
-    (`--thermal-pct`), pinned at the source by the v238/v239 cases in tests/unit/100.
+    SUPERSEDED LABEL (2026-12-23, autotune v277): the figure is still saved
+    with its share attached and never VOID solely for being thermal, but it
+    is meas_state=thermal-limited — not certified-unclamped, not comparable
+    to one — and a prior certified row is kept over it, exactly as over an
+    indicative re-measure.  Expected second run (FAKE_SERVER_TPS=60, 0x20):
+      autotune.result  outcome=thermal-limited meas_state=thermal-limited
+      registry row 1   tps=55 (kept) meas_state=certified
+    The share travels into the measurement record (`--thermal-pct`), pinned
+    at the source by the v238/v239 cases in tests/unit/100.
     """
     # Step 1: obtain a real certified baseline row at 55 tps, unthrottled.
     env_clean, reg_path, result_clean = _setup_e2e_sandbox(tmp_path, fake_tps="55.0")
@@ -411,7 +413,7 @@ def test_e2e_thermal_throttle_0x20_certifies_at_the_new_figure(tmp_path: Path) -
     # Step 2: re-run the same row under a constant 0x20 (SW thermal slowdown) at HIGHER TPS
     # (60 > 55) so early-keep does not short-circuit and the throttled measurement is the one
     # that decides.  Catches: the thermal branch stamping indicative again (the pre-v238 rule),
-    # and a certified figure failing to supersede the row it beats.
+    # certifying unclamped (the pre-v277 label), or overwriting the certified row.
     env_th = env_clean.copy()
     env_th["FAKE_SERVER_TPS"] = "60.0"
     env_th["AUTOTUNE_PORT"] = str(_free_port())
@@ -450,12 +452,12 @@ esac
     )
     assert second.returncode == 0, second.stdout + "\n" + second.stderr
     kv = _parse_kv(result_clean)
-    # The ruling: a recorded thermal share certifies.  "indicative" here is the pre-v238 rule.
-    assert kv.get("meas_state") == "certified", kv
-    assert kv.get("outcome") == "certified", kv
+    # v277: thermal-limited, not certified-unclamped and not indicative.
+    assert kv.get("meas_state") == "thermal-limited", kv
+    assert kv.get("outcome") == "thermal-limited", kv
     row = reg_path.read_text(encoding="utf-8").splitlines()[1].split("|")
-    # Measured at this revision: the higher certified figure supersedes the unthrottled 55.
-    assert row[17] == "60", row[17]
+    # The prior certified row is kept over the thermal-limited re-measure.
+    assert row[17] == "55", row[17]
     assert row[18] == "yes"
     assert row[44] == "certified"
 

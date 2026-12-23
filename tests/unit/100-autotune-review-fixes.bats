@@ -570,7 +570,7 @@ EOF
     esac
 }
 
-@test "a recorded thermal share certifies with the share attached (v238)" {
+@test "a recorded thermal share stands thermal-limited with the share attached (v238/v281)" {
     # Wayne's ruling 2026-12-16: "a row measured at a recorded thermal share should certify with
     # that share attached, rather than being refused."  Row 4 read 34.65 tps — 2.9x the certified
     # 12.11 — with the card at 73% thermal / 74 C, and was discarded on that share alone.
@@ -591,7 +591,7 @@ EOF
     [ -z "$offender" ] \
         || { echo "the recorded thermal share must not stamp the row INDICATIVE"; return 1; }
     grep -q 'certified WITH THAT SHARE ATTACHED' "$src" \
-        || { echo "the thermal branch no longer certifies with the share"; return 1; }
+        || { echo "the thermal branch no longer stands thermal-limited with the share"; return 1; }
 
     # (ii) both trend sites must consult the share before refusing, and still refuse without it.
     [ "$(grep -c '_THERMAL_EXPLAINS:-0' "$src")" -ge 2 ] \

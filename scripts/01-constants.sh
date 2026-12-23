@@ -2,7 +2,11 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 79
+# Module Version: 80
+#   v79 (2026-12-23): meas_state vocabulary gains thermal-limited
+#     (certified|indicative|thermal-limited|unacceptable): measured
+#     under a sustained SW thermal clamp, saved with its share,
+#     not comparable to a certified-unclamped figure.
 #   v79 (2026-12-23): an unmeasurable model drive no longer kills a set -e
 #     caller.  The df assignment below was unguarded, so under pipefail a
 #     missing LLAMA_DRIVE_ROOT (the intel profile's /mnt/m read on the arm64

@@ -32,18 +32,20 @@ def _samples_with_bits(tmp_path, sm, mask, mx=3000, n=20):
     return p
 
 
-def test_a_sustained_thermal_share_certifies_with_the_share_attached(tmp_path):
+def test_a_sustained_thermal_share_is_thermal_limited_with_the_share_attached(tmp_path):
     """Dell 2026-12-23: rows 17/18 certified with 56 % and 88 % thermal shares, then every
     finalist of both was refused here as "clock clamped: working stretch 39 % of max" and the
     depth records came back PROVISIONAL.  Wayne's ruling is that a row measured at a recorded
-    thermal share certifies WITH that share attached, so the gate must carry the share, not
+    thermal share stands thermal-limited WITH that share attached (not certified-unclamped,
+    not VOID), so the gate must carry the share, not
     convert it into a refusal.  Catches: the depth gate re-litigating a verdict the autotune
     already made, which made every depth confirmation on a hot box provisional.
     """
     t = telemetry_from_samples(_samples_with_bits(tmp_path, 900, "0x20"))  # 30 % of max, hot
     assert t.status == "thermal"
     assert t.thermal_pct == 100
-    assert "share" in (t.reason or "") and "attached" in (t.reason or "")
+    assert "thermal-limited" in (t.reason or "") and "attached" in (t.reason or "")
+    assert "not certified-unclamped" in (t.reason or "")
 
 
 def test_a_host_clamp_without_the_thermal_bit_still_refuses(tmp_path):

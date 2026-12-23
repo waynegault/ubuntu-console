@@ -66,15 +66,15 @@ def telemetry_from_samples(
 ) -> ProbeTelemetry:
     """Judge nvidia-smi CSV samples via clocks.py; unknown if absent/malformed.
 
-    A SUSTAINED THERMAL SHARE IS NOT A CLAMP (2026-12-23, Dell `model autotune 17 18`).  Both
-    rows CERTIFIED with "SW Thermal Slowdown held for 90/158 samples (56%)" and 62/70 (88%), yet
-    every finalist of both was refused here as "clock clamped: working stretch 39% of max, floor
-    60%" and the depth records came back PROVISIONAL — the gate was the last reader still
-    insisting a hot card could not have been hot.  Wayne's ruling (2026-12-16) is that a row
-    measured at a recorded thermal share certifies WITH THAT SHARE ATTACHED, and v238-v240
-    applied it to the autotune arms; this applies the same rule to the depth gate, so the share
-    travels in ``thermal_pct`` instead of being converted into a refusal.  A HOST clamp (no
-    throttle bit, or a cap bit that is not the thermal one) still reports ``clamped``.
+    A SUSTAINED THERMAL SHARE IS NOT A HOST CLAMP (2026-12-23, Dell `model autotune 17 18`).
+    Both rows measured with "SW Thermal Slowdown held for 90/158 samples (56%)" and 62/70 (88%),
+    yet every finalist of both was refused here as "clock clamped: working stretch 39% of max,
+    floor 60%" and the depth records came back PROVISIONAL — the gate was the last reader still
+    insisting a hot card could not have been hot.  The honest label is thermal-limited: the
+    figure stands WITH THAT SHARE ATTACHED, not certified-unclamped (not comparable to one)
+    and not VOID/provisional solely for being thermal.  The share travels in ``thermal_pct``.
+    A HOST clamp (no throttle bit, or a cap bit that is not the thermal one) still reports
+    ``clamped``.  The 60% floor is unchanged.
     """
     if isinstance(floor_pct, bool) or not isinstance(floor_pct, int) or not 0 < floor_pct <= 100:
         raise ValueError("floor_pct must be an int in 1..100")
@@ -105,8 +105,9 @@ def telemetry_from_samples(
         if thermal >= thermal_bound_pct:
             status = "thermal"
             reason = (
-                f"thermal share {thermal}% of samples (bound {thermal_bound_pct}%): the low clock "
-                f"is the card's own throttle — certified with that share attached"
+                f"thermal-limited: thermal share {thermal}% of samples (bound {thermal_bound_pct}%): "
+                f"the low clock is the card's own throttle — stands with that share attached, "
+                f"not certified-unclamped"
             )
     return ProbeTelemetry(
         status=status,

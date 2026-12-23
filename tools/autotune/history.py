@@ -15,8 +15,9 @@ This file is a sidecar: it changes no registry column, so the 51-field row and
 its fixtures are untouched.  One newline-delimited JSON record per certification,
 appended atomically, readable by ordinary tooling.
 
-DELIBERATE LIMIT.  A record is written only when a row is actually certified or
-stamped indicative.  It is history, not telemetry: a sweep that fails before
+DELIBERATE LIMIT.  A record is written only when a row is actually certified,
+stamped indicative, or stamped thermal-limited (sustained SW thermal clamp:
+saved with its share, not certified-unclamped, not VOID solely for thermal).  It is history, not telemetry: a sweep that fails before
 certification records nothing, and the log remains the place to look for it.
 """
 
@@ -88,7 +89,7 @@ class MeasurementRecord(BaseModel):
     #: refused.  None means the row carried no thermal evidence.
     thermal_pct: int | None = Field(default=None, ge=0, le=100)
     second_position: SecondPosition
-    meas_state: Literal["certified", "indicative"]
+    meas_state: Literal["certified", "indicative", "thermal-limited"]
 
     @field_validator("ctx", "batch", "ubatch", "clock_pct_of_max", "thermal_pct", "median", "spread_pct", mode="before")
     @classmethod
@@ -121,7 +122,7 @@ def build_record(
     ubatch: int,
     samples: list[float],
     second_position: SecondPosition,
-    meas_state: Literal["certified", "indicative"],
+    meas_state: Literal["certified", "indicative", "thermal-limited"],
     box: str = "",
     kv: str = "",
     ngl: str = "",

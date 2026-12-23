@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 73
+# Module Version: 74
+#   v74 (2026-12-23): meas_state allowlist gains thermal-limited
+#     (autotune v277): a sustained SW-thermal figure is saved under
+#     that state instead of being coerced to empty/certified.
 #   v73 (2026-12-23): every registry writer here (profile_save,
 #     profile_save_json, mark_state, profiles_remap_by_registry) runs under
 #     the shared registry flock from 11a-llm-registry.sh across its whole
@@ -1014,7 +1017,8 @@ function __llm_autotune_profile_save_locked() {
     [[ "$meas_n" =~ ^[0-9]+$ ]] || meas_n=""
     [[ "$meas_spread_pct" =~ ^[0-9]+(\.[0-9]+)?$ ]] || meas_spread_pct=""
     [[ "$meas_drift_pct" =~ ^[0-9]+(\.[0-9]+)?$ ]] || meas_drift_pct=""
-    [[ "$meas_state" == "certified" || "$meas_state" == "indicative" ]] || meas_state=""
+    [[ "$meas_state" == "certified" || "$meas_state" == "indicative" \
+        || "$meas_state" == "thermal-limited" ]] || meas_state=""
     # ctx_policy (col 45): only the verdict grammar __autotune_window_policy emits is
     # accepted; anything else is dropped rather than written as an unchecked label.
     if ! [[ "$ctx_policy" == "profile-missing" \

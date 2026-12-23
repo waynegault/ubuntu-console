@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 243
+# Module Version: 244
+#   v244 (2026-12-23): the verdict display knows thermal-limited
+#     (autotune v281) instead of reading it as unrated/untuned.
 #   v243 (2026-12-23): mem guard (RTX Spark shortlist item 1, the
 #     gb10-guard principle adapted in bin/_tac-mem-guard.sh).
 #     __model_use_fit_preflight prints MemFree-aware telemetry and
@@ -3697,7 +3699,7 @@ function __model_list() {
         # and no verdict, which is not the same as `untuned`.
         local _verdict_disp
         case "${_meas_state:-}" in
-            certified|indicative|unacceptable) _verdict_disp="$_meas_state" ;;
+            certified|indicative|thermal-limited|unacceptable) _verdict_disp="$_meas_state" ;;
             *) if [[ "${autotuned:-no}" == "yes" ]]
                then _verdict_disp="unrated"
                else _verdict_disp="untuned"

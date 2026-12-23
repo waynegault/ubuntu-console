@@ -28,7 +28,15 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODULE = REPO_ROOT / "scripts" / "11g-llm-bench.sh"
 
-EXTRACTED = ("__bench_clock_level", "__bench_clock_note", "__bench_row_attempt", "__bench_rc_reason")
+EXTRACTED = (
+    "__bench_clock_level",
+    "__bench_clock_stats",
+    "__bench_standby_evidence",
+    "__bench_verdicts",
+    "__bench_clock_note",
+    "__bench_row_attempt",
+    "__bench_rc_reason",
+)
 
 
 def _function(name: str) -> str:
@@ -47,6 +55,8 @@ def _run(script: str) -> subprocess.CompletedProcess[str]:
         "LLM_BENCH_CLOCK_MIN_LOADED_SAMPLES",
     ):
         run_env.pop(var, None)
+    # Pin standby evidence: a unit case must not query the host event log.
+    run_env["LLM_BENCH_STANDBY_EVIDENCE"] = "absent"
     return subprocess.run(
         ["bash", "-c", script],
         capture_output=True,
@@ -101,7 +111,10 @@ def test_zero_rc_survives_and_a_clamped_card_keeps_its_void_verdict() -> None:
     res = _run(_harness(runner_rc=0, clock_samples="600, 3003, 90\n" * 20))
     assert res.returncode == 0, res.stderr
     assert "RC=[0]" in res.stdout, res.stdout
-    assert "NOTE=[VOID: card clamped at 19% of max clock]" in res.stdout, res.stdout
+    # No thermal columns in this log: no sustained-thermal claim is
+    # possible, so the honest label stays VOID (v25), quality separate.
+    assert "NOTE=[VOID: card clamped at 19% of max clock (" in res.stdout, res.stdout
+    assert "perf VOID, quality verdict stands separately]" in res.stdout, res.stdout
 
 
 def test_one_loaded_sample_cannot_call_a_clamp() -> None:

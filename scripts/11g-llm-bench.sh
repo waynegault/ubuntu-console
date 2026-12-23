@@ -1,7 +1,22 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 26
+# Module Version: 27
+#   v27 (2026-12-23): honest clock verdicts, quality and perf separate.
+#     The 60% floor is NOT lowered.  Below it, pre-registered criteria
+#     decide: sustained SW thermal 0x20 (>=50% of loaded samples) with a
+#     temp plateau (median >=75 C) and no Kernel-Power 506/507 in the
+#     last 6 h is THERMAL-LIMITED — perf recorded with median clock,
+#     throttle share, plateau and tps, labelled not comparable to an
+#     unclamped figure, no VOID, no clamp-wait retry, sweep continues;
+#     506/507 present without sustained 0x20 is the standby clamp and
+#     stays VOID (as does an unexplained low clock, and the ambiguous
+#     both-present case).  Quality (outcomes/contract) stands or fails
+#     on its own evidence either way: a corrupted/invalid eval is a
+#     quality fail no clock verdict can rescue, and a thermal/standby
+#     perf verdict never discards a quality verdict.  Captured Dell
+#     falsifier: median 735/2100 MHz (35%), sustained 0x20, plateau
+#     ~82.5 C, no 506/507 => thermal-limited, quality stands.
 #   v26 (2026-12-23): MemFree beside the bench VRAM line on shared-
 #     memory hosts (mem guard telemetry, docs/rtx-spark-memory.md):
 #     MemAvailable is mostly page cache on this box, and a bench
@@ -1091,8 +1106,13 @@ function __bench_clock_start() {
     (
         while :
         do
+            # Columns 4-5 (v25) are temperature and throttle reasons: the
+            # thermal-limited verdict needs the 0x20 share and plateau
+            # from the SAME loaded window as the clock level.
+            local _clk_q="clocks.sm,clocks.max.sm,utilization.gpu"
+            _clk_q+=",temperature.gpu,clocks_throttle_reasons.active"
             # swallow-ok: a transient smi failure skips one sample; the median needs samples, not every one
-            nvidia-smi --query-gpu=clocks.sm,clocks.max.sm,utilization.gpu 2>/dev/null \
+            nvidia-smi --query-gpu="$_clk_q" 2>/dev/null \
                 --format=csv,noheader,nounits >> "$__BENCH_CLK_LOG"
             sleep 0.5
         done
@@ -1135,9 +1155,124 @@ function __bench_clock_level() {
     printf '%s\n' "${_pct[$((${#_pct[@]} / 2))]}"
 }
 
+# __bench_clock_stats <log> — loaded-window clock evidence, one line:
+# pct|median_sm|median_max|thermal_share_pct|temp_plateau_c|loaded_n.
+# Thermal/temp fields are empty when the log predates columns 4-5 (an
+# old log cannot claim a thermal verdict).  Loaded = util>=50, the same
+# evidence bar as __bench_clock_level; medians over loaded samples only.
+function __bench_clock_stats() {
+    local _log="$1"
+    [[ -f "$_log" ]] || return 0
+    awk -F', *' '
+        # hexval — parse a 0x throttle mask to a number, -1 when unreadable
+        function hexval(h,   v,i,c) {
+            sub(/^0[xX]/, "", h); v = 0
+            for (i = 1; i <= length(h); i++) {
+                c = index("0123456789abcdef", tolower(substr(h, i, 1))) - 1
+                if (c < 0) return -1
+                v = v * 16 + c
+            }
+            return v
+        }
+        # median — insertion-sort median of a numeric awk array
+        function median(arr, n,   i,j,t) {
+            for (i = 2; i <= n; i++) { t = arr[i]; j = i - 1
+                while (j >= 1 && arr[j] > t) { arr[j+1] = arr[j]; j-- }
+                arr[j+1] = t }
+            if (n % 2) return arr[int(n/2) + 1]
+            return (arr[n/2] + arr[n/2 + 1]) / 2
+        }
+        $3 + 0 >= 50 && $2 + 0 > 0 {
+            n++; sm[n] = $1 + 0; mx[n] = $2 + 0
+            if ($4 ~ /^[0-9]+(\.[0-9]+)?$/) { tn++; temp[tn] = $4 + 0 }
+            if ($5 ~ /^0[xX][0-9a-fA-F]+$/) {
+                hn++; v = hexval($5)
+                if (v >= 0 && int(v / 32) % 2 == 1) hot++
+            }
+        }
+        END {
+            if (n == 0) exit
+            ms = median(sm, n); mm = median(mx, n)
+            pct = (mm > 0) ? int(ms * 100 / mm) : 0
+            share = (hn > 0) ? int(hot * 100 / hn) : ""
+            plateau = (tn > 0) ? median(temp, tn) : ""
+            printf "%d|%d|%d|%s|%s|%d\n", pct, ms, mm, share, plateau, n
+        }' "$_log"
+}
+
+# __bench_standby_evidence — print present|absent|unknown for
+# Kernel-Power 506/507 (Modern Standby enter/exit) in the last 6 h,
+# the same host window autotune's evidence line reads.  The env seam
+# LLM_BENCH_STANDBY_EVIDENCE pins it for tests; an unreadable host log
+# is unknown, never absent — absence is a claim that needs evidence.
+function __bench_standby_evidence() {
+    case "${LLM_BENCH_STANDBY_EVIDENCE:-}" in
+        present | absent | unknown) printf '%s\n' "$LLM_BENCH_STANDBY_EVIDENCE"; return 0 ;;
+        *) ;;  # unset: read the host log below
+    esac
+    local _ps="${TAC_POWERSHELL_BIN:-}"
+    if [[ -z "$_ps" && -x /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ]]
+    then
+        _ps=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+    fi
+    if [[ -z "$_ps" ]]
+    then
+        # swallow-ok: no powershell on PATH is the unknown answer
+        _ps="$(command -v powershell.exe 2>/dev/null)" || _ps=""
+    fi
+    if [[ -z "$_ps" ]]
+    then
+        printf 'unknown\n'
+        return 0
+    fi
+    local _q="\$e=@(Get-WinEvent -FilterHashtable @{LogName='System';"
+    _q+=" ProviderName='Microsoft-Windows-Kernel-Power';"
+    _q+=" StartTime=(Get-Date).AddHours(-6)} -EA SilentlyContinue"
+    _q+=" | Where-Object {\$_.Id -eq 506 -or \$_.Id -eq 507});"
+    _q+="Write-Output ('S0=' + \$e.Count)"
+    local _out=""
+    # swallow-ok: an unreadable host log is unknown, classified below
+    _out="$(timeout -k 2 20 "$_ps" -NoProfile -NonInteractive -Command "$_q" 2>/dev/null)" || _out=""
+    _out="${_out//[$'\r\n\t ']/}"
+    if [[ "$_out" =~ ^S0=([0-9]+)$ ]]
+    then
+        if (( BASH_REMATCH[1] > 0 ))
+        then
+            printf 'present\n'
+        else
+            printf 'absent\n'
+        fi
+    else
+        printf 'unknown\n'
+    fi
+}
+
+# __bench_verdicts <clock-note> <quality> — the two verdicts, separate.
+# Prints quality=<stands|fail|unjudged> perf=<ok|thermal-limited|VOID|unjudged>.
+# Quality is judged on its own evidence: invalid/corrupt/fail is a
+# quality fail whatever the clock did, and no perf verdict (thermal or
+# standby) discards a quality verdict that stands.
+function __bench_verdicts() {
+    local _note="${1:-}" _quality="${2:-}" _q="" _p=""
+    case "${_quality,,}" in
+        pass | stands | ok) _q="stands" ;;
+        fail | invalid | corrupt | corrupted) _q="fail" ;;
+        *) _q="unjudged" ;;
+    esac
+    case "$_note" in
+        VOID:*) _p="VOID" ;;
+        thermal-limited:*) _p="thermal-limited" ;;
+        "clock unjudged"*) _p="unjudged" ;;
+        "") _p="ok" ;;
+        *) _p="unjudged" ;;
+    esac
+    printf 'quality=%s perf=%s\n' "$_q" "$_p"
+}
+
 # __bench_clock_note <log> — set __BENCH_CLK_NOTE to the row's clock verdict.
-# Empty = judged sane; 'VOID: ...' = clamped; 'clock unjudged (n=...)' = too
-# few loaded samples to judge (v23: that used to read as sane).
+# Empty = judged sane; 'thermal-limited: ...' = sustained SW thermal clamp
+# (v25, perf labelled not comparable, row stands); 'VOID: ...' = standby or
+# unexplained clamp; 'clock unjudged (n=...)' = too few loaded samples.
 #
 # A CLAMPED CARD IS NOT A MEASUREMENT (Wayne, 2026-12-02: "there is absolutely no point running
 # bench when the pc is clamped ... i'd prefer" lifting it).  The level comes from the samples
@@ -1168,8 +1303,61 @@ function __bench_clock_note() {
     then
         return 0
     fi
+    # BELOW THE FLOOR (v25): the floor stands; the LABEL is decided by
+    # pre-registered criteria, not by lowering it.  Sustained SW thermal
+    # (0x20 in >= LLM_BENCH_THERMAL_SHARE_PCT, default 50, of loaded
+    # samples — autotune's thermal bound) with a temperature plateau
+    # (median >= LLM_BENCH_THERMAL_PLATEAU_C, default 75) and NO
+    # Kernel-Power 506/507 in the last 6 h is the card throttling
+    # itself: thermal-limited, perf recorded and labelled not comparable
+    # to unclamped, quality judged separately.  506/507 present without
+    # sustained 0x20 is the Modern Standby clamp: VOID.  Both present is
+    # ambiguous and stays VOID; an unknown standby reading cannot claim
+    # absence, so it also stays VOID.  No thermal columns (old log)
+    # cannot claim thermal either.
+    local _stats="" _s_pct="" _med_sm="" _med_max="" _share="" _plateau="" _loaded=""
+    _stats="$(__bench_clock_stats "$_log")"
+    IFS='|' read -r _s_pct _med_sm _med_max _share _plateau _loaded <<< "$_stats"
+    local _share_bound="${LLM_BENCH_THERMAL_SHARE_PCT:-50}"
+    [[ "$_share_bound" =~ ^[0-9]+$ ]] || _share_bound=50
+    local _plateau_bound="${LLM_BENCH_THERMAL_PLATEAU_C:-75}"
+    [[ "$_plateau_bound" =~ ^[0-9]+(\.[0-9]+)?$ ]] || _plateau_bound=75
+    local _standby=""
+    _standby="$(__bench_standby_evidence)"
+    local _sustained=0
+    if [[ "$_share" =~ ^[0-9]+$ ]] && (( _share >= _share_bound )) \
+        && [[ "$_plateau" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+        && awk -v p="$_plateau" -v b="$_plateau_bound" 'BEGIN{exit !(p + 0 >= b + 0)}'
+    then
+        _sustained=1
+    fi
+    if (( _sustained == 1 )) && [[ "$_standby" == "absent" ]]
+    then
+        __BENCH_CLK_NOTE="thermal-limited: median clock ${_med_sm}/${_med_max}MHz"
+        __BENCH_CLK_NOTE+=" (${_pct}%, floor ${_floor}%), SW thermal 0x20 in ${_share}%"
+        __BENCH_CLK_NOTE+=" of loaded samples, temp plateau ${_plateau}C,"
+        __BENCH_CLK_NOTE+=" no Kernel-Power 506/507 in last 6h;"
+        __BENCH_CLK_NOTE+=" perf not comparable to unclamped, quality verdict stands separately"
+        __tac_info "Bench" "[${__BENCH_CLK_NOTE}]" "$C_Warning"
+        return 0
+    fi
+    local _why=""
+    if [[ "$_standby" == "present" ]] && (( _sustained == 0 ))
+    then
+        _why="Kernel-Power 506/507 present in last 6h, no sustained SW thermal"
+        _why+=" (share ${_share:-unreadable}%) — standby clamp"
+    elif [[ "$_standby" == "present" ]]
+    then
+        _why="Kernel-Power 506/507 present AND sustained SW thermal — ambiguous, not solely thermal"
+    elif [[ "$_standby" == "unknown" ]] && (( _sustained == 1 ))
+    then
+        _why="sustained SW thermal but Kernel-Power 506/507 unreadable — absence unproven"
+    else
+        _why="no sustained SW thermal evidence (share ${_share:-unreadable}%,"
+        _why+=" plateau ${_plateau:-unreadable}C) — unexplained clamp"
+    fi
     __tac_info "Bench" \
-        "[card clamped at ${_pct}% of max clock (floor ${_floor}%) - the row is VOID]" "$C_Error"
+        "[card clamped at ${_pct}% of max clock (floor ${_floor}%) - the row is VOID: ${_why}]" "$C_Error"
     if __bench_unclamp
     then
         __tac_info "Bench" "[clock lock accepted - re-run the bench for real numbers]" "$C_Warning"
@@ -1178,12 +1366,13 @@ function __bench_clock_note() {
             "$C_Warning"
         __tac_info "Bench" "[the clamp is the host's power state - it lifts on the Windows side]" "$C_Warning"
     fi
-    __BENCH_CLK_NOTE="VOID: card clamped at ${_pct}% of max clock"
+    __BENCH_CLK_NOTE="VOID: card clamped at ${_pct}% of max clock (${_why});"
+    __BENCH_CLK_NOTE+=" perf VOID, quality verdict stands separately"
 }
 
 # __bench_row_attempt <i> — one run of row <i> plus that attempt's clock verdict.
 # SETS TWO GLOBALS: __BENCH_ROW_RC (the runner's rc; 0 means the row ran) and
-# __BENCH_CLK_NOTE (empty = judged sane, VOID = clamped, unjudged = too few samples).
+# __BENCH_CLK_NOTE (empty = sane, thermal-limited, VOID, or unjudged).
 # wait can re-run a row without duplicating the launch, the sampler and the cleanup.
 #
 # CALL IT AS A PLAIN STATEMENT — never in $(...).  It used to echo the note, so the caller
@@ -1352,7 +1541,9 @@ function __bench_eval_row() {
     # of the still-running clock sampler saw a clamp — name the skip in the TSV
     # so an absent perf profile is explained rather than looking like a failure.
     [[ "${LLM_BENCH_SKIP_PERF:-0}" == "1" ]] &&
-        _notes="${_notes:+$_notes; }perf skipped (card clamped)"
+        _notes="${_notes:+$_notes; }perf verdict: clamped/thermal-limited"
+        _notes+=" (profile skipped, not comparable to unclamped);"
+        _notes+=" quality verdict: outcomes/contract judged separately"
 
     # The id the served endpoint reports is the identity the outcomes artefact
     # records, and the one llm_selection_report.py joins on (basename-normalised
@@ -1703,8 +1894,8 @@ PYEOF
                 then
                     local LLM_BENCH_SKIP_PERF=1
                     __tac_info "Bench" \
-                        "[eval #${bench_num}: card clamped at ${_clk_pct}% of max clock" \
-                        "— perf profile skipped, outcomes/contract still run]" \
+                        "[eval #${bench_num}: card clamped/thermal-limited at ${_clk_pct}% of max clock" \
+                        "— perf verdict skipped (not comparable), quality verdict (outcomes/contract) still judged]" \
                         "$C_Warning"
                 fi
                 # swallow-ok: eval is best-effort by contract; each phase bounds itself
@@ -2005,9 +2196,11 @@ PYEOF
             _attempt_rc=$__BENCH_ROW_RC
             _clk_note=$__BENCH_CLK_NOTE
             bench_reason=$(__bench_rc_reason "$_attempt_rc" "$i")
-            # Only a VOID (clamped) note waits/retries.  'clock unjudged'
-            # is recorded below, not retried: re-running a CPU-bound row
-            # cannot manufacture loaded samples (v23).
+            # Only a VOID (standby/unexplained clamp) note waits/retries.
+            # 'clock unjudged' and 'thermal-limited' are recorded below,
+            # not retried: re-running cannot manufacture loaded samples
+            # (v23), and a hot card re-measures hot — the thermal figure
+            # stands labelled, not comparable to unclamped (v25).
             [[ "$_clk_note" == VOID:* ]] || break
             if (( _bench_eval_only == 1 ))
             then
@@ -2031,7 +2224,7 @@ PYEOF
                 "[clamped - waiting ${_left}s for the host to lift it, then retrying the row]" "$C_Warning"
             sleep "$_left"
         done
-        if [[ "$_clk_note" == "clock unjudged"* ]]
+        if [[ "$_clk_note" == "clock unjudged"* || "$_clk_note" == "thermal-limited:"* ]]
         then
             bench_reason="${bench_reason:+$bench_reason; }$_clk_note"
         fi
