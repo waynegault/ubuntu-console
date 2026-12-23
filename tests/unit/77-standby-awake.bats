@@ -67,11 +67,28 @@ SH
 }
 
 @test "the exclusive-card marker starts the keeper" {
-    : > "$STANDBY_AWAKE_MARKER"
+    printf "%s\n" "$$" > "$STANDBY_AWAKE_MARKER"
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]
     grep -qx "start standby-keeper.service" "$STUB_STATE/calls"
     grep -q "START keeper because marker" "$STANDBY_AWAKE_LOG"
+}
+
+@test "a stale marker with a dead owner does not start the keeper" {
+    # v4: existence alone kept the box awake forever after a SIGKILLed
+    # holder.  A dead owner's marker is not a run; the GPU probe (free
+    # here) decides instead.
+    printf "999999\n" > "$STANDBY_AWAKE_MARKER"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [ ! -s "$STUB_STATE/calls" ]
+}
+
+@test "an empty marker does not start the keeper" {
+    : > "$STANDBY_AWAKE_MARKER"
+    run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [ ! -s "$STUB_STATE/calls" ]
 }
 
 @test "autotune owning the box starts the keeper" {
@@ -100,7 +117,7 @@ SH
 }
 
 @test "an already-running keeper is not restarted on every tick" {
-    : > "$STANDBY_AWAKE_MARKER"
+    printf "%s\n" "$$" > "$STANDBY_AWAKE_MARKER"
     printf "active\n" > "$STUB_STATE/standby-keeper.service"
     run bash "$SCRIPT"
     [ "$status" -eq 0 ]
@@ -136,7 +153,7 @@ SH
 }
 
 @test "the GPU probe is not run when a cheap signal already answers" {
-    : > "$STANDBY_AWAKE_MARKER"
+    printf "%s\n" "$$" > "$STANDBY_AWAKE_MARKER"
     # The stub would record nothing here; instead prove the probe is skipped by making it explosive.
     printf "#!/usr/bin/env bash\nexit 42\n" > "$STUB_STATE/stub/gpu-busy.sh"
     chmod +x "$STUB_STATE/stub/gpu-busy.sh"

@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # standby-keeper.sh — keep this box OUT of Windows Modern Standby (S0ix) while a run is in progress.
+# Module Version: 8
+#   v8 (2026-12-23): holder restart backoff.  A holder that dies instantly
+#     (host refusing the request mid-run) was restarted every INTERVAL
+#     forever, spawning powershell.exe twice a minute with no cap and a
+#     log line each time.  Failed restarts now back off exponentially
+#     (INTERVAL, 2x, 4x, ... capped at STANDBY_KEEPER_RESTART_MAX_S,
+#     default 300 s); a successful restart resets the backoff.  Clock
+#     sampling continues on the normal interval throughout.
 # Module Version: 7
 #   v7 (2026-12-23): the holder now also holds ES_DISPLAY_REQUIRED (hold-awake.ps1 v2).
 #     v6 held SYSTEM_REQUIRED alone for the whole Nemotron autotune and the box still
@@ -158,6 +166,8 @@ function __keeper_release() {
 mkdir -p "$(dirname "$LOG")" "$(dirname "$STATE_LOG")" 2>/dev/null || true
 
 _KEEPER_HOLD_PID=""
+_KEEPER_RESTART_DELAY=0
+_KEEPER_RESTART_AT=0
 # A SIGNAL MUST END THE LOOP (measured 2026-12-16).  The first cut trapped TERM straight to
 # __keeper_release, which released the request and then RETURNED to the while loop — so `systemctl
 # stop` and `timeout` could not stop the keeper at all, and only SIGKILL worked.  Trapping to a
@@ -187,8 +197,9 @@ fi
 __keeper_state "holder started (pid $_KEEPER_HOLD_PID) — SYSTEM_REQUIRED|DISPLAY_REQUIRED held"
 while true; do
   # The holder is the defence, so its death is an EVENT, not a retry to hide: restart it, and
-  # record both the death and the restart with the pids.
-  if ! __keeper_hold_alive "$_KEEPER_HOLD_PID"
+  # record both the death and the restart with the pids.  Backoff (v8) gates
+  # only the RESTART ATTEMPT; sampling below never waits on it.
+  if ! __keeper_hold_alive "$_KEEPER_HOLD_PID" && (( SECONDS >= _KEEPER_RESTART_AT ))
   then
     __keeper_state "holder DIED (pid $_KEEPER_HOLD_PID) — restarting"
     logger -t standby-keeper "holder pid $_KEEPER_HOLD_PID died; restarting"
@@ -197,8 +208,21 @@ while true; do
     if __keeper_hold_alive "$_KEEPER_HOLD_PID"
     then
       __keeper_state "holder restarted (pid $_KEEPER_HOLD_PID)"
+      _KEEPER_RESTART_DELAY=0
+      _KEEPER_RESTART_AT=0
     else
-      __keeper_state "holder could not be restarted — the card may clamp"
+      _KEEPER_RESTART_MAX="${STANDBY_KEEPER_RESTART_MAX_S:-300}"
+      [[ "$_KEEPER_RESTART_MAX" =~ ^[0-9]+$ ]] || _KEEPER_RESTART_MAX=300
+      if (( _KEEPER_RESTART_DELAY == 0 )); then
+        _KEEPER_RESTART_DELAY="$INTERVAL"
+      else
+        _KEEPER_RESTART_DELAY=$(( _KEEPER_RESTART_DELAY * 2 ))
+      fi
+      (( _KEEPER_RESTART_DELAY > _KEEPER_RESTART_MAX )) && \
+        _KEEPER_RESTART_DELAY="$_KEEPER_RESTART_MAX"
+      _KEEPER_RESTART_AT=$(( SECONDS + _KEEPER_RESTART_DELAY ))
+      __keeper_state "holder could not be restarted — the card may clamp;" \
+        "next attempt in ${_KEEPER_RESTART_DELAY}s"
       logger -t standby-keeper "holder could not be restarted; the card may clamp"
     fi
   fi

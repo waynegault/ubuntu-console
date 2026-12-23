@@ -51,3 +51,59 @@
 # (1900 site(s) in 173 file(s), 0 unclassified).  All 29 rows removed; the gate's
 # "no NEW unclassified swallow" rule is now the only enforcement needed — any
 # regression re-fails the check outright rather than drifting against a baseline.
+
+# 2026-12-23: marker-QUALITY ratchet rows (quality-see / quality-orphan /
+# quality-short; see tools/contracts_checkers/swallows.py).  Measured at
+# introduction: see 20, orphan 54, short 54 across the corpus.  These are
+# pre-existing low-quality markers recorded so a NEW one fails; fixing a
+# marker lowers its row (the checker reports the row STALE until lowered).
+# The unclassified population above remains empty and unbaselined.
+quality-orphan	scripts/08-maintenance.sh	4
+quality-short	scripts/08-maintenance.sh	4
+quality-orphan	scripts/09c-oc-core.sh	8
+quality-short	scripts/09c-oc-core.sh	4
+quality-see	scripts/09d-oc-agents.sh	1
+quality-orphan	scripts/09d-oc-agents.sh	1
+quality-short	scripts/09d-oc-agents.sh	1
+quality-orphan	scripts/09e-oc-health.sh	1
+quality-orphan	scripts/11a-llm-registry.sh	1
+quality-short	scripts/11a-llm-registry.sh	1
+quality-orphan	scripts/11c-llm-server.sh	2
+quality-short	scripts/11c-llm-server.sh	2
+quality-orphan	scripts/11d-llm-gpu.sh	1
+quality-see	scripts/11e-llm-model.sh	18
+quality-orphan	scripts/11e-llm-model.sh	2
+quality-short	scripts/11e-llm-model.sh	21
+quality-orphan	scripts/11g-llm-bench.sh	4
+quality-short	scripts/11g-llm-bench.sh	1
+quality-short	scripts/13-init.sh	2
+quality-orphan	scripts/autotune-model.sh	3
+quality-short	scripts/autotune-model.sh	1
+quality-orphan	scripts/cache-ram-probe.sh	2
+quality-orphan	scripts/run-autotune-batch.sh	1
+quality-orphan	scripts/slots-probe.sh	1
+quality-short	scripts/slots-probe.sh	1
+quality-orphan	bin/_tac-bin-lib.sh	3
+quality-short	bin/_tac-bin-lib.sh	4
+quality-orphan	bin/_tac-lib-ci.sh	1
+quality-orphan	bin/_tac-lib-cleanroom.sh	2
+quality-orphan	bin/autotune-resume.sh	1
+quality-orphan	bin/autotune-rows.sh	2
+quality-short	bin/autotune-rows.sh	2
+quality-see	bin/basalt-lane.sh	1
+quality-orphan	bin/basalt-lane.sh	1
+quality-short	bin/basalt-lane.sh	2
+quality-orphan	bin/bench-spec-ab.sh	1
+quality-orphan	bin/ci-runner-guard.sh	1
+quality-short	bin/gpu-busy.sh	4
+quality-orphan	bin/llama-watchdog.sh	2
+quality-orphan	bin/markdownlint	1
+quality-short	bin/qwen-guard-selfheal.sh	1
+quality-orphan	tools/check-repo-boundaries.sh	1
+quality-short	tools/check-repo-boundaries.sh	1
+quality-orphan	tools/check-stub-seams.sh	1
+quality-orphan	tools/check-swallows-staged.sh	2
+quality-orphan	tools/ci-watch.sh	2
+quality-short	tools/llama-cpp-inventory.sh	2
+quality-orphan	tools/run-tests.sh	1
+quality-orphan	tools/sync-openclaw-completion.sh	1

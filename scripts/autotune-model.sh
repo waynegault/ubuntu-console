@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 272
+# Module Version: 273
+#   v273 (2026-12-23): P2 fail-closed certification + power hold.  An unreadable
+#     SM clock (p1 or p2 window) and an unmeasured sample spread now stamp the
+#     row INDICATIVE with the term named, instead of skipping the term and
+#     certifying on the remaining evidence.  Contention is sampled again after
+#     p2 (load + CI workers; PSI stays the run-start foreign-only reading) and
+#     the worse verdict decides.  The engine also takes its own AlwaysOn-LLM
+#     power-scheme hold at entry: via heavy-job that is a second refcount
+#     holder beside the wrapper (released in the exit trap, wrapper restores
+#     last), and an inherited HEAVY_JOB_HELD=measure with no live ancestor
+#     hold no longer runs unprotected.
 #   v272 (2026-12-23): the ctx clamp's unit and its budget now agree with the figures it
 #     quotes.  `sizing.ctx_that_kv_affords` divided by 1000 while `__kv_mb_per_1k` prices MiB
 #     per 1024 tokens and this clip message multiplied by /1024 — so row 17 (Dell) printed
@@ -1236,6 +1246,30 @@ if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" ]]; the
         "${_AUTOTUNE_ORIG_ARGS[@]}"
 fi
 
+# AlwaysOn-LLM hold, taken by THIS process (v273).  Via heavy-job the wrapper
+# already holds a reference; the helper is refcounted by holder pid, so this
+# is a second holder, not a second switch, and the wrapper's release remains
+# the last-out restore.  The hole it closes is the pass-through above: an
+# inherited HEAVY_JOB_HELD=measure whose ancestor never acquired (or is gone)
+# used to measure with no hold at all.  Fail-open like bench: a missing
+# helper warns and the run proceeds.  The provisional EXIT trap covers exits
+# before __autotune_exit_trap is installed; that trap replaces it and
+# releases last, after the lanes are restored.
+if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
+    _power_helper="$_SELF_DIR/../bin/_tac-power-scheme.sh"
+    if [[ -r "$_power_helper" ]]; then
+        # shellcheck source=../bin/_tac-power-scheme.sh
+        source "$_power_helper"
+    fi
+    if declare -F _tac_power_scheme_acquire >/dev/null; then
+        _tac_power_scheme_acquire
+        trap '_tac_power_scheme_release' EXIT
+    else
+        warn "power-scheme helper missing — autotuning without AlwaysOn-LLM"
+    fi
+    unset _power_helper
+fi
+
 # The ctx this row currently has recorded, captured before anything can mutate it.  The
 PREV_CERT_CTX="${_ctx:-0}"
 
@@ -1587,6 +1621,12 @@ __autotune_exit_trap() {
     )
     # swallow-ok: temp per-run state cleanup is best-effort
     rm -f "${_at_tmp_clean[@]}" 2>/dev/null || true
+    # Power hold last (v273): lanes restore under AlwaysOn-LLM, then this
+    # process drops its reference; a heavy-job wrapper ancestor, if any, is
+    # the last holder out and performs the restore.
+    if declare -F _tac_power_scheme_release >/dev/null; then
+        _tac_power_scheme_release
+    fi
     exit "$_rc"
 }
 
@@ -3886,7 +3926,14 @@ __autotune_judge_clock() {
 
 # __autotune_eval_p1_clock — enforce clock floor/trend on P1 certification before P2 judge/save.
 __autotune_eval_p1_clock() {
-    [[ -n "${_P1_CLOCK_STATE:-}" ]] || return 0
+    if [[ -z "${_P1_CLOCK_STATE:-}" ]]; then
+        # FAIL CLOSED (v273): no p1 clock window is not a clean p1 window.
+        _P1_CLK_VERDICT="unknown"
+        echo "  P1 SM clock could not be read — stamping this row INDICATIVE"
+        _meas_state="indicative"
+        _append_verdict_reason "P1 SM clock unreadable (clock terms unjudged)"
+        return 0
+    fi
     local _p1_drift="" _p1_pct="" _p1_rest="" _p1_verdict="" _p1_wait=0
     local _re_p1="" _re_p2="" _served_p1="" _fd="" _fp=""
     IFS=, read -r _p1_drift _p1_pct _p1_rest <<< "$_P1_CLOCK_STATE"
@@ -3978,6 +4025,11 @@ __autotune_eval_p1_clock() {
                     "P1 card clamped at ${_p1_pct}% of ceiling (drift ${_p1_drift} MHz)"
             fi
             fi
+            ;;
+        unknown)
+            echo "  P1 SM clock verdict unknown — stamping this row INDICATIVE"
+            _meas_state="indicative"
+            _append_verdict_reason "P1 SM clock unreadable (clock terms unjudged)"
             ;;
         *) ;;
     esac
@@ -8369,8 +8421,12 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                               _tr_after+=" > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
                                               _append_verdict_reason "$_tr_after (after the clamp wait)"
                                           fi ;;
-                                   # ok, or unknown (unreadable): the re-measure stands and the
-                                   # drift term below judges the position it produced.
+                                   unknown)
+                                      echo "  SM clock unreadable after the clamp wait —" \
+                                           "stamping this row INDICATIVE"
+                                      _meas_state="indicative"
+                                      _append_verdict_reason \
+                                          "SM clock unreadable after clamp wait (unjudged)" ;;
                                    *) echo "  the clamp lifted: the second position re-measured at" \
                                              "${_clock_of_max}% of max clock" ;;
                                esac
@@ -8404,7 +8460,10 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                                _tr_msg="SM clock trend ${_clock_trend_pct}% > ${AUTOTUNE_PLATEAU_TOL_PCT}%"
                                _append_verdict_reason "$_tr_msg"
                            fi ;;
-                    # ok, and unknown (the rc-2 path already reported an unreadable clock)
+                    unknown)
+                           echo "  SM clock verdict unknown — stamping this row INDICATIVE"
+                           _meas_state="indicative"
+                           _append_verdict_reason "SM clock unreadable (clock terms unjudged)" ;;
                     *) ;;
                 esac
                 # The pre-launch warm-up is an ATTEMPT; this window is the measurement.  Say
@@ -8420,8 +8479,40 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                     fi
                 fi
             else
-                echo "  clocks.sm could not be read — the clock terms are skipped for this row"
+                # FAIL CLOSED (v273): an unreadable clock used to skip the
+                # clock terms and certify on the rest — exactly the damped
+                # window those terms exist to catch, minus the evidence.
+                echo "  clocks.sm could not be read — stamping this row INDICATIVE" \
+                     "(the clock terms are unjudged, not passed)"
+                _clk_verdict="unknown"
+                _meas_state="indicative"
+                _append_verdict_reason "SM clock unreadable (clocks.sm; terms unjudged)"
             fi
+        fi
+        # CONTENTION, SAMPLED AT BOTH POSITIONS (v273).  The verdict above
+        # read load/CI once, after p1 and before p2; a neighbour arriving
+        # during p2 was invisible to it.  Re-sample load + CI workers now
+        # that the final p2 has run and let the WORSE verdict decide.  PSI
+        # is deliberately NOT re-sampled: after launch it measures this
+        # run's own threads, so the run-start foreign-only reading stands.
+        # A p2 refusal demotes to indicative rather than discarding the
+        # measured row — the figure exists, it just is not certified.
+        # swallow-ok: unreadable loadavg falls back to unknown marker, as at p1
+        _p2_load=$(cut -d' ' -f1 "${TAC_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null || echo "?")
+        # swallow-ok: pgrep exit 1 means no runners, which is the quiet reading
+        _p2_ci=$(pgrep -fc '[R]unner\.Worker' 2>/dev/null) || _p2_ci=0
+        _reason_before="${__AUTOTUNE_VERDICT_REASON:-}"
+        __autotune_measurement_verdict "$_p2_load" "$_row_cores" \
+            "${ALLOW_CONTENDED:-0}" "${TAC_CONTENDED:-0}" \
+            "${START_PSI_PCT:-}" "$_p2_ci" >/dev/null
+        _p2_verdict="$__AUTOTUNE_VERDICT"
+        _p2_reason="$__AUTOTUNE_VERDICT_REASON"
+        __AUTOTUNE_VERDICT_REASON="$_reason_before"
+        if [[ "$_p2_verdict" != "certified" && "${_meas_state:-}" == "certified" ]]; then
+            echo "  contention at p2 (load ${_p2_load} on ${_row_cores} cores," \
+                 "${_p2_ci} CI worker(s)) — stamping this row INDICATIVE"
+            _meas_state="indicative"
+            _append_verdict_reason "contention at p2: ${_p2_reason:-$_p2_verdict}"
         fi
         # 1a — the POSITION verdict (v188: after the clock gate, so it judges the FINAL
         # second position — the first measurement, or the one the clamp wait produced).
@@ -8492,6 +8583,14 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _meas_n="${_CERT_SAMPLES_N:-5}"
         [[ "$_meas_n" =~ ^[0-9]+$ ]] || _meas_n=5
         _meas_spread="${_CERT_SPREAD_PCT:-}"
+        if [[ ! "$_meas_spread" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            # FAIL CLOSED (v273): an empty spread used to pass this term by
+            # construction — the regex simply did not match and no demotion
+            # fired.  No captured spread is unjudged stability, not stability.
+            echo "  sample spread was not captured — stamping this row INDICATIVE"
+            _meas_state="indicative"
+            _append_verdict_reason "sample spread unmeasured (not captured)"
+        fi
         if [[ "$_meas_spread" =~ ^[0-9]+([.][0-9]+)?$ ]] \
             && awk -v s="$_meas_spread" -v w="$AUTOTUNE_SPREAD_WARN_PCT" 'BEGIN{exit !(s > w)}'; then
             echo "  sample spread ${_meas_spread}% exceeds ${AUTOTUNE_SPREAD_WARN_PCT}% — stamping INDICATIVE"

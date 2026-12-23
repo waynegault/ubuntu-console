@@ -28,6 +28,25 @@ SWALLOWS_MARKER = re.compile(r"#\s*swallow-ok:\s*(\S.*)$")
 SWALLOW_PATTERNS = (("|| true", re.compile(r"\|\|\s*true\b")),
                     ("2>/dev/null", re.compile(r"2>\s*/dev/null")))
 SWALLOWS_SCOPE = "scripts/*.sh, bin/*, tools/*.sh, tools/hooks/*, tools/qwen-hooks/*, nas/**/*.sh"
+# Marker QUALITY (2026-12-23).  A marker can classify its site and still say
+# nothing a reviewer can weigh.  Three defect classes, ratcheted per file in
+# the same baseline (quality-<class> rows) because the measured population
+# (20 denylisted, 54 orphan, 54 short at introduction) cannot be fixed in
+# the same pass without touching 55 files another session may own:
+#   see     reason is/contains "see note above" — a pointer, not a reason;
+#           the note it points at is not checked and drifts.
+#   orphan  marker classifies nothing: not on a site line, and the next
+#           line is not code carrying a swallow shape (||, 2>, >/dev/null,
+#           2>&1).  The wider next-line shape is deliberate: markers above
+#           `|| fallback` classify a real suppression the two site patterns
+#           do not count, and punishing those would undo that classification.
+#   short   reason under 25 chars — too short to name what failure is safe.
+# Header-block prose mentioning the marker syntax is not a marker and is
+# excluded (a marker on the last header line, directly above code, counts).
+QUALITY_CLASSES = ("see", "orphan", "short")
+QUALITY_REASON_MIN = 25
+QUALITY_DENYLIST = ("see note above",)
+QUALITY_NEXT_LINE = re.compile(r"\|\||2>|>/dev/null|2>&1")
 # Files another session owns during the tooling pass: reported with their counts,
 # never edited here, so the second pass has a starting point.
 SWALLOWS_RESERVED = {
@@ -71,6 +90,29 @@ def swallow_markers(text):
         if match:
             markers[number] = match.group(1).strip()
     return markers
+
+
+def marker_quality(text):
+    """{class: count} of low-quality `# swallow-ok:` markers in one file."""
+    lines = text.splitlines()
+    first_code = next((i for i, line in enumerate(lines, 1)
+                       if line.strip() and not line.lstrip().startswith("#")),
+                      len(lines) + 1)
+    sites = {number for number, _name in swallow_sites(text)}
+    counts = {name: 0 for name in QUALITY_CLASSES}
+    for number, reason in swallow_markers(text).items():
+        if number < first_code - 1:
+            continue  # header prose about the syntax, not a marker
+        if any(phrase in reason.lower() for phrase in QUALITY_DENYLIST):
+            counts["see"] += 1
+        if len(reason) < QUALITY_REASON_MIN:
+            counts["short"] += 1
+        if number not in sites:
+            nxt = lines[number] if number < len(lines) else ""
+            if not (nxt.strip() and not nxt.lstrip().startswith("#")
+                    and QUALITY_NEXT_LINE.search(nxt)):
+                counts["orphan"] += 1
+    return counts
 
 
 def swallow_corpus(repo):
@@ -152,9 +194,13 @@ def run_swallows(repo, options: _CheckerOptions):
         return EXIT_CANNOT_RUN
     baseline = read_baseline(repo, "tools/contracts-swallows-baseline.tsv")
     known = {}
+    known_quality = {}
     for key, detail in baseline.items():
         if key.startswith("unclassified\t"):
             known[key.split("\t", 1)[1]] = detail
+        elif key.startswith("quality-"):
+            kind, rel = key.split("\t", 1)
+            known_quality[(kind[len("quality-"):], rel)] = detail
 
     # A configured group whose directory is absent is a coverage loss, not a clean
     # tree (card 74051862).  Without this it was skipped silently, so its baseline rows
@@ -173,6 +219,7 @@ def run_swallows(repo, options: _CheckerOptions):
 
     problems = []
     rows = []
+    quality_rows = []
     site_rows = []
     for rel, _path in corpus:
         text = read_lines(repo, rel)
@@ -222,6 +269,7 @@ def run_swallows(repo, options: _CheckerOptions):
                 })
         unclassified = len(sites) - classified
         rows.append((rel, len(sites), classified, unclassified))
+        quality_rows.append((rel, marker_quality(text)))
 
     if dump:
         for site_row in site_rows:
@@ -244,6 +292,10 @@ def run_swallows(repo, options: _CheckerOptions):
         for rel, _total, _classified, unclassified in rows:
             if unclassified:
                 print(f"unclassified\t{rel}\t{unclassified}")
+        for rel, quality in quality_rows:
+            for kind in QUALITY_CLASSES:
+                if quality[kind]:
+                    print(f"quality-{kind}\t{rel}\t{quality[kind]}")
         for line in group_fail + group_warn:
             sys.stderr.write(line.lstrip() + "\n")
         return EXIT_CLEAN
@@ -262,6 +314,20 @@ def run_swallows(repo, options: _CheckerOptions):
             new_sites.append("        directly above it (`# swallow-ok: <one-line reason>`), or "
                              "record the count in")
             new_sites.append("        tools/contracts-swallows-baseline.tsv as a deliberate act")
+    # Marker-quality ratchet: a count above its baseline row (or any count
+    # with no row) is a NEW low-quality marker and fails; falls are free.
+    quality_totals = {kind: 0 for kind in QUALITY_CLASSES}
+    for rel, quality in quality_rows:
+        for kind in QUALITY_CLASSES:
+            quality_totals[kind] += quality[kind]
+            if not quality[kind]:
+                continue
+            recorded = known_quality.get((kind, rel))
+            if recorded is None or quality[kind] > int(recorded):
+                problems.append(
+                    f"  FAIL  {rel}: {quality[kind]} quality-{kind} swallow-ok "
+                    f"marker(s) against a baseline of {recorded or 0} — a new "
+                    f"marker needs a weighable reason on the site or the line above")
     problems.extend(new_sites)
     problems.extend(group_fail)
 
@@ -272,6 +338,17 @@ def run_swallows(repo, options: _CheckerOptions):
         print(f"  STALE     {rel}: fewer unclassified swallow(s) than the baseline "
               f"({known[rel]}) — lower or delete the row in "
               f"tools/contracts-swallows-baseline.tsv")
+    measured_quality = {(kind, rel): quality[kind]
+                        for rel, quality in quality_rows for kind in QUALITY_CLASSES}
+    for (kind, rel), recorded in sorted(known_quality.items()):
+        if measured_quality.get((kind, rel), 0) < int(recorded):
+            print(f"  STALE     {rel}: fewer quality-{kind} marker(s) than the "
+                  f"baseline ({recorded}) — lower or delete the row in "
+                  f"tools/contracts-swallows-baseline.tsv")
+    print("  marker quality (ratcheted): "
+          + ", ".join(f"{kind} {quality_totals[kind]}" for kind in QUALITY_CLASSES)
+          + " — see=denylisted reason, orphan=classifies nothing, "
+            f"short=reason <{QUALITY_REASON_MIN} chars")
     for line in group_warn:
         print(line)
 
@@ -302,7 +379,8 @@ def run_swallows(repo, options: _CheckerOptions):
     for problem in problems:
         print(problem)
     summary = (f"{total_sites} site(s) in {len(rows)} file(s) | {total_classified} classified | "
-               f"{total_unclassified} unclassified | {len(known)} baseline row(s)")
+               f"{total_unclassified} unclassified | {len(known)} unclassified baseline row(s) | "
+               f"{len(known_quality)} quality baseline row(s)")
     if problems:
         print(f"check-contracts[swallows]: FAIL — {len(problems)} finding(s). {summary}")
         print("  A new `|| true` or `2>/dev/null` is a decision: either the failure is genuinely")
@@ -311,8 +389,9 @@ def run_swallows(repo, options: _CheckerOptions):
         print("  population measured on 2026-09-23; it may FALL freely, never rise unnoticed.")
         return EXIT_DRIFT
     print(f"check-contracts[swallows]: OK — {summary}")
-    print("  Enforced: no NEW unclassified swallow, and every `# swallow-ok:` marker carries a")
-    print("  reason. Reported, not enforced: the existing unclassified population (recorded in")
+    print("  Enforced: no NEW unclassified swallow, every `# swallow-ok:` marker carries a")
+    print("  reason, and no NEW low-quality marker (quality-see/orphan/short ratchet).")
+    print("  Reported, not enforced: the existing unclassified population (recorded in")
     print("  tools/contracts-swallows-baseline.tsv, printed above with the heaviest files).")
     print("  Enforced for EVERY file in the corpus above.  Not scanned: tests/ (test")
     print("  fixtures, not shipped code) and the root-level loaders (env.sh,")

@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 4
+#   v4 (2026-12-23): the marker signal now asks _tac_suspend_held (owner
+#     pid + start-time liveness, bin/_tac-bin-lib.sh) instead of testing
+#     existence.  A marker left by a SIGKILLed holder kept the keeper —
+#     and the box — awake forever; every other reader already applied the
+#     liveness rule.  A stale/empty marker falls through to the GPU probe.
+#     If the library cannot be sourced, existence remains the fail-safe.
 # Module Version: 3
 # standby-awake.sh — the only thing that decides whether standby-keeper runs.
 #   v3 (2026-12-08). Exit 1 from gpu-busy.sh is named as BUSY, not as a failed probe. 1 is
@@ -45,9 +52,29 @@ LOG=${STANDBY_AWAKE_LOG:-/home/wayne/logs/campaign/standby-awake.log}
 KEEPER=${STANDBY_AWAKE_KEEPER:-standby-keeper.service}
 ENGINE=${STANDBY_AWAKE_ENGINE:-autotune-resume.service}
 # One line per state CHANGE, appended; a per-tick log would be 2,880 lines a day of "nothing happened".
-log(){ printf "%s %s\n" "$(date -u +%FT%TZ)" "$*" >> "$LOG"; }
+# Named awake_log, not log: _tac-bin-lib.sh defines log() and its suspend
+# reader logs through it; that channel is silenced below (per-tick), while
+# this script's own state-change lines keep their exact format.
+awake_log(){ printf "%s %s\n" "$(date -u +%FT%TZ)" "$*" >> "$LOG"; }
 why=""
-[[ -e "$MARKER" ]] && why="marker"
+# The marker is a signal only while its OWNER is alive (v4).  Reuse the one
+# reviewed rule rather than a second liveness implementation here.
+_lib="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_tac-bin-lib.sh"
+if [[ -r "$_lib" ]]; then
+  # shellcheck source=/dev/null
+  source "$_lib"
+  # Silence the library's log(): _tac_suspend_held logs its verdict, and a
+  # per-tick verdict line is exactly the spam the header forbids.  This
+  # script logs state CHANGES through awake_log instead.
+  TAC_LOG_TO_FILE=1; TAC_LOG_FILE=""
+fi
+if declare -F _tac_suspend_held >/dev/null; then
+  _tac_suspend_held "$MARKER" && why="marker"
+elif [[ -e "$MARKER" ]]; then
+  # Library unavailable: existence is the fail-safe direction (awake costs
+  # power, a clamped card costs the measurement).
+  why="marker"
+fi
 # is-active prints the state on stdout and exits non-zero for an inactive unit, so stderr carries
 # only "unit not found" — and an unknown unit must read as "not running a chunk".
 # swallow-ok: the only text suppressed is systemd's "unit not found", not a failure of this script.
@@ -84,11 +111,19 @@ if [[ -z "$why" ]]; then
 fi
 if [[ -n "$why" ]]; then
   if [[ "$now" != "active" ]]; then
-    if systemctl --user start "$KEEPER"; then log "START keeper because $why"; else log "FAILED to start keeper ($why)"; fi
+    if systemctl --user start "$KEEPER"; then
+    awake_log "START keeper because $why"
+  else
+    awake_log "FAILED to start keeper ($why)"
+  fi
   fi
 else
   if [[ "$now" = "active" ]]; then
-    if systemctl --user stop "$KEEPER"; then log "STOP keeper: no run in progress"; else log "FAILED to stop keeper"; fi
+    if systemctl --user stop "$KEEPER"; then
+    awake_log "STOP keeper: no run in progress"
+  else
+    awake_log "FAILED to stop keeper"
+  fi
   fi
 fi
 exit 0
