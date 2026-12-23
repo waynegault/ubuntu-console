@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 279
+# Module Version: 280
+#   v280 (2026-12-23): __autotune_live_forget stops the recorded server, not just
+#     its record.  Mismatch/mainline callers forget then cleanup_gpu, whose
+#     hermetic arm skips the CUDA kill and waits on the port our own live
+#     server still holds (20s x retries, e2e timeout, orphan fake server).
 #   v279 (2026-12-23): ctx-by-kv derivation corrected in comment/test: 1840/59.36*1024
 #     = 31,741, floored to 512 quantum = 31,232, not 30,720.
 #   v278 (2026-12-23): MemFree beside MemAvailable in the unified-
@@ -5166,11 +5170,14 @@ __autotune_live_record() {
         > "/tmp/at-live-server-$$"
 }
 
-# __autotune_live_forget — drop the live record (server stopped/cleaned).
-__autotune_live_forget() { rm -f "/tmp/at-live-server-$$"; }
-
-# __autotune_live_stop — stop the recorded live server, if any.
-__autotune_live_stop() {
+# __autotune_live_forget — stop the recorded live server and drop its record.
+# Stopping here, not only in __autotune_live_stop: mismatch/mainline callers
+# forget then cleanup_gpu, and cleanup's hermetic arm skips the CUDA kill and
+# waits on the port our own server still holds (measured 2026-12-23: e2e
+# clean-certification timed out at 120s, port occupied after cleanup, orphan
+# fake server).  Callers that already _bench_stop first are unaffected —
+# _bench_stop on a dead pid is a no-op.
+__autotune_live_forget() {
     local _f="/tmp/at-live-server-$$" _pid=""
     if [[ -r "$_f" ]]; then
         IFS=$'\t' read -r _pid _ < "$_f" || _pid=""
@@ -5180,6 +5187,9 @@ __autotune_live_stop() {
     fi
     rm -f "$_f"
 }
+
+# __autotune_live_stop — stop the recorded live server, if any.
+__autotune_live_stop() { __autotune_live_forget; }
 
 
 bench_once() {

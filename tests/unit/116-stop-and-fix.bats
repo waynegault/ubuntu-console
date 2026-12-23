@@ -114,6 +114,29 @@ _live_harness() {
     [[ "$output" == *"reusing live server"* ]]
 }
 
+@test "autotune reuse: forget stops the recorded server, not just its record" {
+    # Falsifier for v278: mismatch/mainline callers forget then cleanup_gpu;
+    # hermetic cleanup skips the CUDA kill and waits on the port, so a
+    # record-only forget leaves our own server holding it (e2e 120s timeout).
+    _live_harness
+    run bash -c '
+        source "$1/live.sh"
+        warn() { :; }
+        MODEL_PATH=/m.gguf TUNE_THREADS=10 _arch=qwen AUTOTUNE_PORT=18082
+        sig=$(__autotune_live_signature bench 1000 1024 256 auto 999 q8_0 q8_0 off 1)
+        sleep 30 & live_pid=$!
+        _BENCH_PID=$live_pid _BENCH_LOG=/tmp/x.log
+        __autotune_live_record "$sig"
+        __autotune_live_forget
+        sleep 1
+        if kill -0 $live_pid 2>/dev/null; then echo FORGET_LEFT_SERVER; kill -9 $live_pid; exit 1; fi
+        [ ! -e "/tmp/at-live-server-$$" ] || { echo RECORD_LEFT; exit 1; }
+        echo FORGET_OK
+    ' _ "$TMP"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FORGET_OK"* ]]
+}
+
 @test "autotune reuse: ttft refuses a flash-attn-off fallback server" {
     _live_harness
     run bash -c '
