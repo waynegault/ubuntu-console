@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 281
+# Module Version: 282
+#   v282 (2026-12-23): _HOST_FREE_MB was set only in the else branch, so on a box
+#     whose host profile exports TAC_HOST_RAM_AVAIL_BYTES (the ASUS) the unified-pool
+#     budget line hit `set -u` and aborted every run — measured e2e at 17:59 GMT:
+#     autotune-model.sh:2582: _HOST_FREE_MB: unbound variable.  MemFree is now read
+#     whichever source named MemAvailable.
 #   v281 (2026-12-23): a sustained SW-thermal certification is
 #     meas_state=thermal-limited, not certified-unclamped and not VOID
 #     solely for being thermal.  v238's ruling stands in substance —
@@ -2363,10 +2368,14 @@ then
 else
     # swallow-ok: an unreadable /proc/meminfo is reported by the UNREADABLE branch below
     _HOST_AVAIL_MB=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
-    # swallow-ok: an unreadable /proc/meminfo leaves MemFree empty and the budget line says unknown
-    _HOST_FREE_MB=$(awk '/^MemFree:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
-    [[ "${_HOST_FREE_MB:-}" =~ ^[0-9]+$ ]] || _HOST_FREE_MB="unknown"
 fi
+# MemFree is read WHICHEVER source named MemAvailable: TAC_HOST_RAM_AVAIL_BYTES carries
+# only the available figure, so leaving this in the else branch left it unset under `set -u`
+# on the ASUS, where the host profile exports that variable (measured 2026-12-23:
+# autotune-model.sh:2582: _HOST_FREE_MB: unbound variable).
+# swallow-ok: an unreadable /proc/meminfo leaves MemFree empty and the budget line says unknown
+_HOST_FREE_MB=$(awk '/^MemFree:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
+[[ "${_HOST_FREE_MB:-}" =~ ^[0-9]+$ ]] || _HOST_FREE_MB="unknown"
 EFFECTIVE_POOL_MB=$FREE_VRAM
 if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] && [[ "$_HOST_AVAIL_MB" =~ ^[0-9]+$ ]]
 then
