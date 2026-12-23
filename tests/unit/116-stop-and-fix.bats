@@ -160,3 +160,29 @@ _live_harness() {
     ! grep -q 'TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-90' \
         "$REPO_ROOT/bin/_tac-lib-cleanroom.sh"
 }
+
+@test "stop-fix: probe payloads carry a fresh nonce so reuse cannot serve prefill from cache" {
+    run grep -c '_bench_nonce_payload "$payload_file"' scripts/autotune-model.sh
+    [ "$output" -ge 1 ]
+    # filled payload regenerates every probe (no existence cache)
+    run grep -c 'gen_fill_payload "$c" "$payload_file"' scripts/autotune-model.sh
+    [ "$output" -ge 1 ]
+    ! grep -q '\[\[ -f $payload_file \]\] || gen_fill_payload' scripts/autotune-model.sh
+    # TTFT payload builder nonces too
+    grep -q 'uuid.uuid4' tools/autotune/http_probe.py
+    local py="${TAC_PYTHON:-.venv/bin/python3}"
+    [ -x "$py" ] || skip "no repo venv python for payload import"
+    run "$py" -c "
+import json, tempfile, pathlib, sys
+sys.path.insert(0, '.')
+from tools.autotune.http_probe import build_ttft_payload
+d = pathlib.Path(tempfile.mkdtemp())
+build_ttft_payload(128, d/'a.json', 'hello world ')
+build_ttft_payload(128, d/'b.json', 'hello world ')
+a = json.loads((d/'a.json').read_text())['messages'][0]['content']
+b = json.loads((d/'b.json').read_text())['messages'][0]['content']
+assert a != b and a.startswith('[probe '), (a[:40], b[:40])
+print('nonce-ok')"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"nonce-ok"* ]]
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 275
+# Module Version: 276
 #   v275 (2026-12-23): reuse the live server across same-parameter probes.
 #     Measured 2026-12-23 row 2 (67.1G, ctx 246,784): 11 launches, most of
 #     2h45 was 9-14 min reloads — every phase stopped the server and the
@@ -4848,6 +4848,26 @@ _bench_spawn() {
     return 0
 }
 
+# _bench_nonce_payload <file> — prepend a unique probe nonce to the first
+# message so the server prefix cache cannot serve this probe from a previous
+# probe on a REUSED live server (stop-and-fix, 2026-12-23): sample 1 of every
+# probe is a cold prefill exactly as on a fresh spawn, while samples 2..N of
+# the same probe share the file and keep the filled-cache hit they rely on.
+# Without this, reuse would report a cache lookup as prefill/TTFT.
+_bench_nonce_payload() {
+    "${TAC_PYTHON:-python3}" - "$1" << 'PYEOF2'
+import json, sys, uuid
+path = sys.argv[1]
+with open(path) as f:
+    payload = json.load(f)
+msgs = payload.get("messages") or []
+if msgs and isinstance(msgs[0].get("content"), str):
+    msgs[0]["content"] = "[probe " + uuid.uuid4().hex + "]\n" + msgs[0]["content"]
+with open(path, "w") as f:
+    json.dump(payload, f)
+PYEOF2
+}
+
 # _bench_resolve_payload — echo "payload_file|bench_timeout" for a bench at
 _bench_resolve_payload() {
     local c="$1" mode="$2"
@@ -4855,16 +4875,20 @@ _bench_resolve_payload() {
     if [[ $mode == filled ]]; then
         if [[ "${_FAST_REJECT:-0}" == "1" ]]; then
             payload_file="/tmp/at-fast-${MODEL}-${c}.json"
-            [[ -f $payload_file ]] || gen_fast_fill_payload "$payload_file"
+            gen_fast_fill_payload "$payload_file"
             # Fast-reject (Phase-4 descent): a 2K fill + 32-token decode is
             [[ $bench_timeout -lt 180 ]] && bench_timeout=180
         else
             payload_file="/tmp/at-fill-${MODEL}-${c}.json"
-            [[ -f $payload_file ]] || gen_fill_payload "$c" "$payload_file"
+            gen_fill_payload "$c" "$payload_file"
             # Filled prefill can be slow: with the KV cache spilling into host RAM
             [[ $bench_timeout -lt 1200 ]] && bench_timeout=1200
         fi
     fi
+    if [[ $mode != filled ]]; then
+        __workload_payload_json "$WORKLOAD" > "$PAYLOAD_FILE"
+    fi
+    _bench_nonce_payload "$payload_file"
     echo "${payload_file}|${bench_timeout}"
 }
 

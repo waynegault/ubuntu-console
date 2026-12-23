@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -234,7 +235,10 @@ def ttft_preflight(health_url: str, *, timeout_s: float = 5.0) -> bool:
 def build_ttft_payload(fill_tokens: int, out_path: Path, source_text: str) -> None:
     """Build and atomically write the streaming TTFT fill prompt payload JSON."""
     count = fill_tokens * 4 // max(1, len(source_text)) + 1
-    content = (source_text * count)[: fill_tokens * 5]
+    # Unique probe nonce: on a reused live server the prefix cache would
+    # otherwise serve the fill from the previous probe and TTFT would
+    # measure a cache lookup, not time to first token (2026-12-23).
+    content = "[probe " + uuid.uuid4().hex + "]\n" + (source_text * count)[: fill_tokens * 5]
     payload = {
         "messages": [{"role": "user", "content": content}],
         "max_tokens": 64,
