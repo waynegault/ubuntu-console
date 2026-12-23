@@ -2,7 +2,11 @@
 # ─── Module: 10-deployment ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-23): mkproj checks git init's rc and reads back .git before
+#     claiming [SUCCESS]; a failed init returns 1 naming the scaffold-without-
+#     repository state instead of silencing the failure (P1 fix 5).
+#     Falsifier in tests/unit/115-p1-ux-guards.bats.
 #   v10 (2026-10-15): added the doc comment above commit_auto that was missing at v9
 #   (count-ratchet 9.5: a function definition with no comment directly above).
 #   v9 (2026-10-15): commit_auto builds its preview and commit with a temporary index,
@@ -243,7 +247,14 @@ def test_initial_sanity():
     assert True
 EOF
 
-    git init >/dev/null 2>&1
+    # Checked, with a .git read-back: the silenced, unread rc used to let
+    # the [SUCCESS] rows below print over a scaffold with no repository.
+    if ! git init >/dev/null 2>&1 || [[ ! -d .git ]]
+    then
+        __tac_info "Directory & Git Init" \
+            "[GIT INIT FAILED - scaffold created, no repository]" "$C_Error"
+        return 1
+    fi
 
     # Auto-initialize venv.  uv when available: this box's system python3 ships no pip
     # and no ensurepip, so `python3 -m venv` produces an environment that cannot install

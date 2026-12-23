@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 241
-#   v241 (2026-12-23): P1 locking.  __model_scan (real scans only; a
+# Module Version: 242
+#   v242 (2026-12-23): P1 locking + UX guards (merged). P1 locking.  __model_scan (real scans only; a
 #     --dry-run writes nothing and stays unlocked) runs under the shared
 #     registry flock from 11a across snapshot, walk, mv, remap, sync and
 #     the archive renumber, so a concurrent writer cannot be overwritten
@@ -14,6 +14,16 @@
 #     charged.  Autotune's own spawns do not pass through here, so no
 #     launch is charged twice; an already-active row launches nothing and
 #     charges nothing.
+#     P1 fixes 6-7 + UX guards. Bench/eval env exports are
+#     saved and restored (unset state included) so a one-shot --eval-only no
+#     longer leaks into later benches; dispatcher no-arg arms reject extras
+#     at rc 2 and `model stop --help` prints usage instead of stopping the
+#     server; unknown subcommands are named with a did-you-mean at rc 2;
+#     `model list` rejects unknown flags; register-trained/delete/archive
+#     reject unknown --flags instead of treating them as the target, and a
+#     missing register-trained flag value errors instead of hanging on
+#     shift 2; `model autotune --help` no longer clears the shell's traps.
+#     Falsifiers in tests/unit/115-p1-ux-guards.bats.
 #   v238 (2026-12-22): mmproj discovery follows the store layout.  The
 #     convention is <model>/<QUANT>/ and a mixed-quant download is refused,
 #     so a VL pair lands in two quant directories (Nemotron 3.5 Super VL:
@@ -2328,6 +2338,48 @@ function __model_basalt_eval() {
     return "$_rc"
 }
 
+# __model_bench_env_save <eval_set_var> <eval_val_var> <only_set_var>
+# <only_val_var> — snapshot LLM_BENCH_EVAL / LLM_BENCH_EVAL_ONLY, including
+# whether each was set at all, into the caller's named locals (namerefs).
+# The bench dispatcher exports these for one run; without the snapshot a
+# one-shot --eval-only leaked into every later bench in the shell (P1 fix 6).
+function __model_bench_env_save() {
+    local -n _save_eval_set="$1" _save_eval_val="$2"
+    local -n _save_only_set="$3" _save_only_val="$4"
+    _save_eval_set=0
+    _save_eval_val=""
+    _save_only_set=0
+    _save_only_val=""
+    if [[ -v LLM_BENCH_EVAL ]]
+    then
+        _save_eval_set=1
+        _save_eval_val="$LLM_BENCH_EVAL"
+    fi
+    if [[ -v LLM_BENCH_EVAL_ONLY ]]
+    then
+        _save_only_set=1
+        _save_only_val="$LLM_BENCH_EVAL_ONLY"
+    fi
+}
+
+# __model_bench_env_restore <eval_set> <eval_val> <only_set> <only_val> —
+# put the snapshot back exactly: a variable that was unset is unset again,
+# not left exported at the bench run's value.
+function __model_bench_env_restore() {
+    if (( $1 ))
+    then
+        export LLM_BENCH_EVAL="$2"
+    else
+        unset LLM_BENCH_EVAL
+    fi
+    if (( $3 ))
+    then
+        export LLM_BENCH_EVAL_ONLY="$4"
+    else
+        unset LLM_BENCH_EVAL_ONLY
+    fi
+}
+
 # __model_eval_rows [MODEL ...] — capability-eval dispatch: GGUF rows via
 # the bench eval-only harness, Basalt rows via __model_basalt_eval, each
 # named row exactly once, exit codes aggregated (first failure wins; a
@@ -2335,6 +2387,10 @@ function __model_basalt_eval() {
 # selectors means every row: the GGUF sweep plus every Basalt pack.
 function __model_eval_rows() {
     local _rc=0 _brow
+    # The eval exports are for this dispatch only; restore the caller's
+    # environment (unset state included) on every exit (P1 fix 6).
+    local _env_eval_set _env_eval_val _env_only_set _env_only_val
+    __model_bench_env_save _env_eval_set _env_eval_val _env_only_set _env_only_val
     export LLM_BENCH_EVAL=1 LLM_BENCH_EVAL_ONLY=1
     if (( $# == 0 ))
     then
@@ -2349,19 +2405,21 @@ function __model_eval_rows() {
             awk -F'|' '$15 == "basalt" || $3 ~ /\.basalt$/ {print $1}' \
                 "$LLM_REGISTRY"
         fi)
-        return "$_rc"
+    else
+        __model_partition_rows "$@"
+        if (( ${#_PART_OTHER[@]} > 0 ))
+        then
+            __model_bench "${_PART_OTHER[@]}" || _rc=$?
+        fi
+        for _brow in "${_PART_BASALT[@]}"
+        do
+            local _eval_rc=0
+            __model_basalt_eval "$_brow" || _eval_rc=$?
+            _rc=$(__model_aggregate_rc "$_rc" "$_eval_rc")
+        done
     fi
-    __model_partition_rows "$@"
-    if (( ${#_PART_OTHER[@]} > 0 ))
-    then
-        __model_bench "${_PART_OTHER[@]}" || _rc=$?
-    fi
-    for _brow in "${_PART_BASALT[@]}"
-    do
-        local _eval_rc=0
-        __model_basalt_eval "$_brow" || _eval_rc=$?
-        _rc=$(__model_aggregate_rc "$_rc" "$_eval_rc")
-    done
+    __model_bench_env_restore "$_env_eval_set" "$_env_eval_val" \
+        "$_env_only_set" "$_env_only_val"
     return "$_rc"
 }
 
@@ -3487,12 +3545,27 @@ function __model_list_eval_cell() {
 # @returns 0 on success, 1 if the registry does not exist.
 # ---------------------------------------------------------------------------
 function __model_list() {
-    local output_mode="human"
-    case "${1:-}" in
-        --json) output_mode="json" ;;
-        --plain) output_mode="plain" ;;
-        *) ;;
-    esac
+    local output_mode="human" _list_arg
+    # Every argument is accounted for: an unknown flag used to fall through
+    # to silent human output, so a mistyped --json in a script read as a
+    # successful listing in the wrong format (P1 fix 7).
+    for _list_arg in "$@"
+    do
+        case "$_list_arg" in
+            --json) output_mode="json" ;;
+            --plain) output_mode="plain" ;;
+            --help|-h|help)
+                echo "Usage: model list [--json|--plain]"
+                return 0
+                ;;
+            *)
+                __tac_info "Error" \
+                    "[unknown model list argument: '$_list_arg' (want --json or --plain)]" \
+                    "$C_Error"
+                return 2
+                ;;
+        esac
+    done
 
     if [[ ! -f "$LLM_REGISTRY" ]]
     then
@@ -7140,7 +7213,25 @@ function __model_delete() {
     do
         case "$1" in
             --dry-run|-n) dry_run=1 ;;
-            *) target="${1:-}" ;;
+            --help|-h|help)
+                echo "Usage: model delete [--dry-run] <number>"
+                return 0
+                ;;
+            -*)
+                # An unknown flag must not become the target: `model delete
+                # --bogus 3` used to silently delete row 3 (P1 UX guard).
+                __tac_info "Error" "[unknown model delete option: '$1']" "$C_Error"
+                return 2
+                ;;
+            *)
+                if [[ -n "$target" ]]
+                then
+                    __tac_info "Error" \
+                        "[model delete takes one number: '$target' and '$1']" "$C_Error"
+                    return 2
+                fi
+                target="$1"
+                ;;
         esac
         shift
     done
@@ -7562,7 +7653,25 @@ function __model_archive() {
     do
         case "$1" in
             --dry-run|-n) dry_run=1 ;;
-            *) target="${1:-}" ;;
+            --help|-h|help)
+                echo "Usage: model archive [--dry-run] <number>"
+                return 0
+                ;;
+            -*)
+                # An unknown flag must not become the target: `model archive
+                # --bogus 3` used to silently archive row 3 (P1 UX guard).
+                __tac_info "Error" "[unknown model archive option: '$1']" "$C_Error"
+                return 2
+                ;;
+            *)
+                if [[ -n "$target" ]]
+                then
+                    __tac_info "Error" \
+                        "[model archive takes one number: '$target' and '$1']" "$C_Error"
+                    return 2
+                fi
+                target="$1"
+                ;;
         esac
         shift
     done
@@ -7678,12 +7787,40 @@ function __model_register_trained() {
     do
         _arg="$1"
         case "$_arg" in
-            --benchmark)  benchmark="${2:-}"; shift 2 ;;
-            --held-out)   held_out="${2:-}"; shift 2 ;;
-            --prompt-set) prompt_set="${2:-}"; shift 2 ;;
-            --notes)      notes="${2:-}"; shift 2 ;;
+            --benchmark|--held-out|--prompt-set|--notes)
+                # A trailing flag with no value must not reach the shift 2:
+                # with one argument left the shift fails, $# never drops,
+                # and this loop spins forever (P1 UX guard).
+                if [[ $# -lt 2 ]]
+                then
+                    __tac_info "Error" \
+                        "[register-trained $_arg needs a value]" "$C_Error"
+                    return 2
+                fi
+                case "$_arg" in
+                    --benchmark)  benchmark="$2" ;;
+                    --held-out)   held_out="$2" ;;
+                    --prompt-set) prompt_set="$2" ;;
+                    --notes)      notes="$2" ;;
+                esac
+                shift 2
+                ;;
             --help|-h)    __model_usage; return 0 ;;
-            *)            target="$_arg"; shift ;;
+            -*)
+                # An unknown flag must not become the target file.
+                __tac_info "Error" \
+                    "[unknown register-trained option: '$_arg']" "$C_Error"
+                return 2
+                ;;
+            *)
+                if [[ -n "$target" ]]
+                then
+                    __tac_info "Error" \
+                        "[register-trained takes one file: '$target' and '$_arg']" \
+                        "$C_Error"
+                    return 2
+                fi
+                target="$_arg"; shift ;;
         esac
     done
 
@@ -7766,6 +7903,92 @@ function __model_register_trained() {
     printf '%s\n' "  sha256     : $digest"
     printf '%s\n' "  provenance : $path"
     return 0
+}
+
+# __model_no_arg_guard <arm> <usage> [args...] — gate for dispatcher arms
+# that take no arguments. Returns 0 to proceed, 1 when --help/-h/help was
+# the sole argument and usage has been printed (caller returns 0), 2 when
+# extra arguments were rejected by name (caller returns 2). `model stop
+# --help` must never stop the server (P1 fix 7).
+function __model_no_arg_guard() {
+    local _arm="$1" _usage="$2"
+    shift 2
+    if (( $# == 0 ))
+    then
+        return 0
+    fi
+    if (( $# == 1 )) && [[ "$1" == "--help" || "$1" == "-h" || "$1" == "help" ]]
+    then
+        echo "Usage: $_usage"
+        return 1
+    fi
+    __tac_info "Error" "[model $_arm takes no arguments: $*]" "$C_Error"
+    echo "Usage: $_usage"
+    return 2
+}
+
+# __model_edit_distance <a> <b> — Levenshtein distance between two words,
+# printed. Small inputs only (subcommand names); no external process.
+function __model_edit_distance() {
+    local _a="$1" _b="$2" _i _j _cost _del _ins _sub _min
+    local -a _ed_prev=() _ed_cur=()
+    for (( _j = 0; _j <= ${#_b}; _j++ ))
+    do
+        _ed_prev[_j]=$_j
+    done
+    for (( _i = 1; _i <= ${#_a}; _i++ ))
+    do
+        _ed_cur[0]=$_i
+        for (( _j = 1; _j <= ${#_b}; _j++ ))
+        do
+            if [[ "${_a:_i-1:1}" == "${_b:_j-1:1}" ]]
+            then
+                _cost=0
+            else
+                _cost=1
+            fi
+            _del=$(( _ed_prev[_j] + 1 ))
+            _ins=$(( _ed_cur[_j-1] + 1 ))
+            _sub=$(( _ed_prev[_j-1] + _cost ))
+            _min=$_del
+            if (( _ins < _min )); then _min=$_ins; fi
+            if (( _sub < _min )); then _min=$_sub; fi
+            _ed_cur[_j]=$_min
+        done
+        _ed_prev=("${_ed_cur[@]}")
+    done
+    printf '%s\n' "${_ed_prev[${#_b}]}"
+}
+
+# __model_suggest_arm <typed> — print the closest model subcommand when one
+# is plausibly what was meant (edit distance <= 2, or a >= 3 character
+# prefix of an arm); print nothing when no arm is close, so the caller
+# names the typo without inventing a suggestion.
+function __model_suggest_arm() {
+    local _typed="$1" _arm _dist _best="" _best_dist=99
+    local -a _arms=(scan list default use stop status lanes doctor recommend
+        ctx-check info report eval bench autotune bench-diff bench-compare
+        bench-latest bench-history bench-trend delete download
+        register-trained archive token-plan-quota tp-quota tpq)
+    for _arm in "${_arms[@]}"
+    do
+        _dist=$(__model_edit_distance "$_typed" "$_arm")
+        if (( ${#_typed} >= 3 )) && [[ "$_arm" == "$_typed"* ]]
+        then
+            # A true prefix outranks a merely close word: bench-l means
+            # bench-latest, not bench (edit distance 2 the other way).
+            if (( _dist > 1 )); then _dist=1; fi
+        fi
+        if (( _dist < _best_dist ))
+        then
+            _best_dist=$_dist
+            _best="$_arm"
+        fi
+    done
+    if (( _best_dist <= 2 ))
+    then
+        printf '%s\n' "$_best"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -7940,6 +8163,10 @@ function model() {
             ;;
 
         stop)
+            local _guard_rc=0
+            __model_no_arg_guard stop "model stop" "$@" || _guard_rc=$?
+            if (( _guard_rc == 1 )); then return 0; fi
+            if (( _guard_rc != 0 )); then return 2; fi
             __model_stop
             ;;
 
@@ -7948,6 +8175,10 @@ function model() {
             ;;
 
         lanes)
+            local _guard_rc=0
+            __model_no_arg_guard lanes "model lanes" "$@" || _guard_rc=$?
+            if (( _guard_rc == 1 )); then return 0; fi
+            if (( _guard_rc != 0 )); then return 2; fi
             # SWITCH-CONSOLE-METRICS-001: the lane-health surface for the two
             # Prometheus counters the resident lanes now expose.  Lives in the
             # telemetry module because it reads the endpoint, not the registry.
@@ -7959,6 +8190,10 @@ function model() {
             ;;
 
         recommend)
+            local _guard_rc=0
+            __model_no_arg_guard recommend "model recommend" "$@" || _guard_rc=$?
+            if (( _guard_rc == 1 )); then return 0; fi
+            if (( _guard_rc != 0 )); then return 2; fi
             __model_recommend
             ;;
 
@@ -8004,6 +8239,13 @@ function model() {
             ;;
 
         bench)
+            # Snapshot the eval env before the flag loop exports into it;
+            # every exit below restores it, failure included, so a one-shot
+            # --eval-only cannot leak into later benches (P1 fix 6).
+            local _bench_env_eval_set _bench_env_eval_val
+            local _bench_env_only_set _bench_env_only_val _bench_arm_rc=0
+            __model_bench_env_save _bench_env_eval_set _bench_env_eval_val \
+                _bench_env_only_set _bench_env_only_val
             # Capability-eval flags are consumed HERE, before selector matching:
             # a "--eval" left in "$@" would be substring-matched against model
             # names like any other selector text.  The stage is on by default
@@ -8052,6 +8294,9 @@ function model() {
                     echo "  LLM_BENCH_REQUEST_TIMEOUT    Burn request timeout seconds"
                     echo "  LLM_BENCH_BURN_TOKENS        Burn max_tokens (default 768)"
                     echo "  LLM_BENCH_COOLDOWN_SEC       Cooldown between models"
+                    __model_bench_env_restore "$_bench_env_eval_set" \
+                        "$_bench_env_eval_val" "$_bench_env_only_set" \
+                        "$_bench_env_only_val"
                     return 0
                     ;;
                 --check|check)
@@ -8085,14 +8330,23 @@ function model() {
                         IFS= read -r _bench_owner < "$_bench_lock" 2>/dev/null
                         _bench_owner="${_bench_owner//[[:space:]]/}"
                         __tac_info "Bench" "[RUNNING — lock held by PID ${_bench_owner:-unknown}]" "$C_Warning"
+                        __model_bench_env_restore "$_bench_env_eval_set" \
+                        "$_bench_env_eval_val" "$_bench_env_only_set" \
+                        "$_bench_env_only_val"
                         return 0
                     elif [[ -f "$_bench_lock" ]]
                     then
                         __tac_info "Bench" "[STALE — lock file exists but no active holder]" "$C_Warning"
                         __tac_info "Bench" "[Run 'model bench' to auto-clean and start]" "$C_Dim"
+                        __model_bench_env_restore "$_bench_env_eval_set" \
+                        "$_bench_env_eval_val" "$_bench_env_only_set" \
+                        "$_bench_env_only_val"
                         return 0
                     fi
                     __tac_info "Bench" "[IDLE — no bench running]" "$C_Success"
+                    __model_bench_env_restore "$_bench_env_eval_set" \
+                        "$_bench_env_eval_val" "$_bench_env_only_set" \
+                        "$_bench_env_only_val"
                     return 0
                     ;;
                 *) ;;
@@ -8105,7 +8359,11 @@ function model() {
                     # Eval-only must never autotune a pack: same dispatch
                     # as `model eval`, aggregated exit code.
                     __model_eval_rows "$@"
-                    return $?
+                    _bench_arm_rc=$?
+                    __model_bench_env_restore "$_bench_env_eval_set" \
+                        "$_bench_env_eval_val" "$_bench_env_only_set" \
+                        "$_bench_env_only_val"
+                    return "$_bench_arm_rc"
                 fi
                 local _bench_rc=0 _brow _bfile _b_rc=0
                 if (( ${#_PART_OTHER[@]} > 0 ))
@@ -8120,18 +8378,33 @@ function model() {
                         || _b_rc=$?
                     _bench_rc=$(__model_aggregate_rc "$_bench_rc" "$_b_rc")
                 done
+            __model_bench_env_restore "$_bench_env_eval_set" "$_bench_env_eval_val" \
+                "$_bench_env_only_set" "$_bench_env_only_val"
                 return "$_bench_rc"
             fi
             if [[ "${LLM_BENCH_EVAL_ONLY:-}" == "1" ]] && (( $# == 0 ))
             then
                 # No selectors = every row, Basalt packs included.
                 __model_eval_rows
-                return $?
+                _bench_arm_rc=$?
+            __model_bench_env_restore "$_bench_env_eval_set" "$_bench_env_eval_val" \
+                "$_bench_env_only_set" "$_bench_env_only_val"
+                return "$_bench_arm_rc"
             fi
             __model_bench "$@"
+            _bench_arm_rc=$?
+            __model_bench_env_restore "$_bench_env_eval_set" "$_bench_env_eval_val" \
+                "$_bench_env_only_set" "$_bench_env_only_val"
+            return "$_bench_arm_rc"
             ;;
 
         autotune)
+            # Help first: asking for usage must not clear the shell's traps.
+            if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || "${1:-}" == "help" ]]
+            then
+                __model_autotune_help
+                return 0
+            fi
             # Clear stale traps from previous killed autotune runs
             trap - INT TERM EXIT
             if [[ "${1:-}" == "all" ]]
@@ -8177,11 +8450,6 @@ function model() {
                     __tac_info "Autotune All" "[INCOMPLETE (exit ${_at_rc}) — see the FAILED line above, then re-run the printed resume command]" "$C_Error"
                     return "$_at_rc"
                 fi
-                return 0
-            fi
-            if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || "${1:-}" == "help" ]]
-            then
-                __model_autotune_help
                 return 0
             fi
             # Route to the standalone autotune script (proven, no --fit bug).
@@ -8264,6 +8532,10 @@ function model() {
             ;;
 
         bench-latest)
+            local _guard_rc=0
+            __model_no_arg_guard bench-latest "model bench-latest" "$@" || _guard_rc=$?
+            if (( _guard_rc == 1 )); then return 0; fi
+            if (( _guard_rc != 0 )); then return 2; fi
             __model_bench_latest
             ;;
 
@@ -8272,6 +8544,10 @@ function model() {
             ;;
 
         bench-trend)
+            local _guard_rc=0
+            __model_no_arg_guard bench-trend "model bench-trend" "$@" || _guard_rc=$?
+            if (( _guard_rc == 1 )); then return 0; fi
+            if (( _guard_rc != 0 )); then return 2; fi
             __model_bench_trend
             ;;
 
@@ -8292,11 +8568,32 @@ function model() {
             ;;
 
         token-plan-quota|tp-quota|tpq)
+            local _guard_rc=0
+            __model_no_arg_guard "$action" "model $action" "$@" || _guard_rc=$?
+            if (( _guard_rc == 1 )); then return 0; fi
+            if (( _guard_rc != 0 )); then return 2; fi
             __model_token_plan_quota
             ;;
 
-        *)
+        ""|--help|-h|help)
             __model_usage
+            ;;
+
+        *)
+            # Name the typo and suggest the closest arm; a bare usage dump
+            # at rc 0 read as success to any script checking $? (P1 fix 7).
+            local _suggest=""
+            _suggest=$(__model_suggest_arm "$action")
+            if [[ -n "$_suggest" ]]
+            then
+                __tac_info "Error" \
+                    "[unknown model subcommand: '$action' — did you mean '$_suggest'?]" \
+                    "$C_Error"
+            else
+                __tac_info "Error" "[unknown model subcommand: '$action']" "$C_Error"
+            fi
+            __model_usage
+            return 2
             ;;
     esac
 }
