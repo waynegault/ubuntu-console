@@ -56,14 +56,24 @@ def _source() -> str:
     )
 
 
+def _bench_stub() -> str:
+    """Stub __model_bench capturing args AND eval env at dispatch time.
+
+    The dispatcher restores the caller's LLM_BENCH_EVAL[_ONLY] on return
+    (P1 fix 6: a one-shot --eval-only must not leak into later benches),
+    so reading the env after `model bench` returns observes the restored
+    unset state, not the values the bench run itself was given.  The
+    capture therefore lives inside the stub — the derivation point.
+    """
+    return (
+        '__model_bench() { printf "ARGS:%s\\nEVAL=%s ONLY=%s\\n" "$*" '
+        '"${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"; }\n'
+    )
+
+
 def test_bench_no_eval_flag_is_consumed_not_matched_as_selector() -> None:
     """`model bench --no-eval 5 qwen` must reach __model_bench as `5 qwen`."""
-    res = _run(
-        _source()
-        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
-        + "model bench --no-eval 5 qwen\n"
-        + 'printf "EVAL=%s\\n" "${LLM_BENCH_EVAL-<unset>}"\n'
-    )
+    res = _run(_source() + _bench_stub() + "model bench --no-eval 5 qwen\n")
     assert res.returncode == 0, res.stderr
     assert "ARGS:5 qwen" in res.stdout
     assert "EVAL=0" in res.stdout
@@ -71,12 +81,7 @@ def test_bench_no_eval_flag_is_consumed_not_matched_as_selector() -> None:
 
 def test_bench_without_flag_passes_selectors_through() -> None:
     """Plain selectors are untouched and LLM_BENCH_EVAL stays unset."""
-    res = _run(
-        _source()
-        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
-        + "model bench 5 qwen\n"
-        + 'printf "EVAL=%s\\n" "${LLM_BENCH_EVAL-<unset>}"\n'
-    )
+    res = _run(_source() + _bench_stub() + "model bench 5 qwen\n")
     assert res.returncode == 0, res.stderr
     assert "ARGS:5 qwen" in res.stdout
     assert "EVAL=<unset>" in res.stdout
@@ -95,12 +100,7 @@ def test_bench_eval_flag_is_consumed_not_matched_as_selector() -> None:
     Criterion: owner decision 2026-12-10 — the stage is on by default (v187);
     --eval remains as an explicit no-op for readability.
     """
-    res = _run(
-        _source()
-        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
-        + "model bench --eval 5\n"
-        + 'printf "EVAL=%s\\n" "${LLM_BENCH_EVAL-<unset>}"\n'
-    )
+    res = _run(_source() + _bench_stub() + "model bench --eval 5\n")
     assert res.returncode == 0, res.stderr
     assert "ARGS:5" in res.stdout
     assert "EVAL=1" in res.stdout
@@ -126,12 +126,7 @@ def test_bench_eval_enabled_is_on_by_default() -> None:
 
 def test_bench_eval_only_flag_sets_both_knobs_and_passes_selectors() -> None:
     """`model bench --eval-only 6` reaches __model_bench as `6` with eval forced on."""
-    res = _run(
-        _source()
-        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
-        + "model bench --eval-only 6\n"
-        + 'printf "EVAL=%s ONLY=%s\\n" "${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"\n'
-    )
+    res = _run(_source() + _bench_stub() + "model bench --eval-only 6\n")
     assert res.returncode == 0, res.stderr
     assert "ARGS:6" in res.stdout
     assert "EVAL=1 ONLY=1" in res.stdout
@@ -139,12 +134,7 @@ def test_bench_eval_only_flag_sets_both_knobs_and_passes_selectors() -> None:
 
 def test_bench_no_eval_after_eval_only_clears_eval_only() -> None:
     """Last flag wins: --eval-only then --no-eval leaves a plain speed-only bench."""
-    res = _run(
-        _source()
-        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
-        + "model bench --eval-only --no-eval 6\n"
-        + 'printf "EVAL=%s ONLY=%s\\n" "${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"\n'
-    )
+    res = _run(_source() + _bench_stub() + "model bench --eval-only --no-eval 6\n")
     assert res.returncode == 0, res.stderr
     assert "ARGS:6" in res.stdout
     assert "EVAL=0 ONLY=<unset>" in res.stdout
@@ -269,14 +259,16 @@ def test_model_eval_dispatches_to_bench_eval_only() -> None:
     """`model eval 6` routes to `model bench --eval-only 6`, and `--help` exits 0."""
     res = _run(
         _source()
-        + '__model_bench() { printf "ARGS:%s\\n" "$*"; }\n'
+        + _bench_stub()
         + "model eval 6\n"
-        + 'printf "EVAL=%s ONLY=%s\\n" "${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"\n'
+        + 'printf "RESTORED=%s/%s\\n" "${LLM_BENCH_EVAL-<unset>}" "${LLM_BENCH_EVAL_ONLY-<unset>}"\n'
         + "model eval --help\n"
     )
     assert res.returncode == 0, res.stderr
     assert "ARGS:6" in res.stdout
     assert "EVAL=1 ONLY=1" in res.stdout
+    # ...and the caller's env is restored afterwards (no leak, P1 fix 6).
+    assert "RESTORED=<unset>/<unset>" in res.stdout
     assert "Usage: model eval [MODEL ...]" in res.stdout
 
 
