@@ -786,6 +786,12 @@ __llm_registry_field() {
 }
 __tac_vram_total_bytes() { echo 25769803776; }
 __tac_info() { printf '%s\n' "$2"; }
+# The extracted fit pre-flight now calls the mem-guard pre-flight (v243),
+# which this fixture does not extract: without a stub the call is
+# command-not-found and `|| return 1` refuses every control case for a
+# reason unrelated to kv/fa.  Stub it to pass — the guard's own verdicts
+# are falsified in 118-mem-guard.bats; these cases isolate kv/fa.
+__model_use_mem_guard_preflight() { return 0; }
 source "$1"
 file="stub.gguf"
 model_path="/stub/model.gguf"
