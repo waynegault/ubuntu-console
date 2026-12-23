@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 24
+# Module Version: 25
+#   v25 (2026-12-23): SparkHelper observer capture for the sweep
+#     (bin/_tac-spark-observer.sh): started with the power hold once the
+#     measure locks are held, stopped in __bench_heavy_lock_release so
+#     every cleanup/signal path files the CSV beside the bench TSV in
+#     LLM_STATE_DIR.  Gated asus-n1n-rtx-spark + spark.exe present,
+#     silent elsewhere, fail-open; a nested autotune child rides this
+#     capture (TAC_SPARK_OBSERVER_HELD) instead of spawning a second
+#     monitor.  Observer only: monitor verb, no profiles/power writes.
 #   v24 (2026-12-23): SIGINT/SIGTERM actually stops the sweep.  The trap
 #     ran cleanup (clean-room restored, lanes back) and `return 143`
 #     returned only from the interrupted helper, so the row loop carried
@@ -463,6 +471,7 @@ function __bench_heavy_lock_acquire() {
     # locks, so a bench refused or queued behind another holder never
     # flips the scheme; the release rides __bench_heavy_lock_release.
     __bench_power_acquire
+    __bench_spark_observer_start
     return 0
 }
 
@@ -490,6 +499,27 @@ function __bench_power_acquire() {
     fi
 }
 
+# __bench_spark_observer_start — SparkHelper telemetry beside the sweep
+# (v25), sourced lazily like the power helper and fail-open the same way:
+# the helper gates itself (asus-n1n-rtx-spark + spark.exe present, silent
+# elsewhere) and warns-and-proceeds on any capture failure.
+function __bench_spark_observer_start() {
+    if ! declare -F _tac_spark_observer_start >/dev/null
+    then
+        local _helper=""
+        _helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/_tac-spark-observer.sh"
+        if [[ -r "$_helper" ]]
+        then
+            # shellcheck source=/dev/null
+            source "$_helper"
+        fi
+    fi
+    if declare -F _tac_spark_observer_start >/dev/null
+    then
+        _tac_spark_observer_start bench "${LLM_STATE_DIR:-$HOME/.llm}"
+    fi
+}
+
 # __bench_heavy_lock_release — release the locks this bench acquired, and
 # restore the enclosing session's mark (a batch ancestor is still batch
 # after the bench gives serve back; unsetting would invite a descendant to
@@ -499,6 +529,10 @@ function __bench_heavy_lock_release() {
     # and keyed to this shell, and the no-flock acquire path took it
     # without setting _bench_acquired_heavy, so gating it on that flag
     # would leak the hold (and the scheme) on exactly that path.
+    if declare -F _tac_spark_observer_stop >/dev/null
+    then
+        _tac_spark_observer_stop
+    fi
     if declare -F _tac_power_scheme_release >/dev/null
     then
         _tac_power_scheme_release
@@ -2128,6 +2162,10 @@ PYEOF
         __tac_info "Error" "[Failed to save benchmark TSV: $bench_file]" "$C_Error"
         _bench_save_rc=1
     fi
+    fi
+    if [[ -n "${_TAC_SPARK_OBSERVER_CSV:-}" ]]
+    then
+        __tac_info "Telemetry" "$_TAC_SPARK_OBSERVER_CSV" "$C_Dim"
     fi
     __tac_info "Bench Logs" "$bench_log_dir" "$C_Dim"
     if [[ -n "${_bench_eval_tsv:-}" && -f "$_bench_eval_tsv" ]]

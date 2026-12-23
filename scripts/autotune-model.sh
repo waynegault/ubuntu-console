@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 276
+# Module Version: 277
+#   v277 (2026-12-23): SparkHelper observer capture for the row
+#     (bin/_tac-spark-observer.sh): started beside the AlwaysOn-LLM hold,
+#     stopped in __autotune_exit_trap before the result file is written,
+#     CSV filed beside the result file (or LLM_STATE_DIR) and named in
+#     it as spark_observer_csv=.  Gated asus-n1n-rtx-spark + spark.exe
+#     present, silent elsewhere, fail-open; nested under a bench capture
+#     it rides the parent's monitor.  Observer only: no profiles, no
+#     helper, no power writes.
 #   v275 (2026-12-23): reuse the live server across same-parameter probes.
 #     Measured 2026-12-23 row 2 (67.1G, ctx 246,784): 11 launches, most of
 #     2h45 was 9-14 min reloads — every phase stopped the server and the
@@ -1291,6 +1299,25 @@ if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]]; then
         warn "power-scheme helper missing — autotuning without AlwaysOn-LLM"
     fi
     unset _power_helper
+    # SparkHelper observer (v277): telemetry beside the row, same
+    # fail-open contract as the power hold.  The provisional EXIT trap
+    # stops it too; __autotune_exit_trap replaces that trap and stops it
+    # before writing the result file.
+    _spark_helper="$_SELF_DIR/../bin/_tac-spark-observer.sh"
+    if [[ -r "$_spark_helper" ]]; then
+        # shellcheck source=../bin/_tac-spark-observer.sh
+        source "$_spark_helper"
+    fi
+    if declare -F _tac_spark_observer_start >/dev/null; then
+        _spark_dir="${LLM_STATE_DIR:-$HOME/.llm}"
+        if [[ -n "${LLM_AUTOTUNE_RESULT_FILE:-}" ]]; then
+            _spark_dir="$(dirname "$LLM_AUTOTUNE_RESULT_FILE")"
+        fi
+        _tac_spark_observer_start "autotune-row${MODEL:-x}" "$_spark_dir"
+        unset _spark_dir
+        trap '_tac_spark_observer_stop; _tac_power_scheme_release' EXIT
+    fi
+    unset _spark_helper
 fi
 
 # The ctx this row currently has recorded, captured before anything can mutate it.  The
@@ -1576,6 +1603,9 @@ __autotune_write_result() {
             printf 'exit3_reason=%s\n' "$_EXIT3_REASON"
         fi
         printf 'exit_rc=%s\n' "$_rc"
+        if [[ -n "${_TAC_SPARK_OBSERVER_CSV:-}" ]]; then
+            printf 'spark_observer_csv=%s\n' "$_TAC_SPARK_OBSERVER_CSV"
+        fi
         printf 'model=%s\n' "${MODEL_FILE:-}"
         printf 'row=%s\n' "${MODEL:-}"
         # The baseline provenance.  A census pass means the card was NOT empty: the
@@ -1638,6 +1668,11 @@ __autotune_exit_trap() {
     # already owns the clean-room never reaches here with the flag set.
     if (( ${_AUTOTUNE_CI_PARKED:-0} == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null; then
         _tac_cleanroom_restore
+    fi
+    # Observer stop before the result write (v277) so the filed CSV path
+    # is final when __autotune_write_result records it.
+    if declare -F _tac_spark_observer_stop >/dev/null; then
+        _tac_spark_observer_stop
     fi
     # swallow-ok: the result file is a report; a run that cannot write it has already reported on stderr
     __autotune_write_result "$_rc" 2>/dev/null || true
