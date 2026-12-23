@@ -2,7 +2,8 @@
 # ─── Module: 12-dashboard-help ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2026-12-22): classified 13 silent swallows.
 #   v40 (2026-12-12): the help lists llama-box, which places this box's llama.cpp setup into its
 #     checkout from tools/llama-box/ - the checkout is a pure upstream mirror this box cannot push.
 #   v39 (2026-12-04): the active row's tps is field 18 (was 17) - gguf_ctx (8) now sits
@@ -119,6 +120,7 @@ function __dashboard_system_metrics() {
         do
             if [[ -f "$bat_file" ]]
             then
+                # swallow-ok: an unreadable time_remaining yields empty, which the numeric test below skips — the plain percentage still shows
                 time_remaining=$(head -1 < "$bat_file" 2>/dev/null)
                 break
             fi
@@ -244,6 +246,7 @@ function __dashboard_gpu_llm() {
     then
         local act_mod="ONLINE"
         local _afile
+        # swallow-ok: no active-model pointer yields empty, which the registry lookup below skips — ONLINE still shows
         _afile=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)
         if [[ -n "$_afile" && -f "$LLM_REGISTRY" ]]
         then
@@ -251,12 +254,14 @@ function __dashboard_gpu_llm() {
             # The pointer holds the model FILE name; the row is resolved by file and the
             # NUMBER comes from the row, so the banner cannot print a number that now
             # belongs to a different model.
+            # swallow-ok: an unregistered pointer file yields no entry, and the banner falls back to the plain ONLINE label
             _entry=$(__llm_registry_entry_by_file "$_afile" 2>/dev/null || true)
             _anum=$(printf '%s' "$_entry" | cut -d'|' -f1)
             IFS='|' read -r _ _aname _ <<< "$_entry"
             [[ -n "$_aname" ]] && act_mod="#${_anum} ${_aname}"
         fi
         local tps
+        # swallow-ok: a missing TPS cache yields empty, which falls through to the registry tps below
         tps=$(cat "$LLM_TPS_CACHE" 2>/dev/null)
         local tps_age=""
         if [[ -n "$tps" ]]
@@ -294,7 +299,9 @@ function __dashboard_gpu_llm() {
         if [[ -n "$slots_json" ]]
         then
             local ctx_used ctx_total
+            # swallow-ok: non-JSON slots output reads as 0 via // 0, and ctx_total 0 skips the context row below
             ctx_used=$(printf '%s' "$slots_json" | jq -r '.[0].n_past // 0' 2>/dev/null)
+            # swallow-ok: same non-JSON fallback as ctx_used — 0 keeps the row hidden
             ctx_total=$(printf '%s' "$slots_json" | jq -r '.[0].n_ctx // 0' 2>/dev/null)
             if (( ctx_total > 0 ))
             then
@@ -327,15 +334,18 @@ function __dashboard_oc_active_agents() {
         # so subsequent renders get fresh data, but still read the
         # current cache for this render to avoid blocking the UI.
         local mtime
+        # swallow-ok: a failed stat reads as mtime 0 — epoch — which the staleness check below treats as stale, kicking a refresh
         mtime=$(stat -c %Y "$cache" 2>/dev/null || echo 0)
         if (( $(date +%s) - mtime < 0 || $(date +%s) - mtime > cache_ttl )); then
             # `oc` is a shell function: it must run in a subshell, not via
             # `setsid`/an external command (which cannot see functions).
             # Tracked through __tac_track_bg_job so bash does not print a
             # "[n] Done <whole command>" notice over the next render.
+            # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
             { ( oc agent-use >/dev/null 2>&1 ) &>/dev/null & } 2>/dev/null
             __tac_track_bg_job "$!"
         fi
+        # swallow-ok: a vanished cache between the -f check and this read yields empty, which renders as "No data" below
         agent_use_out=$(cat "$cache" 2>/dev/null || true)
         # Sanitize output: remove control characters (except newlines) to prevent
         # terminal manipulation via ANSI escape sequences or other control codes.
@@ -353,6 +363,7 @@ function __dashboard_oc_active_agents() {
         # `oc` is a shell function, so it must run in a subshell.
         # Tracked via __tac_track_bg_job so bash prints no job-control
         # notice for it (see §7).
+        # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
         { ( oc agent-use >/dev/null 2>&1 ) &>/dev/null & } 2>/dev/null
         __tac_track_bg_job "$!"
     fi
@@ -651,6 +662,7 @@ function bashrc_diagnose() {
     then
         local src="$TACTICAL_REPO_ROOT/tactical-console.bashrc"
         local sc_count
+        # swallow-ok: shellcheck absent mid-pipe or a clean file yields 0 findings — grep -c prints 0 either way
         sc_count=$(shellcheck -s bash "$src" 2>&1 | grep -c '^In ' || true)
         echo "  Findings: $sc_count"
     else

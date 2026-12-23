@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-22): the port-probe swallow is classified (`# swallow-ok:`), and the
+#     script runs `set -euo pipefail` — every command that can legitimately fail was
+#     already guarded; an unguarded failure past the guards is a broken response,
+#     which is a benchmark failure and aborts non-zero either way.
 # ==============================================================================
 # interview-benchmark.sh — run the 5-question "Rook" interview against one model
 # in the registry, and report decode/prefill throughput.
@@ -17,7 +21,7 @@
 # Usage: interview-benchmark.sh <model-number>
 #        (the model is left serving afterwards; `tac-exec model stop` when done)
 # ==============================================================================
-set -uo pipefail
+set -euo pipefail
 
 # The prompt set is the only thing this wrapper adds; it is what the old script
 # was for.  Everything else comes from the console.
@@ -46,6 +50,7 @@ main() {
 
     # Read the port back from the console — do not assume :8081.
     local port
+    # swallow-ok: a failed status probe yields no port, which the numeric check below refuses on; stderr is the probe's own noise
     port=$(tac-exec model status --plain 2>/dev/null | sed -n 's/^port=//p' | head -1)
     if [[ ! "$port" =~ ^[0-9]+$ ]]; then
         echo "[interview] could not determine the serving port from 'model status --plain'" >&2

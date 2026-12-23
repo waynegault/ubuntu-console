@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-22): set -e joins set -uo pipefail.  Audit: every fallible command is
+#     already guarded — corpus probes run inside process substitutions (their status
+#     never reaches the parent), awk reads files verified with -f, and the verdict
+#     exits are explicit.
 #   v2 (2026-12-03): both `exit 2` sites carry the reason the code is not 0/1 (§18.3 9.7 counts
 #     a literal non-0/1 exit with no comment on or above it; the pre-push ratchet refused the
 #     v1 commit for these two).  Behaviour unchanged: 2 still means "named a file that does not
@@ -47,7 +51,7 @@
 #       read as a clean pass), or when the corpus cannot be enumerated; 1 when a finding
 #       is reported; 0 otherwise.
 # ==============================================================================
-set -uo pipefail
+set -euo pipefail
 
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

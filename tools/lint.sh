@@ -14,7 +14,10 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2026-12-22): every silent swallow is now classified at its site —
+#     `# swallow-ok:` markers on the seven remaining unmarked sites (pin probes,
+#     corpus enumerations, the staged-diff read, and the two grep verdict loops).
 #   v40 (2026-12-22): --help/-h prints usage and exits 0 instead of
 #     running the whole-tree lint (bare-PATH entry-point audit).
 #   v39 (2026-12-16): the whole-tree gate also runs tools/check-box-literals.sh, so AGENTS.md §1
@@ -155,6 +158,7 @@ _SHELLCHECK_PIN="0.11.0"
 for _sc_dir in /usr/local/bin "$HOME/.local/bin"
 do
     [[ -x "$_sc_dir/shellcheck" ]] || continue
+    # swallow-ok: version probe of a possibly-foreign binary; non-zero IS the signal
     _sc_ver="$("$_sc_dir/shellcheck" --version 2>/dev/null || true)"
     if [[ "$_sc_ver" == *"version: $_SHELLCHECK_PIN"* ]]
     then
@@ -261,7 +265,7 @@ _tac_graph_members_raw() {
                     if ($i ~ /^[0-9][0-9][a-z]?-[a-z0-9-]+$/) print "scripts/" $i ".sh"
                 if ($0 !~ /\\$/) in_call = 0
             }
-        ' "$REPO_ROOT/scripts/$_m.sh" 2>/dev/null
+        ' "$REPO_ROOT/scripts/$_m.sh" 2>/dev/null # swallow-ok: awk error precedes set -e abort
     done < <(source "$REPO_ROOT/scripts/_module-list.sh"; __tac_module_list)
 }
 
@@ -334,6 +338,7 @@ _tac_lint_via_consumer() {
         local _why="; $(( _n_all - _n_kept )) finding(s) in other sourced files ignored"
         _why+=" — the module graph judges those with their readers present"
         echo "  PASS  ${_c#"$REPO_ROOT"/}  (analyses $_TAC_VIA_CONSUMER$_why)"
+    # swallow-ok: consumer enumeration inside a process substitution; grep's diagnostics cannot reach the verdict
     done < <(grep -ls 'prompt-sets\.sh' "$REPO_ROOT"/scripts/*.sh 2>/dev/null \
         | grep -v "/prompt-sets\.sh$")
     return 0
@@ -359,8 +364,9 @@ _tac_lint_coverage_guard() {
         then
             # Covered only while something still sources it, so check that
             # rather than trusting the label.
+            # swallow-ok: consumer census is a grep enumeration; an unreadable or unmatched glob only empties the list
             _consumers="$(grep -ls 'prompt-sets\.sh' "$REPO_ROOT"/scripts/*.sh 2>/dev/null \
-                | grep -v "/prompt-sets\.sh$" || true)"
+                | grep -v "/prompt-sets\.sh$" || true) # swallow-ok: grep -v exits 1 on all-filtered"
             if [[ -z "$_consumers" ]]
             then
                 echo "  FAIL  $_rel is marked as covered via a consumer, but nothing" >&2
@@ -525,6 +531,7 @@ _tac_lint_graph() {
 # loops.
 if [[ "${1:-}" == "--staged" ]]
 then
+    # swallow-ok: not a git work tree fails the diff; the if-branch below turns that into the SKIP path
     if ! staged=$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACM 2>/dev/null)
     then
         echo "  SKIP  not a git work tree — nothing is staged, so nothing to lint"
@@ -808,6 +815,7 @@ then
              "$REPO_ROOT"/bin/*
     do
         _tac_is_shell "$f" || continue
+        # swallow-ok: grep exits 1 on no dangerous codepoints — the pass case; the file list is pre-filtered to regular files
         hits=$(grep -Pn '[\x{061C}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{FEFF}]' "$f" 2>/dev/null || true)
         if [[ -n "$hits" ]]
         then
@@ -844,8 +852,9 @@ else
         _tac_is_shell "$f" || continue
         # Find non-ASCII outside the approved glyph allowlist.
         # Comment lines (# ...) are always excluded from the check.
+        # swallow-ok: grep exits 1 on no non-ASCII — the pass case; the file list is pre-filtered
         hits=$(grep -Pn "[^\x00-\x7F${_UNICODE_ALLOWED}]" "$f" 2>/dev/null \
-             | grep -v '^[0-9]*:[[:space:]]*#' || true)
+             | grep -v '^[0-9]*:[[:space:]]*#' || true) # swallow-ok: grep -v exits 1 on comments-only
         if [[ -z "$hits" ]]
         then
             echo "  PASS  ${f#"$REPO_ROOT"/}"

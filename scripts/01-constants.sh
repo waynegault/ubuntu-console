@@ -2,7 +2,8 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 77
+# Module Version: 78
+#   v78 (2026-12-22): classified 7 silent swallows.
 #   v77 (2026-12-20): merged parallel branches; both entries below.
 #   v76 (2026-12-20): undeclared-tree fallback tries build/ before build-cuda/,
 #     so a stale build-cuda tree cannot win over the Dell's declared-shape
@@ -418,6 +419,7 @@ unset _tac_store_is_mount _tac_store_check
 if [[ -z "${LLAMA_DRIVE_FALLBACK_BYTES+x}" ]]; then
     declare -ri LLAMA_DRIVE_FALLBACK_BYTES=$((200 * 1024 * 1024 * 1024))
 fi
+# swallow-ok: an unmeasurable df leaves LLAMA_DRIVE_SIZE empty, and the fallback block below supplies LLAMA_DRIVE_FALLBACK_BYTES
 LLAMA_DRIVE_SIZE=$(df -B1 --output=size "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
 if [[ -z "$LLAMA_DRIVE_SIZE" || "$LLAMA_DRIVE_SIZE" == "0" ]]
 then
@@ -493,6 +495,7 @@ export LLAMA_BUILD_VERSION
 # exported, so nothing freezes a caller's LLAMA_ROOT.
 _llama_src_eff="${LLAMA_SRC:-$LLAMA_ROOT}"
 if [[ -d "$_llama_src_eff" ]]; then
+    # swallow-ok: a checkout git cannot read reports the documented "unknown" badge value
     LLAMA_BUILD_VERSION=$(git -C "$_llama_src_eff" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 else
     LLAMA_BUILD_VERSION="unknown"
@@ -757,6 +760,7 @@ function __resolve_vscode_bin() {
     if [[ "${TAC_SKIP_PWSH:-0}" != "1" ]]
     then
         # Timeout after 2 seconds to avoid hanging WSL startup if PowerShell is unresponsive
+        # swallow-ok: pwsh.exe absent or timed out leaves win_user empty, and the PATH `code` resolution below is the documented fallback
         win_user=$(timeout 2 pwsh.exe -NoProfile -Command '[Environment]::UserName' 2>/dev/null | tr -d '\r')
     fi
     if [[ -n "$win_user" ]]
@@ -771,6 +775,7 @@ function __resolve_vscode_bin() {
         # type -P resolves the PATH executable while ignoring the `code` shell
         # function defined in §4 (command -v would return the bare function
         # name "code" instead of the binary path).
+        # swallow-ok: `type -P` finding nothing IS the answer — VSCODE_BIN stays empty and the caller reports the editor as not found
         VSCODE_BIN=$(type -P code 2>/dev/null || echo "")
     fi
     if [[ -n "$VSCODE_BIN" ]]
@@ -796,6 +801,7 @@ function __tac_probe_ok() {
     then
         local now mtime
         now=$(date +%s)
+        # swallow-ok: a missing cache file stats as mtime 0 — epoch — which the freshness arithmetic below treats as stale, the documented cache-miss path
         mtime=$(stat -c %Y "$cache_file" 2>/dev/null || echo 0)
         if (( now - mtime >= 0 && now - mtime < ttl ))
         then
@@ -810,12 +816,14 @@ function __tac_probe_ok() {
     fi
     # Atomic write: a reader must never observe a truncated (empty) cache and
     # then latch "CLI unavailable" for the rest of the session.
+    # swallow-ok: a failed temp-file write only skips the cache write; the probe's rc is still returned below
     if printf '%d' "$(( rc == 0 ))" > "${cache_file}.$$" 2>/dev/null
     then
         # A failed rename only costs a RE-PROBE next time — the caller still gets `rc` —
         # but the temp file must not be left behind, or one accumulates per shell start in
         # /dev/shm.  An `if` rather than a bare `mv`: this module also runs under BATS with
         # errexit, where an unchecked non-zero status aborts the case.
+        # swallow-ok: a failed rename only costs a re-probe next call, and the temp file is removed on the next line
         if ! mv -f "${cache_file}.$$" "$cache_file" 2>/dev/null
         then
             rm -f "${cache_file}.$$"

@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 # Backup critical NAS config to persistent storage
 # Run this after any config change
 #

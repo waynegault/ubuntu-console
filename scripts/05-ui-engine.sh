@@ -2,7 +2,8 @@
 # ─── Module: 05-ui-engine ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-22): classified 2 silent swallows.
 # ==============================================================================
 # 5. UI HELPER ENGINE
 # ==============================================================================
@@ -505,6 +506,7 @@ function __show_header() {
     if [[ -z "${TACTICAL_PROFILE_VERSION:-}" ]]; then
         local _src="${BASH_SOURCE[0]:-$0}"
         local _mod_ver
+        # swallow-ok: a source with no Module Version line leaves _mod_ver empty, and the numeric test below simply takes the fallback branch
         _mod_ver=$(grep -m1 '^# Module Version:' "$_src" 2>/dev/null | awk '{print $NF}')
         if [[ "$_mod_ver" =~ ^[0-9]+$ ]]; then
             export TACTICAL_PROFILE_VERSION="${_TAC_LOADER_VERSION:-0}.${_mod_ver}"
@@ -524,6 +526,7 @@ function __show_header() {
     else
         local _src="${BASH_SOURCE[0]:-$0}"
         local _mod_ver
+        # swallow-ok: a source with no Module Version line leaves _mod_ver empty, and the numeric test below simply takes the fallback branch
         _mod_ver=$(grep -m1 '^# Module Version:' "$_src" 2>/dev/null | awk '{print $NF}')
         if [[ "$_mod_ver" =~ ^[0-9]+$ ]]; then
             right_text="v${_mod_ver} "

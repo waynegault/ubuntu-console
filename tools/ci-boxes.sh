@@ -30,7 +30,10 @@
 #   tools/ci-boxes.sh --check    # 0 and the list; 2 when empty (never guesses)
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-22): set -e joins set -uo pipefail.  Audit: the only callers invoke
+#     ci_boxes_list behind `|| exit "$REFUSE_RC"`, which suppresses -e inside it by
+#     bash's own rule; every top-level command is a guarded dispatch or a printf.
 #   v2 (2026-11-19): refuse RETURNS 2 and the callers propagate it.  It must not
 #   `exit`: called from inside a command substitution, `exit` ends only the
 #   subshell and the parent goes on to print `[]` with rc 0 — the exact silent
@@ -40,7 +43,7 @@
 #   v1 (2026-11-19): first cut — the CI box matrix is derived from the host
 #   profiles instead of a hand-written literal that queued forever.
 # ==============================================================================
-set -uo pipefail
+set -euo pipefail
 
 # REFUSE_RC — 2 = usage: this script cannot answer from its config, and a guessed
 # matrix is worse than none. Named so every refusal states the same code once.

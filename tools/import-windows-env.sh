@@ -3,7 +3,8 @@
 # import-windows-env.sh — Windows environment variable importer
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-22): the command -v probe swallow is classified at its site (`# swallow-ok:`).
 #   v12 (2026-11-07): PowerShell resolution now matches scripts/09d-oc-agents.sh:__oc_pwsh_exe —
 #   PATH, then the repo's own ~/.local/bin/pwsh.exe shim — instead of starting at the per-machine
 #   MSIX path, which does not exist on this box (measured 2026-11-07), so every run silently fell
@@ -82,6 +83,7 @@ _ps_candidates=()
 # The if, not a status-suppressing lookup: absence must be an unremarkable
 # outcome of the SEARCH and still leave the loop's result authoritative, rather
 # than suppressing a status that would also hide a genuine lookup failure.
+# swallow-ok: absence on PATH is an expected search outcome; the if already handles the non-zero
 if _ps_on_path="$(command -v pwsh.exe 2>/dev/null)"; then
   _ps_candidates+=("$_ps_on_path")
 fi

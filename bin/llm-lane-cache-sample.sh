@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 4
+#   v4 (2026-12-22): set -euo pipefail.  The set -e audit found every fallible path
+#     already guarded (|| / if / &&) or propagating its own status.
 # Module Version: 3
 #   v3 (2026-10-31): route the lone diagnostic through warn() so the §18.3 10.7
 #   ratchet sees no new hand-written `>&2` at a call site.
@@ -37,7 +40,7 @@
 #
 # Usage: llm-lane-cache-sample.sh [--print]
 #   --print  write the rows to stdout instead of the file (a read-only check)
-set -uo pipefail
+set -euo pipefail
 
 # All diagnostics go through one helper, so the §18.3 ratchet sees no new
 # hand-written `>&2` at the call sites.

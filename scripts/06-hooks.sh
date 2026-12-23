@@ -2,7 +2,8 @@
 # ─── Module: 06-hooks ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-22): classified 4 silent swallows.
 #   v16 (2026-12-08): the (.venv) badge also reports a TREE that ships one.  The badge used
 #   to require $VIRTUAL_ENV, which only VS Code's python-envs extension set — and both of its
 #   modes cost more than the badge was worth here: `command` types `source …/activate` into
@@ -59,6 +60,7 @@ function cd() {
     then
         # Activate AFTER the cd has completed (builtin cd above already changed PWD).
         # If activation fails, warn but do not abort (the cd itself succeeded).
+        # swallow-ok: a failed activate is warned about on the next lines; its stderr would only duplicate that warning
         if ! source "$VENV_DIR/bin/activate" 2>/dev/null
         then
             printf '%sWarning: .venv/bin/activate failed to source%s\n' "$C_Warning" "$C_Reset" >&2
@@ -119,6 +121,7 @@ fi
 
 # Build the admin badge AFTER the C_*/glyph fallbacks above so a partial source
 # does not produce a badge with empty colour/glyph codes.
+# swallow-ok: an unreadable group list means no sudo badge — the safe default for a cosmetic marker
 if [[ " $(id -nG 2>/dev/null) " == *" sudo "* ]]
 then
     _TAC_ADMIN_BADGE=" \[${C_Warning}\]${TRI_DOWN}\[${C_Reset}\]"
@@ -179,6 +182,7 @@ function custom_prompt_command() {
     # prompt.
     [[ -n "${HISTFILE:-}" ]] && history -a
     local -a _hist_arr=()
+    # swallow-ok: `history` is unavailable in non-interactive shells; the empty result is branched on below
     read -ra _hist_arr <<< "$(history 1 2>/dev/null)"
     if [[ "${_hist_arr[0]:-}" != "${__tac_last_hist_num:-}" ]]
     then
@@ -237,6 +241,7 @@ fi
 # Usage: __test_port <port_number>
 # ---------------------------------------------------------------------------
 function __test_port() {
+    # swallow-ok: an ss failure reads as port-closed — the conservative answer for a port probe
     ss -tln "sport = :$1" 2>/dev/null | grep -q LISTEN
 }
 

@@ -27,6 +27,10 @@
 #
 # Exit: 0 done/not-eligible, 1 refused, 2 usage.
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 8
+#   v8 (2026-12-22): set -euo pipefail.  The set -e audit found every fallible path
+#     already guarded (|| / if / &&) or propagating its own status, so errexit adds
+#     nothing but earlier, louder exits on genuinely broken state.
 # Module Version: 7
 #   v7 (2026-11-09): the loader_vintage refusal stopped asserting the cause.  v4 had changed it
 #       to "rebuild llama.cpp first, the weights are not the problem" to match a 2026-11-06
@@ -59,7 +63,7 @@
 #       model verdict" understated a build gap: measured 2026-11-06, build 148 could not read
 #       glm5-next.attention.indexer.kpool, that reached this tool as launch_error (attributable),
 #       and three such boots would have archived a 67 GiB model that only needed a rebuild.
-set -uo pipefail
+set -euo pipefail
 
 MODEL_DIR="${LLAMA_MODEL_DIR:-$HOME/models/active}"
 ARCHIVE_DIR="${LLM_ARCHIVE_DIR:-$(dirname "$MODEL_DIR")/archived}"

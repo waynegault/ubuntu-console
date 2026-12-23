@@ -200,7 +200,10 @@
 #          on the EXECUTING artefact, never on a word like "grpo" or "unsloth": the
 #          false-BUSY regressions recorded below are exactly that mistake, and a false
 #          BUSY stops a serving lane.)
-# Module Version: 33
+# Module Version: 34
+#   v34 (2026-12-22): the remaining swallow sites are classified — every 2>/dev/null
+#     and || true in this probe now carries a `# swallow-ok:` reason (check-contracts
+#     swallows).  No behaviour change.
 #   v33 (2026-12-22): --help/-h prints usage, exit 0, before any probe
 #     (it used to run the busy probe and answer with its verdict rc).
 #   v32 (2026-12-01): the CUDA-tree copy now follows 01-constants.sh's order.  This file carries
@@ -414,8 +417,8 @@ _sanctioned_lane_ports() {
     local _u _p _units
     [[ -n "$SANCTIONED_LANE_PORT" ]] && printf '%s\n' "$SANCTIONED_LANE_PORT"
     # swallow-ok: no user manager -> no derived ports, never an abort
-    _units=$(systemctl --user list-units --type=service --state=running 'llama-cuda-*' \
-                 --no-legend 2>/dev/null | awk '{print $1}')
+    _units=$(systemctl --user list-units --type=service --state=running 'llama-cuda-*' 2>/dev/null \
+                 --no-legend | awk '{print $1}')
     while IFS= read -r _u; do
         [[ -n "$_u" ]] || continue
         # swallow-ok: an unreadable unit yields no port, and the configured port is still asked
@@ -497,6 +500,7 @@ util_peak() {
         # answer is the most-contended card.  The XPS is the box this protects: its
         # discrete RTX 3050 Ti appears in this table and its Iris Xe never does
         # (oneAPI, not NVML), so any second NVML row would corrupt the reading here.
+        # swallow-ok: the exit status is captured as rc and gated on the next line; stderr text is never read as a figure
         out=$("${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null); rc=$?
         # While the driver is unavailable every sample is a *crashing* nvidia-smi, and
         # each crash makes WSL capture a core dump (kernel-log noise + jitter). One
@@ -843,6 +847,7 @@ foreign_apps_busy() {
     # its error text on STDOUT. Without this guard that text was read as a pid,
     # yielding the nonsense reason "foreign-app pid=Failed to initialize NVML...".
     # We cannot prove the GPU is free, so FAIL CLOSED with a truthful reason.
+    # swallow-ok: NVML's own error text goes to STDOUT, so stderr is noise; smi_rc below is the gate
     smi_out=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
     smi_rc=$?
     if (( smi_rc != 0 )) || grep -qvE '^[0-9]*$' <<< "${smi_out:-0}"; then
@@ -865,10 +870,12 @@ foreign_apps_busy() {
         [[ -z "$pid" ]] && continue
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
         [[ "$pid" == "$$" ]] && continue
+        # swallow-ok: a pid that exited mid-scan has no comm; empty reads as unnamed, never an abort
         comm=$(cat "/proc/$pid/comm" 2>/dev/null || echo "")
         # A sanctioned server holding the card is expected: skip only if the
         # RESOLVED binary is one of the two above, so a same-named server from any
         # other build path stays foreign and still reports busy.
+        # swallow-ok: a pid that exited mid-scan has no exe; empty reaches the foreign-app report as "unreadable"
         exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
         _is_sanctioned_exe "$exe" && continue
         # Interpreter-based residents that cannot be a GPU workload (an embedding
@@ -942,6 +949,7 @@ _self_chain() {
     local p=$$ n=0
     while [[ "$p" =~ ^[0-9]+$ ]] && (( p > 1 )) && (( n < 8 )); do
         printf '%s\n' "$p"
+        # swallow-ok: the walk ends at the first unreadable parent; empty p fails the while test and stops it
         p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' \n')
         n=$((n + 1))
     done
@@ -1028,9 +1036,11 @@ _process_executes() {
     # Which gate matched, for the busy line's attribution (_attr_argv carries the
     # pid and argv). Reset per call so a previous candidate's rule cannot be read.
     _MATCH_RULE=""
+    # swallow-ok: an unreadable exe falls back to comm below; empty is handled by the name gates, not an error
     _exe_base=$(readlink -f "/proc/$_pid/exe" 2>/dev/null || true)
     _exe_base="${_exe_base##*/}"
     if [[ -z "$_exe_base" ]]; then
+        # swallow-ok: a vanished pid has no comm; _exe_base stays empty and every name gate simply misses
         IFS= read -r _exe_base < "/proc/$_pid/comm" 2>/dev/null || true
     fi
     for _name in "$@"; do
@@ -1040,6 +1050,7 @@ _process_executes() {
         fi
     done
     _is_interpreter "$_exe_base" || return 1
+    # swallow-ok: an unreadable cmdline leaves _argv empty, which the interpreter gate below reads as no-match
     mapfile -d '' -t _argv < "/proc/$_pid/cmdline" 2>/dev/null || true
     # The named artefact must be the SCRIPT the interpreter was GIVEN — the argv
     # element that immediately FOLLOWS an interpreter — not any slot that merely
@@ -1126,6 +1137,7 @@ _any_executing_process() {
             continue
         fi
         return 0
+        # swallow-ok: pgrep only nominates candidates and no match is the common answer; _process_executes re-verifies each
     done < <(pgrep -f "$_pat" 2>/dev/null)
     return 1
 }
@@ -1158,10 +1170,12 @@ cuda_owner_busy() {
     ARMS_RUN+=("cuda-owner")
     local _lock="${INVESTIGATOR_GPU_LOCK:-${INVESTIGATOR_PRODUCTION_OUTPUT:-$HOME/investigator/production}/runtime/gpu.lock}"
     [[ -e "$_lock" ]] || return 1
+    # swallow-ok: flock's nonzero is the "held or unprovable" answer the else-branch reports; its stderr is the probe's own noise
     if flock -n "$_lock" -c true 2>/dev/null; then
         return 1   # we took it, so nobody else holds it
     fi
     local _pid _apps _consumer
+    # swallow-ok: an unreadable lock file yields no pid; the consumer check below then answers "unknown", never an abort
     _pid=$(tr -dc '0-9' < "$_lock" 2>/dev/null || true)
     # swallow-ok: an unreadable table is answered by the `unknown` branch below, not by an error
     _apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)

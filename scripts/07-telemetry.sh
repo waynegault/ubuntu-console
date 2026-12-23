@@ -2,7 +2,8 @@
 # ─── Module: 07-telemetry ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-12-22): classified 21 silent swallows.
 #   v18 (2026-10-31): __llm_lane_since drops the trailing zone token before `date -d`.
 #   systemd's ActiveEnterTimestamp is ALREADY local time, and the abbreviation is
 #   ambiguous: the uutils coreutils `date` on Ubuntu 26.04 reads "BST" as Bangladesh
@@ -38,6 +39,7 @@
 # ---------------------------------------------------------------------------
 function _telemetry() {
     local _tel_out
+    # swallow-ok: the mktemp failure IS the branch — the fallback below captures via command substitution and warns on stderr
     if ! _tel_out=$(mktemp 2>/dev/null); then
         # mktemp failed (e.g. an unusable TMPDIR). Falling through would run the
         # getter with `> ""`, printing its output into the middle of the
@@ -96,6 +98,7 @@ function __tac_track_bg_job() {
 function __cache_fresh() {
     local _cache_path="$1" _ttl="$2" _ts _now
     [[ -f "$_cache_path" ]] || return 1
+    # swallow-ok: a failed stat reads as mtime 0 — epoch — which the freshness arithmetic below treats as stale, the documented fallback
     _ts=$(stat -c %Y "$_cache_path" 2>/dev/null) || _ts=0
     _now=$(date +%s)
     (( _now - _ts >= 0 && _now - _ts < _ttl ))
@@ -149,6 +152,7 @@ function __get_uptime() {
 function __get_disk() {
     local __unit_fix='s/\([0-9.]\)G/\1 Gb/;s/\([0-9.]\)M/\1 Mb/;s/\([0-9.]\)T/\1 Tb/'
     local c_drive
+    # swallow-ok: /mnt/c absent (unmounted drive or non-WSL host) yields empty c_drive, and the WSL-only branch below is the documented fallback
     c_drive=$(df -h /mnt/c 2>/dev/null | awk 'NR==2 {print $4" free"}' | sed "$__unit_fix")
     # One df for the WSL root, capturing free space and use% together, so the
     # fallback branch does not re-run df (it previously forked it twice).
@@ -180,11 +184,13 @@ function __refresh_host_metrics() {
     local engines_tmp="${engines_cache}.${_tmp_token}"
     if ! __cache_fresh "$cache" 10 || ! __cache_fresh "$engines_cache" 10
     then
-        { ( trap 'rm -f "$cache_tmp" "$engines_tmp"' EXIT; \
-          TAC_GPU_ENGINES_OUT="$engines_tmp" \
-          bash "$TACTICAL_REPO_ROOT/bin/tac_hostmetrics.sh" > "$cache_tmp" 2>/dev/null \
-            && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; } \
-            && { [[ -f "$engines_tmp" ]] && mv "$engines_tmp" "$engines_cache"; } ) &>/dev/null & } 2>/dev/null
+        { ( trap 'rm -f "$cache_tmp" "$engines_tmp"' EXIT
+          # swallow-ok: the refresh is best-effort — a failed metrics run just leaves the stale cache for the next TTL
+          TAC_GPU_ENGINES_OUT="$engines_tmp" bash "$TACTICAL_REPO_ROOT/bin/tac_hostmetrics.sh" 2>/dev/null \
+            > "$cache_tmp" &&
+            { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; } &&
+            # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
+            { [[ -f "$engines_tmp" ]] && mv "$engines_tmp" "$engines_cache"; } ) &>/dev/null & } 2>/dev/null
         __tac_track_bg_job "$!"
     fi
 }
@@ -240,6 +246,7 @@ function __get_gpu_engines() {
 function __resolve_smi() {
     local smi="$WSL_NVIDIA_SMI"
     [[ -x "$smi" ]] && { echo "$smi"; return 0; }
+    # swallow-ok: `command -v` finding nothing IS the answer — the empty test and `return 1` below handle it
     smi=$(command -v nvidia-smi 2>/dev/null || true)
     [[ -n "$smi" && -x "$smi" ]] && { echo "$smi"; return 0; }
     return 1
@@ -265,9 +272,9 @@ function __get_gpu() {
         if [[ -n "$smi_cmd" ]]
         then
             local raw
-            raw=$("$smi_cmd" \
-                --query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total \
-                --format=csv,noheader,nounits 2>/dev/null)
+            # swallow-ok: an SMI query failure yields empty raw, which the N/A cache branch below handles
+            raw=$("$smi_cmd" --query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total 2>/dev/null \
+                --format=csv,noheader,nounits)
             if [[ -n "$raw" ]]
             then
                 local g_name g_temp g_util g_mem_u g_mem_t
@@ -298,6 +305,7 @@ function __get_gpu() {
         else
             echo "N/A" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
         fi
+    # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
     ) &>/dev/null & } 2>/dev/null
     __tac_track_bg_job "$!"
     if [[ -f "$cache" ]]
@@ -327,13 +335,16 @@ function __get_battery() {
         if (( __TAC_HAS_BATTERY == 1 ))
         then
             local cap
+            # swallow-ok: a missing sysfs read falls back to the documented 100% / Unknown display values
             cap=$(cat /sys/class/power_supply/BAT0/capacity 2>/dev/null || echo "100")
             local bstat
+            # swallow-ok: same missing-sysfs case — "Unknown" is the documented status text
             bstat=$(cat /sys/class/power_supply/BAT0/status 2>/dev/null || echo "Unknown")
             echo "${cap}% (${bstat})" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
         else
             echo "A/C POWERED" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
         fi
+    # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
     ) &>/dev/null & } 2>/dev/null
     __tac_track_bg_job "$!"
     if [[ -f "$cache" ]]
@@ -352,6 +363,7 @@ function __get_git() {
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1
     then
         local branch
+        # swallow-ok: a detached-HEAD or failing rev-parse yields empty, which the UNKNOWN fallback on the next line supplies
         branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || branch="UNKNOWN"
         branch=${branch:-UNKNOWN}
         local dirty
@@ -382,10 +394,12 @@ function __get_oc_version() {
       local ocVersion="UNKNOWN"
       if [[ "$__TAC_OPENCLAW_OK" == "1" ]]
       then
+          # swallow-ok: a failed `openclaw --version` yields empty, which stays as the UNKNOWN default set above
           ocVersion=$(openclaw --version 2>/dev/null | awk '{print $2}' | tr -d '\r\n')
           [[ -n "$ocVersion" ]] && ocVersion="v${ocVersion#v}"
       fi
       echo "$ocVersion" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
+    # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
     ) &>/dev/null & } 2>/dev/null
     __tac_track_bg_job "$!"
     if [[ -f "$cache" ]]
@@ -418,10 +432,12 @@ function __get_oc_metrics() {
           local sessionCount=0
           if [[ "$__TAC_OPENCLAW_OK" == "1" ]]
           then
+              # swallow-ok: a failed or non-JSON `openclaw sessions` yields empty on both reads; ${sessionCount:-0} below renders the documented 0
               sessionCount=$(openclaw sessions --all-agents --json 2>/dev/null | jq -r '.count // 0' 2>/dev/null)
               sessionCount=${sessionCount:-0}
           fi
           echo "$sessionCount" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
+        # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
         ) &>/dev/null & } 2>/dev/null
         __tac_track_bg_job "$!"
     fi
@@ -430,6 +446,7 @@ function __get_oc_metrics() {
     if [[ -f "$cache" ]]
     then
         api_count=$(< "$cache")
+        # swallow-ok: a failed stat reads as mtime 0 — epoch — i.e. maximally stale, which only makes the age honest
         age=$(( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ))
     else
         api_count="Querying..."
@@ -456,9 +473,11 @@ function __get_llm_slots() {
     { (
         if __test_port "$LLM_PORT"
         then
+            # swallow-ok: curl's stderr is the transport error; a failed fetch simply leaves the cache stale for the next TTL
             curl -sf --max-time 2 "http://127.0.0.1:${LLM_PORT}/slots" > "$cache_tmp" 2>/dev/null \
                 && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
         fi
+    # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
     ) &>/dev/null & } 2>/dev/null
     __tac_track_bg_job "$!"
     [[ -f "$cache" ]] && cat "$cache"

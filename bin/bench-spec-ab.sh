@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 11
+# Module Version: 12
+#   v10 (2026-12-22): `set -euo pipefail`.  Every command that can legitimately
+#       fail was already guarded — probes answer through `|| return`, `if !`,
+#       `|| _win_rc=$?`, or the PIPESTATUS capture on the measurement pipeline —
+#       and the measurement helpers only ever run in -e-exempt contexts.
 #   v9 (2026-12-19): heavy-job entry is class-aware — pass through only
 #     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
 #     inside batch/serve it re-execs through `heavy-job --class measure`,
@@ -64,7 +68,7 @@
 # Exit: 0 both arms measured; 1 pre-flight, refusal or measurement failure; 2 usage.
 #===============================================================================
 
-set -uo pipefail
+set -euo pipefail
 
 _AB_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 _AB_SCRIPT_DIR="$(dirname "$_AB_SCRIPT_PATH")"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-22): the ripgrep probe swallow is classified at its site (`# swallow-ok:`).
 set -euo pipefail
 
 # Guardrail: ubuntu-console should not contain investigator implementation code.
@@ -32,6 +33,7 @@ status=0
 hit_file=$(mktemp)
 for pattern in "${FORBIDDEN_PATTERNS[@]}"; do
     rg_rc=0
+    # swallow-ok: rg's own diagnostics are superseded — rc is captured and rc>1 gets a named ERROR below
     rg -n -S --glob '!tools/check-repo-boundaries.sh' "$pattern" "${SEARCH_PATHS[@]}" >"$hit_file" 2>/dev/null || rg_rc=$?
     if (( rg_rc == 0 )); then
         echo "Boundary violation in ubuntu-console: pattern '$pattern' is present in source files:"

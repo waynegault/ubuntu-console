@@ -2,7 +2,8 @@
 # ─── Module: 04-aliases ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2026-12-22): classified 8 silent swallows.
 #   v40 (2026-12-11): `hf download` lands at the store's `<model>/<QUANT>/` convention
 #     (Wayne's rule), derived ONCE by tools/hf_local.py and used by this wrapper,
 #     `model download` and llm-pull.  A target that cannot be named (a bare repo, two
@@ -46,6 +47,7 @@ function __os_fetch_cached() {
     if [[ -f "$cache_file" ]]; then
         local _now _mtime
         _now=$(date +%s)
+        # swallow-ok: the file was just seen to exist; a failed stat reads as mtime 0, i.e. stale — a cache miss, not an error
         _mtime=$(stat -c %Y "$cache_file" 2>/dev/null || echo 0)
         if (( _now - _mtime >= 0 && _now - _mtime < cache_ttl )); then
             cat "$cache_file"; return 0
@@ -56,6 +58,7 @@ function __os_fetch_cached() {
     # which the caller tests for on the next line.
     # swallow-ok: a probe's empty output is the documented result, not a failure.
     _result=$("$@" 2>/dev/null) || true
+    # swallow-ok: jq rejecting non-JSON output IS the validation working — the result is still returned, just not cached
     if [[ -n "$_result" ]] && jq empty <<< "$_result" 2>/dev/null; then
         # Atomic write: readers must never observe a truncated cache file.
         printf '%s' "$_result" > "${cache_file}.$$" && mv -f "${cache_file}.$$" "$cache_file"
@@ -273,7 +276,8 @@ function os() {
     # Single jq call to extract all session data at once, sorted by agent name then age (youngest first)
     # Tokens column: input/output right-aligned to 11 chars, then percentage in parens
     local session_data
-    session_data=$(printf '%s' "$sessions_json" | jq -r '
+    # swallow-ok: malformed CLI JSON yields no rows; the header and counts below render the empty case
+    session_data=$(printf '%s' "$sessions_json" | jq -r 2>/dev/null '
         (if type=="array" then . elif (.sessions?) then .sessions elif (.items?) then .items else . end)
         | .[]? | [
             (.agentId // .agent_id // .agent // "unknown"),
@@ -284,7 +288,7 @@ function os() {
             ((.inputTokens // 0 | tostring) + "/" + (.outputTokens // 0 | tostring)) as $nums |
             (((.inputTokens // 0) + (.outputTokens // 0)) * 100 / (.contextTokens // 131072 | if . == 0 then 1 else . end) | floor | tostring) as $pct |
             (($nums | " " * (11 - length)) + $nums) + " (" + $pct + "%)"
-          ] | @tsv' 2>/dev/null | sort -t$'\t' -k1,1f -k4,4n)
+          ] | @tsv' | sort -t$'\t' -k1,1f -k4,4n)
 
     # Count sessions and get agent list from session_data
     local session_count=0 store_count=0 agents_list=""
@@ -298,12 +302,13 @@ function os() {
     local -A agent_names
     while IFS=$'\t' read -r _id _name; do
         [[ -n "$_id" ]] && agent_names["$_id"]="$_name"
-    done < <(printf '%s' "$agents_json" | jq -r '
+    # swallow-ok: malformed agents JSON yields an empty name map; sessions still print with raw ids
+    done < <(printf '%s' "$agents_json" | jq -r 2>/dev/null '
         (if type=="array" then . elif (.agents? or .items?) then (.agents // .items) else . end)
         | map({ id: (.id // .agent_id // .slug // .key // .name),
                 name: (.identityName // .identity_name // .name // .display_name // .id) })
         | unique_by(.id)
-        | .[]? | "\(.id)\t\(.name)"' 2>/dev/null)
+        | .[]? | "\(.id)\t\(.name)"')
 
     # Build session key -> label, cost, status mapping from sessions.json files
     # in a single `jq -s` pass (not one jq per file — the N+1 pattern the
@@ -314,9 +319,10 @@ function os() {
         session_labels["$_skey"]="$_label"
         session_costs["$_skey"]="$_cost"
         session_statuses["$_skey"]="$_status"
-    done < <(jq -sr '.[] | to_entries[]
+    # swallow-ok: agents with no sessions.json (or no agents at all) leave the glob unmatched; the empty map just means no labels
+    done < <(jq -sr 2>/dev/null '.[] | to_entries[]
         | [.key, (.value.label // "N/A"), (.value.estimatedCostUsd // 0), (.value.status // "unknown")]
-        | join("|")' "$OC_AGENTS"/*/sessions/sessions.json 2>/dev/null)
+        | join("|")' "$OC_AGENTS"/*/sessions/sessions.json)
 
     # Build set of agents with sessions
     local -A agents_with_sessions
@@ -410,12 +416,13 @@ function os() {
             missing_count=$(( missing_count + 1 ))
             missing_list="${missing_list:+$missing_list, }${_name:-$_id}"
         fi
-    done < <(printf '%s' "$agents_json" | jq -r '
+    # swallow-ok: malformed agents JSON yields an empty list; the "agents without sessions" note is simply skipped
+    done < <(printf '%s' "$agents_json" | jq -r 2>/dev/null '
         (if type=="array" then . elif (.agents? or .items?) then (.agents // .items) else . end)
         | map({ id: (.id // .agent_id // .slug // .key // .name),
                 name: (.identityName // .identity_name // .name // .display_name // .id) })
         | unique_by(.id)
-        | .[]? | "\(.id)\t\(.name)"' 2>/dev/null)
+        | .[]? | "\(.id)\t\(.name)"')
 
     if (( missing_count > 0 )); then
         printf '\n%s\n' "${C_Warning}Agents without sessions: $missing_count ($missing_list)${C_Reset}"
@@ -730,6 +737,7 @@ function __hf_target() {
 # This is a host-level operation, separate from WSL-internal 'up' maintenance.
 # For WSL-internal updates (APT, NPM, etc.), use 'up' instead.
 function wsl-up() {
+    # swallow-ok: the wrapper performs no follow-up work — a failed or timed-out `wsl --update` leaves nothing to clean up, and the 30s timeout bounds a hung PowerShell call
     timeout 30 powershell.exe -NoProfile -NonInteractive -Command "wsl --update" 2>/dev/null || true
 }
 

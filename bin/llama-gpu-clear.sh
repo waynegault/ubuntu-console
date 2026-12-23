@@ -7,7 +7,10 @@
 # released by the driver - use a short grace period instead of the full 30s
 # drain wait so recovery isn't delayed.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-22): the remaining swallow sites are classified — every 2>/dev/null
+#     and || true now carries a `# swallow-ok:` reason (check-contracts swallows).
+#     No behaviour change.
 #   v11 (2026-11-04): the recovery probe asks the CALLING unit (`ExecStartPre=... %n`) instead of naming the x86 box's lane; LLAMA_CUDA_LANE_UNIT is the fallback for a hand-run.
 # Module Version: 10
 #   v10 (2026-10-12): the VRAM drain wait uses the shared `_tac_gpu_wait_used_below`
@@ -51,6 +54,7 @@ _inv_gpu_foreign_owner() {
     local _lock_path
     _lock_path=$(_inv_gpu_lock_path)
     [[ -e "$_lock_path" ]] || return 1
+    # swallow-ok: flock -n fails both when the lock is held and on error; either way the card is not provably free, and its stderr is the probe's own noise
     flock -n "$_lock_path" -c true 2>/dev/null && return 1
     return 0
 }
@@ -104,6 +108,7 @@ fi
 _cuda_stale_pids() {
     local pid exe
     for pid in /proc/[0-9]*; do
+        # swallow-ok: a pid that exited mid-scan has no exe link; it is skipped, not an error
         exe=$(readlink -f "/proc/${pid#/proc/}/exe" 2>/dev/null) || continue
         case "$exe" in
             # The Xe card — never touched, whichever CUDA lane is being cleared.
@@ -132,16 +137,20 @@ if _inv_gpu_foreign_owner; then
     log "  remedy: wait for the holder to finish, or stop it deliberately; do not force-start"
     exit 1
 else
+    # swallow-ok: the scan's stdout is the answer even when its last readlink raced an exit; || true keeps a mid-scan failure from aborting the clear
     STALE=$(_cuda_stale_pids || true)
     if [[ -n "$STALE" ]]; then
         log "stale CUDA llama-server processes found: $STALE - sending SIGTERM"
         read -r -a stale_pids <<< "$STALE"
+        # swallow-ok: a pid that exited between the scan and the signal is the expected race; survivors are re-scanned and SIGKILLed below
         kill -TERM "${stale_pids[@]}" 2>/dev/null || true
         sleep 3
+        # swallow-ok: same as the first scan — partial truth beats aborting the drain wait
         STALE2=$(_cuda_stale_pids || true)
         if [[ -n "$STALE2" ]]; then
             log "still alive after SIGTERM: $STALE2 - sending SIGKILL"
             read -r -a stale_pids <<< "$STALE2"
+            # swallow-ok: same race as SIGTERM — a pid gone before KILL needs no second look
             kill -KILL "${stale_pids[@]}" 2>/dev/null || true
             sleep 1
         fi

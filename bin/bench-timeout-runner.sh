@@ -45,7 +45,10 @@
 # (lock file cleanup, model stop) from being bypassed.
 
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-22): the cleanup-trap swallow sites are classified — every
+#       2>/dev/null / || true now carries a `# swallow-ok:` reason
+#       (check-contracts swallows).  No behaviour change.
 #   v4 (2026-11-11): the SC1090 disable on the run-time profile source now carries its
 #       rationale (inspection 1.12): the path is an argument, so shellcheck cannot follow it.
 #   v3 (2026-10-20): a missing <profile_path>/<command...> is a usage error (exit 2), and the
@@ -100,16 +103,21 @@ child_pid=""
 __btr_cleanup() {
     local _exit_code=$?
     set +e
+    # swallow-ok: kill -0's nonzero is the liveness answer; an already-reaped child is the normal cleanup case
     if [[ -n "$child_pid" ]] && kill -0 "$child_pid" 2>/dev/null; then
         __btr_log "INFO" "cleaning up child pid $child_pid (exit $_exit_code)"
+        # swallow-ok: the child may exit between the liveness check and the signal; SIGKILL below is the backstop
         kill -TERM -- "$child_pid" 2>/dev/null || true
         sleep 1
+        # swallow-ok: same race — a child that died on SIGTERM needs no KILL, and cleanup must not fail on it
         kill -KILL -- "$child_pid" 2>/dev/null || true
     fi
     # Kill any remaining orphans under our session
     while IFS= read -r _cpid; do
         [[ "$_cpid" =~ ^[0-9]+$ ]] || continue
+        # swallow-ok: an orphan that exited on its own between ps and kill is the expected race
         kill -TERM -- "$_cpid" 2>/dev/null || true
+        # swallow-ok: no children is the common case; the loop simply does not run
     done < <(ps -o pid= --ppid $$ 2>/dev/null)
     __btr_log "EXIT" "cleanup complete (exit $_exit_code)"
     exit "$_exit_code"
@@ -122,6 +130,7 @@ if [[ -n "$profile_path" && "$profile_path" != "none" && -f "$profile_path" ]]; 
     # SC1090: the profile is a run-time argument, so shellcheck cannot follow it;
     # the -f test above and the failure branch below are the guards.
     # shellcheck disable=SC1090
+    # swallow-ok: a failed source is reported by the WARNING branch below; stderr would only repeat it
     if ! source "$profile_path" 2>/dev/null; then
         __btr_log "WARNING" "profile source failed: $profile_path (continuing without it)"
     fi

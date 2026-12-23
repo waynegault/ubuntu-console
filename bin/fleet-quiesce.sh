@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-22): `set -euo pipefail`.  Every command that can legitimately
+#       fail was already guarded (`|| _rc=$?`, `if`, `case`); the probe's own
+#       failures are read inside `read_active`, which is only ever invoked in
+#       -e-exempt contexts (`||` or `$( )`), so its `_rc=$?` capture still runs.
 #   v5 (2026-11-09): inline JSON parsing uses the repository-venv resolver
 #       (tools/python-runtime.sh), not bare `python3` — the AUD-008 rule.
 #   v1 (2026-10-18): the FLEET GATE — a distro reset must not cut live agent turns.
@@ -43,7 +47,7 @@
 #   TAC_FLEET_POLL_S           seconds between readings          (default: 20)
 #   TAC_FLEET_PROBE_TIMEOUT_S  per-reading timeout               (default: 90)
 # ─────────────────────────────────────────────────────────────────────────────
-set -uo pipefail
+set -euo pipefail
 
 # A `wsl.exe -d … -- <cmd>` hop is not a login shell: the user manager's runtime
 # directory may be unset (gateway-quiesce.sh hit the same thing), and openclaw

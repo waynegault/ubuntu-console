@@ -2,7 +2,8 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 29
+# Module Version: 30
+#   v30 (2026-12-22): classified 7 silent swallows.
 #   v29 (2026-12-20): llama-cli/llama-server aliases are single-quoted over the
 #   persisted _llama_alias_tree, expanding at use — the two SC2139 suppressions
 #   v28 added took the shell-suppression count to 18 against the fast suite's
@@ -191,6 +192,7 @@ then
     # "direnv: loading …" / "direnv: export …" to stderr.
     if declare -f _direnv_hook >/dev/null 2>&1; then
         eval "_tac_orig_direnv_hook$(declare -f _direnv_hook | sed '1s/^_direnv_hook//')"
+        # swallow-ok: the wrapper exists to suppress direnv's stderr chatter (see comment above); the hook's own failure is not actionable here
         _direnv_hook() { _tac_orig_direnv_hook "$@" 2>/dev/null; }
     fi
 fi
@@ -280,9 +282,10 @@ fi
 # unreachable from `tac-exec`, and privileged work belongs on the maintenance path.
 if [[ -f "$OC_WORKSPACE/oc-llm-sync.sh" ]]
 then
+    # swallow-ok: an unreadable sync script yields empty hash, which the ${_sync_hash:-unknown} fallback and the mismatch check below handle
     _sync_hash=$(sha256sum "$OC_WORKSPACE/oc-llm-sync.sh" 2>/dev/null | cut -d' ' -f1)
     echo "$(date +"%Y-%m-%d %H:%M:%S") [SOURCE] oc-llm-sync.sh" \
-        "SHA256=${_sync_hash:-unknown}" >> "$ErrorLogPath" 2>/dev/null
+        "SHA256=${_sync_hash:-unknown}" >> "$ErrorLogPath" 2>/dev/null # swallow-ok: error log best-effort
     if [[ -f "$OC_ROOT/oc-llm-sync.sha256" ]]
     then
         _trusted_hash=$(< "$OC_ROOT/oc-llm-sync.sha256")
@@ -297,6 +300,7 @@ then
             # failed source is logged and surfaced — the SHA256 entry above
             # records no outcome on its own.
             _sync_src_rc=0
+            # swallow-ok: the script's own warnings are noise (see comment above), and a real failure is caught by _sync_src_rc and reported below
             source "$OC_WORKSPACE/oc-llm-sync.sh" 2>/dev/null || _sync_src_rc=$?
             if (( _sync_src_rc != 0 ))
             then
@@ -304,7 +308,7 @@ then
                     "${C_Warning}[Tactical Profile]${C_Reset}" \
                     "oc-llm-sync.sh failed to load (rc=$_sync_src_rc) — continuing"
                 echo "$(date +"%Y-%m-%d %H:%M:%S") [SOURCE-FAILED] oc-llm-sync.sh rc=$_sync_src_rc" \
-                    >> "$ErrorLogPath" 2>/dev/null
+                    >> "$ErrorLogPath" 2>/dev/null # swallow-ok: error log best-effort
             fi
         fi
     else
@@ -332,6 +336,7 @@ fi
 # reboots) so API keys are available even if the bridge hasn't populated the
 # cache yet.
 if [[ -f "$HOME/.openclaw/gateway.systemd.env" ]]; then
+    # swallow-ok: the env file is a best-effort key fallback — a malformed one must not fail shell startup
     set -a; source "$HOME/.openclaw/gateway.systemd.env" 2>/dev/null; set +a
 fi
 
@@ -371,6 +376,7 @@ __tac_exit_cleanup() {
     for pid in "${__TAC_BG_PIDS[@]:-}"
     do
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        # swallow-ok: the tracked pid may have exited before the EXIT trap ran; kill on a dead pid is a no-op
         kill "$pid" 2>/dev/null
     done
 }

@@ -21,10 +21,13 @@
 # USAGE: vscode-state-compact.sh      (no arguments)
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
+# Module Version: 3
+#   v3 (2026-12-22): set -euo pipefail.  The set -e audit found every fallible path
+#     already guarded (|| / if) or exiting 0 by contract.
 # Module Version: 2
 VERSION="1.0.0"
 
-set -uo pipefail
+set -euo pipefail
 
 REPO="${REPO:-/home/wayne/github-wsl/ubuntu-console}"
 TOOL="${TAC_COMPACT_TOOL:-$REPO/tools/vscode-companion-state/vscode-companion-state-trim.py}"

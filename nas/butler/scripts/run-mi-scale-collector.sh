@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 # NAS-local Mi Scale collector runner
 # This wrapper keeps all execution on NAS and writes data under /mnt/HD/HD_a2/butler.
 

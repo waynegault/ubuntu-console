@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11f-llm-runtime ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-12-22): classified 20 silent swallows.
 #   v19 (2026-12-22): chat/burn post to __llm_chat_url so a loaded
 #     Basalt pack is reached on BASALT_PORT, not the stood-down llama lane.
 #   v18 (2026-12-04): the burn-row read binds gguf_ctx (8) beside gpu_layers so ctx
@@ -78,12 +79,14 @@ function serve() {
     else
         # Start the default LLM
         local def_num
+        # swallow-ok: no default number set means the file-based fallback below runs — empty is the documented answer
         def_num=$(__llm_default_number 2>/dev/null || true)
         if [[ -n "$def_num" ]]
         then
             model use "$def_num"
         else
             local def_file=""
+            # swallow-ok: no default file set yields empty, which the NO DEFAULT branch below reports
             def_file=$(__llm_default_file 2>/dev/null || true)
             if [[ -n "$def_file" ]]
             then
@@ -193,7 +196,8 @@ function __burn_preflight_slot() {
     local _pf_rc
     _pf_rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
         -H 'Content-Type: application/json' \
-        -d "$_pf_body" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" 2>/dev/null || echo 0)
+        -d "$_pf_body" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" \
+        2>/dev/null || echo 0) # swallow-ok: transport error reads as 0
     if [[ "$_pf_rc" != "200" ]]
     then
         # Slot not ready — poll until it responds.
@@ -203,7 +207,8 @@ function __burn_preflight_slot() {
             sleep 1
             _pf_rc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
                 -H 'Content-Type: application/json' \
-                -d "$_pf_body" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" 2>/dev/null || echo 0)
+                -d "$_pf_body" "http://127.0.0.1:$LLM_PORT/v1/chat/completions" \
+                2>/dev/null || echo 0) # swallow-ok: transport error reads non-200, loop retries
             [[ "$_pf_rc" == "200" ]] && break
         done
     fi
@@ -226,6 +231,7 @@ function __burn_recover_model() {
     printf '%s\n' "${C_Dim}[API Recover]${C_Reset} Restarting active model #${_burn_num} after transport failure..."
     # Clear VRAM before reload to remove ghost allocations from the
     # failed server instance (WSL2 CUDA often holds stale memory).
+    # swallow-ok: a missing script or refused sudo -n leaves the restart to proceed — VRAM clearing is best-effort before __model_use
     sudo -n /usr/local/bin/clear_vram.sh >/dev/null 2>&1 || true
     _br_attempt_ref=$(( _br_attempt_ref + 1 ))
     local _burn_saved_ctx="${LLAMA_N_CTX:-${_ctx:-4096}}"
@@ -288,6 +294,7 @@ function __burn_report_result() {
 
     # Check for HTTP-level error in response body
     local err_msg
+    # swallow-ok: non-JSON or error-less response yields empty err_msg, which the test below treats as "no API error"
     err_msg=$(printf '%s' "$response" | jq -r '.error.message // empty' 2>/dev/null)
     if [[ -n "$err_msg" ]]
     then
@@ -301,9 +308,11 @@ function __burn_report_result() {
 
     # Prefer server-reported completion_tokens; fall back to word count
     local tokens
+    # swallow-ok: non-JSON response yields 0 via // 0, which triggers the word-count fallback below
     tokens=$(printf '%s' "$response" | jq -r '.usage.completion_tokens // 0' 2>/dev/null)
     if (( tokens == 0 ))
     then
+        # swallow-ok: same non-JSON fallback — wc -w on empty input yields 0 tokens
         tokens=$(printf '%s' "$response" | jq -r '.choices[0].message.content // ""' 2>/dev/null | wc -w)
     fi
 
@@ -379,6 +388,7 @@ function __burn_resolve_timeout() {
     then
         local _burn_file _burn_entry _burn_gpu _burn_size _burn_num="" _ctx=""
         _burn_file=$(< "$ACTIVE_LLM_FILE")
+        # swallow-ok: an unregistered active file yields no entry, and the timeout helper keeps its default below
         _burn_entry=$(__llm_registry_entry_by_file "$_burn_file" 2>/dev/null || true)
         if [[ -n "$_burn_entry" ]]
         then
@@ -467,7 +477,7 @@ function burn() {
         start_ns=$(date +%s%N)
         response=$(curl -sS --max-time "$request_timeout" "$(__llm_chat_url)" \
             -H "Content-Type: application/json" \
-            -d "$payload" 2>/dev/null)
+            -d "$payload" 2>/dev/null) # swallow-ok: curl stderr is transport error; curl_rc carries it
         curl_rc=$?
         end_ns=$(date +%s%N)
 
@@ -536,6 +546,7 @@ function burn() {
         if (( curl_rc == 0 && attempt < max_attempts ))
         then
             local _loading_msg
+            # swallow-ok: non-JSON response yields empty, which simply does not match the Loading pattern below
             _loading_msg=$(printf '%s' "$response" | jq -r '.error.message // empty' 2>/dev/null)
             if [[ "$_loading_msg" == *[Ll]oading* ]]
             then
@@ -571,6 +582,7 @@ function burn() {
 # ---------------------------------------------------------------------------
 function explain() {
     local last_cmd
+    # swallow-ok: fc failing (no history in this shell) yields empty, which the NO PREVIOUS COMMAND branch below reports
     last_cmd=$(fc -ln -2 -2 2>/dev/null | sed 's/^\s*//')
     if [[ -z "$last_cmd" ]]
     then
@@ -635,6 +647,7 @@ function __llm_sse_core() {
         [[ "$payload_data" == "[DONE]" ]] && break
 
         local content
+        # swallow-ok: a non-data or non-JSON SSE line yields empty content, which the -n test below skips
         content=$(printf '%s' "$payload_data" | jq -r '.choices[0].delta.content // empty' 2>/dev/null)
         if [[ -n "$content" ]]
         then
@@ -644,11 +657,12 @@ function __llm_sse_core() {
         fi
 
         local srv_tok
+        # swallow-ok: a chunk without usage yields empty, which the -n test below skips — server_tokens keeps its prior value
         srv_tok=$(printf '%s' "$payload_data" | jq -r '.usage.completion_tokens // empty' 2>/dev/null)
         [[ -n "$srv_tok" && "$srv_tok" != "null" ]] && server_tokens=$srv_tok
     done < <(curl -s --no-buffer --max-time 300 -X POST "$(__llm_chat_url)" \
         -H "Content-Type: application/json" \
-        -d "$payload" 2>/dev/null | tr -d '\r')
+        -d "$payload" 2>/dev/null | tr -d '\r') # swallow-ok: stream ends early; chunk_count covers tokens
 
     local end_ns
     end_ns=$(date +%s%N)
@@ -733,6 +747,7 @@ function local_chat() {
     __require_llm || return 1
 
     # Trap Ctrl-C: clean up nested function, restore trap, exit cleanly
+    # swallow-ok: the function may already be unset on a second Ctrl-C; unset's failure inside the trap must not mask the clean exit
     trap 'echo; unset -f __send_chat_msg 2>/dev/null; trap - INT; return 0' INT
 
     # Conversation history as a JSON array string
@@ -776,6 +791,7 @@ function local_chat() {
         then
             local save_file
             save_file="$HOME/chat_$(date +%Y%m%d_%H%M%S).json"
+            # swallow-ok: a failed jq/write yields the Failed to save branch on the next line — the status is the answer
             printf '%s' "$history" | jq '.' > "$save_file" 2>/dev/null \
                 && printf '%s\n' "${C_Success}Saved to $save_file${C_Reset}" \
                 || printf '%s\n' "${C_Error}Failed to save${C_Reset}"

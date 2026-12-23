@@ -44,13 +44,16 @@
 # Exit 2 = the check could not run (not a git repository, or the scanner could not run).
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-22): set -e joins set -uo pipefail.  Audit: both git reads and the
+#     scanner call are behind `if !`/`||`; the TSV loops only run guarded continues
+#     and arithmetic; verdict exits are explicit.
 #   v2 (2026-10-14): guard the verdict loop against an EMPTY measured set.  When the
 #   scanner reports no unclassified site at all, `printf '%s\n' "${!measured[@]}"` still
 #   emits ONE blank line, so the loop body ran once with an empty `rel` and
 #   `is_staged[$rel]` raised "bad array subscript" on stderr — the ordinary CLEAN case,
 #   not an error.  Found by this tool's new suite (tests/unit/59-check-swallows-staged.bats).
-set -uo pipefail
+set -euo pipefail
 
 self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$self_dir/.." && pwd)"

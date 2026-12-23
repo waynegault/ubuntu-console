@@ -4,7 +4,8 @@
 # _startup-env.sh — Shared startup environment optimizations.
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-22): classified 3 silent swallows.
 #
 # Single source of truth for the NODE_COMPILE_CACHE / OPENCLAW_NO_RESPAWN /
 # NODE_OPTIONS startup blocks. Sourced by BOTH:
@@ -53,6 +54,7 @@ function __tac_source_submodules() {
             __TAC_SUBMODULE_FAILURES=$(( ${__TAC_SUBMODULE_FAILURES:-0} + 1 ))
             if [[ -n "${ErrorLogPath:-}" ]]
             then
+                # swallow-ok: the error log is best-effort; a missing/unwritable ErrorLogPath must not break submodule loading
                 echo "$(date +'%Y-%m-%d %H:%M:%S') [SOURCE-FAILED] $_file rc=$_rc" >> "$ErrorLogPath" 2>/dev/null
             fi
         fi
@@ -61,6 +63,7 @@ function __tac_source_submodules() {
 
 # NODE_COMPILE_CACHE: Cache compiled JS for repeated CLI runs
 export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-/var/tmp/openclaw-compile-cache}"
+# swallow-ok: a failed mkdir only costs the JS compile cache — node falls back to compiling without it
 mkdir -p "$NODE_COMPILE_CACHE" 2>/dev/null || true
 
 # Homebrew Node@24 — pin the specific Node version used by openclaw/gateway

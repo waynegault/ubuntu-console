@@ -2,7 +2,8 @@
 # --- Module: 09b-gog ------------------------------------------------------
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-22): classified 3 silent swallows
 # ==============================================================================
 # 9b. GOG (Google CLI) MANAGER
 # ==============================================================================
@@ -56,6 +57,7 @@ function gog-status() {
 
     # Show version
     local gog_ver
+    # swallow-ok: a failed version probe prints an empty version; gog's presence was already proven at load
     gog_ver=$(command gog version 2>/dev/null | head -1)
     echo "${C_Success}Version:${C_Reset} $gog_ver"
     echo ""
@@ -68,6 +70,7 @@ function gog-status() {
 
         # Show keyring backend if available
         local backend
+        # swallow-ok: an absent or unparseable key prints nothing and the backend line is simply skipped
         backend=$(jq -r '.keyring.backend // "auto"' "$config_file" 2>/dev/null)
         if [[ -n "$backend" && "$backend" != "null" ]]; then
             echo "${C_Success}Keyring Backend:${C_Reset} $backend"
@@ -77,6 +80,7 @@ function gog-status() {
         # Show authorized accounts
         echo "${C_Warning}Authorized Accounts:${C_Reset}"
         local accounts
+        # swallow-ok: no accounts or a jq failure yields empty output, reported as "No accounts configured" below
         accounts=$(jq -r '.accounts[]?.email // empty' "$config_file" 2>/dev/null)
         if [[ -n "$accounts" ]]; then
             while IFS= read -r email; do

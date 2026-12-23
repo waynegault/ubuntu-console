@@ -121,7 +121,8 @@
 #   [SUPERSEDED 2026-10-10 -- see v54: the ollama half of this paragraph no longer applies.
 #   ollama is retired; its config env-ref row and its auth_map tuple are both gone. The
 #   deepseek half still holds.]
-# Module Version: 73
+# Module Version: 74
+#   v74 (2026-12-22): classified 83 silent swallows
 #   v73 (2026-12-08): a `config.patch` the Gateway PERSISTED but could not hot-apply is no
 #     longer reported as a failed write. Measured 15:00 GMT on this box: `oc refresh-keys`
 #     printed "10 config ref write(s) NOT applied" and "0 injected" while all 10 rows were
@@ -393,6 +394,7 @@ function oc-agent-use() {
     local ttl=5
 
     # Serve cached rendering when fresh
+    # swallow-ok: an unreadable cache mtime reads as infinitely old, so the -f/age test below recomputes rather than serving stale
     _ca=$(( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ))
     # A negative age means a future mtime (clock step / writer backdate): not fresh.
     if [[ -f "$cache" ]] && (( _ca >= 0 && _ca < ttl )); then
@@ -408,6 +410,7 @@ function oc-agent-use() {
     local now mtime
     now=$(date +%s)
     if [[ -f "$agent_cache" ]]; then
+        # swallow-ok: an unreadable mtime reads 0, i.e. stale, which triggers the refresh below
         mtime=$(stat -c %Y "$agent_cache" 2>/dev/null || echo 0)
     else
         mtime=0
@@ -415,13 +418,19 @@ function oc-agent-use() {
     if (( now - mtime < 0 || now - mtime > 3 )); then
         if [[ "$__TAC_OPENCLAW_OK" == "1" ]]; then
             if [[ -t 1 ]]; then
-                ( openclaw agents list --json > "${agent_cache}.tmp.$$" 2>/dev/null \
-                  || openclaw agents --json > "${agent_cache}.tmp.$$" 2>/dev/null ) \
-                  && mv "${agent_cache}.tmp.$$" "$agent_cache" 2>/dev/null || true
+                # swallow-ok: best-effort cache refresh — a failed openclaw probe leaves the old cache and rendering continues
+                ( openclaw agents list --json > "${agent_cache}.tmp.$$" 2>/dev/null ||
+                    # swallow-ok: fallback CLI spelling; an empty capture still reaches the mv below
+                    openclaw agents --json > "${agent_cache}.tmp.$$" 2>/dev/null ) &&
+                # swallow-ok: cache install is best-effort; a failed mv leaves the previous cache in place
+                mv "${agent_cache}.tmp.$$" "$agent_cache" 2>/dev/null || true
             else
-                ( openclaw agents list --json > "${agent_cache}.tmp.$$" 2>/dev/null \
-                  || openclaw agents --json > "${agent_cache}.tmp.$$" 2>/dev/null ) \
-                  && mv "${agent_cache}.tmp.$$" "$agent_cache" 2>/dev/null || true &
+                # swallow-ok: best-effort cache refresh — a failed openclaw probe leaves the old cache and rendering continues
+                ( openclaw agents list --json > "${agent_cache}.tmp.$$" 2>/dev/null ||
+                    # swallow-ok: fallback CLI spelling; an empty capture still reaches the mv below
+                    openclaw agents --json > "${agent_cache}.tmp.$$" 2>/dev/null ) &&
+                # swallow-ok: cache install is best-effort; a failed mv leaves the previous cache in place
+                mv "${agent_cache}.tmp.$$" "$agent_cache" 2>/dev/null || true &
             fi
         fi
     fi
@@ -429,15 +438,19 @@ function oc-agent-use() {
     # Refresh sessions cache when stale (5s TTL) — keep synchronous so session
     # counts remain snappy and consistent for the dashboard.
     if [[ -f "$session_cache" ]]; then
+        # swallow-ok: an unreadable mtime reads 0, i.e. stale, which triggers the refresh below
         mtime=$(stat -c %Y "$session_cache" 2>/dev/null || echo 0)
     else
         mtime=0
     fi
     if (( now - mtime < 0 || now - mtime > 5 )); then
         if [[ "$__TAC_OPENCLAW_OK" == "1" ]]; then
-                ( openclaw sessions --all-agents --json > "${session_cache}.tmp.$$" 2>/dev/null \
-                    || openclaw sessions --json > "${session_cache}.tmp.$$" 2>/dev/null ) \
-                    && mv "${session_cache}.tmp.$$" "$session_cache" 2>/dev/null || true
+                # swallow-ok: best-effort cache refresh — a failed openclaw probe leaves the old cache and rendering continues
+                ( openclaw sessions --all-agents --json > "${session_cache}.tmp.$$" 2>/dev/null ||
+                    # swallow-ok: fallback CLI spelling; an empty capture still reaches the mv below
+                    openclaw sessions --json > "${session_cache}.tmp.$$" 2>/dev/null ) &&
+                # swallow-ok: cache install is best-effort; a failed mv leaves the previous cache in place
+                mv "${session_cache}.tmp.$$" "$session_cache" 2>/dev/null || true
         fi
     fi
 
@@ -448,12 +461,16 @@ function oc-agent-use() {
 
     # Fallback to immediate CLI if no cache exists yet (first-run)
     if [[ -z "$agents_json" && "$__TAC_OPENCLAW_OK" == "1" ]]; then
-        agents_json=$(openclaw agents list --json 2>/dev/null \
-            || openclaw agents --json 2>/dev/null || true)
+        # swallow-ok: first-run CLI fallback; empty output renders the zero-agent rows below
+        agents_json=$(openclaw agents list --json 2>/dev/null ||
+            # swallow-ok: fallback CLI spelling; empty output renders the zero-agent rows below
+            openclaw agents --json 2>/dev/null || true)
     fi
     if [[ -z "$sessions_json" && "$__TAC_OPENCLAW_OK" == "1" ]]; then
-        sessions_json=$(openclaw sessions --all-agents --json 2>/dev/null \
-            || openclaw sessions --json 2>/dev/null || true)
+        # swallow-ok: first-run CLI fallback; empty output renders zero session counts below
+        sessions_json=$(openclaw sessions --all-agents --json 2>/dev/null ||
+            # swallow-ok: fallback CLI spelling; empty output renders zero session counts below
+            openclaw sessions --json 2>/dev/null || true)
     fi
 
     local tmp_agents
@@ -467,7 +484,8 @@ function oc-agent-use() {
                   name: ( .identityName // .identity_name // .name // .display_name // .id ) }
               )
             | unique_by(.id)
-            | .[]? | "\(.id)\t\(.name)"' 2>/dev/null > "$tmp_agents" || true
+            | .[]? | "\(.id)\t\(.name)"' \
+            2>/dev/null > "$tmp_agents" || true  # swallow-ok: unparseable agents_json yields an empty agent map
 
     # Build per-agent token aggregates (input, output, total, cap).
     # Produces a TSV with one row per agent: id \t input \t output \t total \t cap.
@@ -477,6 +495,7 @@ function oc-agent-use() {
 
     # If the aggregated stats cache is stale, recompute from sessions_json
     if [[ -f "$stats_cache" ]]; then
+        # swallow-ok: an unreadable mtime reads 0, i.e. stale, which triggers the recompute below
         mtime=$(stat -c %Y "$stats_cache" 2>/dev/null || echo 0)
     else
         mtime=0
@@ -486,8 +505,8 @@ function oc-agent-use() {
         # jq pipeline: normalise agent ID field name (many JSON shapes),
         # extract token counts, group by agent, sum input/output/total
         # and take max cap (context window) per agent. Output as TSV.
-        ( printf '%s' "$sessions_json" \
-            | jq -r '
+        # swallow-ok: the whole recompute is best-effort — a jq failure leaves no stats cache and the zeroed fallback rows below render immediately
+        ( printf '%s' "$sessions_json" | jq -r 2>/dev/null '
                 def aid: .agentId // .agent_id // .agent // .agentName // .agent_name;
                 (.sessions // .items // . // [])
                 | (if type=="array" then . else [] end)
@@ -506,9 +525,9 @@ function oc-agent-use() {
                     total: (map(.total) | add),
                     cap: (map(.cap) | max)
                   })[]
-                | "\(.id)\t\(.input)\t\(.output)\t\(.total)\t\(.cap)"' \
-            > "${stats_cache}.tmp.$$" 2>/dev/null ) \
-            && mv "${stats_cache}.tmp.$$" "$stats_cache" 2>/dev/null || true
+                | "\(.id)\t\(.input)\t\(.output)\t\(.total)\t\(.cap)"' > "${stats_cache}.tmp.$$" ) &&
+            # swallow-ok: cache install is best-effort; a failed mv leaves the zeroed fallback rows below
+            mv "${stats_cache}.tmp.$$" "$stats_cache" 2>/dev/null || true
     fi
 
     local tmp_stats
@@ -518,7 +537,8 @@ function oc-agent-use() {
     # in the background and render a fast fallback immediately.
     if [[ -f "$stats_cache" ]]; then
         # stats cache is already TSV — copy directly for fastest reads
-        cat "$stats_cache" > "$tmp_stats" 2>/dev/null || true
+        # swallow-ok: the copy is best-effort; an unreadable cache falls to the zeroed-stats path below
+        cat "$stats_cache" > "$tmp_stats" 2>/dev/null || true # swallow-ok: see note above
     else
         # kick off background recompute from the authoritative session cache file
         if [[ -f "$session_cache" && -s "$session_cache" ]]; then
@@ -538,8 +558,9 @@ function oc-agent-use() {
                         output: (map(.output) | add),
                         total: (map(.total) | add),
                         cap: (map(.cap) | max) })[]
-                    | "\(.id)\t\(.input)\t\(.output)\t\(.total)\t\(.cap)"' "$session_cache" 2>/dev/null \
-                    > "${stats_cache}.tmp.$$" && mv "${stats_cache}.tmp.$$" "$stats_cache" 2>/dev/null )
+                    | "\(.id)\t\(.input)\t\(.output)\t\(.total)\t\(.cap)"' \
+                    "$session_cache" 2>/dev/null > "${stats_cache}.tmp.$$" && # swallow-ok: stats rebuild is best-effort
+                    mv "${stats_cache}.tmp.$$" "$stats_cache" 2>/dev/null ) # swallow-ok: cache install is best-effort
             else
                 ( jq -r '
                     def aid: .agentId // .agent_id // .agent // .agentName // .agent_name;
@@ -556,8 +577,9 @@ function oc-agent-use() {
                         output: (map(.output) | add),
                         total: (map(.total) | add),
                         cap: (map(.cap) | max) })[]
-                    | "\(.id)\t\(.input)\t\(.output)\t\(.total)\t\(.cap)"' "$session_cache" 2>/dev/null \
-                    > "${stats_cache}.tmp.$$" && mv "${stats_cache}.tmp.$$" "$stats_cache" 2>/dev/null ) &
+                    | "\(.id)\t\(.input)\t\(.output)\t\(.total)\t\(.cap)"' \
+                    "$session_cache" 2>/dev/null > "${stats_cache}.tmp.$$" && # swallow-ok: stats rebuild is best-effort
+                    mv "${stats_cache}.tmp.$$" "$stats_cache" 2>/dev/null ) & # swallow-ok: cache install is best-effort
             fi
         fi
         # fast fallback: list known agents with zeroed stats so rendering is immediate
@@ -598,6 +620,7 @@ function oc-agent-use() {
 
     # total_agents should reflect number of registered agents (from agents list)
     if [[ -f "$tmp_agents" ]]; then
+        # swallow-ok: an unreadable agent list counts 0; the associative-map count on the else line is the fallback
         total_agents=$(wc -l < "$tmp_agents" 2>/dev/null || echo 0)
     else
         total_agents=${#amap[@]}
@@ -605,6 +628,7 @@ function oc-agent-use() {
 
     # session_count: number of active sessions (prefer .count from sessions JSON)
     local session_count
+    # swallow-ok: unparseable sessions JSON yields session_count 0; the render treats it as no active sessions
     session_count=$(printf '%s' "$sessions_json" | jq -r '.count // (.sessions|length) // 0' 2>/dev/null || echo 0)
     total_active=$((session_count))
 
@@ -753,8 +777,10 @@ function oc-agent-use() {
         rm -f "$labels_tmp"
     } > "$outtmp"
 
+    # swallow-ok: cache install tries mv then cp; if both fail the previous cache is still cat'ed on the next line
     mv "$outtmp" "$cache" 2>/dev/null || cp "$outtmp" "$cache" 2>/dev/null
     cat "$cache"
+    # swallow-ok: temp-file cleanup is best-effort; leftovers are tmpfs and reaped
     rm -f "$tmp_agents" "$tmp_stats" "$lines_file" 2>/dev/null || true
 }
 
@@ -797,7 +823,7 @@ function ockeys() {
         fi
     done < <(timeout 20 "$_pwsh_bin" -NoProfile -Command '
         [Environment]::GetEnvironmentVariables("User").GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }
-    ' 2>/dev/null | tr -d '\r')
+    ' 2>/dev/null | tr -d '\r') # swallow-ok: pwsh timeout yields empty var list; found==0 reports it
     if (( found == 0 ))
     then
         __tac_info "Windows User Env" "[NO API-KEY / TOKEN VARS FOUND]" "$C_Warning"
@@ -1045,6 +1071,7 @@ function __ocdoc_fix_contain() {
 # ---------------------------------------------------------------------------
 function __oc_pwsh_exe() {
     local _cand=""
+    # swallow-ok: command -v failing is the normal "not on PATH" answer; the known-location loop below is the fallback
     _cand=$(command -v pwsh.exe 2>/dev/null) && { printf '%s\n' "$_cand"; return 0; }
     for _cand in "$HOME/.local/bin/pwsh.exe" "/mnt/c/Program Files/PowerShell/7/pwsh.exe"
     do
@@ -1090,6 +1117,7 @@ function __bridge_windows_api_keys() {
         # there is nothing here for shellcheck to follow.  The directive names
         # that — it is SC1090's own suggested remedy, not a disabled check.
         # shellcheck source=/dev/null
+        # swallow-ok: sourcing the last-good cache is best-effort; return 0 follows either way
         [[ -f "$cache" ]] && source "$cache" 2>/dev/null
         return 0
     fi
@@ -1100,16 +1128,20 @@ function __bridge_windows_api_keys() {
     local _pwsh_bin=""
     if ! _pwsh_bin=$(__oc_pwsh_exe)
     then
+        # swallow-ok: the warn-once marker is advisory; a failed write just re-warns on the next shell
         printf '%s\n' "$(date +%s)" > "$_warn_once_file" 2>/dev/null || true
+        # swallow-ok: the error log may be unwritable; the warning must not break shell init
         echo "$(date +"%Y-%m-%d %H:%M:%S") [WARN] __bridge_windows_api_keys: pwsh.exe not found (PATH, ~/.local/bin); bridge downgraded for this session." >> "$ErrorLogPath" 2>/dev/null
         return 0
     fi
 
     # Use cached exports if fresh enough
+    # swallow-ok: an unreadable cache mtime reads as infinitely old, so the -f/age test below refreshes rather than serving stale
     _ca=$(( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ))
     if [[ -f "$cache" ]] && (( _ca >= 0 && _ca < ttl ))
     then
         # shellcheck source=/dev/null
+        # swallow-ok: the cache was just verified fresh; a source failure leaves the env unchanged and returns
         source "$cache" 2>/dev/null
         return
     fi
@@ -1177,7 +1209,7 @@ function __bridge_windows_api_keys() {
             [Environment]::GetEnvironmentVariables("User").GetEnumerator() |
             Where-Object { $_.Key -match "(?i)(TOKEN|API(_|-)?KEY|PASSWORD|_KEY$|_SECRET|_CLIENT_ID$|_API$)" } |
             ForEach-Object { "$($_.Key)=$($_.Value)" }
-        ' 2>/dev/null | tr -d '\r')
+        ' 2>/dev/null | tr -d '\r') # swallow-ok: pwsh timeout yields empty raw; retry loop retries
         if [[ -n "$raw" ]]
         then
             break
@@ -1192,7 +1224,9 @@ function __bridge_windows_api_keys() {
     then
         if [[ ! -f "$_warn_once_file" ]]
         then
+            # swallow-ok: the warn-once marker is advisory; a failed write just re-warns on the next shell
             printf '%s\n' "$(date +%s)" > "$_warn_once_file" 2>/dev/null || true
+            # swallow-ok: the error log may be unwritable; the warning must not break shell init
             echo "$(date +"%Y-%m-%d %H:%M:%S") [WARN] __bridge_windows_api_keys: pwsh.exe returned no data after $_attempt attempt(s); bridge downgraded for this session." >> "$ErrorLogPath" 2>/dev/null
         fi
         return 0
@@ -1232,7 +1266,9 @@ function __bridge_windows_api_keys() {
     fi
     chmod 600 "$cache"
     # shellcheck source=/dev/null
+    # swallow-ok: the cache was just installed; a source failure leaves this shell without the vars and the next shell retries
     source "$cache" 2>/dev/null
+    # swallow-ok: warn-once marker cleanup is best-effort
     rm -f "$_warn_once_file" 2>/dev/null || true
 }
 
@@ -1760,6 +1796,7 @@ PYEOF
     # One python process for ALL agents x profiles (was one subprocess per
     # agent per profile — 45 spawns). Merges into each store's 'primary' row.
     local _auth_info _auth_applied=0 _auth_skipped=0 _auth_failed=0 _auth_config_error="" _auth_msg=""
+    # swallow-ok: a helper crash yields empty _auth_info, which the parse-fallback below reports rather than hides
     _auth_info=$("${TAC_PYTHON:-python3}" - "$_agents_root" <<'PYEOF' 2>/dev/null
 import json, os, sqlite3, sys, time
 agents_root = sys.argv[1]
@@ -1848,7 +1885,9 @@ print(json.dumps({
 }))
 PYEOF
 )
+    # swallow-ok: unparseable helper output reads as 0 stores written; the count is display-only
     _auth_applied=$(printf '%s' "$_auth_info" | "${TAC_PYTHON:-python3}" -c "import json,sys; print(json.load(sys.stdin)['stores_written'])" 2>/dev/null)
+    # swallow-ok: unparseable helper output reads as 0 unchanged; display-only
     _auth_unchanged=$(printf '%s' "$_auth_info" | "${TAC_PYTHON:-python3}" -c "import json,sys; print(json.load(sys.stdin)['stores_unchanged'])" 2>/dev/null)
     # Visible, never silent: without the config's default-agent id the "<provider>:default"
     # profile the runtime resolves is NOT written, and auth keeps failing.  No stderr
@@ -1953,6 +1992,7 @@ function __oc_converge_shared_auth_profiles() {
 function __oc_gateway_resolved_env_names() {
     local _cfg="${OPENCLAW_CONFIG_PATH:-$HOME/.openclaw/openclaw.json}"
     local _state="${OPENCLAW_STATE_DIR:-$HOME/.openclaw}"
+    # swallow-ok: the resolver printing nothing is handled by callers, which warn and fall back (see the function header)
     "${TAC_PYTHON:-python3}" - "$_cfg" "$_state" <<'PY' 2>/dev/null
 import glob, json, os, re, shutil, sqlite3, sys, tempfile
 
@@ -2111,8 +2151,10 @@ function __oc_inject_manager_env() {
     local _set_file="$TAC_CACHE_DIR/tac_win_api_keys.resolved"
     local _hash _prev_hash _now_set _prev_set _name
     _hash=$(grep '^export ' "$_cache" | sort | sha256sum | awk '{print $1}')
+    # swallow-ok: no recorded hash on first run reads "none", which never equals _hash so the push below runs
     _prev_hash=$(cat "$_hash_file" 2>/dev/null || echo none)
     _now_set=$(printf '%s\n' "$@" | sort -u)
+    # swallow-ok: no recorded set on first run reads "none", which never equals _now_set so the push below runs
     _prev_set=$(cat "$_set_file" 2>/dev/null || echo none)
     local _failed=()
     if [[ "$_hash" != "$_prev_hash" || "$_now_set" != "$_prev_set" ]]; then
@@ -2120,6 +2162,7 @@ function __oc_inject_manager_env() {
             # swallow-ok: a refresh also runs where there is no user bus (the agent/CI
             # shell case) — a failure is counted below, keeps the markers unwritten and
             # is reported, rather than being swallowed here
+            # swallow-ok: a failed set-environment is counted into _failed and reported; no user bus is the normal agent-shell case
             systemctl --user set-environment "$_name=${!_name:-}" 2>/dev/null || _failed+=("$_name")
         done
         _OC_GW_ENV_CHANGED=1
@@ -2366,6 +2409,7 @@ function oc-export-keys-nas() {
     # mark that as synced — silent data loss. Sourcing here is a correctness
     # requirement, not a convenience.
     # shellcheck source=/dev/null
+    # swallow-ok: an unreadable cache is named by the [cache unreadable] report and returns 1
     if ! source "$cache" 2>/dev/null
     then
         __tac_info "Exporting to NAS" "[cache unreadable — run 'oc refresh-keys' first]" "$C_Warning"
@@ -2397,6 +2441,7 @@ function oc-export-keys-nas() {
         return 0
     fi
     local _prev_nas_hash
+    # swallow-ok: no recorded NAS hash reads "none", which never equals the content hash so the sync runs
     _prev_nas_hash=$(cat "$TAC_STATE_DIR/tac_win_api_keys.nas_hash" 2>/dev/null || echo none)
     local _nas_ssh=()
     if [[ -f "$_nas_key" ]] && command -v ssh >/dev/null 2>&1
@@ -2929,6 +2974,7 @@ function oc-refresh-keys() {
 
     # 1. Pull matching vars from Windows User environment.
     #    Preserve last-good values so a pwsh.exe outage can't change the var set.
+    # swallow-ok: preserving the last-good cache is best-effort; a failed cp just leaves the fallback with less to work from
     [[ -f "$cache" ]] && cp "$cache" "$_prev_cache" 2>/dev/null || true
     # Resolved, never `command -v`: the boot unit's environment has no ~/.local/bin on PATH — see
     # __oc_pwsh_exe. The NOTE is kept because "pwsh.exe unavailable" was printed by every fallback
@@ -2940,6 +2986,7 @@ function oc-refresh-keys() {
         rm -f "$cache" "${TAC_CACHE_DIR:-/dev/shm}/tac_pwsh_bridge_warned"
         __bridge_windows_api_keys
         if [[ -f "$cache" ]]; then
+            # swallow-ok: grep -c exits 1 on zero matches but still prints the count, which is the answer
             count=$(grep -c '^export ' "$cache" || true)
             __tac_info "Reading Windows User environment" "[$count variable(s) imported]" "$C_Success"
         else
@@ -2954,11 +3001,14 @@ function oc-refresh-keys() {
     if [[ -f "$cache" ]]; then
         for _lk in CONTEXT7_API_KEY DEVIN_API_KEY; do
             [[ -n "${!_lk:-}" ]] || continue
+            # swallow-ok: the grep probe IS the branch condition — no match means the var is appended below
             grep -q "^export ${_lk}=" "$cache" 2>/dev/null && continue
             printf 'export %s=%q\n' "$_lk" "${!_lk}" >> "$cache"
         done
         # shellcheck source=/dev/null
+        # swallow-ok: sourcing the just-written cache is best-effort; a failure leaves the refresh's counts slightly off but continues
         source "$cache" 2>/dev/null
+        # swallow-ok: grep -c exits 1 on zero matches but still prints the count, which is the answer
         count=$(grep -c '^export ' "$cache" || true)
         grep -oE '^export [A-Z0-9_]+' "$cache" | sed 's/^export //' | sort -u > "$_canonical_names"
 
@@ -2968,6 +3018,7 @@ function oc-refresh-keys() {
     #     pwsh up/down flip-flop), so the gateway restart gate stays quiet.
     elif [[ -f "$_canonical_names" ]]; then
         : > "$cache"
+        # swallow-ok: chmod is best-effort on a cache rewritten every refresh; a failure does not corrupt the values
         chmod 600 "$cache" 2>/dev/null || true
         while IFS= read -r _lk; do
             [[ -n "$_lk" ]] || continue
@@ -2978,7 +3029,9 @@ function oc-refresh-keys() {
             [[ -n "$_lv" ]] && printf 'export %s=%q\n' "$_lk" "$_lv"
         done < "$_canonical_names" > "$cache"
         # shellcheck source=/dev/null
+        # swallow-ok: sourcing the just-written cache is best-effort; a failure leaves the refresh's counts slightly off but continues
         source "$cache" 2>/dev/null
+        # swallow-ok: grep -c exits 1 on zero matches but still prints the count, which is the answer
         count=$(grep -c '^export ' "$cache" || true)
         __tac_info "Reading Windows User environment" \
             "[using last-good env ($count vars) — ${_oc_pwsh_note:-pwsh.exe unavailable}]" "$C_Warning"
@@ -2986,7 +3039,9 @@ function oc-refresh-keys() {
     else
         # No canonical list yet (first run) — scan the Linux env with the
         # same patterns the Windows bridge uses.
+        # swallow-ok: best-effort truncate; an unwritable cache makes the per-line appends below fail too, leaving count at 0
         : > "$cache" 2>/dev/null
+        # swallow-ok: chmod is best-effort on a cache rewritten every refresh; a failure does not corrupt the values
         chmod 600 "$cache" 2>/dev/null || true
         while IFS='=' read -r _lk _lv; do
             [[ -z "$_lk" || -z "$_lv" ]] && continue
@@ -3003,6 +3058,7 @@ function oc-refresh-keys() {
         done < <(env | sort -u)
         if [[ "$count" -gt 0 ]]; then
             # shellcheck source=/dev/null
+            # swallow-ok: sourcing the just-written cache is best-effort; a failure leaves the refresh's counts slightly off but continues
             source "$cache" 2>/dev/null
             grep -oE '^export [A-Z0-9_]+' "$cache" | sed 's/^export //' | sort -u > "$_canonical_names"
             __tac_info "Reading Windows User environment" \
@@ -3076,6 +3132,7 @@ function oc-refresh-keys() {
     #    silently drops every later step (observed 2026-09-13: the NAS mirror
     #    never ran because the helper died at the restart).
     local _gw_restart_needed=0
+    # swallow-ok: no user bus means no running gateway to restart; the && chain treats probe failure as not-active
     if (( _OC_GW_ENV_CHANGED == 1 )) && command -v openclaw >/dev/null 2>&1 && systemctl --user is-active -q openclaw-gateway.service 2>/dev/null
     then
         _gw_restart_needed=1
@@ -3097,6 +3154,7 @@ function oc-refresh-keys() {
     __oc_nas_export_render "$cache" > "$_nas_tmp"
     _cache_hash=$(awk '/^export /' "$_nas_tmp" | sort | sha256sum | awk '{print $1}')
     rm -f "$_nas_tmp"
+    # swallow-ok: no recorded NAS hash reads "none", which never equals the content hash so "behind" is reported
     _mirror_hash=$(cat "$TAC_STATE_DIR/tac_win_api_keys.nas_hash" 2>/dev/null || echo none)
     if [[ "$_cache_hash" != "$_mirror_hash" ]]
     then
@@ -3175,6 +3233,7 @@ function oc-refresh-keys() {
         then
             # `--value` answers 0 for an inactive unit, and an absent or unreadable field leaves
             # the age UNKNOWN — which keeps the conservative hold below rather than guessing.
+            # swallow-ok: an unreadable timestamp leaves the age unknown, which is the conservative hold the comment above describes
             _enter_us=$(systemctl --user show -p ActiveEnterTimestampMonotonic --value openclaw-gateway.service 2>/dev/null)
             if [[ "$_enter_us" =~ ^[0-9]+$ ]] && (( _enter_us > 0 ))
             then
@@ -3234,6 +3293,7 @@ function oc-refresh-keys() {
             local _pre_note="[active and still starting (${_pre_phase:-unknown})"
             _pre_note+=" — not stacking a restart; env is applied]"
             __tac_info "Gateway" "$_pre_note" "$C_Warning"
+        # swallow-ok: a failed restart is the [restart NOT issued] report in the else branch; stderr would only repeat it
         elif systemctl --user restart --no-block openclaw-gateway.service 2>/dev/null
         then
             # Announce the wait before taking it: it can last two minutes now, and a
@@ -3241,6 +3301,7 @@ function oc-refresh-keys() {
             __tac_info "Gateway" "[restart issued — waiting up to ${_gw_wait}s for it to serve]" "$C_Dim"
             for (( _i = 0; _i < _gw_wait && SECONDS < _gw_deadline; _i++ ))
             do
+                # swallow-ok: is-active mid-restart can answer empty while systemd is still moving the unit; the loop keeps polling
                 _gw_state=$(systemctl --user is-active openclaw-gateway.service 2>/dev/null)
                 [[ "$_gw_state" == "failed" ]] && break
                 if [[ "$_gw_state" == "active" ]]
@@ -3289,6 +3350,7 @@ function oc-rotate-exposed-secrets() {
     fi
 
     local _count
+    # swallow-ok: rg's exit status is not the answer — zero matches and an unreadable log both yield the count wc prints
     _count=$(rg -n "OPENCLAW_GATEWAY_PASSWORD|authkey=|tskey-|(^|[[:space:]])-a[[:space:]]+[A-Za-z0-9._-]{8,}|SSHPASS=|Bearer[[:space:]]+[A-Za-z0-9._=-]+|password=|token=" "$_log" 2>/dev/null | wc -l)
 
     printf '%s\n' "${C_Highlight}Exposure Response Checklist${C_Reset}"

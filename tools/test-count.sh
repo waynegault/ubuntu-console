@@ -23,7 +23,10 @@
 # Usage:
 #   tools/test-count.sh
 # ==============================================================================
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-22): set -e joins set -uo pipefail.  Audit: both `collected` calls
+#     are behind `|| exit 1`, the grep -c reads capture rc explicitly, and every
+#     remaining command is an assignment, a guarded test, or a printf.
 #   v3 (2026-12-12): the panel figure reads VS Code's extension REGISTRY, not the extension
 #     directory — an uninstalled extension leaves its directory on disk until the window
 #     reloads, so the glob reported 6557 for a panel listing 4015 (measured).
@@ -31,7 +34,7 @@
 #     provider set installed on this box and labelled with which providers it sums, so
 #     neither box's headline is mistaken for a count.
 #   v1 (2026-11-05): the pytest/BATS split.
-set -uo pipefail
+set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="$ROOT/.venv/bin/python3"

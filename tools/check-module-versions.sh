@@ -41,7 +41,9 @@
 # Exit 2 = bad invocation / not a git repository.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-22): every silent swallow is now classified at its site —
+#     `# swallow-ok:` markers on the five git/grep probe lines.
 #   (The marker is independent of the `--version` string below, which prints a
 #    separate tool version — same two-notion split as the bin/*.sh helpers.)
 set -uo pipefail
@@ -76,8 +78,10 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
 fi
 
 if [[ "$mode" == "staged" ]]; then
+    # swallow-ok: a repo with no commits (or an unborn index) yields no staged diff; empty means nothing to check
     mapfile -t files < <(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)
 else
+    # swallow-ok: an unresolvable --base yields no diff; the tool's contract treats an empty set as nothing to check
     mapfile -t files < <(git diff --name-only --diff-filter=ACM "$base" 2>/dev/null)
 fi
 
@@ -87,12 +91,15 @@ for f in "${files[@]}"; do
     [[ "$f" == *.sh ]] || continue
 
     if [[ "$mode" == "staged" ]]; then
+        # swallow-ok: a staged path git cannot show yields no marker; empty takes the unmarked skip below
         new=$(git show ":$f" 2>/dev/null | grep -m1 '^# Module Version:' || true)
     else
+        # swallow-ok: an unreadable worktree file has no marker to compare; it takes the same skip
         new=$(grep -m1 '^# Module Version:' "$f" 2>/dev/null || true)
     fi
     [[ -n "$new" ]] || continue          # no marker in this file (e.g. bin/*.sh)
 
+    # swallow-ok: a path absent at $base is a new file; git show's failure yields the empty 'old' that selects that skip
     old=$(git show "${base}:${f}" 2>/dev/null | grep -m1 '^# Module Version:' || true)
     [[ -n "$old" ]] || continue          # new file — nothing to compare against
 

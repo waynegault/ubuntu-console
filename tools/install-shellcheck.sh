@@ -24,7 +24,8 @@
 #        tools/install-shellcheck.sh --print-asset # the asset this host resolves
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-22): the --version probe swallow is classified at its site (`# swallow-ok:`).
 #   v5 (2026-10-28): aarch64 support.  The asset name and sha256 were x86_64-only,
 #   so the installer could not run on an arm64 box at all.  Both architectures'
 #   checksums are pinned — the arm64 value computed from the official v0.11.0
@@ -90,6 +91,7 @@ shift $((OPTIND - 1))
 # concern this script also guards, and resolving a different copy would defeat it.
 if [[ -x "$prefix/shellcheck" ]]
 then
+    # swallow-ok: a binary that cannot report its version is not the pin; the && treats empty as mismatch
     if _have="$("$prefix/shellcheck" --version 2>/dev/null)" \
        && [[ "$_have" == *"version: ${SHELLCHECK_VERSION#v}"* ]]
     then

@@ -34,24 +34,9 @@
 # engine into scripts/11g-llm-bench.sh (with 0 unclassified swallows) and classified
 # remaining eval-path sites.
 #
-unclassified	scripts/01-constants.sh	7
-unclassified	scripts/04-aliases.sh	8
-unclassified	scripts/05-ui-engine.sh	2
-unclassified	scripts/06-hooks.sh	4
-unclassified	scripts/07-telemetry.sh	21
 # 2026-12-13: scripts/09a-oc-gateway.sh went 36 -> 0 (v44) and bin/llama-watchdog.sh went
 # 37 -> 0 (v35); both rows removed.
 #
-unclassified	scripts/09b-gog.sh	3
-unclassified	scripts/09d-oc-agents.sh	83
-unclassified	scripts/09f-oc-misc.sh	15
-unclassified	scripts/11a-llm-registry.sh	6
-unclassified	scripts/11c-llm-server.sh	12
-unclassified	scripts/11f-llm-runtime.sh	20
-unclassified	scripts/12-dashboard-help.sh	13
-unclassified	scripts/13-init.sh	7
-unclassified	scripts/14-wsl-extras.sh	9
-unclassified	scripts/_startup-env.sh	3
 # 2026-12-13 (Batch 2): scripts/autotune-model.sh (123 -> 0, v215) classified; row removed.
 # 2026-12-13 (Batch 1): scripts/02-error-handling.sh (28 -> 0, v12), scripts/09e-oc-health.sh
 # (25 -> 0, v39), scripts/11d-llm-gpu.sh (85 -> 0, v68), scripts/11e-llm-model.sh (44 -> 0, v204),
@@ -60,17 +45,9 @@ unclassified	scripts/_startup-env.sh	3
 # probes + classified _bench_spawn swallows); tools/clean-orphans.sh went 40 -> 0 (v7 removed
 # row); stale scripts/11e-llm-model.sh (45 -> 44) and tools/lint.sh (12 -> 11) tightened.
 #
-unclassified	scripts/load-vault-env.sh	9
-unclassified	bin/bench-timeout-runner.sh	9
-unclassified	bin/gpu-busy.sh	17
-unclassified	bin/interview-benchmark.sh	1
-unclassified	bin/llama-gpu-clear.sh	8
-unclassified	bin/tac_hostmetrics.sh	9
-unclassified	tools/check-module-versions.sh	8
-unclassified	tools/check-repo-boundaries.sh	1
-unclassified	tools/import-windows-env.sh	1
-unclassified	tools/install-shellcheck.sh	1
-unclassified	tools/lint.sh	11
-unclassified	tools/mirror-vault.sh	2
-unclassified	tools/hooks/post-commit	1
-unclassified	tools/hooks/post-merge	1
+# 2026-12-22: THE POPULATION IS EMPTY.  292 unclassified site(s) across 29 file(s) —
+# the entire remaining baseline — were classified in one pass: every `2>/dev/null`
+# and `|| true` in the corpus now carries a `# swallow-ok:` reason at the site
+# (1900 site(s) in 173 file(s), 0 unclassified).  All 29 rows removed; the gate's
+# "no NEW unclassified swallow" rule is now the only enforcement needed — any
+# regression re-fails the check outright rather than drifting against a baseline.

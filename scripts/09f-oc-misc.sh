@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 09f-oc-misc ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-22): classified 15 silent swallows
 #   v16 (2026-11-01): oc-backup stages the model registry under a fixed .llm/models.conf
 #   path so the restore path stays valid wherever $LLM_REGISTRY lives.
 #   v15 (2026-10-31): drop the OpenStinger line from the graph-roles help (retired).
@@ -64,6 +65,7 @@ function oc-kgraph() {
         # listed among the top consumers.  ONLY the reindex is wrapped, never the
         # server launch below — a detached server would inherit the lock's file
         # descriptor and hold the box-wide lock for as long as it ran.
+        # swallow-ok: a failed reindex must not stop the viewer relaunch below; its own stderr already names the failure
         "$TACTICAL_REPO_ROOT/bin/heavy-job" "$TAC_PYTHON" - <<'PY' >/dev/null || true
 import sys, os
 repo_root = os.environ.get('TACTICAL_REPO_ROOT', '/home/wayne/github-wsl/ubuntu-console')
@@ -113,9 +115,11 @@ PY
     # Always relaunch to avoid stale in-memory code/data across edits.
     # Kill whatever currently owns the port first (including legacy copies).
     local PORT=46139
+    # swallow-ok: no listener on the port is the common case; fuser's nonzero exit is not an error
     fuser -k "${PORT}/tcp" >/dev/null 2>&1 || true
     if pgrep -u "$USER" -f "kgraph serve" >/dev/null 2>&1; then
         # -f required: target is python3 with a module invocation, -x would only match process name
+        # swallow-ok: the pgrep guard above races the kill; a server that already exited is the intended outcome
         pkill -u "$USER" -f "kgraph serve" >/dev/null 2>&1 || true
     fi
     sleep 0.3
@@ -171,6 +175,7 @@ PY
     # itself exits successfully.
     local opened=1
     local opener_used="manual"
+    # swallow-ok: "not WSL" is the answer on a native Linux box; the browser/xdg-open chain below covers it
     if [[ -f /proc/version ]] && grep -qi microsoft /proc/version 2>/dev/null; then
         if command -v wslview >/dev/null 2>&1; then
             if wslview "$URL" >/dev/null 2>&1; then
@@ -270,6 +275,7 @@ function oc-memory-search() {
 
 # end of file
 function owk() {
+    # swallow-ok: a missing workspace is named by the [NOT FOUND] report in the || branch
     cd "$OC_WORKSPACE" 2>/dev/null || { __tac_info "Workspace" "[NOT FOUND]" "$C_Error"; return 1; }
 }
 
@@ -277,6 +283,7 @@ function owk() {
 # ologs — cd to OpenClaw logs directory.
 # ---------------------------------------------------------------------------
 function ologs() {
+    # swallow-ok: a missing logs dir is named by the [NOT FOUND] report in the || branch
     cd "$OC_LOGS" 2>/dev/null || { __tac_info "Logs" "[NOT FOUND]" "$C_Error"; return 1; }
 }
 
@@ -284,6 +291,7 @@ function ologs() {
 # ocroot — cd to OpenClaw root directory.
 # ---------------------------------------------------------------------------
 function ocroot() {
+    # swallow-ok: a missing root dir is named by the [NOT FOUND] report in the || branch
     cd "$OC_ROOT" 2>/dev/null || { __tac_info "Root" "[NOT FOUND]" "$C_Error"; return 1; }
 }
 
@@ -297,6 +305,7 @@ function lc() {
     local _marker_dir="${OC_ROOT:-$HOME/.openclaw}/state"
     local _marker_file="${_marker_dir}/console-log-clear.epoch"
 
+    # swallow-ok: marker dir creation is best-effort; an unwritable state dir fails loudly on the redirect below
     mkdir -p "$_marker_dir" 2>/dev/null || true
     date +%s > "$_marker_file"
 
@@ -414,6 +423,7 @@ function oc-backup() {
     if [[ -f "$zipPath" ]]
     then
         local sz
+        # swallow-ok: an unreadable size reports as 0KB rather than aborting the backup report
         sz=$(stat -c%s "$zipPath" 2>/dev/null || echo "0")
         local human_sz=$(( sz / 1024 ))
 
@@ -442,6 +452,7 @@ function oc-backup() {
         while IFS= read -r _s
         do
             all_snaps+=("$_s")
+        # swallow-ok: no snapshots is the normal first-run case; ls's error is the empty answer
         done < <(ls -1t "$OC_BACKUPS"/snapshot_*.zip 2>/dev/null)
         local keep=10
         if (( ${#all_snaps[@]} > keep ))
@@ -547,6 +558,7 @@ function oc-restore() {
         for f in "${snaps[@]}"
         do
             local t
+            # swallow-ok: a snapshot deleted between the glob and stat is skipped, not an error
             t=$(stat -c %Y "$f" 2>/dev/null) || continue
             (( t > newest_t )) && newest_t=$t && newest="$f"
         done
@@ -574,6 +586,7 @@ function oc-restore() {
         # Stop gateway inline (avoid calling xo which prints its own UI)
         openclaw gateway stop >/dev/null 2>&1
         # pkill -x matches only the exact process name (not substrings)
+        # swallow-ok: no openclaw process left after `gateway stop` is the expected case; pkill's exit 1 means "none matched"
         pkill -u "$USER" -x openclaw 2>/dev/null
 
         __tac_info "Purging active configurations..." "[WORKING]" "$C_Dim"
@@ -606,6 +619,7 @@ function oc-restore() {
 
     # Security: reject extracted files with setuid/setgid/world-writable bits.
     # A crafted ZIP could plant executables with elevated permissions.
+    # swallow-ok: find's traversal diagnostics are not the answer; grep's match on the printed unsafe paths is
     if find "$tmp_restore" \( -perm /4000 -o -perm /2000 -o -perm /0002 \) -print -quit 2>/dev/null | grep -q .
     then
         __tac_info "State Rollback" "[FAILED — ZIP contains unsafe file permissions]" "$C_Error"
@@ -689,6 +703,7 @@ function oc-restore() {
     done
     if (( restored_systemd_units )) && command -v systemctl >/dev/null 2>&1
     then
+        # swallow-ok: daemon-reload is best-effort after a restore; a missing user bus must not fail it
         systemctl --user daemon-reload >/dev/null 2>&1 || true
     fi
     rm -rf "$tmp_restore"

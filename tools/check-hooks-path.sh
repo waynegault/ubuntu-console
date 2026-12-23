@@ -25,7 +25,9 @@
 # Exit: 0 the hooks belong to this tree; 1 refused, with the reason named on stdout.
 # ==============================================================================
 # AI INSTRUCTION: Increment Module Version on significant changes.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-22): set -e joins set -uo pipefail.  Audit: every git/config probe is
+#     behind `if !`, `||`, or a process substitution; the verdict exits are explicit.
 #   v7 (2026-12-11): the CI skip reads `CI` alone.  A workflow always sets it, so the extra
 #     provider variable tested nothing and tied this guard to one CI service (removed with
 #     the gate's identical arm — ci lib v5).
@@ -48,7 +50,7 @@
 #   instead of two hand-written ones (18.3 10.7) and its usage status is an argument rather
 #   than a literal exit code (9.7).  The worktree loop states its default arm (4.2.4) and
 #   realpath_or_self gains the comment it was missing (9.5).  Behaviour unchanged.
-set -uo pipefail
+set -euo pipefail
 
 # warn — one message per call, on stderr. The redirect is grouped, not on the printf line,
 # in the shape tools/sync-openclaw-completion.sh uses for the same job.

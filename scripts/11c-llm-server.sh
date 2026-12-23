@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11c-llm-server ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 23
+# Module Version: 24
+#   v24 (2026-12-22): classified 12 silent swallows.
 #   v23 (2026-12-20): __llm_serving_identity — health now has an identity
 #     witness: /props model_path (then /v1/models id) must name the expected
 #     model file; a positive mismatch is rc 1, an alias/unreachable endpoint
@@ -231,6 +232,7 @@ function __llm_serving_identity() {
 # (`python3 -m llama_cpp.server`), whose exe is the interpreter — so the module
 # name is read from the command line for an interpreter exe ONLY.
 # ---------------------------------------------------------------------------
+# swallow-ok: a vanished pid's exe is unreadable, and callers treat empty as "not a server" — the conservative answer
 function __llm_proc_exe() { readlink -f "/proc/${1}/exe" 2>/dev/null; }
 
 # __llm_proc_is_server <pid> — 0 when the pid runs a llama backend.
@@ -262,6 +264,7 @@ function __llm_server_pids() {
         _pid="${_dir#/proc/}"
         if [[ -n "$_user" ]]
         then
+            # swallow-ok: a pid that exited between the /proc glob and this stat is skipped by `continue` — the wanted outcome
             _owner=$(stat -c %U "$_dir" 2>/dev/null) || continue
             [[ "$_owner" == "$_user" ]] || continue
         fi
@@ -303,10 +306,12 @@ function __llm_server_pids() {
 function __llm_lane_pids() {
     local _units _unit _pid
     _units=$(systemctl --user list-units --type=service --state=active \
-                 --no-legend --plain 'llama-*.service' 2>/dev/null | awk '{print $1}')
+                 --no-legend --plain 'llama-*.service' \
+                 2>/dev/null | awk '{print $1}') # swallow-ok: no user bus yields empty list
     while IFS= read -r _unit
     do
         [[ -n "$_unit" ]] || continue
+        # swallow-ok: a unit that vanished or reports no MainPID yields empty/non-numeric, which the guards below skip
         _pid=$(systemctl --user show -p MainPID --value "$_unit" 2>/dev/null | tr -d ' \n')
         [[ "$_pid" =~ ^[0-9]+$ ]] || continue
         (( _pid > 0 )) || continue
@@ -328,6 +333,7 @@ function __llm_pid_is_lane() {
     done <<< "$_lanes"
 
     # /proc/PID/status, not /proc/PID/stat: comm can carry spaces and parens.
+    # swallow-ok: a pid that exited between selection and this read yields empty _ppid, which the numeric test below skips
     _ppid=$(awk '/^PPid:/ {print $2}' "/proc/${_pid}/status" 2>/dev/null)
     if [[ "$_ppid" =~ ^[0-9]+$ ]]
     then
@@ -350,6 +356,7 @@ function __llm_pid_is_lane() {
     # caller treats that as "not owned" rather than guessing the other box's port.
     if [[ -n "${LLM_SERVICE_PORT:-}" ]]
     then
+        # swallow-ok: ss failing or finding no listener yields empty _sport_pid, which simply does not match — "not the lane owner"
         _sport_pid=$(ss -tlnp "sport = :${LLM_SERVICE_PORT}" 2>/dev/null \
             | awk 'match($0, /pid=([0-9]+)/, m) { print m[1]; exit }')
         [[ "$_sport_pid" == "$_pid" ]] && return 0
@@ -466,6 +473,7 @@ function __llm_server_stop() {
     # A backend can hold the serving port without the scan above recognising it
     # (a launcher, or a build the exe check does not cover); add it unless it is a
     # lane.
+    # swallow-ok: ss failing or finding no listener yields empty _llm_pid, which the numeric test below skips
     _llm_pid=$(ss -tlnp "sport = :${LLM_PORT}" 2>/dev/null | awk 'match($0, /pid=([0-9]+)/, m) { print m[1]; exit }')
     if [[ "$_llm_pid" =~ ^[0-9]+$ ]] && ! __llm_pid_is_lane "$_llm_pid" "$_lanes"
     then
@@ -511,6 +519,7 @@ function __llm_server_stop() {
         [[ -f "$_kf" ]] || continue
         _kp=$(< "$_kf")
         if [[ "$_kp" =~ ^[0-9]+$ ]]; then
+            # swallow-ok: the keeper pid may have exited since its pid file was written; signalling a dead pid is the wanted outcome
             kill -TERM "$_kp" 2>/dev/null
         fi
         rm -f "$_kf"
@@ -522,6 +531,7 @@ function __llm_server_stop() {
     _smi=$(__resolve_smi 2>/dev/null) || _smi=""
     if [[ -n "$_smi" ]]
     then
+        # swallow-ok: an SMI timeout/failure yields empty _free_before, which the numeric test below skips — the VRAM wait is best-effort
         _free_before=$(timeout 3 "$_smi" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
         if [[ "$_free_before" =~ ^[0-9]+$ ]]
         then
@@ -530,6 +540,7 @@ function __llm_server_stop() {
             while (( _mem_waited < _mem_max_wait ))
             do
                 sleep 0.5
+                # swallow-ok: same best-effort VRAM read — a failed sample breaks the wait loop on the test below
                 _free_after=$(timeout 3 "$_smi" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
                 [[ "$_free_after" =~ ^[0-9]+$ ]] || break
                 (( _free_after <= _free_before )) && break
@@ -737,7 +748,7 @@ function __llm_gpu_clock_snapshot() {
     local sample
     sample=$(
         "$smi_cmd" --query-gpu=pstate,clocks.gr,clocks.sm,clocks.mem,utilization.gpu \
-            --format=csv,noheader,nounits 2>/dev/null | head -1
+            --format=csv,noheader,nounits 2>/dev/null | head -1 # swallow-ok: SMI failure yields empty sample
     )
     if [[ -z "$sample" ]]
     then
@@ -775,7 +786,7 @@ function __llm_bench_perf_prep() {
         local _gstat _temp _pwr _pstate _gr _sm _mem
         _gstat=$(
             "$smi_cmd" --query-gpu=pstate,clocks.gr,clocks.sm,clocks.mem,temperature.gpu,power.draw \
-                --format=csv,noheader,nounits 2>/dev/null | head -1
+                --format=csv,noheader,nounits 2>/dev/null | head -1 # swallow-ok: SMI failure yields empty _gstat
         )
         if [[ -n "$_gstat" ]]; then
             IFS=',' read -r _pstate _gr _sm _mem _temp _pwr <<< "$_gstat"

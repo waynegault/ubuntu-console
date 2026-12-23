@@ -37,13 +37,16 @@
 #      registry, or a usage error
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-22): set -e added to the strict options — every fallible command
+#     on the read path is already guarded (if/||/explicit exit), so an unexpected
+#     failure now stops the check instead of printing a partial table.
 #   v3 (2026-12-22): header column numbers and row census re-derived
 #     (bench_avg_prompt_tokens is col 38, ctx_policy col 46; the ASUS
 #     registry is 6 rows, not the 28 of the Dell-era census).
 # ==============================================================================
 
-set -uo pipefail
+set -euo pipefail
 
 # Capture the caller's environment BEFORE sourcing 01-constants, which assigns
 # LLM_REGISTRY unconditionally; an explicit LLM_REGISTRY must still be honoured.

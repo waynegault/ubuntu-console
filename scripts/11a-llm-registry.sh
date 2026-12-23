@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 31
+# Module Version: 32
+#   v32 (2026-12-22): classified 6 silent swallows.
 #   v31 (2026-12-22): loaded-now witness covers every lane. sync_state
 #     counted only Basalt-loaded and the model-use port, so production
 #     serving on LLM_SERVICE_PORT showed no '>' row in model list while
@@ -255,6 +256,7 @@ function __llm_registry_entry_by_num() {
     # Validate target is numeric
     [[ ! "$target" =~ ^[0-9]+$ ]] && return 1
     [[ -n "$target" && -f "$LLM_REGISTRY" ]] || return 1
+    # swallow-ok: no matching row is the ordinary "unknown number" answer; awk's exit status is not consulted
     awk -F'|' -v n="$target" '$1 == n {print; exit}' "$LLM_REGISTRY" 2>/dev/null
 }
 
@@ -265,6 +267,7 @@ function __llm_registry_entry_by_num() {
 function __llm_registry_entry_by_file() {
     local target_file="${1:-}"
     [[ -n "$target_file" && -f "$LLM_REGISTRY" ]] || return 1
+    # swallow-ok: no matching row is the ordinary "unknown file" answer; awk's exit status is not consulted
     awk -F'|' -v f="$target_file" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null
 }
 
@@ -512,6 +515,7 @@ function __llm_registry_sync_state() {
     local active_file=""
     local loaded_file=""
 
+    # swallow-ok: no default pointer set means no default row to flag — the empty value is the documented answer; one marker covers both suppressions on the line below
     default_file=$(__llm_default_file 2>/dev/null || true)
 
     # The pointer holds the model FILE name — the row's identity — so the default/in-VRAM
@@ -612,6 +616,7 @@ function __renumber_registry() {
     local target="$1"
     local old_registry_snapshot
     old_registry_snapshot=$(mktemp "${LLM_REGISTRY}.old.XXXXXX") || return 1
+    # swallow-ok: a failed snapshot copy aborts the renumber via the || { return 1 } block — stderr would only repeat that
     cp "$LLM_REGISTRY" "$old_registry_snapshot" 2>/dev/null || {
         rm -f "$old_registry_snapshot"
         return 1
@@ -660,6 +665,7 @@ function __renumber_registry() {
     fi
     rm -f "$old_registry_snapshot"
     rm -f "$ACTIVE_LLM_FILE"
+    # swallow-ok: sync_state is best-effort state persistence after the renumber already succeeded; its own contract returns 0 when the registry is unavailable
     __llm_registry_sync_state >/dev/null 2>&1 || true
     echo "$newnum"
 }

@@ -10,6 +10,7 @@
 # No `set -e`: a hook must never abort a commit.
 set -uo pipefail
 
+# swallow-ok: outside a git tree there is no repo to rebuild for; the || exit 0 is the handler
 _repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 
 # shellcheck source=tools/hooks/_kgraph-auto-rebuild

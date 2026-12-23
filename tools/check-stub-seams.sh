@@ -27,11 +27,14 @@
 #   (default) <repo>    report, exit 1 on any finding
 #   --list   <repo>     the full census table, exit 0 (for reading, not gating)
 #
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-22): set -e joins set -uo pipefail.  Audit: every grep probe is a
+#     function's last command reached only through `&&` lists or process
+#     substitutions, where -e cannot fire; verdict exits are explicit.
 #   v2 (2026-12-12): the §18.3 rows this tool raised are fixed at source — stderr through a
 #     `warn` helper, the refusal through one `die`, and the parse case block documented.
 #   v1 (2026-12-12): first cut, from the three stub-inert reds of 2026-12-11.
-set -uo pipefail
+set -euo pipefail
 
 MODE="gate"
 REPO=""

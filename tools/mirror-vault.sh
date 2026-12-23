@@ -3,7 +3,8 @@
 # mirror-vault.sh — Sync Obsidian vault to Windows
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-22): the findmnt swallow is classified at its site (`# swallow-ok:`).
 # @modular-section: mirror-vault
 # @depends: none (standalone; uses rsync / cp)
 # @exports: (none — standalone script, not sourced)
@@ -65,6 +66,7 @@ mkdir -p "$DEST"
 # mkdir -p succeeds even when the Windows drive is unmounted, which would write
 # the vault into the WSL rootfs and still report success. Require the
 # destination to sit on the WSL Windows mount (9p on WSL2, drvfs on WSL1).
+# swallow-ok: findmnt fails when no mount entry exists; the empty result becomes the 'unknown' refusal below
 dest_fstype=$(findmnt -no FSTYPE --target "$DEST" 2>/dev/null || true)
 case "$dest_fstype" in
   9p|drvfs) ;;

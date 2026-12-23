@@ -3,7 +3,8 @@
 # Module: 14-wsl-extras
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-22): classified 9 silent swallows.
 #   v16 (2026-12-11): ONE header per file.  The module's history was being kept as
 #     extra `# Module Version:` lines, and the loader SUMS every match, so the profile
 #     version drifted from the canonical total; tests/unit/11-module-versions.bats
@@ -346,14 +347,17 @@ esac
 _TAC_LOAD_VAULT=${TAC_LOAD_VAULT:-1}
 if [[ "$_TAC_LOAD_VAULT" != "0" && -f "$HOME/.openclaw/credentials/vault/load-vault-env.sh" ]]; then
     if [[ -n "${DEBUG_TAC_STARTUP:-}" ]]; then
+        # swallow-ok: a failed date only zeroes the debug timer baseline, which the _t0 != "0" guard below already handles
         _t0=$(date +%s%N 2>/dev/null || echo 0)
         printf '14: loading vault env... ' >&2
     fi
     # The load script may perform decryption or external commands; guard
     # errors so the interactive shell doesn't fail startup.
     # shellcheck disable=SC1091
+    # swallow-ok: a vault that fails to load must not fail shell startup — credentials are best-effort at login
     source "$HOME/.openclaw/credentials/vault/load-vault-env.sh" 2>/dev/null || true
     if [[ -n "${DEBUG_TAC_STARTUP:-}" ]]; then
+        # swallow-ok: same debug-timer baseline — a failed date reads as 0 and is guarded below
         _t1=$(date +%s%N 2>/dev/null || echo 0)
         if [[ "$_t0" != "0" && "$_t1" != "0" ]]; then
             _ms=$(( (_t1 - _t0) / 1000000 ))
@@ -369,9 +373,11 @@ fi
 # to find the host IP assigned by Windows and export DISPLAY accordingly.
 if [[ -r /etc/resolv.conf ]]; then
     if [[ -n "${DEBUG_TAC_STARTUP:-}" ]]; then
+        # swallow-ok: same debug-timer baseline — a failed date reads as 0 and is guarded below
         _t0=$(date +%s%N 2>/dev/null || echo 0)
         printf '14: resolving host IP for DISPLAY... ' >&2
     fi
+    # swallow-ok: an unreadable resolv.conf yields empty hostip, which simply skips the DISPLAY export below
     hostip=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf 2>/dev/null || true)
     if [[ -n "$hostip" ]]; then
         export DISPLAY="${hostip}:0"
@@ -379,6 +385,7 @@ if [[ -r /etc/resolv.conf ]]; then
         # during interactive shell startup.
     fi
     if [[ -n "${DEBUG_TAC_STARTUP:-}" ]]; then
+        # swallow-ok: same debug-timer baseline — a failed date reads as 0 and is guarded below
         _t1=$(date +%s%N 2>/dev/null || echo 0)
         if [[ "$_t0" != "0" && "$_t1" != "0" ]]; then
             _ms=$(( (_t1 - _t0) / 1000000 ))
@@ -396,6 +403,7 @@ fi
 # WSL-friendly credential storage workaround for Electron-based tooling
 # (for example VS Code launched from this shell). In headless/WSL sessions,
 # desktop keyrings often don't prompt reliably; `basic` avoids keyring prompts.
+# swallow-ok: an unreadable /proc/version (never on Linux) simply skips the PASSWORD_STORE export
 if grep -qi microsoft /proc/version 2>/dev/null; then
     export PASSWORD_STORE="${PASSWORD_STORE:-basic}"
 fi

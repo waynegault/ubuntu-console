@@ -20,7 +20,7 @@
 #
 # Runs hourly from the OpenClaw collector crontab (which nas-cron-guard.sh reinstalls after WD
 # firmware wipes it).  Reports every run, so silence means it did not run.
-set -u
+set -eu
 
 LOG_DIR="${BUTLER_LOG_DIR:-/mnt/HD/HD_a2/butler/logs}"
 MAX_BYTES="${BUTLER_LOG_MAX_BYTES:-5242880}"

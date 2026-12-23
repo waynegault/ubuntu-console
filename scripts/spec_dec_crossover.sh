@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-22): set -e added to the strict options — the sweep's fallible
+#     calls are guarded (aggregate_throughput via ||, launches inside its own
+#     error-handled body), so an unexpected failure now stops the run.
 #   v12 (2026-12-04): the row read binds gguf_ctx (8) so ctx and the spec columns it
 #     reads shift one place right.
 #   v11 (2026-11-18): respect the host profile's thread ceiling via __llm_thread_cap
@@ -39,7 +42,7 @@
 # https://towardsdatascience.com/speculative-decoding-on-cpus-nearly-4x-faster-token-generation-with-dflash/
 #===============================================================================
 
-set -uo pipefail
+set -euo pipefail
 
 _SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$_SELF_DIR/.." || exit 1

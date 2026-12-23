@@ -10,7 +10,12 @@
 # Typical runtime: ~5s from WSL
 # AI: Output format is a contract — callers split on '|'. Do not change it.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-22): the remaining swallow sites are classified — every
+#       2>/dev/null / || true now carries a `# swallow-ok:` reason
+#       (check-contracts swallows).  The nvidia-smi pipeline's two continuation
+#       lines were joined so the marker can sit on the site line.  No behaviour
+#       change.
 #   Bump counter for tools/check-module-versions.sh, which parses exactly this
 #   line — any edit here must move it, or the pre-commit guard rejects the
 #   commit.  Deliberately separate from VERSION= below (significant edits only).
@@ -51,6 +56,7 @@ WSL_TYPERF_EXE="${TAC_TYPERF_EXE:-/mnt/c/Windows/System32/typeperf.exe}"
 typerf_cmd="$WSL_TYPERF_EXE"
 if [[ ! -x "$typerf_cmd" ]]
 then
+    # swallow-ok: typeperf.exe absent from PATH is the ordinary fallback answer; the -x test below decides
     typerf_cmd=$(command -v typeperf.exe 2>/dev/null || true)
 fi
 
@@ -63,7 +69,8 @@ then
     # reads 0, so allow 25s and warn when no data row comes back.
     raw=$(timeout 25 "$typerf_cmd" "\Processor(_Total)\% Processor Time" \
       "\GPU Engine(*)\Utilization Percentage" \
-          -sc 1 2>/dev/null | tr -d '\r"' || true)
+          -sc 1 2>/dev/null | tr -d '\r"' || true)  # swallow-ok: a timed-out or failed typeperf yields empty raw
+    # swallow-ok: grep -c exits 1 on an empty sample; the count itself is the data the warning below reads
     raw_rows=$(printf '%s\n' "$raw" | grep -c . || true)
     if (( raw_rows < 2 )); then
         echo "[tac_hostmetrics] warning: typeperf returned no data row (slow/truncated GPU enumerator query) — CPU/iGPU metrics report 0" >&2
@@ -152,14 +159,15 @@ WSL_NVIDIA_SMI="/usr/lib/wsl/lib/nvidia-smi"
 smi_cmd="$WSL_NVIDIA_SMI"
 if [[ ! -x "$smi_cmd" ]]
 then
+    # swallow-ok: nvidia-smi absent from PATH is the ordinary fallback answer; the -x test below decides, and gpu1_windows covers the gap
     smi_cmd=$(command -v nvidia-smi 2>/dev/null || true)
 fi
 if [[ -n "$smi_cmd" && -x "$smi_cmd" ]]
 then
-    gpu1_smi=$("$smi_cmd" \
-        --query-gpu=utilization.gpu \
-        --format=csv,noheader,nounits 2>/dev/null \
-        | awk '{printf "%d", $1+0.5}' || true)
+    # swallow-ok: an unreadable nvidia-smi yields empty, which ${gpu1_smi:-0} and the Windows-engine figure already cover
+    gpu1_smi=$("$smi_cmd" --query-gpu=utilization.gpu 2>/dev/null \
+        --format=csv,noheader,nounits | awk '{printf "%d", $1+0.5}' \
+        || true)  # swallow-ok: the pipeline's rc is awk's; || true only covers a killed awk
     gpu1_smi=${gpu1_smi:-0}
     if (( gpu1_smi > gpu1_windows ))
     then
