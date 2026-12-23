@@ -49,8 +49,16 @@ from tools.autotune.multi_objective import (
 from tools.autotune.surrogate import rank_candidates
 from tools.autotune.telemetry import ProbeTelemetry, telemetry_from_samples
 
-#: The captured nvidia-smi query shape (bin/basalt-lane.sh sampler).
-SMI_QUERY = "clocks.sm,clocks.max.sm,temperature.gpu"
+#: The captured nvidia-smi query shape (bin/basalt-lane.sh sampler), plus the throttle mask.
+#:
+#: THE MASK IS COLUMN 4 BECAUSE A THERMAL SHARE MUST EXPLAIN A LOW CLOCK (2026-12-23, Dell
+#: `model autotune 17 18`).  With only sm/max/temp there were no bits to read, so the gate judged
+#: a window on its LEVEL alone: all three finalists of a row that had just CERTIFIED with
+#: `SW Thermal Slowdown held for 90/158 samples (56%)` were refused as "clock clamped: working
+#: stretch 39% of max", and both rows' depth records came back PROVISIONAL.  The autotune arms
+#: already honour that share (v238-v240, Wayne's ruling); the depth gate was the one reader still
+#: insisting the card could not have been hot.  Column 4 is where `clamp_evidence` looks.
+SMI_QUERY = "clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active"
 
 
 def parse_combo(name: str) -> tuple[int, int]:
@@ -115,21 +123,15 @@ def suggest_next_combo(
         for combo in combos
     ]
     observations = [
-        SurrogateObservation(name=combo, mean_tps=tps, certified=False)
-        for combo, tps in sorted(usable.items())
+        SurrogateObservation(name=combo, mean_tps=tps, certified=False) for combo, tps in sorted(usable.items())
     ]
     observations += [
-        SurrogateObservation(name=combo, mean_tps=None, certified=False)
-        for combo in sorted(seen_set - set(usable))
+        SurrogateObservation(name=combo, mean_tps=None, certified=False) for combo in sorted(seen_set - set(usable))
     ]
     baseline = float(statistics.median(usable.values()))
     ranking = rank_candidates(candidates, observations, baseline_tps=baseline)
     recommended = next(
-        (
-            p.name
-            for p in ranking.predictions
-            if p.name not in usable and p.name not in seen_set
-        ),
+        (p.name for p in ranking.predictions if p.name not in usable and p.name not in seen_set),
         None,
     )
     return {
@@ -196,9 +198,7 @@ def parse_fits_spec(text: str) -> dict[str, bool]:
     return out
 
 
-def _per_name(
-    value: Mapping[str, Any] | float | bool | None, name: str
-) -> Any:
+def _per_name(value: Mapping[str, Any] | float | bool | None, name: str) -> Any:
     if isinstance(value, Mapping):
         return value.get(name)
     return value
@@ -335,9 +335,7 @@ class ClockSampler:
             self._stop.wait(self._interval_s)
 
     def __enter__(self) -> ClockSampler:
-        handle = tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".csv", delete=False
-        )
+        handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".csv", delete=False)
         handle.close()
         self._path = Path(handle.name)
         self._thread = threading.Thread(target=self._poll, daemon=True)

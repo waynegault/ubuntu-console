@@ -566,23 +566,33 @@ def test_ctx_that_kv_affords_bounds_the_ceiling_by_what_the_KV_can_hold() -> Non
     START_CTX x mult, never from the budget, so the row could not be held on the card and
     CERTIFIED 6.06 tps.  Its own empty-cache probe at 30,720 read 49.41.
 
+    The expected values come from the CRITERION — the largest multiple of 512 whose KV cost,
+    priced as ``per_1k * ctx / 1024`` MiB (the unit ``__kv_mb_per_1k`` computes in), does not
+    exceed the budget — not from whatever the function happens to return.  The docstring above
+    is itself the witness for that unit: "30,720, at 1,781 MiB" is 59.36 x 30720 / 1024 = 1,780.8.
+    The two pins moved from 30,720/61,952 when the divisor was corrected from 1000 to 1024
+    tokens (2026-12-23); under the 1000 divisor the ceiling was 2.4 % low and, on a Dell row,
+    clamped 65,536 -> 64,000 while printing a need that already fit the budget.
+
     What each assertion would catch:
 
-    * 30,720 for (1840, 59.36): the run's own two figures.  A regression that stops pricing
-      the budget returns 0 and no longer caps anything.
+    * 31,232 for (1840, 59.36): the largest 512-step that fits — it costs 1,810.5 MiB, and the
+      next step, 31,744, costs 1,840.2 and does not.  A regression that stops pricing the budget
+      returns 0 and no longer caps anything.
     * that 61,440 needs more than the budget: the arithmetic fact the clamp exists for, so a
       later "just round up" cannot silently re-admit the ctx that certified 6 tps.
-    * 61,952 for the q4_0 geometry: the bound follows the quant actually in use rather than a
+    * 62,976 for the q4_0 geometry: the bound follows the quant actually in use rather than a
       single figure — q4_0 halves the cost, so the same budget affords twice the window.
     * 0 when either figure cannot be read: unpriced must stay unpriced, not become a guess.
     """
-    assert ctx_that_kv_affords("1840", "59.36", "512") == 30720
+    assert ctx_that_kv_affords("1840", "59.36", "512") == 31232
+    assert 59.36 * 31232 / 1024 <= 1840 < 59.36 * 31744 / 1024
 
     budget_mib = 1840
     needed_at_61440 = 59.36 * 61440 / 1024
     assert needed_at_61440 > budget_mib, "the clamp exists because 61,440 does not fit"
 
-    assert ctx_that_kv_affords("1840", "29.68", "512") == 61952
+    assert ctx_that_kv_affords("1840", "29.68", "512") == 62976
     assert ctx_that_kv_affords("", "59.36") == 0
     assert ctx_that_kv_affords("1840", "") == 0
     assert ctx_that_kv_affords("0", "59.36") == 0

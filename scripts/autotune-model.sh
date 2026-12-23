@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 271
+# Module Version: 272
+#   v272 (2026-12-23): the ctx clamp's unit and its budget now agree with the figures it
+#     quotes.  `sizing.ctx_that_kv_affords` divided by 1000 while `__kv_mb_per_1k` prices MiB
+#     per 1024 tokens and this clip message multiplied by /1024 — so row 17 (Dell) printed
+#     "needs 1221 MiB at the old ceiling against a 1253 MiB budget" (1221 fits 1253) while
+#     clamping 65,536 -> 64,000, and at 19.08 MiB/1k the 1,224 MiB marginal budget really does
+#     afford 65,536 (1221 MiB).  The ceiling was 2.4 % low and the sentence contradicted itself.
+#     The message also now names the MARGINAL budget the comparison uses, not the raw one.
 #   v271 (2026-12-22): killed depth-confirm advisory names the
 #     depth-confirm-resume route from the pending record instead of
 #     re-running autotune to re-probe.
@@ -2616,11 +2623,16 @@ __autotune_clamp_ctx_by_kv() {
     ceil=$(__autotune_ctx_by_kv "$_budget" \
         "${__LLM_AUTOTUNE_KV_MB_PER_1K:-}") || ceil=""
     if [[ "$ceil" =~ ^[0-9]+$ ]] && (( ceil > 0 )) && (( max > ceil )); then
+        # NAME THE BUDGET THE DECISION USED (v272).  The comparison runs against `_budget`
+        # (the raw KV budget less the fixed SWA term); the message printed the RAW figure, so a
+        # Dell row read "needs 1221 MiB at the old ceiling against a 1253 MiB budget" — 1221
+        # fits 1253, so the sentence argued against its own clamp.  1221 against the 1224 MiB
+        # marginal budget is the arithmetic that actually fired.
         need=$(awk -v k="${__LLM_AUTOTUNE_KV_MB_PER_1K}" -v c="$max" 'BEGIN{printf "%d", k*c/1024}')
         printf '  ctx ceiling: %s -> %s — the KV cache needs %s MiB at the old ceiling' \
             "$(fmt "$max")" "$(fmt "$ceil")" "$need" >&2
-        printf ' against a %s MiB budget, so the row would run off the card (v233)\n' \
-            "${__LLM_AUTOTUNE_KV_BUDGET_MB}" >&2
+        printf ' against a %s MiB marginal budget, so the row would run off the card (v233)\n' \
+            "$_budget" >&2
         max=$ceil
         (( start > max )) && start=$max
         (( min > max )) && min=$max

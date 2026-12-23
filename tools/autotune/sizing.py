@@ -91,7 +91,16 @@ def ctx_that_kv_affords(budget_mb: str, mb_per_1k: str, quantum: str = "512") ->
 
     The arithmetic the preflight already does, applied to the ceiling as well:
 
-        ctx = floor(budget_mb / mb_per_1k * 1000 / quantum) * quantum
+        ctx = floor(budget_mb / mb_per_1k * 1024 / quantum) * quantum
+
+    ONE TOKEN UNIT (2026-12-23, Dell `model autotune 17`).  The divisor here was 1000 while
+    ``__kv_mb_per_1k`` (11b) prices its figure as ``bytes/token * 1024 / 1048576`` — i.e. MiB
+    per **1024** tokens — and the clip message in ``autotune-model.sh`` already multiplied a
+    context by ``/1024`` to report the same need.  Two units in one decision made the ceiling
+    2.4 % too low AND the message contradict itself: row 17 printed "the KV cache needs 1221 MiB
+    at the old ceiling against a 1253 MiB budget" (1221 < 1253, so it reads as fitting) while
+    clamping 65,536 -> 64,000 — and at 19.08 MiB/1k with a 1,224 MiB marginal budget, 65,536
+    genuinely fits (1221 MiB).  Measured: the row lost 1,536 ctx to a unit mismatch.
 
     Returns ``0`` when either figure is missing or non-positive, which the caller reads as
     "cannot price it" and then leaves the ceiling alone rather than guessing one.
@@ -104,7 +113,7 @@ def ctx_that_kv_affords(budget_mb: str, mb_per_1k: str, quantum: str = "512") ->
         return 0
     if budget <= 0 or per_1k <= 0:
         return 0
-    return int(budget / per_1k * 1000.0 / q) * q
+    return int(budget / per_1k * 1024.0 / q) * q
 
 
 def reasoning_flags(row_file: str, row_arch: str = "", env_override: str = "") -> list[str]:
