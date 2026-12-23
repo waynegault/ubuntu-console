@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 274
+# Module Version: 275
+#   v275 (2026-12-23): reuse the live server across same-parameter probes.
+#     Measured 2026-12-23 row 2 (67.1G, ctx 246,784): 11 launches, most of
+#     2h45 was 9-14 min reloads — every phase stopped the server and the
+#     next phase relaunched IDENTICAL parameters (certification, TTFT,
+#     recheck).  bench_once/bench_once_multi/ttft_probe now record the
+#     live server (pid + full launch signature) and reuse it when the
+#     signature matches exactly and health answers: no cleanup_gpu, no
+#     reload, no CUDA cycle charged for a launch that did not happen.
+#     Any parameter difference, a dead/unhealthy server, a failed probe,
+#     or LLM_AUTOTUNE_REUSE_SERVER=0 forces the old stop+spawn path.
+#     Certification meaning is unchanged: filled-cache payload, spread and
+#     clamp checks run exactly as before, on a server at the same filled
+#     depth; the exit trap stops the live server BEFORE restoring lanes.
+#     SIGINT/SIGTERM now exit through that trap (130/143) instead of
+#     killing the shell wherever it stood.  Falsifiers in
+#     tests/unit/116-stop-and-fix.bats.
 #   v274 (2026-12-23): merged P1 locking + P2 guards. _bump_cuda_cycle delegates to the shared
 #     _tac_cuda_cycle_bump (bin/_tac-lib-gpu.sh): flock + tmp-rename, so a
 #     bench launch charging the same ledger (11e v241) cannot lose or tear
@@ -1604,6 +1620,11 @@ __autotune_write_result() {
 # __autotune_exit_trap — one EXIT path for the lane hold AND the result file.  It
 __autotune_exit_trap() {
     local _rc=$?
+    # Stop a reused/live probe server BEFORE restoring lanes: restoring a
+    # tenant beside it would co-load two large models (v275).
+    if declare -f __autotune_live_stop >/dev/null; then
+        __autotune_live_stop
+    fi
     if [[ -n "${_TAC_SUSPEND_HELD:-}" ]] && declare -f _tac_suspend_release &>/dev/null; then
         # swallow-ok: release is owner-checked and idempotent; a failed release leaves a marker the reader treats as NOT HELD
         _tac_suspend_release "${_LANE_SUSPEND:-}" 2>/dev/null || true
@@ -1625,7 +1646,7 @@ __autotune_exit_trap() {
         "/tmp/at-fa-$$" "/tmp/at-batch-win-$$" "/tmp/at-warm-cold-$$" "/tmp/at-warm-notes-$$"
         "/tmp/at-probe-$$.json" "/tmp/at-save-$$.json"
         "$_AT_LAST_READY_FILE" "$_AT_LOADED_SIGS_FILE" "$_AT_PHASE_FILE" "$_CUDA_STALL_SIG_FILE"
-        "/tmp/at-spread-vals-$$"
+        "/tmp/at-spread-vals-$$" "/tmp/at-live-server-$$"
     )
     # swallow-ok: temp per-run state cleanup is best-effort
     rm -f "${_at_tmp_clean[@]}" 2>/dev/null || true
@@ -1892,6 +1913,8 @@ if [[ -z "${_TAC_SUSPEND_HELD:-}" ]] && declare -f _tac_suspend_acquire &>/dev/n
 fi
 # ONE exit handler, installed on every path: it releases the lane hold when this run
 trap '__autotune_exit_trap' EXIT
+trap 'exit 130' INT   # 130 = 128+SIGINT; EXIT trap restores lanes
+trap 'exit 143' TERM  # 143 = 128+SIGTERM; EXIT trap restores lanes
 if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" && -z "${TAC_TEST_TMPDIR:-}" ]]; then
     # The OpenClaw gateway's local embedding workers each hold ~430 MiB VRAM
     # swallow-ok: no running embedding workers or already exited
@@ -4910,8 +4933,6 @@ __autotune_task_quality_check() {
         __autotune_quality_error "task-quality checker is missing: $_quality_checker"
         return 1
     fi
-    cleanup_gpu >&2 || { __autotune_quality_error "could not clear the GPU for task-quality checks"; return 1; }
-
     local _saved_spec_type="${BENCH_SPEC_TYPE:-off}"
     local _saved_spec_n_max="${BENCH_SPEC_N_MAX:-}"
     local _saved_draft_model="${BENCH_SPEC_DRAFT_MODEL:-}"
@@ -4922,6 +4943,19 @@ __autotune_task_quality_check() {
     BENCH_SPEC_DRAFT_MODEL="${WIN_SPEC_DRAFT_PATH:-${WIN_SPEC_DRAFT_MODEL:-}}"
     BENCH_SPEC_NGL="${WIN_SPEC_NGL:-}"
     BENCH_SPEC_SAMPLING="${WIN_SPEC_SAMPLING:-}"
+    local _q_ngl="${WIN_NGL:-${BENCH_NGL:-999}}" _q_fit="${_BENCH_FIT_MODE:-off}"
+    [[ "$_q_ngl" == "auto" ]] && _q_fit="on"
+    local _q_sig
+    _q_sig=$(__autotune_live_signature bench "$BEST_CTX" "$BEST_B" "$BEST_U" \
+        "$EFFECTIVE_MMAP" "$_q_ngl" "$WIN_KVK" "$WIN_KVV" "$_q_fit" "${BENCH_PARALLEL:-1}")
+    local _q_reused=0
+    if __autotune_live_reusable bench "$_q_sig"; then
+        _q_reused=1
+    else
+        __autotune_live_forget
+        cleanup_gpu >&2 || { __autotune_quality_error "could not clear the GPU for task-quality checks"; return 1; }
+    fi
+    if (( _q_reused == 0 )); then
     if ! _bench_spawn "$BEST_CTX" "$BEST_B" "$BEST_U" "$EFFECTIVE_MMAP" \
         "$WIN_NGL" "$WIN_KVK" "$WIN_KVV"; then
         _bench_stop "$_BENCH_PID"
@@ -4934,6 +4968,8 @@ __autotune_task_quality_check() {
         return 1
     fi
 
+    __autotune_live_record "$_q_sig"
+    fi
     local _qworkload _qprompt _quality_failed=0 _qout="" _qrc=0
     local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
     _r="${_r:-$PWD}"
@@ -4963,7 +4999,9 @@ __autotune_task_quality_check() {
         echo "  $_qout"
     done
 
-    _bench_stop "$_BENCH_PID"
+    if (( _quality_failed != 0 )); then
+        _bench_stop "$_BENCH_PID"; __autotune_live_forget
+    fi
     BENCH_SPEC_TYPE="$_saved_spec_type"
     BENCH_SPEC_N_MAX="$_saved_spec_n_max"
     BENCH_SPEC_DRAFT_MODEL="$_saved_draft_model"
@@ -4992,32 +5030,128 @@ _bench_log_vram_after_clear() {
 }
 
 # bench_once — start server, run one benchmark, return decode TPS on stdout.
+# --- Live-server reuse (v275) -------------------------------------------------
+# A probe that succeeds leaves its server up, recorded as pid<TAB>signature<TAB>log<TAB>fa (signature itself contains |)
+# in /tmp/at-live-server-$$ ($$ is the parent pid inside $(...) subshells, so
+# the record survives the capture that bench_ctx runs under).  The next probe
+# reuses it ONLY on an exact signature match with health answering.
+# __autotune_live_signature — full launch identity for reuse matching.
+__autotune_live_signature() {
+    # <kind> <ctx> <batch> <ubatch> <mmap> <ngl> <kv_k> <kv_v> <fit> <parallel>
+    local _kind="$1" _spec_type="" _spec_n="" _spec_draft="" _spec_ngl="" _spec_sampling=""
+    if [[ "$_kind" == "ttft" ]]; then
+        _spec_type="${WIN_SPEC_TYPE:-}"; _spec_n="${WIN_SPEC_N_MAX:-}"
+        _spec_draft="${WIN_SPEC_DRAFT_PATH:-}"; _spec_ngl="${WIN_SPEC_NGL:-}"
+        _spec_sampling="${WIN_SPEC_SAMPLING:-}"
+    else
+        _spec_type="${BENCH_SPEC_TYPE:-}"; _spec_n="${BENCH_SPEC_N_MAX:-}"
+        _spec_draft="${BENCH_SPEC_DRAFT_MODEL:-}"; _spec_ngl="${BENCH_SPEC_NGL:-}"
+        _spec_sampling="${BENCH_SPEC_SAMPLING:-}"
+    fi
+    # Draft-spec argv differs in detail between the bench and TTFT launchers
+    # (backend-sampling arms), so a draft server is only reused by its own kind.
+    local _spec_kind="shared"
+    [[ "$_spec_type" == draft-* ]] && _spec_kind="$_kind"
+    printf '%s|%s|%s|%s|%s|%s|%s/%s|fit=%s|par=%s|thr=%s|engram=%s|spec=%s,%s,%s,%s,%s,%s|moe=%s|mmproj=%s|reason=%s|arch=%s\n' \
+        "${MODEL_PATH:-}" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" \
+        "${TUNE_THREADS:-}" "${BENCH_ENGRAM:-on}" \
+        "$_spec_kind" "$_spec_type" "$_spec_n" "$_spec_draft" "$_spec_ngl" "$_spec_sampling" \
+        "${BENCH_MOE_FLAG[*]:-}" "${BENCH_MMPROJ_FLAG[*]:-}" \
+        "${LLAMA_REASONING_BUDGET:-}" "${_arch:-}"
+}
+
+# __autotune_live_reusable — exact-match + health gate for reuse.
+__autotune_live_reusable() {
+    # <kind> <signature> — 0 and _BENCH_PID/_BENCH_LOG set when reuse is exact.
+    [[ "${LLM_AUTOTUNE_REUSE_SERVER:-1}" != "0" ]] || return 1
+    [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] || return 1
+    local _f="/tmp/at-live-server-$$" _pid="" _sig="" _log="" _fa=""
+    [[ -r "$_f" ]] || return 1
+    IFS=$'\t' read -r _pid _sig _log _fa < "$_f" || return 1
+    [[ "$_pid" =~ ^[0-9]+$ && "$_sig" == "$2" ]] || return 1
+    # A flash-attn-off fallback server is not the argv TTFT would launch.
+    if [[ "$1" == "ttft" && "$_fa" == "off" ]]; then return 1; fi
+    # swallow-ok: a dead recorded pid is simply not reusable
+    kill -0 "$_pid" 2>/dev/null || return 1
+    local _port="${AUTOTUNE_PORT:-18082}"
+    # swallow-ok: an unhealthy recorded server is simply not reusable
+    curl -sS --max-time 2 "http://127.0.0.1:${_port}/health" 2>/dev/null \
+        | grep -q '"status":"ok"' || return 1
+    _BENCH_PID="$_pid"; _BENCH_LOG="$_log"
+    _BENCH_HEALTH_URL="http://127.0.0.1:${_port}"
+    warn "  reusing live server pid ${_pid} (identical launch parameters — no reload, no cycle charged)"
+    return 0
+}
+
+# __autotune_live_record — persist the live server identity.
+__autotune_live_record() {
+    # <signature> — record _BENCH_PID/_BENCH_LOG as the live server.
+    [[ "${LLM_AUTOTUNE_REUSE_SERVER:-1}" != "0" ]] || return 0
+    [[ "${_BENCH_PID:-}" =~ ^[0-9]+$ ]] || return 0
+    local _fa="${_LIVE_FA:-on}"
+    if [[ -z "${_LIVE_FA:-}" && -r "/tmp/at-fa-$$" ]]; then
+        _fa=$(< "/tmp/at-fa-$$")
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$_BENCH_PID" "$1" "${_BENCH_LOG:-}" "$_fa" \
+        > "/tmp/at-live-server-$$"
+}
+
+# __autotune_live_forget — drop the live record (server stopped/cleaned).
+__autotune_live_forget() { rm -f "/tmp/at-live-server-$$"; }
+
+# __autotune_live_stop — stop the recorded live server, if any.
+__autotune_live_stop() {
+    local _f="/tmp/at-live-server-$$" _pid=""
+    if [[ -r "$_f" ]]; then
+        IFS=$'\t' read -r _pid _ < "$_f" || _pid=""
+        if [[ "$_pid" =~ ^[0-9]+$ ]] && declare -f _bench_stop >/dev/null; then
+            _bench_stop "$_pid"
+        fi
+    fi
+    rm -f "$_f"
+}
+
+
 bench_once() {
     local c="$1" b="$2" u="$3" mmap_mode="${4:-auto}" override_ngl="${5:-}"
     local mode="${6:-quick}" kv_k="${7:-q8_0}" kv_v="${8:-q8_0}"
     local tag="/tmp/at-vram-${MODEL}-${c}"
 
     _BENCH_FAIL_TYPE=""  # global: "load_fail" or "oom"; reset before each bench
-    cleanup_gpu >&2 || { echo "0|0|oom" > "/tmp/at-metrics-$$"; echo ""; return 1; }
-
-    _bench_log_vram_after_clear "$tag"
-
+    local _eff_ngl="${override_ngl:-${BENCH_NGL:-999}}" _fit="${_BENCH_FIT_MODE:-off}"
+    [[ "$_eff_ngl" == "auto" ]] && _fit="on"
+    local _live_sig
+    _live_sig=$(__autotune_live_signature bench "$c" "$b" "$u" "$mmap_mode" \
+        "$_eff_ngl" "$kv_k" "$kv_v" "$_fit" "${BENCH_PARALLEL:-1}")
     local pf_info; pf_info=$(_bench_resolve_payload "$c" "$mode")
     local payload_file bench_timeout
     IFS='|' read -r payload_file bench_timeout <<< "$pf_info"
-
-    _bench_spawn "$c" "$b" "$u" "$mmap_mode" "$override_ngl" "$kv_k" "$kv_v" || {
-        _bench_stop "$_BENCH_PID"
-        echo ""; return 1
-    }
+    if ! __autotune_live_reusable bench "$_live_sig"; then
+        __autotune_live_forget
+        cleanup_gpu >&2 || { echo "0|0|oom" > "/tmp/at-metrics-$$"; echo ""; return 1; }
+        _bench_log_vram_after_clear "$tag"
+        _bench_spawn "$c" "$b" "$u" "$mmap_mode" "$override_ngl" "$kv_k" "$kv_v" || {
+            _bench_stop "$_BENCH_PID"
+            echo ""; return 1
+        }
+        # Record with post-remedy ngl/fit: a remedy relaunch changed the argv.
+        _eff_ngl="${BENCH_NGL:-$_eff_ngl}"
+        [[ "$_eff_ngl" == "auto" ]] && _fit="on"
+        _live_sig=$(__autotune_live_signature bench "$c" "$b" "$u" "$mmap_mode" \
+            "$_eff_ngl" "$kv_k" "$kv_v" "$_fit" "${BENCH_PARALLEL:-1}")
+        __autotune_live_record "$_live_sig"
+    fi
 
     local tps; tps=$(_bench_request_once "$mode" "$payload_file" "$bench_timeout") || tps=""
     if [[ -z "$tps" ]] && declare -f __autotune_oom_evidence >/dev/null \
         && __autotune_oom_evidence "${_BENCH_LOG:-}" "${_BENCH_PID:-}"; then
         declare -f _tac_dxg_record_oom_refusal >/dev/null && _tac_dxg_record_oom_refusal
     fi
-    _bench_stop "$_BENCH_PID"
-    [[ -n "$tps" ]] || { echo ""; return 1; }
+    if [[ -z "$tps" ]]; then
+        # A failed probe's server is never reused.
+        _bench_stop "$_BENCH_PID"; __autotune_live_forget
+        echo ""; return 1
+    fi
     declare -f _tac_dxg_record_model_served >/dev/null && _tac_dxg_record_model_served
     echo "$tps"
     return 0
@@ -5132,22 +5266,32 @@ bench_once_multi() {
     # certification descend past rows that were never tested and report a memory verdict
     # about a port that was still held (T-JARVIS-120). The type travels, so the caller's
     # message and the metrics file both name the real cause.
-    if ! cleanup_gpu >&2; then
-        _BENCH_FAIL_TYPE="cleanup_failed"
-        echo "0|0|cleanup_failed" > "/tmp/at-metrics-$$"
-        echo ""; return 1
-    fi
-
-    _bench_log_vram_after_clear "$tag"
-
+    local _eff_ngl="${override_ngl:-${BENCH_NGL:-999}}" _fit="${_BENCH_FIT_MODE:-off}"
+    [[ "$_eff_ngl" == "auto" ]] && _fit="on"
+    local _live_sig
+    _live_sig=$(__autotune_live_signature bench "$c" "$b" "$u" "$mmap_mode" \
+        "$_eff_ngl" "$kv_k" "$kv_v" "$_fit" "${BENCH_PARALLEL:-1}")
     local pf_info; pf_info=$(_bench_resolve_payload "$c" "$mode")
     local payload_file bench_timeout
     IFS='|' read -r payload_file bench_timeout <<< "$pf_info"
-
-    _bench_spawn "$c" "$b" "$u" "$mmap_mode" "$override_ngl" "$kv_k" "$kv_v" || {
-        _bench_stop "$_BENCH_PID"
-        echo ""; return 1
-    }
+    if ! __autotune_live_reusable bench "$_live_sig"; then
+        __autotune_live_forget
+        if ! cleanup_gpu >&2; then
+            _BENCH_FAIL_TYPE="cleanup_failed"
+            echo "0|0|cleanup_failed" > "/tmp/at-metrics-$$"
+            echo ""; return 1
+        fi
+        _bench_log_vram_after_clear "$tag"
+        _bench_spawn "$c" "$b" "$u" "$mmap_mode" "$override_ngl" "$kv_k" "$kv_v" || {
+            _bench_stop "$_BENCH_PID"
+            echo ""; return 1
+        }
+        _eff_ngl="${BENCH_NGL:-$_eff_ngl}"
+        [[ "$_eff_ngl" == "auto" ]] && _fit="on"
+        _live_sig=$(__autotune_live_signature bench "$c" "$b" "$u" "$mmap_mode" \
+            "$_eff_ngl" "$kv_k" "$kv_v" "$_fit" "${BENCH_PARALLEL:-1}")
+        __autotune_live_record "$_live_sig"
+    fi
     _bench_multi_warm_card
 
     local _clk_pid="" _clk_stat=""
@@ -5177,7 +5321,9 @@ bench_once_multi() {
             __autotune_clock_throttle_from_samples "/tmp/at-clock-raw-$$" > "/tmp/at-throttle-$$"
         fi
     fi
-    _bench_stop "$_BENCH_PID"
+    if [[ ${#vals[@]} -eq 0 ]]; then
+        _bench_stop "$_BENCH_PID"; __autotune_live_forget
+    fi
     # Restore the cold sample's metrics (decode|prefill|accept...) for the callers.
     [[ -n "$_cold_metrics" ]] && printf '%s\n' "$_cold_metrics" > "/tmp/at-metrics-$$"
 
@@ -7878,7 +8024,18 @@ ttft_probe() {
         warn "  ttft probe ${1} at ctx=$(fmt "$c")${_cls:+ — class ${_cls}} — see /tmp/at-ttft-${MODEL}-c${c}.log"
     }
 
-    cleanup_gpu >&2 || { echo ""; return 1; }
+    local _live_sig
+    _live_sig=$(__autotune_live_signature ttft "$c" "$b" "$u" "$mmap_mode" \
+        "$effective_ngl" "$kv_k" "$kv_v" "off" "1")
+    local _ttft_reused=0
+    if __autotune_live_reusable ttft "$_live_sig"; then
+        _ttft_reused=1
+        pid="$_BENCH_PID"
+        _BENCH_LAUNCH_READY=1
+    else
+        __autotune_live_forget
+        cleanup_gpu >&2 || { echo ""; return 1; }
+    fi
 
     # build 10955 removed --no-mmap; an array (not a string) so the two words
     # stay two argv entries and shellcheck's SC2086 stays quiet.
@@ -7971,6 +8128,7 @@ ttft_probe() {
         done
         return 1
     }
+    if (( _ttft_reused == 0 )); then
     _launch_ttft_server || {
         if [[ $flash_attn == "on" ]]; then
             _bench_stop "$pid"
@@ -7992,7 +8150,11 @@ ttft_probe() {
         # real class (load_fail, loader_crash_unknown) with a later guess.
         echo "0|0|window_timeout" > "/tmp/at-ttft-metrics-$$"
         _ttft_witness "timed out"
+        __autotune_live_forget
         echo ""; return 1
+    fi
+    _BENCH_PID="$pid"; _BENCH_LOG="/tmp/at-ttft-${MODEL}-c${c}.log"
+    _LIVE_FA="$flash_attn" __autotune_live_record "$_live_sig"
     fi
 
     # Pre-flight: one real completion confirms the slot is actually serving
@@ -8006,11 +8168,11 @@ ttft_probe() {
         fi
         # swallow-ok: exited pid aborts pre-flight wait on server death
         kill -0 "$pid" 2>/dev/null \
-            || { _ttft_witness "died during the pre-flight"; echo ""; return 1; }
+            || { _ttft_witness "died during the pre-flight"; __autotune_live_forget; echo ""; return 1; }
         sleep 1; pf_w=$((pf_w + 1))
     done
     if [[ $pf_ok -ne 1 ]]; then
-        _bench_stop "$pid"
+        _bench_stop "$pid"; __autotune_live_forget
         _ttft_witness "failed the pre-flight completion"
         echo ""; return 1
     fi
@@ -8042,8 +8204,8 @@ ttft_probe() {
         --timeout 1200)
     local _tt_rc=$?
     local end_ns; end_ns=$(date +%s%N)
-    _bench_stop "$pid"
     if [[ $_tt_rc -ne 0 ]] || [[ -z "$parsed" ]]; then
+        _bench_stop "$pid"; __autotune_live_forget
         # A request/stream failure (HTTP 400, connection reset, etc.) is NOT
         _ttft_witness "failed"
         return 1
@@ -8187,6 +8349,7 @@ _autotune_failure_report() {
     fi
 }
 
+__autotune_live_forget
 cleanup_gpu 3 >/dev/null 2>&1 || { echo "ERROR: cleanup_gpu failed after 3 retries — port ${AUTOTUNE_PORT:-18082} still bound" >&2; exit 1; }
 echo ""
 

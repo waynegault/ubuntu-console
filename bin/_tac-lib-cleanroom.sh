@@ -6,7 +6,13 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 10
+# Module Version: 11
+#   v11 (2026-12-23): restore health wait defaults to 240s (was 90s).
+#     Measured 2026-12-23: the Qwen4-35B chat tenant needed ~110s to load
+#     after a bench stop, so the 90s bound released watchdogs against a
+#     still-loading tenant and logged a health failure that was only a
+#     slow load.  240s covers large-tenant loads; the wait is still
+#     bounded and TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S still tunes it.
 #   v10 (2026-12-23): restore holds the watchdogs until tenants are back
 #     AND healthy, releasing them last. Measured 12:56:35 GMT on the Dell
 #     (model bench --no-eval 1 smoke): restore released llama-watchdog.timer
@@ -412,10 +418,10 @@ _tac_cleanroom_tenant_port() {
 # loading, and that loading is exactly the GPU activity the watchdog mistook for a
 # foreign workload (2026-12-23 12:56:35). Probe /health on the unit's own port when
 # it declares one, else fall back to is-active. Bounded by
-# TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S (default 90) so a tenant that never comes
+# TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S (default 240) so a tenant that never comes
 # up cannot hold the watchdogs down forever; the caller releases them either way.
 _tac_cleanroom_tenant_healthy() {
-    local _unit="$1" _port _timeout="${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-90}"
+    local _unit="$1" _port _timeout="${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-240}"
     [[ "$_timeout" =~ ^[0-9]+$ ]] || _timeout=90
     _port="$(_tac_cleanroom_tenant_port "$_unit")"
     local _deadline=$(( SECONDS + _timeout ))
@@ -446,7 +452,7 @@ _tac_cleanroom_tenant_health_report() {
     else
         _tac_cleanroom_warn \
             "clean-room: tenant $1 did not pass health within" \
-            "${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-90}s - releasing watchdogs anyway"
+            "${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-240}s - releasing watchdogs anyway"
     fi
 }
 

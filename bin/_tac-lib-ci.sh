@@ -6,7 +6,16 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 24
+# Module Version: 25
+#   v25 (2026-12-23): the [w] wait is BOUNDED SHORT by default (600s, was
+#     3600s) and heartbeats.  Measured 2026-12-23: bench waited the full
+#     3600s, refused rc=7 having measured nothing, was relaunched by hand,
+#     then waited a further 3060s — 111 minutes of gate, zero rows.  An
+#     hour-long silent wait that ends in refusal is the worst arm: it burns
+#     the operator's window AND the heavy-job/power holds, then still needs
+#     a relaunch.  600s covers a finishing job; a longer deliberate wait is
+#     still available by naming TAC_CI_WAIT_SECONDS explicitly.  The banner
+#     also quoted a 300s poll the code never used (actual 30s) — fixed.
 #   v24 (2026-12-22): STUB_CI_WORKERS_FILE — the STUB_CI_WORKERS seam, but REREAD on
 #     every call, so a case can prove that a bounded wait ends the moment the queue
 #     clears.  A fixed variable cannot change mid-run, and the wait's early-exit arm
@@ -903,7 +912,7 @@ _tac_ci_cancel_settle() {
 # _tac_ci_wait_idle — poll the ONE in-flight predicate until CI clears, or give up.
 # Returns 0 cleared, 1 still busy when the budget ran out (nothing was measured).
 _tac_ci_wait_idle() {
-    local _max="${TAC_CI_WAIT_SECONDS:-3600}" _poll="${TAC_CI_POLL_SECONDS:-30}"
+    local _max="${TAC_CI_WAIT_SECONDS:-600}" _poll="${TAC_CI_POLL_SECONDS:-30}"
     local _waited=0 _step=0
     [[ "$_max" =~ ^[0-9]+$ ]] || _max=300
     [[ "$_poll" =~ ^[0-9]+$ ]] || _poll=15
@@ -914,13 +923,22 @@ _tac_ci_wait_idle() {
         if (( _waited >= _max ))
         then
             _tac_cleanroom_warn \
-                "=== CI is STILL in flight after ${_waited}s — REFUSING; nothing was measured"
+                "=== CI is STILL in flight after ${_waited}s — REFUSING; nothing was measured." \
+                "Re-run when CI is idle, or set TAC_CI_WAIT_SECONDS=<seconds> for a" \
+                "deliberately longer wait (the default bound is 600s)."
             return 1
         fi
         _step=$_poll
         (( _step > _max - _waited )) && _step=$(( _max - _waited ))
         sleep "$_step"
         _waited=$(( _waited + _step ))
+        # Heartbeat: a wait with no output reads as a hang (2026-12-23: the
+        # operator could not tell gate-wait from measurement for 111 min).
+        if (( _waited > 0 && _waited % 60 == 0 && _waited < _max ))
+        then
+            _tac_cleanroom_msg \
+                "=== still waiting for CI: ${_waited}s elapsed, $(( _max - _waited ))s of bound left"
+        fi
     done
     _tac_cleanroom_msg "=== CI runner idle after ${_waited}s — proceeding"
     return 0
@@ -969,14 +987,14 @@ _tac_ci_gate_ask() {
         _tac_cleanroom_warn \
             "    [c] REFUSED while runs are queued — a cancel would be undone by the next one"
         _tac_cleanroom_warn \
-            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-3600}s for CI to fall idle," \
-            "polling every ${TAC_CI_POLL_SECONDS:-300}s (DEFAULT)"
+            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-600}s for CI to fall idle," \
+            "polling every ${TAC_CI_POLL_SECONDS:-30}s (DEFAULT)"
         _tac_cleanroom_warn "    [r] refuse — nothing measured, nothing changed"
     else
         _tac_cleanroom_warn "    [c] cancel the running CI job(s) and continue"
         _tac_cleanroom_warn \
-            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-3600}s for CI to finish," \
-            "polling every ${TAC_CI_POLL_SECONDS:-300}s"
+            "    [w] wait up to ${TAC_CI_WAIT_SECONDS:-600}s for CI to finish," \
+            "polling every ${TAC_CI_POLL_SECONDS:-30}s"
         _tac_cleanroom_warn "    [r] refuse — nothing measured, nothing changed (DEFAULT)"
     fi
     if [[ "$_prompt_tty" == "/dev/tty" ]]; then
@@ -1047,6 +1065,7 @@ _tac_ci_drain_cancelled() {
 # 7 to refuse: no controlling terminal, the answer "r", a spent wait, a cancel that could not
 # clear the box, or — with runs QUEUED behind the running job — the answer "c", because the
 # next queued run takes the runner (v11).
+# The [w] bound defaults to 600s (v25); TAC_CI_WAIT_SECONDS names a longer one.
 # The choice is ASKED, never taken — cancelling someone's job is theirs to say.  The DEFAULT
 # when the prompt times out is "r", and "w" when runs are queued (v11), which never measures
 # beside CI either way.  TAC_CI_GATE_CHOICE=c|w|r answers without a terminal (scripted use

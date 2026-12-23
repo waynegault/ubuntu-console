@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 23
+# Module Version: 24
+#   v24 (2026-12-23): SIGINT/SIGTERM actually stops the sweep.  The trap
+#     ran cleanup (clean-room restored, lanes back) and `return 143`
+#     returned only from the interrupted helper, so the row loop carried
+#     on to the NEXT row and re-entered the clean-room — measured live
+#     2026-12-23: TERM during row 2, cleanup restored production, then
+#     row 3 autotune started and stopped the chat tenant again.
+#     __bench_signal_rc was set but never read.  Now checked after the CI
+#     gate, at the top of every row, and at row end; the sweep halts and
+#     returns 130/143.  Falsifier in tests/unit/116-stop-and-fix.bats.
 #   v23 (2026-12-23): P2 fail-closed eval + clock note.  An unanswered
 #     /v1/models no longer falls back to the file name (which passed the
 #     identity guard by construction): the eval is skipped and named.
@@ -904,6 +913,11 @@ function __model_bench() {
         __bench_cleanup
         return 7   # 7 = CI in flight; nothing was measured
     fi
+    if (( __bench_signal_rc != 0 ))
+    then
+        __bench_cleanup
+        return "$__bench_signal_rc"   # signalled during the gate wait: stop, do not enter clean-room
+    fi
 
     # swallow-ok: the probe's failure IS the answer: an inactive timer has nothing to stop
     __bench_watchdog_hold _bench_watchdog_was_active "$bench_watchdog_timer"
@@ -1694,6 +1708,14 @@ PYEOF
     local i
     for i in "${!b_num[@]}"
     do
+        if (( __bench_signal_rc != 0 ))
+        then
+            __tac_info "Bench" \
+                "[stopping: signal received (rc=${__bench_signal_rc}) — no further rows]" "$C_Error"
+            _bench_halted=1
+            _bench_halt_rc="$__bench_signal_rc"
+            break
+        fi
         local _prog_total="${#b_num[@]}"
         local _prog_num="$(( i+1 ))"
         printf "\n\n%s── [%s/%s] %s (%s) ──%s\n" "$C_Highlight" "$_prog_num" "$_prog_total" "${b_name[$i]}" "${b_size[$i]}" "$C_Reset"
@@ -2048,6 +2070,14 @@ PYEOF
             sync 2>/dev/null || true
             sleep "$_cooldown_s"
         fi
+        if (( __bench_signal_rc != 0 ))
+        then
+            __tac_info "Bench" \
+                "[stopping: signal received (rc=${__bench_signal_rc}) — no further rows]" "$C_Error"
+            _bench_halted=1
+            _bench_halt_rc="$__bench_signal_rc"
+            break
+        fi
         if (( _bench_clamped ))
         then
             __tac_info "Bench" \
@@ -2177,7 +2207,7 @@ PYEOF
     fi
     __bench_heavy_lock_release
     __bench_restore_traps
-    if (( _bench_halted )) && (( _bench_halt_rc != 3 ))
+    if (( _bench_halted )) && (( _bench_halt_rc != 3 )) && (( __bench_signal_rc == 0 ))
     then
         # An early halt is a failed run, not a completed one: the exit code must say so
         # (a queue that stops itself and returns 0 is the success-message-without-a-write
@@ -2193,6 +2223,10 @@ PYEOF
             "$C_Error"
     fi
     __tac_footer
+    if (( __bench_signal_rc != 0 ))
+    then
+        return "$__bench_signal_rc"   # 130/143: operator stopped the sweep
+    fi
     # Precedence: the adapter halt (3) is a queue-level verdict and
     # outranks a row failure; otherwise the first row failure is
     # preserved over the clamp/halt/save codes that follow it.
