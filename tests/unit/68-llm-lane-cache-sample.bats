@@ -186,6 +186,24 @@ MOCK
         || { echo "a host WITH lanes recorded a no-lanes skip"; return 1; }
 }
 
+@test "sampler: real path — an absent model drive does not kill the sampler silently" {
+    # The intel profile points LLAMA_DRIVE_ROOT at /mnt/m.  On a host without
+    # that mount (the arm64 box, the ARM CI runner) df fails, and under the
+    # sampler's set -euo pipefail the unguarded df assignment in
+    # 01-constants.sh exited the whole script with no output — the two
+    # real-path cases red on ARM, green on the Dell where /mnt/m exists.
+    # Pin the mechanism with an explicitly absent drive so the case is red
+    # on every host pre-fix.
+    unset LLM_LANE_CACHE_SPECS
+    export LLM_HOST_PROFILE=intel-xe-cuda
+    export LLAMA_DRIVE_ROOT="$SANDBOX/no-such-drive"
+    run bash "$SCRIPT" --print
+    [[ "$status" -eq 0 ]] \
+        || { echo "absent model drive killed the sampler: status=$status output=$output"; return 1; }
+    [[ "$output" == *"llama-xe-minicpm5-1b-chat.service"* ]] \
+        || { echo "profile lanes were not read: $output"; return 1; }
+}
+
 @test "sampler: real path — a matched profile with no lanes is a state, not a failure" {
     unset LLM_LANE_CACHE_SPECS
     # A FIXTURE profile, not a real host. This case named `asus-n1n-rtx-spark` as its

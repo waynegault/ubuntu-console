@@ -2,7 +2,13 @@
 # ─── Module: 01-constants ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 78
+# Module Version: 79
+#   v79 (2026-12-23): an unmeasurable model drive no longer kills a set -e
+#     caller.  The df assignment below was unguarded, so under pipefail a
+#     missing LLAMA_DRIVE_ROOT (the intel profile's /mnt/m read on the arm64
+#     box / CI runner) made the assignment fail and set -e exited the sampler
+#     silently, before the fallback the comment promises could run.  Guarded
+#     with the same `|| var=""` idiom the nproc read uses.
 #   v78 (2026-12-22): classified 7 silent swallows.
 #   v77 (2026-12-20): merged parallel branches; both entries below.
 #   v76 (2026-12-20): undeclared-tree fallback tries build/ before build-cuda/,
@@ -420,7 +426,8 @@ if [[ -z "${LLAMA_DRIVE_FALLBACK_BYTES+x}" ]]; then
     declare -ri LLAMA_DRIVE_FALLBACK_BYTES=$((200 * 1024 * 1024 * 1024))
 fi
 # swallow-ok: an unmeasurable df leaves LLAMA_DRIVE_SIZE empty, and the fallback block below supplies LLAMA_DRIVE_FALLBACK_BYTES
-LLAMA_DRIVE_SIZE=$(df -B1 --output=size "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}')
+LLAMA_DRIVE_SIZE=$(df -B1 --output=size "$LLAMA_DRIVE_ROOT" 2>/dev/null | awk 'NR==2{print $1+0}') \
+    || LLAMA_DRIVE_SIZE=""
 if [[ -z "$LLAMA_DRIVE_SIZE" || "$LLAMA_DRIVE_SIZE" == "0" ]]
 then
     LLAMA_DRIVE_SIZE=$LLAMA_DRIVE_FALLBACK_BYTES
