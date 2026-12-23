@@ -44,6 +44,11 @@ SCOPE (say what the number does not cover):
     `invalid` verdict is auditable after the run instead of a bare count; a
     response cut off at max_tokens before any ANSWER line is coded
     `outcome-truncated`, distinct from a model that answered in the wrong shape.
+  * Invalid results are sub-classified where the text proves it:
+    `outcome-invalid-echo` (the prompt echoed back repeatedly) and
+    `outcome-invalid-repetition` (the same line/sentence looped), the
+    base-model failure shape.  Sub-codes are diagnostic only — the outcome
+    stays `invalid` and every count is unchanged.
   * These cases are not factual or legal advice and do not test domain expertise;
     they test whether the model produces the right answer to a small, closed
     question asked in the same shape the console actually uses.
@@ -107,6 +112,11 @@ OUTCOMES = (OUTCOME_CORRECT, OUTCOME_INCORRECT, OUTCOME_ABSTAIN, OUTCOME_INVALID
 # the answer".
 CODE_NO_ANSWER_MARKER = "outcome-no-answer-marker"
 CODE_TRUNCATED = "outcome-truncated"
+# Diagnostic sub-codes for invalid results (extra["invalid_subcode"]).  The
+# outcome and its counts never change; these name WHY nothing was scorable
+# when the response text proves base-model echo/repetition behaviour.
+CODE_INVALID_ECHO = "outcome-invalid-echo"
+CODE_INVALID_REPETITION = "outcome-invalid-repetition"
 CODE_WRONG_TOOL = "wrong-tool"
 CODE_WRONG_ARGUMENT = "wrong-argument"
 
@@ -505,6 +515,36 @@ def _finish_reason(response: Any) -> str:
     return ""
 
 
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def _invalid_subcode(case: Case, text: str) -> str:
+    """Echo/repetition sub-code for an invalid response, or "" if unproven.
+
+    Conservative thresholds, from the Dell MoE capture (prompt echoed
+    verbatim 6+ times; one sentence recycled to truncation): echo needs the
+    whole normalised prompt at least twice, repetition needs one substantial
+    line (>=20 chars) or sentence (>=40 chars) at least three times.  Quoting
+    the question once, or legitimate repeated list formatting, proves
+    neither.  Echo wins when both hold — an echoed prompt is also repeated
+    lines, and echo is the more specific diagnosis.
+    """
+    squashed = _squash(text)
+    prompt = _squash(case.prompt)
+    if len(prompt) >= 40 and squashed.count(prompt) >= 2:
+        return CODE_INVALID_ECHO
+    lines = [_squash(line) for line in text.splitlines()]
+    substantial = [line for line in lines if len(line) >= 20]
+    if substantial and max(substantial.count(line) for line in set(substantial)) >= 3:
+        return CODE_INVALID_REPETITION
+    sentences = [_squash(part) for part in re.split(r"(?<=[.!?])\s+", text)]
+    long_sentences = [part for part in sentences if len(part) >= 40]
+    if long_sentences and max(long_sentences.count(part) for part in set(long_sentences)) >= 3:
+        return CODE_INVALID_REPETITION
+    return ""
+
+
 def score_response(case: Case, response: Any) -> CaseResult:
     """Score one response against one case. Pure: no I/O, no clock, no judge."""
     result = _score_response(case, response)
@@ -517,6 +557,10 @@ def score_response(case: Case, response: Any) -> CaseResult:
     reason = _finish_reason(response)
     if reason:
         result.extra["finish_reason"] = reason
+    if result.outcome == OUTCOME_INVALID and text:
+        subcode = _invalid_subcode(case, text)
+        if subcode:
+            result.extra["invalid_subcode"] = subcode
     return result
 
 
@@ -685,12 +729,16 @@ def summarise(results: list[CaseResult]) -> dict[str, Any]:
     """
     counts = {outcome: 0 for outcome in OUTCOMES}
     code_counts: dict[str, int] = {}
+    invalid_subcodes: dict[str, int] = {}
     by_workload: dict[str, dict[str, Any]] = {}
     by_case_groups: dict[str, list[CaseResult]] = {}
     for result in results:
         counts[result.outcome] = counts.get(result.outcome, 0) + 1
         if result.outcome != OUTCOME_CORRECT:
             code_counts[result.code] = code_counts.get(result.code, 0) + 1
+        subcode = result.extra.get("invalid_subcode")
+        if result.outcome == OUTCOME_INVALID and isinstance(subcode, str) and subcode:
+            invalid_subcodes[subcode] = invalid_subcodes.get(subcode, 0) + 1
         bucket = by_workload.setdefault(result.workload, {"cases": 0, **{outcome: 0 for outcome in OUTCOMES}})
         bucket["cases"] += 1
         bucket[result.outcome] += 1
@@ -702,6 +750,7 @@ def summarise(results: list[CaseResult]) -> dict[str, Any]:
         "unique_cases": len(by_case_groups),
         "counts": counts,
         "code_counts": dict(sorted(code_counts.items())),
+        "invalid_subcodes": dict(sorted(invalid_subcodes.items())),
         "by_workload": by_workload,
         "accuracy": (counts[OUTCOME_CORRECT] / total) if total else None,
         "abstained": counts[OUTCOME_ABSTAIN],
@@ -963,6 +1012,9 @@ def main() -> int:
         if summary["code_counts"]:
             breakdown = ", ".join(f"{code}={count}" for code, count in summary["code_counts"].items())
             print(f"  non-correct codes: {breakdown}")
+        if summary.get("invalid_subcodes"):
+            sub = ", ".join(f"{code}={count}" for code, count in summary["invalid_subcodes"].items())
+            print(f"  invalid sub-codes (diagnostic; invalid total unchanged): {sub}")
         if args.repeat > 1 or summary["flaky_cases"]:
             if summary["flaky_cases"]:
                 flaky_list = ", ".join(summary["flaky_cases"])

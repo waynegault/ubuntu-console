@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 238
+# Module Version: 240
 #   v238 (2026-12-22): mmproj discovery follows the store layout.  The
 #     convention is <model>/<QUANT>/ and a mixed-quant download is refused,
 #     so a VL pair lands in two quant directories (Nemotron 3.5 Super VL:
@@ -3365,13 +3365,14 @@ function __model_list_eval_cell() {
         local _out_filter _out_row
         _out_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
         _out_filter+='(.summary.counts.abstain // 0), (.summary.counts.invalid // 0), '
-        _out_filter+='(.summary.cases // "-")] | @tsv'
+        _out_filter+='(.summary.cases // "-"), '
+        _out_filter+='((.summary.invalid_subcodes // {}) | to_entries | map(.value) | add // 0)] | @tsv'
         # swallow-ok: an unreadable outcomes artefact omits outcome rating in model list
         _out_row=$(jq -r "$_out_filter" "$_out_p" 2>/dev/null) || _out_row=""
         if [[ -n "$_out_row" ]]
         then
-            local _acc _ok _abs _inv _cases
-            IFS=$'\t' read -r _acc _ok _abs _inv _cases <<< "$_out_row"
+            local _acc _ok _abs _inv _cases _inv_sub
+            IFS=$'\t' read -r _acc _ok _abs _inv _cases _inv_sub <<< "$_out_row"
             if [[ "$_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
             then
                 local _pct
@@ -3383,6 +3384,8 @@ function __model_list_eval_cell() {
                     _out_s="$_pct"
                 fi
                 [[ "$_inv" =~ ^[0-9]+$ ]] && (( _inv > 0 )) && _out_s+=" ${_inv}inv"
+                # echo/repetition sub-coded invalids (diagnostic; total unchanged)
+                [[ "${_inv_sub:-}" =~ ^[0-9]+$ ]] && (( _inv_sub > 0 )) && _out_s+="(${_inv_sub}echo)"
                 [[ "$_abs" =~ ^[0-9]+$ ]] && (( _abs > 0 )) && _out_s+=" ${_abs}abs"
             fi
         fi
@@ -6598,19 +6601,24 @@ function __model_info() {
         _ev_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
         _ev_filter+='(.summary.counts.incorrect // "-"), (.summary.counts.abstain // "-"), '
         _ev_filter+='(.summary.counts.invalid // "-"), (.summary.cases // "-"), '
-        _ev_filter+='((.summary.flaky_cases // []) | length)] | @tsv'
+        _ev_filter+='((.summary.flaky_cases // []) | length), '
+        _ev_filter+='((.summary.invalid_subcodes // {}) | to_entries | map(.value) | add // 0)] | @tsv'
         # swallow-ok: an unreadable outcomes artefact omits the eval_accuracy line in model info
         _ev_row=$(jq -r "$_ev_filter" "$_eval_out" 2>/dev/null) || _ev_row=""
         if [[ -n "$_ev_row" ]]
         then
-            local _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky
-            IFS=$'\t' read -r _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky <<< "$_ev_row"
+            local _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky _ev_inv_sub
+            IFS=$'\t' read -r _ev_acc _ev_ok _ev_wrong _ev_abs _ev_inv _ev_cases _ev_flaky _ev_inv_sub <<< "$_ev_row"
             if [[ "$_ev_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
             then
                 local _ev_pct _ev_detail
                 _ev_pct=$(awk -v a="$_ev_acc" 'BEGIN{printf "%d%%", a*100+0.5}')
                 _ev_detail="${_ev_ok:-?} ok · ${_ev_wrong:-?} wrong"
                 _ev_detail+=" · ${_ev_abs:-?} abstain · ${_ev_inv:-?} invalid / ${_ev_cases:-?}"
+                if [[ "${_ev_inv_sub:-}" =~ ^[0-9]+$ ]] && (( _ev_inv_sub > 0 ))
+                then
+                    _ev_detail+=" (${_ev_inv_sub} echo/repetition)"
+                fi
                 [[ "$_ev_flaky" =~ ^[0-9]+$ ]] && (( _ev_flaky > 0 )) && _ev_detail+=" · ${_ev_flaky} flaky"
                 __tac_info "eval_accuracy" "${_ev_pct} (${_ev_detail})" "$C_Text"
             fi

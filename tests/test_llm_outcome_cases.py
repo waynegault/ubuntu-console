@@ -323,3 +323,61 @@ def test_truncated_response_is_coded_distinctly():
     result = score_response(case, envelope)
     assert result.outcome == "invalid"
     assert result.code == "outcome-truncated"
+
+
+# ── echo/repetition sub-coding: diagnostic only, counts unchanged ──
+# Shapes captured on the Dell MoE row (2026-12-23): prompt echoed verbatim
+# repeatedly, one sentence recycled to truncation.  Scoring stays honest —
+# outcome remains invalid — the sub-code names the base-model failure.
+def test_prompt_echoed_repeatedly_is_invalid_echo():
+    case = _case("chat-arithmetic")
+    result = score_response(case, _envelope((case.prompt + "\n") * 6))
+    assert result.outcome == OUTCOME_INVALID
+    assert result.as_dict()["invalid_subcode"] == "outcome-invalid-echo"
+
+
+def test_retention_prompt_echo_is_invalid_echo():
+    case = _case("mix-two-step")
+    result = score_response(case, _envelope((case.prompt + "\n") * 4))
+    assert result.outcome == OUTCOME_INVALID
+    assert result.as_dict()["invalid_subcode"] == "outcome-invalid-echo"
+
+
+def test_sentence_loop_is_invalid_repetition():
+    loop = "You can use this function to retrieve an object from your current window. "
+    result = score_response(_case("chat-order"), _envelope(loop * 5))
+    assert result.outcome == OUTCOME_INVALID
+    assert result.as_dict()["invalid_subcode"] == "outcome-invalid-repetition"
+
+
+def test_quoting_the_question_once_with_an_answer_is_not_echo():
+    case = _case("chat-arithmetic")
+    result = score_response(case, _envelope(case.prompt + "\nANSWER: 6"))
+    assert result.outcome == OUTCOME_CORRECT
+    assert "invalid_subcode" not in result.as_dict()
+
+
+def test_quoting_the_question_once_without_an_answer_is_not_echo():
+    case = _case("chat-arithmetic")
+    result = score_response(case, _envelope(case.prompt + "\nI am not sure."))
+    assert result.outcome == OUTCOME_INVALID
+    assert "invalid_subcode" not in result.as_dict()
+
+
+def test_legitimate_list_repetition_is_not_a_loop():
+    text = "- item one is ready\n- item two is ready\n- item three is ready\nno marker here"
+    result = score_response(_case("chat-order"), _envelope(text))
+    assert result.outcome == OUTCOME_INVALID
+    assert "invalid_subcode" not in result.as_dict()
+
+
+def test_summary_breaks_down_invalid_subcodes_without_changing_totals():
+    echo_case = _case("chat-arithmetic")
+    results = [
+        score_response(echo_case, _envelope((echo_case.prompt + "\n") * 3)),
+        score_response(_case("mix-unit"), _envelope("ANSWER: 30")),
+    ]
+    summary = summarise(results)
+    assert summary["counts"][OUTCOME_INVALID] == 1
+    assert summary["counts"][OUTCOME_CORRECT] == 1
+    assert summary["invalid_subcodes"] == {"outcome-invalid-echo": 1}
