@@ -435,8 +435,25 @@ _a_backend_alive() {
     grep -q 'return 1' "$SANDBOX/launcher.sh" \
         || { echo "the launcher's read-back does not fail the launch"; return 1; }
     # ...and the caller propagates it, or a non-zero launch would be ignored and the
-    # command would carry on to the health wait.
-    grep -q '__model_use_launch_server || return 1' "$REPO_ROOT/scripts/11e-llm-model.sh"
+    # command would carry on to the health wait.  The caller contract is the
+    # `if ! ...` form (it releases the mem-guard allocation before returning),
+    # not the older `|| return 1` one-liner this case used to grep for.
+    awk '/^function __model_use\(\)/,/^}/' "$REPO_ROOT/scripts/11e-llm-model.sh" \
+        > "$SANDBOX/caller.sh"
+    grep -q 'if ! __model_use_launch_server' "$SANDBOX/caller.sh" \
+        || { echo "the caller does not test the launch result"; return 1; }
+    local launch_line wait_line
+    launch_line=$(grep -n 'if ! __model_use_launch_server' "$SANDBOX/caller.sh" | head -1 | cut -d: -f1)
+    # Anchored to the call site: a comment above the launch also names the wait.
+    wait_line=$(grep -nE '^[[:space:]]*__model_use_wait_healthy ' "$SANDBOX/caller.sh" | head -1 | cut -d: -f1)
+    [[ -n "$launch_line" && -n "$wait_line" ]] && (( launch_line < wait_line )) \
+        || { echo "launch is not tested before the health wait"; return 1; }
+    # A return 1 must sit between the launch test and the health wait, or the
+    # failure branch falls through into the wait it exists to prevent.
+    awk -v a="$launch_line" -v b="$wait_line" \
+        'NR > a && NR < b && /return 1/ { found = 1 } END { exit !found }' \
+        "$SANDBOX/caller.sh" \
+        || { echo "launch failure does not return before the health wait"; return 1; }
 }
 
 # ── item 2: the surface says when a cached value is stale ──────────────────
