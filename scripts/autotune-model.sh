@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 277
+# Module Version: 278
+#   v278 (2026-12-23): MemFree beside MemAvailable in the unified-
+#     memory host-budget line (mem guard telemetry,
+#     docs/rtx-spark-memory.md): on this box MemAvailable is mostly
+#     page cache, and the gap is the cache-reclaim exposure a
+#     certification figure must be argued against.
 #   v277 (2026-12-23): SparkHelper observer capture for the row
 #     (bin/_tac-spark-observer.sh): started beside the AlwaysOn-LLM hold,
 #     stopped in __autotune_exit_trap before the result file is written,
@@ -2343,6 +2348,9 @@ then
 else
     # swallow-ok: an unreadable /proc/meminfo is reported by the UNREADABLE branch below
     _HOST_AVAIL_MB=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
+    # swallow-ok: an unreadable /proc/meminfo leaves MemFree empty and the budget line says unknown
+    _HOST_FREE_MB=$(awk '/^MemFree:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
+    [[ "${_HOST_FREE_MB:-}" =~ ^[0-9]+$ ]] || _HOST_FREE_MB="unknown"
 fi
 EFFECTIVE_POOL_MB=$FREE_VRAM
 if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] && [[ "$_HOST_AVAIL_MB" =~ ^[0-9]+$ ]]
@@ -2557,7 +2565,8 @@ if declare -f __kv_mb_per_1k &>/dev/null && declare -f __gguf_metadata &>/dev/nu
                     if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]] && (( _host_need_mb == 0 )); then
                         if (( MODEL_MB <= EFFECTIVE_POOL_MB )); then
                             echo "  host budget: unified memory — ${MODEL_MB} MiB weights in unified pool" \
-                                 "(of ${_HOST_AVAIL_MB} MiB host avail; cpu-only footprint 0 MiB) — fits"
+                                 "(of ${_HOST_AVAIL_MB} MiB host avail, MemFree ${_HOST_FREE_MB} MiB;" \
+                                 "cpu-only footprint 0 MiB) — fits"
                         else
                             echo "  host budget: unified memory — ${MODEL_MB} MiB weights exceed" \
                                  "${EFFECTIVE_POOL_MB} MiB reserved pool (${_HOST_AVAIL_MB} MiB host avail;" \

@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-23): MemFree beside the bench VRAM line on shared-
+#     memory hosts (mem guard telemetry, docs/rtx-spark-memory.md):
+#     MemAvailable is mostly page cache on this box, and a bench
+#     figure argued without MemFree cannot distinguish a cache-
+#     reclaim clamp from a slow model.
 #   v25 (2026-12-23): SparkHelper observer capture for the sweep
 #     (bin/_tac-spark-observer.sh): started with the power hold once the
 #     measure locks are held, stopped in __bench_heavy_lock_release so
@@ -1773,9 +1778,11 @@ PYEOF
         [[ "$_bench_free_vram_mb" =~ ^[0-9]+$ ]] || _bench_free_vram_mb=0
         if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]
         then
-            local _bench_host_avail_mb _bench_keep_mb="${LLAMA_FIT_KEEP_RESERVE_MB:-12288}"
+            local _bench_host_avail_mb _bench_host_free_mb="" _bench_keep_mb="${LLAMA_FIT_KEEP_RESERVE_MB:-12288}"
             # swallow-ok: an unreadable /proc/meminfo leaves _bench_host_avail_mb empty and keeps the card figure
             _bench_host_avail_mb=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
+            # swallow-ok: an unreadable /proc/meminfo leaves the MemFree figure empty and the line unadorned
+            _bench_host_free_mb=$(awk '/^MemFree:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
             [[ "$_bench_keep_mb" =~ ^[0-9]+$ ]] || _bench_keep_mb=12288
             if [[ "$_bench_host_avail_mb" =~ ^[0-9]+$ ]] && (( _bench_host_avail_mb > _bench_keep_mb ))
             then
@@ -1786,7 +1793,12 @@ PYEOF
 
         # Compact VRAM line
         if [[ "$_bench_free_vram_mb" =~ ^[0-9]+$ ]] && (( _bench_free_vram_mb > 0 )); then
-            printf "VRAM %s MiB VRAM free\n" "$_bench_free_vram_mb"
+            if [[ "${_bench_host_free_mb:-}" =~ ^[0-9]+$ ]]; then
+                printf "VRAM %s MiB VRAM free (MemFree %s MiB)\n" \
+                    "$_bench_free_vram_mb" "$_bench_host_free_mb"
+            else
+                printf "VRAM %s MiB VRAM free\n" "$_bench_free_vram_mb"
+            fi
         fi
 
         if (( _bench_free_vram_mb > 0 && _bench_free_vram_mb < _bench_min_free_vram_mb ))

@@ -1,7 +1,19 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 242
+# Module Version: 243
+#   v243 (2026-12-23): mem guard (RTX Spark shortlist item 1, the
+#     gb10-guard principle adapted in bin/_tac-mem-guard.sh).
+#     __model_use_fit_preflight prints MemFree-aware telemetry and
+#     refuses/warns on the MemFree dimension MemAvailable hides
+#     (live 2026-12-23: MemFree 9,206 MiB vs MemAvailable 70,233
+#     MiB, ~63 GiB of it page cache a CUDA allocation cannot assume
+#     reclaimable).  __model_use holds the cross-process allocation
+#     flock from fit preflight until the lane is healthy or the
+#     launch failed, closing the check-then-load race where two
+#     loaders pass the same preflight and co-load into the unified
+#     pool.  TAC_MEM_GUARD=off opts out by name.  Falsifiers in
+#     tests/unit/118-mem-guard.bats; method in docs/rtx-spark-memory.md.
 #   v242 (2026-12-23): P1 locking + UX guards (merged). P1 locking.  __model_scan (real scans only; a
 #     --dry-run writes nothing and stays unlocked) runs under the shared
 #     registry flock from 11a across snapshot, walk, mv, remap, sync and
@@ -1066,6 +1078,11 @@ __TAC_MOD_11E_LLM_MODEL_LOADED=1
 # options, so sourcing it here cannot change this module's behaviour.
 # shellcheck source=../bin/_tac-bin-lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/_tac-bin-lib.sh"
+
+# Mem guard helpers (fit verdict, allocation flock, telemetry) — same
+# sourcing discipline as above: functions only, no shell options set.
+# shellcheck source=../bin/_tac-mem-guard.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/_tac-mem-guard.sh"
 
 # Globals assigned by sibling modules at source time, named here instead of
 # relying on a file-wide `disable=SC2154`: shellcheck lints each module in
@@ -4793,6 +4810,37 @@ function __model_use_fit_verdict() {
     printf 'ok\n'
 }
 
+# __model_use_mem_guard_preflight <model_mb> — MemFree dimension, before
+# anything is displaced (v243).  Telemetry always (the memory preview);
+# a MemFree-floor refusal returns 1 while the resident lane still
+# serves; a cache-reclaim warning proceeds but is on the record.  The
+# guard's need+reserve refusal is NOT applied here — the placement
+# verdict owns that arithmetic with the card add-back — so only refuse
+# verdicts naming MemFree gate this point.
+function __model_use_mem_guard_preflight() {
+    local _mg_model_mb="${1:-0}" _mg_verdict
+    # swallow-ok: an absent guard fragment means no telemetry, not a failed load
+    declare -F _tac_mem_guard_telemetry >/dev/null 2>&1 || return 0
+    __tac_info "Memory" "[$(_tac_mem_guard_telemetry "$_mg_model_mb")]" "$C_Dim"
+    _mg_verdict=$(_tac_mem_guard_check "$_mg_model_mb" 0 \
+        "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}") || true # swallow-ok: verdict string is the decision, rc repeats it
+    case "$_mg_verdict" in
+        refuse:*MemFree*)
+            __tac_info "Error" "[${_mg_verdict#refuse:}]" "$C_Error"
+            __BENCH_LAST_REASON="refused: ${_mg_verdict#refuse:}"
+            return 1
+            ;;
+        warn:*)
+            __tac_info "Warning" "[${_mg_verdict#warn:}]" "$C_Warning"
+            ;;
+        unknown:*)
+            __tac_info "Warning" "[mem guard: ${_mg_verdict#unknown:}]" "$C_Warning"
+            ;;
+        *) ;; # ok, and need+reserve refusals the placement verdict owns
+    esac
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # __model_use_fit_preflight
 # @description Decide placement BEFORE the card is taken, and refuse an impossible
@@ -4858,6 +4906,7 @@ function __model_use_fit_preflight() {
     _vram_mb=$(( $(__tac_vram_total_bytes) / 1048576 ))
     _avail_mb=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo)
     [[ "$_avail_mb" =~ ^[0-9]+$ ]] || _avail_mb=0
+    __model_use_mem_guard_preflight "$_model_mb" || return 1
     # THE SWITCH FREES THE CARD BEFORE IT LOADS, and on a shared pool that VRAM IS host
     # memory coming back.  Judging against `avail` as it stands would refuse a model the
     # switch could in fact host — measured 2026-11-07 at a 32 GiB carve: 66,875 MiB
@@ -5993,21 +6042,54 @@ function __model_use() {
     __model_use_already_active && return 0
     __model_use_ensure_downloaded || return 1
     __model_use_select_backend || return 1
+    # ALLOCATION LOCK (v243): held from fit preflight until the lane is
+    # healthy or the launch failed, so a second loader cannot pass the
+    # same preflight against the same MemAvailable and co-load.  Every
+    # return below releases it; TAC_MEM_GUARD=off opts out by name.
+    # swallow-ok: an absent guard fragment means no allocation lock, named in docs
+    if declare -F _tac_mem_guard_alloc_acquire >/dev/null 2>&1
+    then
+        if ! _tac_mem_guard_alloc_acquire "model-use-${num:-?}"
+        then
+            __tac_info "Error" "[another model load holds the allocation lock — not loading beside it]" "$C_Error"
+            return 1
+        fi
+    fi
     # BEFORE the card is taken: an impossible placement must not stop a serving lane.
-    __model_use_fit_preflight || return 1
+    if ! __model_use_fit_preflight
+    then
+        _tac_mem_guard_alloc_release
+        return 1
+    fi
     # Switching back to a GGUF: only now does the Basalt lane go down.
     if [[ -n "$(__model_basalt_lane_pid)" ]]
     then
-        __model_basalt_stop_lane || return 1
+        if ! __model_basalt_stop_lane
+        then
+            _tac_mem_guard_alloc_release
+            return 1
+        fi
         rm -f "$ACTIVE_LLM_FILE"
     fi
-    __model_use_claim_cuda_card || return 1
+    if ! __model_use_claim_cuda_card
+    then
+        _tac_mem_guard_alloc_release
+        return 1
+    fi
     # configure_params refuses with rc 21 when the registry row has no autotuned
     # ctx and no --ctx-size was given (AUTOTUNE-002); that refusal must abort the
     # launch, not be discarded and followed by a launch with no certified ctx
     # (card a370221d).
-    __model_use_configure_params || return 1
-    __model_use_build_command || return 1
+    if ! __model_use_configure_params
+    then
+        _tac_mem_guard_alloc_release
+        return 1
+    fi
+    if ! __model_use_build_command
+    then
+        _tac_mem_guard_alloc_release
+        return 1
+    fi
     # The launch's own read-back (the active-model pointer) can fail, and a failed
     # launch must not continue into the health wait as if it had started something
     # (card CLAIMED-SUCCESS-WITNESS-001): the subshell is already torn down by then,
@@ -6015,9 +6097,15 @@ function __model_use() {
     # Clock starts BEFORE the launch: the notice reports what the launch cost,
     # and the health loop alone can read 0 s (see __model_use_wait_healthy).
     local _launch_t0=$SECONDS
-    __model_use_launch_server || return 1
+    if ! __model_use_launch_server
+    then
+        _tac_mem_guard_alloc_release
+        return 1
+    fi
     __model_use_wait_healthy "$_model_swap" "$(( SECONDS - _launch_t0 ))"
     local _health_rc=$?
+    # Allocation is decided once health is known; serving is not locked.
+    _tac_mem_guard_alloc_release
     # Only a lane that answered is worth watching: the monitor's clock starts when
     # the model can serve, not when the load began.
     if (( _health_rc == 0 ))
