@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 278
+# Module Version: 279
+#   v279 (2026-12-23): ctx-by-kv derivation corrected in comment/test: 1840/59.36*1024
+#     = 31,741, floored to 512 quantum = 31,232, not 30,720.
 #   v278 (2026-12-23): MemFree beside MemAvailable in the unified-
 #     memory host-budget line (mem guard telemetry,
 #     docs/rtx-spark-memory.md): on this box MemAvailable is mostly
@@ -2717,7 +2719,7 @@ fi
 # source time, and a helper defined further down would not exist yet (bash resolves a function
 # only once its definition has been executed).  The arithmetic is the one the preflight already
 # prints, applied to the CEILING as well as the start floor (v233): a 1,840 MiB budget at
-# 59.36 MiB/1k affords 30,720 ctx, while 61,440 needs 3,562 MiB — the row then cannot be held
+# 59.36 MiB/1k affords 31,232 ctx (1840/59.36*1024=31,741 floored to the 512 quantum), while 61,440 needs 3,562 MiB — the row then cannot be held
 # on the card and certifies ~6 tps instead of ~50.  0 means the pair could not be priced; every
 # unreadable case lands there, so the caller keeps the bounds it was given.
 __autotune_ctx_by_kv() {

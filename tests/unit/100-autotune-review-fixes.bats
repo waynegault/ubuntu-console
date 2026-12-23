@@ -704,16 +704,21 @@ EOF
     source "$fn"
     fmt() { printf '%d' "${1:-0}"; }
 
+    # Derivation (2026-12-23): 1840 MiB / 59.36 MiB-per-1k * 1024 = 31,741 tokens,
+    # floored to the 512 quantum = 31,232 (61*512; 62*512=31,744 would need
+    # 1,840.16 MiB, over budget).  Start 30,720 is already under the ceiling and
+    # stays; only the 61,440 max drops.  The old 30,720 expectation priced the
+    # budget at a 1,024 quantum the code does not use.
     local out
     out=$(__LLM_AUTOTUNE_KV_BUDGET_MB=1840 __LLM_AUTOTUNE_KV_MB_PER_1K=59.36 \
         __autotune_clamp_ctx_by_kv 30720 61440 4096 2>/dev/null)
-    [ "$out" = "30720 30720 4096" ] \
-        || { echo "a 61,440 ceiling on a 1,840 MiB budget must drop to 30,720, got '$out'"; return 1; }
+    [ "$out" = "30720 31232 4096" ] \
+        || { echo "a 61,440 ceiling on a 1,840 MiB budget must drop to 31,232, got '$out'"; return 1; }
 
     # Start and floor follow the ceiling down: a floor above the ceiling is not a floor.
     out=$(__LLM_AUTOTUNE_KV_BUDGET_MB=1840 __LLM_AUTOTUNE_KV_MB_PER_1K=59.36 \
         __autotune_clamp_ctx_by_kv 61440 61440 46080 2>/dev/null)
-    [ "$out" = "30720 30720 30720" ] \
+    [ "$out" = "31232 31232 31232" ] \
         || { echo "start and floor must follow the ceiling, got '$out'"; return 1; }
 
     # Unpriced stays unpriced: the caller keeps the bounds it was given, never a guess.
