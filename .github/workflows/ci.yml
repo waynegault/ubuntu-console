@@ -598,6 +598,11 @@ jobs:
                tests/unit/109-hermetic-umbrella.bats \
                tests/unit/110-basalt-lane.bats \
                tests/unit/111-basalt-model.bats \
+               tests/unit/115-p1-ux-guards.bats \
+               tests/unit/116-stop-and-fix.bats \
+               tests/unit/117-spark-observer.bats \
+               tests/unit/118-mem-guard.bats \
+               tests/unit/119-honest-clock-policy.bats \
             2>&1 | tee "$RUNNER_TEMP/unit-tests.tap"
 
       - name: Upload the unit suite's output
