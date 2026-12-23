@@ -415,14 +415,29 @@ EOF
     # host, every later `heavy-job` invocation queued forever, and this suite wedged
     # 10+ minutes in `flock -x` on the real lock.
     local _lock="$SANDBOX/heavy-job.lock"
+    # A recording spark.exe stub: acquire also starts the SparkHelper
+    # observer on the ASUS profile (11g v25), and this case must neither
+    # spawn the real monitor nor take its stderr lines into the exact
+    # output below.  Forcing the ASUS profile + stub makes that true on
+    # every host, not just the ARM box where it measured red
+    # (2026-12-23: "spark-observer: capturing telemetry" broke the exact
+    # match, and the real monitor ran inside a unit case).  Removing
+    # TAC_SPARK_OBSERVER=off below turns this case red everywhere: the
+    # stub is invoked and its marker exists.
+    printf '#!/usr/bin/env bash\ntouch "%s/spark-invoked"\n' "$SANDBOX" \
+        > "$SANDBOX/spark.exe"
+    chmod +x "$SANDBOX/spark.exe"
     run bash -c '
         export HEAVY_JOB_LOCK="$1"
         # The measure lock now also takes the AlwaysOn-LLM power-scheme
         # hold; this case is about the fd, and must not flip the real
         # box scheme (or add its warnings to the exact output below).
         export TAC_POWER_SCHEME=off
+        export TAC_SPARK_OBSERVER=off
         unset HEAVY_JOB_HELD
         source "$2/env.sh" >/dev/null
+        export TAC_HOST_PROFILE=asus-n1n-rtx-spark
+        export TAC_SPARK_EXE="$3/spark.exe"
         _bench_heavy_fd=""
         _bench_acquired_heavy=0
         __bench_heavy_lock_acquire _bench_heavy_fd || { echo "acquire failed"; exit 1; }
@@ -432,13 +447,14 @@ EOF
         __bench_heavy_lock_release
         if flock -n "$HEAVY_JOB_LOCK" -c true; then echo RELEASED; else echo STILL_HELD; fi
         if flock -n "$HEAVY_JOB_LOCK.serve" -c true; then echo SERVE_RELEASED; else echo SERVE_STILL_HELD; fi
-    ' _ "$_lock" "$REPO_ROOT"
+    ' _ "$_lock" "$REPO_ROOT" "$SANDBOX"
 
     [ "$status" -eq 0 ]
     [ "$output" = "HELD=measure
 SERVE_RECORD
 RELEASED
 SERVE_RELEASED" ]
+    [ ! -e "$SANDBOX/spark-invoked" ]
 }
 
 # end of file
