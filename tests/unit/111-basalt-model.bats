@@ -870,7 +870,12 @@ STUB
     chmod +x "$slow_lane"
     export BASALT_LANE_BIN="$slow_lane"
     export BASALT_LOAD_HEARTBEAT_S=1
-    run bash --rcfile /dev/null -i -c '
+    # LLM_HOST_PROFILE is pinned for the INNER shell: it re-sources 01-constants.sh, which
+    # re-derives the profile from the box and replaces the Spark pin setup() exported with
+    # intel-xe-cuda — where __model_use refuses a Basalt pack as Spark-only.  Measured on the
+    # XPS 2026-12-23: the case read "Basalt packs need the Spark/aarch64 host ... this profile
+    # is intel-xe-cuda" and lost its final active line.
+    run env LLM_HOST_PROFILE=asus-n1n-rtx-spark bash --rcfile /dev/null -i -c '
         source "$1/scripts/01-constants.sh"
         source "$1/scripts/11a-llm-registry.sh"
         source "$1/scripts/03-design-tokens.sh"
