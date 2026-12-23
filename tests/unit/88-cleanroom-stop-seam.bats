@@ -781,3 +781,87 @@ STUB
     wait "$_wp" 2>/dev/null || true
     [[ "$output" != *"$_wp|"* ]]
 }
+
+# ── v10: restore holds watchdogs until the tenant is healthy ────────────────
+# Measured 2026-12-23 12:56:35 GMT, Dell, model bench --no-eval 1 smoke:
+# restore released llama-watchdog.timer FIRST, the timer fired at once with
+# the suspend marker already gone, llama-watchdog.sh probed GPU util 17%
+# (the CUDA tenant itself loading), logged "GPU busy — stopping
+# llama-cuda-llama32-3b-chat", and stopped it 1s after restore. Only the
+# lane-retry timer recovered production minutes later.
+# FALSIFICATION: move _tac_cleanroom_release_watchdogs back to the top of
+# _tac_cleanroom_restore and the first case goes red — the watchdog stub
+# sees itself released during the health wait and records the stop.
+@test "restore: watchdog firing during tenant restore cannot stop the tenant (2026-12-23)" {
+    export TRACE_LOG="$BATS_TEST_TMPDIR/restore-race.log"
+    : > "$TRACE_LOG"
+    export HEALTH_MARK="$BATS_TEST_TMPDIR/health-once"
+    rm -f "$HEALTH_MARK"
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() {
+            printf "systemctl %s\n" "$*" >> "$TRACE_LOG"
+            if [[ "$2" == "cat" ]]; then
+                printf "ExecStart=/bin/llama-server --port 18081\n"
+            fi
+            return 0
+        }
+        # The watchdog tick, replayed from the captured journal sequence:
+        # it fires DURING the health wait (first probe = still loading).
+        # If the watchdog units have already been released, it stops the
+        # tenant, exactly as 12:56:35; held, it can only observe.
+        curl() {
+            if grep -q "start llama-watchdog.timer" "$TRACE_LOG"; then
+                printf "WATCHDOG_STOPPED_TENANT util=17%%\n" >> "$TRACE_LOG"
+            else
+                printf "watchdog-held-during-restore\n" >> "$TRACE_LOG"
+            fi
+            if [[ -e "$HEALTH_MARK" ]]; then return 0; fi
+            : > "$HEALTH_MARK"
+            return 1
+        }
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_WATCHDOGS_STOPPED=("llama-watchdog.timer" "llama-watchdog-guard.timer")
+        _TAC_CLEANROOM_TENANTS_STOPPED=("llama-cuda-llama32-3b-chat.service")
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ] || { echo "restore rc=$status: $output"; cat "$TRACE_LOG"; return 1; }
+    ! grep -q "WATCHDOG_STOPPED_TENANT" "$TRACE_LOG" \
+        || { echo "watchdog stopped the restoring tenant:"; cat "$TRACE_LOG"; return 1; }
+    grep -q "watchdog-held-during-restore" "$TRACE_LOG"
+    # Order: tenant start, then health, then watchdog release — last.
+    local _tenant_line _watchdog_line
+    _tenant_line="$(grep -n "start llama-cuda-llama32-3b-chat.service" "$TRACE_LOG" | head -1 | cut -d: -f1)"
+    _watchdog_line="$(grep -n "start llama-watchdog.timer" "$TRACE_LOG" | head -1 | cut -d: -f1)"
+    [ -n "$_tenant_line" ] && [ -n "$_watchdog_line" ] && [ "$_tenant_line" -lt "$_watchdog_line" ] \
+        || { echo "watchdogs not released last:"; cat "$TRACE_LOG"; return 1; }
+    [[ "$output" == *"tenant llama-cuda-llama32-3b-chat.service healthy"* ]]
+}
+
+@test "restore: tenant never healthy still releases watchdogs, bounded (2026-12-23)" {
+    # The failure half of the invariant: the hold must not become permanent.
+    # A tenant whose health never passes (bounded wait) and a tenant whose
+    # start is refused both still end with the watchdogs released.
+    export TRACE_LOG="$BATS_TEST_TMPDIR/restore-fail.log"
+    : > "$TRACE_LOG"
+    run env TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S=2 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() {
+            printf "systemctl %s\n" "$*" >> "$TRACE_LOG"
+            if [[ "$2" == "cat" ]]; then
+                printf "ExecStart=/bin/llama-server --port 18081\n"
+            fi
+            return 0
+        }
+        curl() { return 1; }
+        _TAC_CLEANROOM_ENTERED=1
+        _TAC_CLEANROOM_WATCHDOGS_STOPPED=("llama-watchdog.timer")
+        _TAC_CLEANROOM_TENANTS_STOPPED=("llama-cuda-llama32-3b-chat.service")
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ] || { echo "restore rc=$status: $output"; cat "$TRACE_LOG"; return 1; }
+    [[ "$output" == *"did not pass health"* ]] \
+        || { echo "unhealthy tenant not reported: $output"; return 1; }
+    grep -q "start llama-watchdog.timer" "$TRACE_LOG" \
+        || { echo "watchdogs never released after failed health:"; cat "$TRACE_LOG"; return 1; }
+}

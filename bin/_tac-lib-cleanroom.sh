@@ -6,7 +6,19 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 9
+# Module Version: 10
+#   v10 (2026-12-23): restore holds the watchdogs until tenants are back
+#     AND healthy, releasing them last. Measured 12:56:35 GMT on the Dell
+#     (model bench --no-eval 1 smoke): restore released llama-watchdog.timer
+#     first, the timer fired at once with the suspend marker already gone,
+#     the watchdog probed GPU util 17% — the CUDA tenant itself loading —
+#     and stopped llama-cuda-llama32-3b-chat 1s after restore; only the
+#     lane-retry timer recovered it minutes later. The suspend marker
+#     itself cannot be the hold across tenant start (v8: the lane arbiter
+#     refuses the start while it is up), so the hold is the stopped
+#     watchdog units: tenants first, bounded health wait, runners and
+#     fleet, watchdogs last — on the failure path too, so the watchdog is
+#     never left permanently suspended.
 #   v9 (2026-12-22): enter preserves runner stops already owed (the CI
 #     gate's local cancel stops a busy runner before clean-room entry;
 #     resetting the record here would strand it stopped), and restore
@@ -382,7 +394,83 @@ _tac_cleanroom_enter() {
     fi
 }
 
-# _tac_cleanroom_restore — idempotently restore watchdogs, tenants, runners, and fleet model.
+
+# _tac_cleanroom_tenant_port <unit> — print the --port from the unit's ExecStart, or nothing.
+# Box-aware by construction: the port is read from the unit this box actually runs
+# (Dell CUDA lane 18081, ASUS lanes differ), never hardcoded here.
+_tac_cleanroom_tenant_port() {
+    local _cat
+    # swallow-ok: unreadable unit means no port; caller falls back to is-active
+    _cat="$(systemctl --user cat "$1" 2>/dev/null)" || return 0
+    if [[ "$_cat" =~ --port[=[:space:]]([0-9]+) ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+}
+
+# _tac_cleanroom_tenant_healthy <unit> — bounded wait for a restored tenant to serve.
+# A started unit is not a restored lane: llama-server reports active while still
+# loading, and that loading is exactly the GPU activity the watchdog mistook for a
+# foreign workload (2026-12-23 12:56:35). Probe /health on the unit's own port when
+# it declares one, else fall back to is-active. Bounded by
+# TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S (default 90) so a tenant that never comes
+# up cannot hold the watchdogs down forever; the caller releases them either way.
+_tac_cleanroom_tenant_healthy() {
+    local _unit="$1" _port _timeout="${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-90}"
+    [[ "$_timeout" =~ ^[0-9]+$ ]] || _timeout=90
+    _port="$(_tac_cleanroom_tenant_port "$_unit")"
+    local _deadline=$(( SECONDS + _timeout ))
+    while :; do
+        if [[ -n "$_port" ]]; then
+            # swallow-ok: a refused probe is the not-yet-healthy answer waited out
+            if curl -fsS -m 2 "http://127.0.0.1:${_port}/health" >/dev/null 2>&1; then
+                return 0
+            fi
+        # swallow-ok: is-active answering non-zero is the not-yet-up state being waited out
+        elif systemctl --user is-active --quiet "$_unit" 2>/dev/null; then
+            return 0
+        fi
+        (( SECONDS < _deadline )) || return 1
+        sleep 1
+    done
+}
+
+
+# _tac_cleanroom_tenant_health_report <unit> — wait for health, report either way.
+# The verdict is reported, never fatal: a tenant that does not come up within the
+# bounded wait still lets the restore finish and release the watchdogs, because a
+# permanently suspended watchdog is a worse outage than a lane the retry timer
+# and the watchdog itself can then work on.
+_tac_cleanroom_tenant_health_report() {
+    if _tac_cleanroom_tenant_healthy "$1"; then
+        _tac_cleanroom_msg "clean-room: tenant $1 healthy"
+    else
+        _tac_cleanroom_warn \
+            "clean-room: tenant $1 did not pass health within" \
+            "${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-90}s - releasing watchdogs anyway"
+    fi
+}
+
+# _tac_cleanroom_release_watchdogs — restart the watchdog units clean-room held.
+# Called LAST by _tac_cleanroom_restore, after tenants are restored and healthy:
+# a watchdog released earlier probes a still-loading tenant, reads its GPU load as
+# a foreign workload, and stops the lane clean-room just restored (measured
+# 2026-12-23 12:56:35, Dell). Every restore path reaches this, failure included,
+# so the hold is bounded by the restore itself, never permanent.
+_tac_cleanroom_release_watchdogs() {
+    local _w
+    for _w in "${_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]:-}"; do
+        [[ -n "$_w" ]] || continue
+        # swallow-ok: a failed release is reported by the else branch below, never hidden
+        if systemctl --user start "$_w" >/dev/null 2>&1; then
+            _tac_cleanroom_msg "clean-room: released watchdog $_w"
+        else
+            _tac_cleanroom_warn "clean-room: FAILED to release $_w - start it by hand"
+        fi
+    done
+    _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
+}
+
+# _tac_cleanroom_restore — idempotently restore tenants, runners, fleet, and watchdogs LAST.
 _tac_cleanroom_restore() {
     # RESTORE WHAT WAS DONE, NOT WHAT ONE FLAG SAYS SHOULD HAVE BEEN (v55).  The flag alone
     # was the whole guard, so any path that cleared it first made this function a no-op while
@@ -403,17 +491,17 @@ _tac_cleanroom_restore() {
     if [[ "${_TAC_CLEANROOM_INHERITED:-0}" == "1" ]]; then return 0; fi
     _TAC_CLEANROOM_ENTERED=0
     unset TAC_CLEANROOM_OWNER_PID
-    local _w _t _r _rscope _runit
-    for _w in "${_TAC_CLEANROOM_WATCHDOGS_STOPPED[@]:-}"; do
-        [[ -n "$_w" ]] || continue
-        # swallow-ok: a failed release is reported by the else branch below, never hidden
-        if systemctl --user start "$_w" >/dev/null 2>&1; then
-            _tac_cleanroom_msg "clean-room: released watchdog $_w"
-        else
-            _tac_cleanroom_warn "clean-room: FAILED to release $_w - start it by hand"
-        fi
-    done
-    _TAC_CLEANROOM_WATCHDOGS_STOPPED=()
+    local _t _r _rscope _runit
+    # WATCHDOGS LAST (v10). The stopped watchdog units are the hold that keeps the
+    # watchdog from probe-and-stopping a tenant this restore is bringing back:
+    # released first, llama-watchdog.timer fired immediately on the Dell
+    # (2026-12-23 12:56:35), read the loading tenant's own 17% GPU util as a
+    # foreign workload, and stopped it 1s after restore. The suspend marker
+    # cannot carry this hold — v8: the lane arbiter refuses the tenant start
+    # while it is up — so tenants restore and health-check under the stopped
+    # watchdogs, and _tac_cleanroom_release_watchdogs runs at the very end.
+    # No return path below skips it: a failed tenant restore still releases
+    # the watchdogs, so the hold is bounded, never permanent.
     for _t in "${_TAC_CLEANROOM_TENANTS_STOPPED[@]:-}"; do
         [[ -n "$_t" ]] || continue
         # CLEAR A FAILED STATE FIRST, THEN START (measured 2026-12-14 23:28 GMT).  A lane the
@@ -429,6 +517,7 @@ _tac_cleanroom_restore() {
         # swallow-ok: a failed restore is reported by the else branch below, never hidden
         if systemctl --user start "$_t" >/dev/null 2>&1; then
             _tac_cleanroom_msg "clean-room: restored tenant $_t"
+            _tac_cleanroom_tenant_health_report "$_t"
         else
             # One retry, because a start refused for a reason that has since cleared (a port
             # still in TIME_WAIT, a stop still winding down) is the ordinary case right after a
@@ -439,6 +528,7 @@ _tac_cleanroom_restore() {
             # swallow-ok: a failed retry is reported by the else branch immediately below
             if systemctl --user start "$_t" >/dev/null 2>&1; then
                 _tac_cleanroom_msg "clean-room: restored tenant $_t (on retry)"
+                _tac_cleanroom_tenant_health_report "$_t"
             else
                 _tac_cleanroom_warn "clean-room: FAILED to restore $_t - start it by hand"
             fi
@@ -507,6 +597,9 @@ _tac_cleanroom_restore() {
                 "clean-room: FAILED to restore fleet model - run bin/fleet-model.sh restore"
         fi
     fi
+    # LAST, on every path (v10): tenants are back and health-checked, runners
+    # and fleet restored; only now may the watchdog probe the card again.
+    _tac_cleanroom_release_watchdogs
 }
 
 _TAC_WINDOW_SUSPEND=""
