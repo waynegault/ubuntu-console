@@ -923,4 +923,64 @@ EOS
     [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
 }
 
+
+# ---------------------------------------------------------------------------
+# P1 locking (2026-12-23): one mutating instance, atomic plan writes, and
+# the indicative cap under the shared registry flock.
+# ---------------------------------------------------------------------------
+
+@test "autotune-resume: a held instance lock refuses run and --plan by name, --status reads" {
+    printf 'one.gguf\n' > "$TAC_RESUME_PLAN"
+    { _row_state indicative 1 one.gguf 25.00 yes 25.00; } > "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/one.gguf"
+    local ready="$SANDBOX/lock-ready"
+    setsid flock -x "$TAC_RESUME_STATE_DIR/autotune-resume.lock" -c "touch '$ready'; sleep 30" &
+    local holder=$!
+    local i
+    for i in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.05; done
+    run "$SCRIPT" 2>&1
+    local run_rc="$status" run_out="$output"
+    run "$SCRIPT" --plan 2>&1
+    local plan_rc="$status"
+    run "$SCRIPT" --status 2>&1
+    local status_rc="$status"
+    kill -- "-$holder" 2>/dev/null
+    [ "$run_rc" -eq 4 ] && [[ "$run_out" == *"another autotune-resume holds"* ]]
+    [ "$plan_rc" -eq 4 ]
+    [ "$status_rc" -eq 0 ]
+    # Nothing was claimed or re-derived under the refusal.
+    [ "$(cat "$TAC_RESUME_PLAN")" = "one.gguf" ]
+    [ -z "$(ls "$TAC_RESUME_PLAN".claimed-* 2>/dev/null)" ]
+}
+
+@test "autotune-resume: --plan writes atomically and leaves no temp behind" {
+    { _row_state indicative 1 one.gguf 25.00 yes 25.00; } > "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/one.gguf"
+    run "$SCRIPT" --plan 2>&1
+    [ "$status" -eq 0 ]
+    grep -qx 'one.gguf' "$TAC_RESUME_PLAN"
+    [ -z "$(ls "$TAC_RESUME_PLAN".tmp.* 2>/dev/null)" ]
+}
+
+@test "autotune-resume: the indicative cap skips by name while the registry lock is held" {
+    printf 'capped.gguf\n' > "$TAC_RESUME_PLAN"
+    { _row_state indicative 1 capped.gguf 25.00 yes 25.00; } > "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/capped.gguf"
+    printf 'capped.gguf 2\n' > "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak"
+    printf '4\n' > "$ENTRY_RC_FILE"
+    local ready="$SANDBOX/reg-lock-ready"
+    setsid flock -x "$TAC_RESUME_REGISTRY.lock" -c "touch '$ready'; sleep 30" &
+    local holder=$!
+    local i
+    for i in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.05; done
+    run env LLM_REGISTRY_LOCK_WAIT_SECONDS=0 "$SCRIPT" 2>&1
+    local rc="$status" out="$output"
+    kill -- "-$holder" 2>/dev/null
+    [ "$rc" -eq 0 ]
+    [[ "$out" == *"cap: registry lock"* ]] || { echo "cap skip not named: $out"; return 1; }
+    # No stamp on stale data and the streak did not advance.
+    [ "$(awk -F'|' '$1==1{print $45}' "$TAC_RESUME_REGISTRY")" = "indicative" ]
+    [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 2 ]
+}
+
 # end of file

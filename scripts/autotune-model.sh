@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 272
+# Module Version: 273
+#   v273 (2026-12-23): _bump_cuda_cycle delegates to the shared
+#     _tac_cuda_cycle_bump (bin/_tac-lib-gpu.sh): flock + tmp-rename, so a
+#     bench launch charging the same ledger (11e v241) cannot lose or tear
+#     a count against an autotune spawn.  CUDA_CYCLE_FILE is now actually
+#     exported with the resolved path (the old `export CUDA_CYCLE_FILE`
+#     exported an unset name when the env seam was absent, so children
+#     re-derived the path themselves).
 #   v272 (2026-12-23): the ctx clamp's unit and its budget now agree with the figures it
 #     quotes.  `sizing.ctx_that_kv_affords` divided by 1000 while `__kv_mb_per_1k` prices MiB
 #     per 1024 tokens and this clip message multiplied by /1024 — so row 17 (Dell) printed
@@ -1361,6 +1368,7 @@ _CUDA_CYCLE_FILE="${CUDA_CYCLE_FILE:-/dev/shm/autotune-cuda-cycles-${_AUTOTUNE_B
 _CUDA_STALL_FILE="${CUDA_STALL_FILE:-/dev/shm/autotune-degrade-stalls-${_AUTOTUNE_BOOT_ID:-unknown}}"
 _CUDA_STALL_SIG_FILE="${CUDA_STALL_SIG_FILE:-/dev/shm/autotune-degrade-stall-sig-${_AUTOTUNE_BOOT_ID:-unknown}}"
 _VRAM_BOOT_BASELINE_FILE="${TAC_VRAM_BASELINE_FILE:-/dev/shm/autotune-vram-baseline-${_AUTOTUNE_BOOT_ID:-unknown}}"
+CUDA_CYCLE_FILE="$_CUDA_CYCLE_FILE"
 export CUDA_CYCLE_FILE
 # Halting budget, same default and same counter file as run-autotune-batch.sh:
 CUDA_CYCLE_BUDGET="${CUDA_CYCLE_BUDGET:-60}"
@@ -1628,6 +1636,15 @@ _cuda_stall_reset() { : > "$_CUDA_STALL_FILE" 2>/dev/null; }
 _cuda_stall_reset
 
 _bump_cuda_cycle() {
+    # The shared writer (bin/_tac-lib-gpu.sh, sourced below before any
+    # launch): flock + tmp-rename.  Bench/eval launches charge through the
+    # same helper, so the two paths cannot lose each other's increment.
+    if declare -F _tac_cuda_cycle_bump >/dev/null 2>&1; then
+        _tac_cuda_cycle_bump
+        return 0
+    fi
+    # Partial tree without the bin library: keep the old best-effort write
+    # rather than charging nothing.
     # swallow-ok: best-effort cycle ledger append on transient /dev/shm file
     printf '%s\n' "$(( $(_cuda_cycles) + 1 ))" > "$_CUDA_CYCLE_FILE" 2>/dev/null
     return 0
@@ -5399,7 +5416,7 @@ EOF
         # that discards such a row from one that saves it (measured 2026-12-03, row 1).
         if [[ "${_SELFTEST_CERT_TAKES_LAST_CYCLE:-0}" == "1" ]] && (( samples >= 5 )); then
             # swallow-ok: canned ledger write, best-effort like _bump_cuda_cycle
-            printf '%s\n' "$CUDA_CYCLE_BUDGET" > "$CUDA_CYCLE_FILE" 2>/dev/null
+            printf '%s\n' "$CUDA_CYCLE_BUDGET" > "$_CUDA_CYCLE_FILE" 2>/dev/null
         fi
         echo "$_st_tps"
         return 0

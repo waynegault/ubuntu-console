@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 09f-oc-misc ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-23): oc-restore's registry mv takes the shared registry
+#     flock (11a) when the helper is loaded, so a restore cannot land in
+#     the middle of another writer's read->rewrite->mv and be silently
+#     overwritten by it (or overwrite it).  A lock refusal skips the
+#     registry restore and names itself; the rest of the restore proceeds.
 #   v17 (2026-12-22): classified 15 silent swallows
 #   v16 (2026-11-01): oc-backup stages the model registry under a fixed .llm/models.conf
 #   path so the restore path stays valid wherever $LLM_REGISTRY lives.
@@ -669,8 +674,20 @@ function oc-restore() {
         && mv "$tmp_restore/.openclaw/openclaw.json" "$OC_ROOT/openclaw.json"
     [[ -f "$tmp_restore/.openclaw/auth.json" ]] \
         && mv "$tmp_restore/.openclaw/auth.json" "$OC_ROOT/auth.json"
-    [[ -f "$tmp_restore/.llm/models.conf" ]] \
-        && mv "$tmp_restore/.llm/models.conf" "$LLM_REGISTRY"
+    if [[ -f "$tmp_restore/.llm/models.conf" ]]
+    then
+        if declare -F __llm_registry_with_lock >/dev/null 2>&1
+        then
+            if ! __llm_registry_with_lock "$LLM_REGISTRY" \
+                mv "$tmp_restore/.llm/models.conf" "$LLM_REGISTRY"
+            then
+                __tac_info "State Rollback" \
+                    "[registry restore REFUSED — registry lock not taken; models.conf left as it was]" "$C_Warning"
+            fi
+        else
+            mv "$tmp_restore/.llm/models.conf" "$LLM_REGISTRY"
+        fi
+    fi
     # Restore shell profile and standalone scripts if present
     [[ -f "$tmp_restore/.bashrc" ]] && cp "$tmp_restore/.bashrc" "$HOME/.bashrc"
     if [[ -f "$tmp_restore/github-wsl/ubuntu-console/tactical-console.bashrc" ]]

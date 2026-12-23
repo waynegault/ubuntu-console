@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 72
+# Module Version: 73
+#   v73 (2026-12-23): every registry writer here (profile_save,
+#     profile_save_json, mark_state, profiles_remap_by_registry) runs under
+#     the shared registry flock from 11a-llm-registry.sh across its whole
+#     read->rewrite->mv; these were read-modify-write sites the 6-mv census
+#     missed because two replace via __llm_atomic_replace_file and the remap
+#     mv's a variable path.  The remap temp is per-writer mktemp now, not a
+#     shared "<registry>.tmp".  A shell without the 11a helper refuses by
+#     name (rc 3) rather than writing unlocked.
 #   v72 (2026-12-22): depth-confirm persists finalists to a pending
 #     record before probing; a kill leaves it for depth-confirm-resume
 #     (no full re-autotune), completion clears it.
@@ -879,6 +887,15 @@ function __autotune_surrogate_next_combo() {
 # @returns 0 on success, 1 on validation/write failure.
 # ---------------------------------------------------------------------------
 function __llm_autotune_profile_save() {
+    if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
+        warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        return 3
+    fi
+    __llm_registry_with_lock "$LLM_REGISTRY" __llm_autotune_profile_save_locked "$@"
+}
+
+# __llm_autotune_profile_save_locked — the profile_save body; caller holds the lock.
+function __llm_autotune_profile_save_locked() {
     local model_num="${1:-}"
     local backend="${2:-llama_server}"
     local ctx_size="${3:-}"
@@ -1252,6 +1269,16 @@ function __llm_autotune_profile_save() {
 # __llm_autotune_profile_save_json <json_path> — Pydantic v2 validated save + read-back.
 # ---------------------------------------------------------------------------
 function __llm_autotune_profile_save_json() {
+    [[ -r "${1:-}" && -f "$LLM_REGISTRY" ]] || return 1
+    if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
+        warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        return 3
+    fi
+    __llm_registry_with_lock "$LLM_REGISTRY" __llm_autotune_profile_save_json_locked "$@"
+}
+
+# __llm_autotune_profile_save_json_locked — the save_json body; caller holds the lock.
+function __llm_autotune_profile_save_json_locked() {
     local json_path="${1:-}"
     local profile_file="$LLM_REGISTRY"
     [[ -r "$json_path" && -f "$profile_file" ]] || return 1
@@ -1308,6 +1335,16 @@ function __llm_autotune_profile_save_json() {
 # a caller must treat 1 as "the row still reads usable", not as a warning).
 # ---------------------------------------------------------------------------
 function __llm_autotune_mark_state() {
+    [[ "${2:-}" == "unacceptable" && -n "${1:-}" && -f "$LLM_REGISTRY" ]] || return 1
+    if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
+        warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        return 3
+    fi
+    __llm_registry_with_lock "$LLM_REGISTRY" __llm_autotune_mark_state_locked "$@"
+}
+
+# __llm_autotune_mark_state_locked — the mark_state body; caller holds the lock.
+function __llm_autotune_mark_state_locked() {
     local model_ref="${1:-}" state="${2:-}"
     [[ "$state" == "unacceptable" ]] || return 1
     [[ -n "$model_ref" ]] || return 1
@@ -1980,10 +2017,25 @@ function __llm_autotune_estimate_ctx_start() {
 # @returns 0 when remap succeeds or is not needed, 1 on write failure.
 # ---------------------------------------------------------------------------
 function __llm_autotune_profiles_remap_by_registry() {
+    [[ -s "${1:-}" && -f "${2:-}" ]] || return 0
+    if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
+        warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        return 3
+    fi
+    # The lock is on the DESTINATION registry: nested inside scan/renumber
+    # that is the registry already held (depth++); standalone it serialises
+    # against every other writer of that file.
+    __llm_registry_with_lock "$2" __llm_autotune_profiles_remap_locked "$@"
+}
+
+# __llm_autotune_profiles_remap_locked — the remap body; caller holds the lock.
+function __llm_autotune_profiles_remap_locked() {
     local old_registry="${1:-}"
     local new_registry="${2:-}"
     [[ -s "$old_registry" && -f "$new_registry" ]] || return 0
 
+    local _remap_tmp
+    _remap_tmp=$(mktemp "${new_registry}.tmp.XXXXXX") || return 1
     local _thread_cap="${LLAMA_THREAD_CAP:-6}"
     [[ "$_thread_cap" =~ ^[0-9]+$ ]] || _thread_cap=6
 
@@ -2053,13 +2105,13 @@ function __llm_autotune_profiles_remap_by_registry() {
             for (i = 2; i <= ncols; i++) _row = _row OFS $i
             print _row
         }
-    ' "$old_registry" "$new_registry" > "${new_registry}.tmp" || return 1
+    ' "$old_registry" "$new_registry" > "$_remap_tmp" || { rm -f "$_remap_tmp"; return 1; }
 
-    if [[ -s "${new_registry}.tmp" ]] && [[ "$(wc -l < "${new_registry}.tmp")" -ge 2 ]]
+    if [[ -s "$_remap_tmp" ]] && [[ "$(wc -l < "$_remap_tmp")" -ge 2 ]]
     then
-        mv "${new_registry}.tmp" "$new_registry" || return 1
+        mv "$_remap_tmp" "$new_registry" || { rm -f "$_remap_tmp"; return 1; }
     else
-        rm -f "${new_registry}.tmp"
+        rm -f "$_remap_tmp"
         return 1
     fi
     return 0

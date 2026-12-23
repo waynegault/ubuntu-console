@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-23): _tac_cuda_cycle_file/_tac_cuda_cycles/
+#     _tac_cuda_cycle_bump — the ONE ledger writer.  The bump is flock +
+#     tmp-rename, so concurrent spawns cannot lose a charge or leave a
+#     torn count; bench/eval launches charge through it (11e v241) and
+#     autotune-model.sh delegates its _bump_cuda_cycle to it.
 #   v1 (2026-12-10): extracted GPU VRAM probing, census/baseline verdicts, and
 #     dxgkrnl/CUDA cycle/stall health checks from bin/_tac-bin-lib.sh v57.
 # ==============================================================================
@@ -709,16 +714,74 @@ _tac_dxg_health_check() {
 # the third — measured: `model autotune 8 9 11` still refused at 63/60 after the other
 # two were changed.  The function and its answer stay, because callers and tests read
 # them; _tac_adapter_health_check no longer treats a spent count as a failure.
-_tac_cuda_cycle_check() {
-    local _boot_id _cycle_file _cycles=0 _budget="${1:-${CUDA_CYCLE_BUDGET:-60}}"
+# _tac_cuda_cycle_file — the boot-scoped CUDA cycle ledger path.  ONE
+# derivation: autotune-model.sh, run-autotune-batch.sh and this reader each
+# spelled it out, and a drift in any copy would split the count.
+_tac_cuda_cycle_file() {
+    local _boot_id
     # swallow-ok: unreadable boot_id falls back to unknown
     _boot_id="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-12)"
-    _cycle_file="${CUDA_CYCLE_FILE:-/dev/shm/autotune-cuda-cycles-${_boot_id:-unknown}}"
-    if [[ -f "$_cycle_file" ]]; then
+    printf '%s\n' "${CUDA_CYCLE_FILE:-/dev/shm/autotune-cuda-cycles-${_boot_id:-unknown}}"
+}
+
+# _tac_cuda_cycles — the ledger count, 0 when absent or unparseable.
+_tac_cuda_cycles() {
+    local _f _n=0
+    _f="$(_tac_cuda_cycle_file)"
+    if [[ -f "$_f" ]]; then
         # swallow-ok: unreadable cycle file falls back to 0
-        _cycles=$(cat "$_cycle_file" 2>/dev/null || echo 0)
+        _n=$(cat "$_f" 2>/dev/null || echo 0)
     fi
-    [[ "$_cycles" =~ ^[0-9]+$ ]] || _cycles=0
+    [[ "$_n" =~ ^[0-9]+$ ]] || _n=0
+    printf '%s\n' "$_n"
+}
+
+# _tac_cuda_cycle_bump — charge ONE CUDA context cycle to the ledger.
+# flock on "<ledger>.lock" (never unlinked) across read->increment->rename,
+# so two spawns racing cannot both read N and both write N+1, and the
+# rename means a reader never sees a torn or empty count.  Best-effort by
+# contract: the launch has already happened when this is called, so a
+# failed charge is LOGGED by name and returns 0 rather than failing a
+# measurement that already spent the cycle.  No flock degrades to the
+# rename alone (still tear-free, no longer loss-free) and says so.
+_tac_cuda_cycle_bump() {
+    local _f _fd="" _n _tmp
+    _f="$(_tac_cuda_cycle_file)"
+    if command -v flock >/dev/null 2>&1; then
+        if exec {_fd}>>"${_f}.lock"; then
+            if ! flock -x -w "${TAC_CUDA_LEDGER_LOCK_WAIT_S:-10}" "$_fd"; then
+                log "cuda-ledger: lock ${_f}.lock busy over ${TAC_CUDA_LEDGER_LOCK_WAIT_S:-10}s — charging unlocked"
+                # swallow-ok: closing the fd of a lock we never took
+                { exec {_fd}>&-; } 2>/dev/null || true
+                _fd=""
+            fi
+        else
+            log "cuda-ledger: cannot open ${_f}.lock — charging unlocked"
+            _fd=""
+        fi
+    else
+        log "cuda-ledger: flock unavailable — charging unlocked"
+    fi
+    _n="$(_tac_cuda_cycles)"
+    _tmp=$(mktemp "${_f}.tmp.XXXXXX") || _tmp=""
+    if [[ -n "$_tmp" ]] && printf '%s\n' "$(( _n + 1 ))" > "$_tmp" && mv -f "$_tmp" "$_f"; then
+        :
+    else
+        log "cuda-ledger: FAILED to charge a cycle to $_f (count stays $_n)"
+        [[ -n "$_tmp" ]] && rm -f "$_tmp"
+    fi
+    if [[ "$_fd" =~ ^[0-9]+$ ]]; then
+        # swallow-ok: releasing a lock this shell holds; a second release is harmless
+        flock -u "$_fd" 2>/dev/null || true
+        # swallow-ok: closing the lock fd after unlock; closing twice is harmless
+        { exec {_fd}>&-; } 2>/dev/null || true
+    fi
+    return 0
+}
+
+_tac_cuda_cycle_check() {
+    local _cycles _budget="${1:-${CUDA_CYCLE_BUDGET:-60}}"
+    _cycles="$(_tac_cuda_cycles)"
     [[ "$_budget" =~ ^[0-9]+$ ]] || _budget=60
     if (( _cycles >= _budget )); then
         printf 'CUDA context-cycle budget reached (%d >= %d) — restart WSL\n' "$_cycles" "$_budget"

@@ -60,7 +60,17 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2026-12-23): P1 locking.  Mutating modes (--plan, run,
+#     --ensure-armed) serialise on a non-blocking flock
+#     ("$STATE_DIR/autotune-resume.lock") with a named refusal
+#     (EXIT_PAUSED): two instances could both claim/re-derive/arm.
+#     write_plan and the narrow rewrite are tmp+rename, so a restart
+#     mid-write cannot leave a torn plan.  apply_indicative_cap takes
+#     the shared registry flock ("<registry>.lock", the 11a protocol)
+#     across its read->rewrite->mv, with its temp beside the registry.
+#     Claim stamps carry the pid, so two claims in one second cannot
+#     overwrite each other.
 #   v39 (2026-12-20): Basalt packs excluded from derive/scope — a plan
 #     naming row 6 made autotune-rows refuse the whole chunk (F5).
 #   v38 (2026-12-16): a STORED PLAN is narrowed before it replays.
@@ -275,7 +285,7 @@
 #   still unretired re-derives the remainder and continues; --status surfaces it.
 #   v2 (2026-10-15): the chunk runs as a CHILD so its exit code can be read; a budget halt
 #   that shrank the remainder re-derives the plan and arms the restart (four stops, cap 8).
-VERSION="4.2.0"
+VERSION="4.3.0"
 
 set -uo pipefail
 
@@ -560,6 +570,20 @@ plan_retired() {
     return 0
 }
 
+# atomic_write_file <path> <content> — replace a state file by tmp+rename
+# in its own directory, so a restart mid-write leaves the old file or the
+# new one, never a torn half a later boot would trust as a plan.
+atomic_write_file() {
+    local _path="$1" _content="$2" _tmp
+    mkdir -p "$(dirname "$_path")" || return 1
+    _tmp=$(mktemp "${_path}.tmp.XXXXXX") || return 1
+    if ! printf '%s\n' "$_content" > "$_tmp"; then
+        rm -f "$_tmp"
+        return 1
+    fi
+    mv -f "$_tmp" "$_path"
+}
+
 # Derive the remainder and write it as the plan, printing it so the scope that is
 # about to run can be read in the same breath.
 write_plan() {
@@ -583,8 +607,10 @@ write_plan() {
         report_parked
         return 0
     fi
-    mkdir -p "$(dirname "$PLAN")"
-    printf '%s\n' "$_rows" > "$PLAN"
+    if ! atomic_write_file "$PLAN" "$_rows"; then
+        printf 'ERROR: cannot write the plan %s — pausing rather than arming on a torn plan\n' "$PLAN"
+        return "$EXIT_PAUSED"
+    fi
     printf 'wrote %s with %s row(s):\n' "$PLAN" "$(printf '%s\n' "$_rows" | wc -l)"
     printf '  %s\n' "$_rows"
     report_parked
@@ -1003,6 +1029,17 @@ ensure_armed() {
     return 0
 }
 
+# _cap_unlock <fd> — release the registry flock apply_indicative_cap took.
+_cap_unlock() {
+    local _fd="${1:-}"
+    [[ "$_fd" =~ ^[0-9]+$ ]] || return 0
+    # swallow-ok: releasing a lock this process holds; a second release is harmless
+    flock -u "$_fd" 2>/dev/null || true
+    # swallow-ok: closing the lock fd after unlock; closing twice is harmless
+    { exec {_fd}>&-; } 2>/dev/null || true
+    return 0
+}
+
 # A row that has failed the drift gate INDICATIVE_CAP times is RECORDED as unacceptable, not
 # retried for ever.  Measured 2026-10-20: row 24 was measured 17 times in seven hours at 38-67 %
 # drift against a 25 % bound, on a card held at 85-89 C (SW Thermal Slowdown, 735 MHz), and no
@@ -1010,11 +1047,27 @@ ensure_armed() {
 # outside the agreed scope is never marked, and a row that certifies simply drops out of the
 # plan (and out of the streak file) on the next pass.
 apply_indicative_cap() {
-    local _plan _tmp _streak_tmp
+    local _plan _tmp _streak_tmp _reg_fd=""
     _plan=$(plan_rows) || return 0
     [[ -n "$_plan" ]] || return 0
-    _tmp=$(mktemp) || return 0
-    _streak_tmp=$(mktemp) || { rm -f "$_tmp"; return 0; }
+    # The shared registry flock (11a protocol: "<registry>.lock", bounded
+    # wait, named refusal).  This rewrite is a read-modify-write of the
+    # registry exactly like the sourced writers; unlocked, a profile save
+    # landing between the awk read and the mv was silently overwritten.
+    # Skipping the cap for one boot is the safe refusal: the streak does
+    # not advance and no row is stamped on stale data.
+    if ! command -v flock >/dev/null 2>&1 || ! exec {_reg_fd}>>"${REGISTRY}.lock"; then
+        printf 'cap: cannot open the registry lock %s.lock — skipping the cap this boot\n' "$REGISTRY"
+        return 0
+    fi
+    if ! flock -x -w "${LLM_REGISTRY_LOCK_WAIT_SECONDS:-30}" "$_reg_fd"; then
+        printf 'cap: registry lock %s.lock busy — skipping the cap this boot\n' "$REGISTRY"
+        # swallow-ok: closing the fd of a lock we never took
+        { exec {_reg_fd}>&-; } 2>/dev/null || true
+        return 0
+    fi
+    _tmp=$(mktemp "${REGISTRY}.tmp.XXXXXX") || { _cap_unlock "$_reg_fd"; return 0; }
+    _streak_tmp=$(mktemp) || { rm -f "$_tmp"; _cap_unlock "$_reg_fd"; return 0; }
     printf '%s\n' "$_plan" > "$_streak_tmp.plan"
     awk -F'|' -v OFS='|' -v cap="$INDICATIVE_CAP" -v streak="$STREAK_FILE" \
         -v newstreak="$_streak_tmp" -v planfile="$_streak_tmp.plan" '
@@ -1037,17 +1090,23 @@ apply_indicative_cap() {
             }
             print
         }
-    ' "$REGISTRY" > "$_tmp" || { rm -f "$_tmp" "$_streak_tmp" "$_streak_tmp.plan"; return 0; }
+    ' "$REGISTRY" > "$_tmp" || { rm -f "$_tmp" "$_streak_tmp" "$_streak_tmp.plan"; _cap_unlock "$_reg_fd"; return 0; }
     if ! cmp -s "$_tmp" "$REGISTRY"; then
         if ! chmod --reference="$REGISTRY" "$_tmp"; then
             printf 'cap: cannot match the registry mode - the file was NOT rewritten\n'
             rm -f "$_tmp" "$_streak_tmp" "$_streak_tmp.plan"
+            _cap_unlock "$_reg_fd"
             return 0
         fi
-        mv "$_tmp" "$REGISTRY" || { rm -f "$_tmp" "$_streak_tmp" "$_streak_tmp.plan"; return 0; }
+        if ! mv "$_tmp" "$REGISTRY"; then
+            rm -f "$_tmp" "$_streak_tmp" "$_streak_tmp.plan"
+            _cap_unlock "$_reg_fd"
+            return 0
+        fi
     else
         rm -f "$_tmp"
     fi
+    _cap_unlock "$_reg_fd"
     if ! mv "$_streak_tmp" "$STREAK_FILE"; then
         printf 'cap: cannot write %s - the retry count will not advance this boot\n' "$STREAK_FILE"
         rm -f "$_streak_tmp" "$_streak_tmp.plan"
@@ -1179,7 +1238,12 @@ narrow_plan_to_owed() {
         rm -f -- "$PLAN"
         return 0
     fi
-    printf '%s\n' "${_narrowed%$'\n'}" > "$PLAN"
+    if ! atomic_write_file "$PLAN" "${_narrowed%$'\n'}"; then
+        # The original plan is intact (tmp+rename): replaying it re-measures
+        # a completed row, which is the safe side of this failure.
+        printf 'narrow: cannot rewrite %s — keeping the unnarrowed plan\n' "$PLAN"
+        return 0
+    fi
     printf 'narrowed the plan to %s row(s) — %s completed row(s) dropped\n' \
         "$(wc -l < "$PLAN")" "$_dropped"
 }
@@ -1297,7 +1361,7 @@ run_plan() {
     # exit code below has been read, so an UNRETIRED one means exactly "cut off".
     mkdir -p "$LOGDIR"
     local _stamp _claim
-    _stamp="$(date +%Y%m%d-%H%M%S)"
+    _stamp="$(date +%Y%m%d-%H%M%S)-$$"
     cp "$PLAN" "$LOGDIR/autotune-resume-$_stamp.rows"
     mv "$PLAN" "$PLAN.claimed-$_stamp"
     _claim="$PLAN.claimed-$_stamp"
@@ -1364,13 +1428,41 @@ show_status() {
     return 0
 }
 
+RESUME_LOCK_FD=""
+
+# acquire_resume_lock — ONE mutating autotune-resume at a time.  The boot
+# unit, the keeper's --ensure-armed and a hand --plan could otherwise
+# interleave claim/re-derive/arm decisions on the same plan and arm
+# record.  Non-blocking with a named refusal: the holder is doing the
+# work, so queueing a second instance behind it would replay stale
+# decisions.  Held to process exit; the chunk child inherits the fd, so
+# the lock also covers an orphaned chunk until it exits.  --status stays
+# unlocked: reading state must never queue behind a campaign.
+acquire_resume_lock() {
+    mkdir -p "$STATE_DIR" || return "$EXIT_PAUSED"
+    if ! command -v flock >/dev/null 2>&1; then
+        printf 'REFUSING: flock is unavailable — not running autotune-resume unlocked\n'
+        return "$EXIT_PAUSED"
+    fi
+    if ! exec {RESUME_LOCK_FD}>>"$STATE_DIR/autotune-resume.lock"; then
+        printf 'REFUSING: cannot open %s/autotune-resume.lock\n' "$STATE_DIR"
+        return "$EXIT_PAUSED"
+    fi
+    if ! flock -n "$RESUME_LOCK_FD"; then
+        printf 'REFUSING: another autotune-resume holds %s/autotune-resume.lock\n' "$STATE_DIR"
+        printf '  it owns the plan/claim/arm decisions until it exits — nothing was touched\n'
+        return "$EXIT_PAUSED"
+    fi
+    return 0
+}
+
 # Argument parsing only; the default action is the unit's ExecStart.
 main() {
     case "${1:-}" in
-        --plan)    reset_restart_count; write_plan ;;
+        --plan)    acquire_resume_lock || return $?; reset_restart_count; write_plan ;;
         --status)  show_status ;;
-        --ensure-armed) ensure_armed ;;
-        "")        run_plan ;;
+        --ensure-armed) acquire_resume_lock || return $?; ensure_armed ;;
+        "")        acquire_resume_lock || return $?; run_plan ;;
         --help|-h) usage; return 0 ;;
         --version|-V) printf 'autotune-resume %s\n' "$VERSION"; return 0 ;;
         *) printf 'ERROR: unknown argument: %s\n' "$1"; usage; return "$EXIT_USAGE" ;;
