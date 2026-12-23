@@ -455,3 +455,53 @@ EOF
     [ "$(cat "$SANDBOX/tac-state/autotune-resume.rows")" = "999" ]
     grep -q -- '--restart' "$CALLS"
 }
+
+# ---------------------------------------------------------------------------
+# P1 locking (2026-12-23): the shared ledger writer charges atomically, and
+# bench/eval launches charge through it.
+# ---------------------------------------------------------------------------
+
+@test "ledger: _tac_cuda_cycle_bump increments and survives concurrent chargers" {
+    local ledger="$SANDBOX/cycles"
+    printf '41\n' > "$ledger"
+    run env CUDA_CYCLE_FILE="$ledger" bash -c \
+        "source '$REPO_ROOT/bin/_tac-bin-lib.sh' 2>/dev/null; _tac_cuda_cycle_bump"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$ledger")" = "42" ]
+    # Ten chargers racing: flock serialises read->increment->rename, so
+    # the count is exactly +10 — a lost update reads as less.
+    local i
+    for i in $(seq 1 10); do
+        env CUDA_CYCLE_FILE="$ledger" bash -c \
+            "source '$REPO_ROOT/bin/_tac-bin-lib.sh' 2>/dev/null; _tac_cuda_cycle_bump" &
+    done
+    wait
+    [ "$(cat "$ledger")" = "52" ]
+}
+
+@test "ledger: a torn or absent ledger charges from zero, never garbage" {
+    local ledger="$SANDBOX/cycles-torn"
+    printf 'not-a-number' > "$ledger"
+    run env CUDA_CYCLE_FILE="$ledger" bash -c \
+        "source '$REPO_ROOT/bin/_tac-bin-lib.sh' 2>/dev/null; _tac_cuda_cycle_bump; _tac_cuda_cycles"
+    [ "$status" -eq 0 ]
+    [ "$output" = "1" ]
+    [ "$(cat "$ledger")" = "1" ]
+}
+
+@test "ledger: bench/eval launch charges, autotune delegates to the same writer" {
+    # Structural wiring pins (the launch itself needs a GPU): the charge
+    # sits in the shared launch path gated on the bench marker, and
+    # autotune's bump delegates rather than writing the file itself.
+    local model_src autotune_src
+    model_src=$(< "$REPO_ROOT/scripts/11e-llm-model.sh")
+    [[ "$model_src" == *'__BENCH_MODE'*'_tac_cuda_cycle_bump'* ]] || {
+        echo "11e launch must charge the ledger in bench mode"
+        return 1
+    }
+    autotune_src=$(< "$REPO_ROOT/scripts/autotune-model.sh")
+    [[ "$autotune_src" == *'declare -F _tac_cuda_cycle_bump'* ]] || {
+        echo "autotune _bump_cuda_cycle must delegate to the shared writer"
+        return 1
+    }
+}

@@ -1,7 +1,19 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 240
+# Module Version: 241
+#   v241 (2026-12-23): P1 locking.  __model_scan (real scans only; a
+#     --dry-run writes nothing and stays unlocked) runs under the shared
+#     registry flock from 11a across snapshot, walk, mv, remap, sync and
+#     the archive renumber, so a concurrent writer cannot be overwritten
+#     by the scan or overwrite it; its temp files are per-writer mktemp,
+#     not the shared "<registry>.tmp" / ".renum.$$".  A bench/eval launch
+#     (__BENCH_MODE, gpu_layers > 0) now charges the CUDA cycle ledger in
+#     __model_use_launch_server via _tac_cuda_cycle_bump — bench spawns
+#     leaked dxgkrnl VA exactly as autotune spawns do but were never
+#     charged.  Autotune's own spawns do not pass through here, so no
+#     launch is charged twice; an already-active row launches nothing and
+#     charges nothing.
 #   v238 (2026-12-22): mmproj discovery follows the store layout.  The
 #     convention is <model>/<QUANT>/ and a mixed-quant download is refused,
 #     so a VL pair lands in two quant directories (Nemotron 3.5 Super VL:
@@ -1717,10 +1729,9 @@ function __model_basalt_lock_preflight() {
 # is cleared; a foreign hold is the lane window's to refuse.
 function __model_basalt_release_own_suspend() {
     local _suspend="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"
-    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
-    if [[ "$(_tac_suspend_pid "$_suspend" 2>/dev/null)" == "$$" ]]; then
-        rm -f "$_suspend"
-    fi
+    # Atomic owner-check+remove under the marker mutex (bin/_tac-bin-lib.sh).
+    # swallow-ok: not-own is the ordinary foreign-hold answer; the lane window refuses it
+    _tac_suspend_clear_own "$_suspend" || true
 }
 
 # __model_basalt_already_active — 0 when the active lane already serves
@@ -2355,6 +2366,38 @@ function __model_eval_rows() {
 }
 
 function __model_scan() {
+    # A dry run writes no registry byte, so it must stay runnable while a
+    # writer holds the lock — and must not queue behind one either.
+    local _scan_arg
+    for _scan_arg in "$@"; do
+        if [[ "$_scan_arg" == "--dry-run" || "$_scan_arg" == "-n" ]]; then
+            __model_scan_locked "$@"
+            return $?
+        fi
+    done
+    # An unmounted store is the body's named refusal; locking first would
+    # replace that remedy with a lock wait under contention.
+    if [[ "${__LLAMA_DRIVE_MOUNTED:-0}" != "1" ]]; then
+        __model_scan_locked "$@"
+        return $?
+    fi
+    if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
+        __tac_info "Registry" \
+            "[REFUSING model scan — registry lock helper (11a) is not loaded]" "$C_Error"
+        return 3
+    fi
+    # The whole scan under the lock: it reads the old registry throughout
+    # the walk (prev-row carry), moves shard/archive files, then mv's,
+    # remaps, syncs and renumbers.  Locking only the final mv would still
+    # let a writer land mid-walk and be silently overwritten by the scan.
+    # The cost is named: other writers wait up to
+    # LLM_REGISTRY_LOCK_WAIT_SECONDS and then refuse by name.
+    __llm_registry_with_lock "$LLM_REGISTRY" __model_scan_locked "$@"
+}
+
+# __model_scan_locked — the scan body; caller holds the registry lock, or
+# this is a dry run / unmounted refusal that writes nothing.
+function __model_scan_locked() {
     local _scan_dry_run=0 _scan_hash_basalt=0
     while (( $# > 0 ))
     do
@@ -2397,7 +2440,13 @@ function __model_scan() {
     fi
 
     __tac_info "Scanning" "$LLAMA_MODEL_DIR" "$C_Highlight"
-    local tmpconf="${LLM_REGISTRY}.tmp"
+    # Per-writer temp (the 11a v23 rule): a shared "${LLM_REGISTRY}.tmp"
+    # let a dry run and a real scan interleave each other's half-written
+    # registry.  The registry directory is created first so a first scan
+    # on a fresh box still lands.
+    mkdir -p "$(dirname "$LLM_REGISTRY")" || return 1
+    local tmpconf
+    tmpconf=$(mktemp "${LLM_REGISTRY}.tmp.XXXXXX") || return 1
     local old_registry_snapshot=""
     if [[ -f "$LLM_REGISTRY" ]]
     then
@@ -2958,8 +3007,15 @@ function __model_scan() {
             # An interrupted renumber pass must never leave a half-built
             # registry behind; the original models.conf stays intact
             # until the final mv.
-            local clean_tmp="${LLM_REGISTRY}.renum.$$"
+            local clean_tmp
+            clean_tmp=$(mktemp "${LLM_REGISTRY}.renum.XXXXXX") || clean_tmp=""
             local new_num=0
+            if [[ -z "$clean_tmp" ]]
+            then
+                __tac_info "Registry" \
+                    "[Refusing to renumber — cannot create a temp file beside $LLM_REGISTRY]" "$C_Error"
+                return 1
+            fi
             # The ONE header definition (01-constants), not another literal copy.
             echo "$LLM_REGISTRY_HEADER" > "$clean_tmp"
             local _cline
@@ -5506,6 +5562,19 @@ function __model_use_launch_server() {
     ) >/dev/null 2>&1 &
     model_shell_pid=$!
     disown
+    # Charge the boot CUDA cycle ledger for a bench/eval launch (v241):
+    # this spawn creates a CUDA context and leaks dxgkrnl VA exactly as an
+    # autotune spawn does, but only autotune-model.sh ever bumped the
+    # ledger, so a bench sweep could spend the adapter past the budget
+    # the next autotune then halted on.  __BENCH_MODE is the bench/eval
+    # marker (eval-only runs through the bench harness); interactive
+    # `model use` is not charged, matching the ledger's campaign scope.
+    # Autotune spawns never pass through here, so nothing double-charges.
+    if [[ -n "${__BENCH_MODE:-}" ]] && (( gpu_layers > 0 )) \
+        && declare -F _tac_cuda_cycle_bump >/dev/null 2>&1
+    then
+        _tac_cuda_cycle_bump
+    fi
     # Save the model subshell PID so __model_stop can kill it.
     # Include our own PID to prevent stale PIDs from overlapping runs.
     echo "$model_shell_pid" > "${LLM_MODELSHELL_PID_DIR:-/tmp}/llm-modelshell.$$.pid"
@@ -6096,10 +6165,8 @@ function __model_stop() {
     if [[ -f "${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}" || -f "${LLM_AUTOTUNE_LOCK_FILE:-/tmp/llm-autotune.lock}" ]]
     then
         __tac_info "CUDA" "card mark left in place (a bench/autotune run owns the card)" "$C_Dim"
-    # swallow-ok: unreadable marker pid reads empty, i.e. not our own hold
-    elif [[ "$(_tac_suspend_pid "$_cuda_suspend" 2>/dev/null)" == "$$" ]]
+    elif _tac_suspend_clear_own "$_cuda_suspend"
     then
-        rm -f "$_cuda_suspend"
         __tac_info "CUDA" "card released — the CUDA lane may start again" "$C_Dim"
     elif _tac_suspend_held "$_cuda_suspend"
     then
@@ -6107,7 +6174,9 @@ function __model_stop() {
         # mark, which reads as NOT held) may be cleared here.
         __tac_info "CUDA" "card mark left in place (live owner pid $(_tac_suspend_pid "$_cuda_suspend"))" "$C_Dim"
     else
-        rm -f "$_cuda_suspend" 2>/dev/null || true   # swallow-ok: releasing the CAS marker; absent already means released
+        # Not held: _tac_suspend_held already stale-cleared under the marker
+        # mutex.  A further unlocked rm here could delete a marker stamped
+        # live in between, so there is deliberately no rm on this path.
         __tac_info "CUDA" "card released — the CUDA lane may start again" "$C_Dim"
     fi
     # Kill any lingering stdin keeper processes (sleep-loop bash children)

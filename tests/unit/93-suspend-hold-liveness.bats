@@ -197,3 +197,89 @@ script line C"
     [ "$status" -eq 0 ]
     [ "${#output}" -le 210 ]
 }
+
+# ---------------------------------------------------------------------------
+# P1 locking (2026-12-23): acquire/held/release serialise on the marker
+# mutex ("<marker>.lock").  Holders signal readiness only after taking the
+# flock, so contention is deterministic.
+# ---------------------------------------------------------------------------
+
+# _hold_marker_mutex — flock holder on $MARK.lock; sets _HOLDER_PID.
+_hold_marker_mutex() {
+    local ready="$BATS_TEST_TMPDIR/mutex-ready"
+    rm -f "$ready"
+    setsid flock -x "$MARK.lock" -c "touch '$ready'; sleep 30" &
+    _HOLDER_PID=$!
+    local i
+    for i in $(seq 1 100); do
+        [[ -e "$ready" ]] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+@test "mutex: acquire refuses (rc 2) while the marker mutex is held, marker untouched" {
+    printf '999999\n' > "$MARK"
+    _hold_marker_mutex
+    run env TAC_SUSPEND_LOCK_WAIT_S=0 bash -c "source '$LIB' 2>/dev/null; _tac_suspend_acquire '$MARK'"
+    local rc="$status" out="$output"
+    kill -- "-$_HOLDER_PID" 2>/dev/null
+    [ "$rc" -eq 2 ] || { echo "expected rc 2, got $rc: $out"; return 1; }
+    [[ "$out" == *"REFUSING acquire"* ]]
+    [ "$(cat "$MARK")" = "999999" ]
+}
+
+@test "mutex: held answers HELD conservatively under a held mutex and does not stale-clear" {
+    # Dead owner: unlocked, held would clear the marker and answer NOT HELD.
+    # Under the mutex it must not delete a marker it cannot decide about —
+    # the unlocked stale-clear could delete a just-stamped live marker.
+    printf '999999\n' > "$MARK"
+    _hold_marker_mutex
+    run env TAC_SUSPEND_LOCK_WAIT_S=0 bash -c "source '$LIB' 2>/dev/null; _tac_suspend_held '$MARK'"
+    local rc="$status"
+    local still_there=0
+    [[ -e "$MARK" ]] && still_there=1
+    kill -- "-$_HOLDER_PID" 2>/dev/null
+    wait "$_HOLDER_PID" 2>/dev/null || true
+    # The holder's sleep child inherits the mutex fd; wait for the mutex
+    # itself, bounded, before the control arm.
+    local i
+    for i in $(seq 1 700); do
+        flock -n "$MARK.lock" -c true 2>/dev/null && break
+        sleep 0.05
+    done
+    [ "$rc" -eq 0 ] || { echo "expected conservative HELD rc 0, got $rc: $output"; return 1; }
+    [ "$still_there" -eq 1 ]
+    # Mutex free: the same marker now stale-clears and answers NOT HELD.
+    run bash -c "source '$LIB' 2>/dev/null; _tac_suspend_held '$MARK'"
+    [ "$status" -eq 1 ]
+    [ ! -e "$MARK" ]
+}
+
+@test "mutex: a second acquirer is refused while a live owner holds the marker" {
+    sleep 30 &
+    local owner=$!
+    printf '%s %s measure sleep\n' "$owner" \
+        "$(sed 's/^.*) //' "/proc/$owner/stat" | awk '{print $20}')" > "$MARK"
+    run bash -c "source '$LIB' 2>/dev/null; _tac_suspend_acquire '$MARK'"
+    local rc="$status"
+    kill "$owner" 2>/dev/null
+    [ "$rc" -eq 1 ] || { echo "expected live-owner refusal rc 1, got $rc: $output"; return 1; }
+    [[ "$(cat "$MARK")" == "$owner "* ]]
+}
+
+@test "mutex: clear_own removes only the owner's marker, atomically" {
+    # Owner clears its own: acquire and clear in one process (same $$).
+    run bash -c "source '$LIB' 2>/dev/null; _tac_suspend_acquire '$MARK' && _tac_suspend_clear_own '$MARK'"
+    [ "$status" -eq 0 ]
+    [ ! -e "$MARK" ]
+    # A non-owner cannot clear a live marker.
+    sleep 30 &
+    local owner=$!
+    printf '%s\n' "$owner" > "$MARK"
+    run bash -c "source '$LIB' 2>/dev/null; _tac_suspend_clear_own '$MARK'"
+    local rc="$status"
+    kill "$owner" 2>/dev/null
+    [ "$rc" -eq 1 ]
+    [ "$(cat "$MARK")" = "$owner" ]
+}

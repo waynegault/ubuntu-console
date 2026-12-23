@@ -15,15 +15,43 @@ SCRIPT="$REPO_ROOT/bin/bench-resume.sh"
 setup() {
     export BENCH_RESUME_PLAN="$BATS_TEST_TMPDIR/bench-resume.rows"
     export BENCH_RESUME_CMD=/bin/true
+    # A registry fixture with the real column shape (1 = row, 3 = file), so
+    # row-number resolution is exercised against the layout it reads.
+    export BENCH_RESUME_REGISTRY="$BATS_TEST_TMPDIR/models.conf"
+    cat > "$BENCH_RESUME_REGISTRY" <<'EOF'
+#|name|file|size_gb
+4|Delta|delta.gguf|1.0G
+6|Zeta|zeta.gguf|1.0G
+8|Eta|eta.gguf|1.0G
+28|Omega|omega.gguf|1.0G
+EOF
+    export BENCH_ARGV="$BATS_TEST_TMPDIR/bench.argv"
+    cat > "$BATS_TEST_TMPDIR/bench-stub.sh" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$BENCH_ARGV"
+printf 'claimed=%s\n' "${BENCH_RESUME_CLAIMED:-}" >> "$BENCH_ARGV"
+exit "${BENCH_STUB_RC:-0}"
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bench-stub.sh"
 }
 
-@test "bench-resume: --plan writes the rows and --status reads them" {
+@test "bench-resume: --plan stores FILE NAMES, resolving row numbers at plan time" {
+    # A stored number is reassigned by the next model scan; the file name
+    # is the row identity.  Numbers resolve through the registry here, at
+    # the moment they still mean what the operator meant.
     run "$SCRIPT" --plan 4 6 8
     [ "$status" -eq 0 ]
-    [ "$(cat "$BENCH_RESUME_PLAN")" = $'4\n6\n8' ]
+    [ "$(cat "$BENCH_RESUME_PLAN")" = $'delta.gguf\nzeta.gguf\neta.gguf' ]
     run "$SCRIPT" --status
     [ "$status" -eq 0 ]
     [[ "$output" == *"(3 row(s))"* ]]
+}
+
+@test "bench-resume: --plan refuses an unresolvable row number and writes nothing" {
+    run "$SCRIPT" --plan 99
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot be resolved"* ]]
+    [ ! -e "$BENCH_RESUME_PLAN" ]
 }
 
 @test "bench-resume: --run clears the plan on success" {
@@ -31,6 +59,8 @@ setup() {
     run "$SCRIPT" --run
     [ "$status" -eq 0 ]
     [ ! -e "$BENCH_RESUME_PLAN" ]
+    # No claimed file is left behind either.
+    [ -z "$(ls "$BENCH_RESUME_PLAN".claimed-* 2>/dev/null)" ]
 }
 
 @test "bench-resume: --run keeps the plan when the bench fails" {
@@ -39,6 +69,92 @@ setup() {
     run "$SCRIPT" --run
     [ "$status" -eq 1 ]
     [ -s "$BENCH_RESUME_PLAN" ]
+    [ "$(cat "$BENCH_RESUME_PLAN")" = "omega.gguf" ]
+}
+
+@test "bench-resume: a legacy numeric plan resolves to file names at --run" {
+    printf '4\n28\n' > "$BENCH_RESUME_PLAN"
+    export BENCH_RESUME_CMD="$BATS_TEST_TMPDIR/bench-stub.sh"
+    run "$SCRIPT" --run
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BENCH_ARGV")" = $'delta.gguf\nomega.gguf\nclaimed=1' ]
+    [ ! -e "$BENCH_RESUME_PLAN" ]
+}
+
+@test "bench-resume: an unresolvable legacy number refuses and keeps the plan" {
+    printf '99\n' > "$BENCH_RESUME_PLAN"
+    export BENCH_RESUME_CMD="$BATS_TEST_TMPDIR/bench-stub.sh"
+    run "$SCRIPT" --run
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot resolve"* ]]
+    [ "$(cat "$BENCH_RESUME_PLAN")" = "99" ]
+    [ ! -e "$BENCH_ARGV" ]
+}
+
+@test "bench-resume: success does not delete a newer plan written during the sweep" {
+    "$SCRIPT" --plan delta.gguf
+    cat > "$BATS_TEST_TMPDIR/bench-newplan.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'zeta.gguf\n' > "$BENCH_RESUME_PLAN"
+exit 0
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bench-newplan.sh"
+    export BENCH_RESUME_CMD="$BATS_TEST_TMPDIR/bench-newplan.sh"
+    run "$SCRIPT" --run
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BENCH_RESUME_PLAN")" = "zeta.gguf" ]
+    [ -z "$(ls "$BENCH_RESUME_PLAN".claimed-* 2>/dev/null)" ]
+}
+
+@test "bench-resume: failure keeps both the failed claim and a newer plan" {
+    "$SCRIPT" --plan delta.gguf
+    cat > "$BATS_TEST_TMPDIR/bench-newplan-fail.sh" <<'EOS'
+#!/usr/bin/env bash
+printf 'zeta.gguf\n' > "$BENCH_RESUME_PLAN"
+exit 5
+EOS
+    chmod +x "$BATS_TEST_TMPDIR/bench-newplan-fail.sh"
+    export BENCH_RESUME_CMD="$BATS_TEST_TMPDIR/bench-newplan-fail.sh"
+    run "$SCRIPT" --run
+    [ "$status" -eq 5 ]
+    [ "$(cat "$BENCH_RESUME_PLAN")" = "zeta.gguf" ]
+    # The failed rows survive as the claim, adoptable by a later --run.
+    local claimed
+    claimed=$(ls "$BENCH_RESUME_PLAN".claimed-*)
+    [ "$(cat "$claimed")" = "delta.gguf" ]
+}
+
+@test "bench-resume: an orphaned claimed plan is adopted by the next --run" {
+    printf 'eta.gguf\n' > "$BENCH_RESUME_PLAN.claimed-4242"
+    export BENCH_RESUME_CMD="$BATS_TEST_TMPDIR/bench-stub.sh"
+    run "$SCRIPT" --run
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"adopting orphaned claimed"* ]]
+    [ "$(cat "$BENCH_ARGV")" = $'eta.gguf\nclaimed=1' ]
+}
+
+@test "bench-resume: a held plan lock refuses --run/--plan/--clear by name (rc 3)" {
+    "$SCRIPT" --plan delta.gguf
+    local ready="$BATS_TEST_TMPDIR/lock-ready"
+    setsid flock -x "$BENCH_RESUME_PLAN.lock" -c "touch '$ready'; sleep 30" &
+    local holder=$!
+    local i
+    for i in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.05; done
+    run "$SCRIPT" --run
+    local run_rc="$status" run_out="$output"
+    run "$SCRIPT" --plan zeta.gguf
+    local plan_rc="$status"
+    run "$SCRIPT" --clear
+    local clear_rc="$status"
+    run "$SCRIPT" --status
+    local status_rc="$status"
+    kill -- "-$holder" 2>/dev/null
+    [ "$run_rc" -eq 3 ] && [[ "$run_out" == *"another bench-resume holds"* ]]
+    [ "$plan_rc" -eq 3 ]
+    [ "$clear_rc" -eq 3 ]
+    # Status is a read: it never queues behind a sweep.
+    [ "$status_rc" -eq 0 ]
+    [ "$(cat "$BENCH_RESUME_PLAN")" = "delta.gguf" ]
 }
 
 @test "bench-resume: --run with no plan is a no-op" {
@@ -54,8 +170,12 @@ setup() {
         echo "bench-rows must name the resume plan"
         return 1
     }
-    [[ "$src" == *'rm -f "$BENCH_RESUME_PLAN"'* ]] || {
-        echo "bench-rows must clear the plan on success"
+    [[ "$src" == *'_bench_plan_clear'* ]] || {
+        echo "bench-rows must clear the plan on success (only if unchanged)"
+        return 1
+    }
+    [[ "$src" == *'BENCH_RESUME_CLAIMED'* ]] || {
+        echo "bench-rows must honour bench-resume's claimed-plan ownership"
         return 1
     }
 }

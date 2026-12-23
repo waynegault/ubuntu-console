@@ -16,7 +16,15 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 70
+# Module Version: 71
+#   v71 (2026-12-23): suspend acquire/held/release serialise on a flock
+#     ("<marker>.lock", never unlinked) across check+stamp, stale-clear
+#     and owner-check+remove.  The check-then-overwrite acquire let two
+#     acquirers both read NOT HELD and both stamp (both believing they
+#     owned the card), and a reader's stale-clear could delete a marker
+#     stamped live between its check and its rm.  Semantics and return
+#     codes are unchanged; a lock that cannot be taken makes acquire
+#     refuse (rc 2) and held answer HELD (conservative).
 #   v70 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v69 (2026-12-20): pure autotune chunk arithmetic
 #     (_tac_autotune_chunk_rows / _tac_autotune_boots_needed) so a multi-row
@@ -695,6 +703,61 @@ requested_stop_consume() {
 # Deliberately NOT age-based: a legitimate hold lasts HOURS (the 2026-10-11 screen
 # ran 4h13m), so a TTL would break a real run.  The owner's liveness is the signal.
 
+# The suspend mutex: a flock on "<marker>.lock" (never unlinked — unlinking
+# the flocked file would let a waiter hold the old inode while a third
+# party locks a fresh one).  Held only across the short check+stamp /
+# stale-clear / check+remove critical sections, never across a run: the
+# MARKER is the hold, the flock only makes deciding who owns it atomic.
+# Depth-counted per shell so a nested call for the same marker cannot
+# deadlock against itself; nesting a DIFFERENT marker is refused.
+# Conditional init: this library is re-sourced (bench-rows sources it
+# twice), and resetting the depth under a held mutex would leak the fd
+# and deadlock the shell against itself.
+: "${_TAC_SUSPEND_LOCK_FD:=}"
+: "${_TAC_SUSPEND_LOCK_PATH:=}"
+: "${_TAC_SUSPEND_LOCK_DEPTH:=0}"
+
+# _tac_suspend_lock <file> — take (or nest) the marker mutex.
+# @returns 0 held, 1 unavailable (no flock, unopenable, or busy past bound).
+_tac_suspend_lock() {
+    local _f="$1" _fd=""
+    if (( _TAC_SUSPEND_LOCK_DEPTH > 0 )); then
+        [[ "$_TAC_SUSPEND_LOCK_PATH" == "$_f" ]] || return 1
+        _TAC_SUSPEND_LOCK_DEPTH=$(( _TAC_SUSPEND_LOCK_DEPTH + 1 ))
+        return 0
+    fi
+    command -v flock >/dev/null 2>&1 || return 1
+    if ! exec {_fd}>>"${_f}.lock"; then
+        return 1
+    fi
+    if ! flock -x -w "${TAC_SUSPEND_LOCK_WAIT_S:-10}" "$_fd"; then
+        # swallow-ok: closing the fd of a lock we never took
+        { exec {_fd}>&-; } 2>/dev/null || true
+        return 1
+    fi
+    _TAC_SUSPEND_LOCK_FD="$_fd"
+    _TAC_SUSPEND_LOCK_PATH="$_f"
+    _TAC_SUSPEND_LOCK_DEPTH=1
+    return 0
+}
+
+# _tac_suspend_unlock — drop one nesting level; unlock at depth zero.
+_tac_suspend_unlock() {
+    (( _TAC_SUSPEND_LOCK_DEPTH > 0 )) || return 0
+    _TAC_SUSPEND_LOCK_DEPTH=$(( _TAC_SUSPEND_LOCK_DEPTH - 1 ))
+    (( _TAC_SUSPEND_LOCK_DEPTH > 0 )) && return 0
+    local _fd="$_TAC_SUSPEND_LOCK_FD"
+    _TAC_SUSPEND_LOCK_FD=""
+    _TAC_SUSPEND_LOCK_PATH=""
+    if [[ "$_fd" =~ ^[0-9]+$ ]]; then
+        # swallow-ok: releasing a lock this shell holds; a second release is harmless
+        flock -u "$_fd" 2>/dev/null || true
+        # swallow-ok: closing the lock fd after unlock; closing twice is harmless
+        { exec {_fd}>&-; } 2>/dev/null || true
+    fi
+    return 0
+}
+
 # _tac_suspend_pid <file> — the holder pid recorded in the suspend file, or empty.
 _tac_suspend_pid() {
     [[ -f "$1" ]] || return 0
@@ -831,7 +894,24 @@ _tac_suspend_stale_owner() {
 }
 
 # _tac_suspend_held <file> — 0 = HELD, 1 = not held.  THE rule, for readers too.
+# The decision runs under the marker mutex: the stale-clear inside is an rm,
+# and unlocked it could delete a marker another acquirer had just stamped
+# live between this reader's check and its rm.  A mutex that cannot be
+# taken answers HELD — conservative for every reader (the watchdog delays
+# a lane restart one tick; an acquirer refuses rather than double-owning).
 _tac_suspend_held() {
+    local _f="$1" _rc=0
+    if ! _tac_suspend_lock "$_f"; then
+        log "suspend: HELD (conservative) — cannot take ${_f}.lock to decide ownership"
+        return 0
+    fi
+    _tac_suspend_held_locked "$_f" || _rc=$?
+    _tac_suspend_unlock
+    return "$_rc"
+}
+
+# _tac_suspend_held_locked — the held decision; caller holds the marker mutex.
+_tac_suspend_held_locked() {
     local _f="$1" _pid
     if [[ ! -e "$_f" ]]
     then
@@ -902,11 +982,29 @@ _tac_suspend_held() {
 # or a DEAD owner — is TAKEN OVER rather than refused, so a leftover cannot wedge
 # the lane down.
 _tac_suspend_acquire() {
+    local _f="$1" _rc=0
+    if ! _tac_suspend_lock "$_f"; then
+        log "suspend: REFUSING acquire — cannot take ${_f}.lock to decide ownership atomically"
+        return 2   # 2 = the marker could not be written; the caller refuses to start
+    fi
+    _tac_suspend_acquire_locked "$_f" || _rc=$?
+    _tac_suspend_unlock
+    # Journalling outside the mutex: it is audit, not ownership, and a slow
+    # journal append must not extend the critical section.
+    if (( _rc == 0 )); then
+        _tac_suspend_journal acquire "$_f"
+    fi
+    return "$_rc"
+}
+
+# _tac_suspend_acquire_locked — the acquire decision and stamp; caller holds
+# the marker mutex, so check and stamp are one atomic step.
+_tac_suspend_acquire_locked() {
     local _f="$1" _tmp
     # Own hold: refresh it (purpose/timestamp) rather than refuse. The
     # GGUF claim stamps the interactive shell, which outlives the server;
     # refusing its own marker wedged the next model use from that shell.
-    if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]] && _tac_suspend_held "$_f"; then
+    if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]] && _tac_suspend_held_locked "$_f"; then
         # Ancestor serve handover: a lane or measure run launched by the
         # shell that took the GGUF serve claim inherits the card, not a
         # foreign hold (2026-12-19 basalt-lane refused Wayne's own shell;
@@ -942,7 +1040,26 @@ _tac_suspend_acquire() {
         rm -f "$_tmp" 2>/dev/null   # swallow-ok: best-effort drop of the temp; rc 2 reports the outcome
         return 2   # 2 = the rename could not be made; the caller refuses to start
     fi
-    _tac_suspend_journal acquire "$_f"
+    return 0
+}
+
+# _tac_suspend_clear_own <file> — remove the marker ONLY if this process
+# owns it, atomically under the marker mutex, with NO gpu-busy wait (the
+# hand-off paths in 11e clear a serve marker so a detached lane can take
+# it; _tac_suspend_release's wait would stall that hand-off).  The unlocked
+# pid-check-then-rm this replaces could delete a marker stamped by a new
+# owner between the check and the rm.
+# @returns 0 removed, 1 not ours (or mutex unavailable; marker left).
+_tac_suspend_clear_own() {
+    local _f="$1"
+    _tac_suspend_lock "$_f" || return 1
+    if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]]; then
+        _tac_suspend_unlock
+        return 1
+    fi
+    rm -f "$_f" 2>/dev/null   # swallow-ok: best-effort; the return below is the result
+    _tac_suspend_unlock
+    _tac_suspend_journal release "$_f"
     return 0
 }
 
@@ -988,7 +1105,24 @@ _tac_suspend_release() {
             log "suspend-release: card clear after ${_waited}s - releasing now so the watchdog can restart the lane"
         fi
     fi
-    rm -f "$_f" 2>/dev/null   # swallow-ok: best-effort by definition; the return below is the result
+    # Owner-check and remove under the marker mutex: unlocked, a takeover
+    # acquirer could stamp its own live marker between the check above and
+    # this rm, and the release would delete the NEW owner's hold.  A mutex
+    # that cannot be taken falls back to the unlocked check+rm (logged):
+    # release must not wedge, and a marker left behind is stale-cleared by
+    # the next reader once this pid is gone.
+    if _tac_suspend_lock "$_f"; then
+        if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]]; then
+            _tac_suspend_unlock
+            return 1
+        fi
+        rm -f "$_f" 2>/dev/null   # swallow-ok: best-effort; the return below is the result
+        _tac_suspend_unlock
+    else
+        log "suspend: releasing $_f without the marker mutex (lock unavailable)"
+        [[ "$(_tac_suspend_pid "$_f")" == "$$" ]] || return 1
+        rm -f "$_f" 2>/dev/null   # swallow-ok: best-effort; the return below is the result
+    fi
     _tac_suspend_journal release "$_f"
     return 0
 }

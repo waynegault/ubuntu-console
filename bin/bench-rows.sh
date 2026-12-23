@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-23): P1 locking.  The resume plan stores model FILE
+#     NAMES (row numbers resolved at write time), is written tmp+rename
+#     under a brief plan flock, and success clears it only when its
+#     content is still the plan this sweep wrote — a newer plan written
+#     during the sweep survives.  Under BENCH_RESUME_CLAIMED=1 the plan
+#     lifecycle belongs to bench-resume.sh and this script neither writes
+#     nor clears it.  Bench launches now charge the CUDA cycle ledger
+#     (11e v241), so the header line no longer claims otherwise.
 #   v23 (2026-12-19): heavy-job entry is class-aware — pass through only
 #     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
 #     inside batch/serve it re-execs through `heavy-job --class measure`,
@@ -89,8 +97,9 @@
 #   benchmark cases).  Same hold pattern as autotune-rows.sh: suspend file held, lane
 #   stopped, trap releases.  Kept as a SEPARATE script rather than a mode of that one so
 #   a validation pass can never be routed through the autotune cycle budget by accident
-#   — the budget meters autotune spawns only (verified: _bump_cuda_cycle lives only in
-#   autotune-model.sh), and that distinction is deliberate until it is fixed.
+#   — and, since v26/11e v241, bench launches charge the same CUDA cycle
+#   ledger autotune spawns do, so a validation sweep spends the boot budget
+#   it physically consumes instead of leaving the next autotune to halt on it.
 set -uo pipefail
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -157,10 +166,86 @@ fi
 # Survive a restart: the plan is the gate bench-resume.sh --run claims after a boot.
 _state_dir="${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}"
 BENCH_RESUME_PLAN="${BENCH_RESUME_PLAN:-$_state_dir/bench-resume.rows}"
-# swallow-ok: an unwritable plan must not stop the measurement; it only removes the restart safety net
-mkdir -p "$(dirname "$BENCH_RESUME_PLAN")" 2>/dev/null || true
-# swallow-ok: same — the bench still runs, the sweep is just not resumable
-printf '%s\n' "$@" > "$BENCH_RESUME_PLAN" 2>/dev/null || true
+_bench_plan_content=""
+
+# _bench_plan_write <arg>... — record the sweep as a resume plan of model
+# FILE NAMES, atomically, under a brief plan flock.  Advisory by contract:
+# an unwritable plan never stops the measurement, it only drops the
+# restart safety net — but it now says so instead of failing silently.
+# Under BENCH_RESUME_CLAIMED=1 bench-resume.sh owns the plan (it claimed
+# it by rename), so writing here would resurrect a plan it is about to
+# clear and clearing here could delete a newer one.
+_bench_plan_write() {
+    [[ "${BENCH_RESUME_CLAIMED:-0}" == "1" ]] && return 0
+    local -a _resolved=()
+    local _arg _file
+    for _arg in "$@"; do
+        if [[ "$_arg" =~ ^[0-9]+$ && -r "${LLM_REGISTRY:-}" ]]; then
+            _file="$(awk -F'|' -v n="$_arg" '$1 == n {print $3; exit}' "$LLM_REGISTRY")"
+            if [[ -n "$_file" ]]; then
+                _resolved+=("$_file")
+                continue
+            fi
+            echo "bench-rows: plan row $_arg does not resolve in $LLM_REGISTRY — storing the number" >&2
+        fi
+        _resolved+=("$_arg")
+    done
+    _bench_plan_content="$(printf '%s\n' "${_resolved[@]}")"
+    # swallow-ok: an unwritable plan dir drops the restart safety net; the bench still runs
+    mkdir -p "$(dirname "$BENCH_RESUME_PLAN")" 2>/dev/null || {
+        echo "bench-rows: cannot create $(dirname "$BENCH_RESUME_PLAN") — sweep is not resumable" >&2
+        return 0
+    }
+    local _fd="" _tmp
+    if command -v flock >/dev/null 2>&1 && exec {_fd}>>"${BENCH_RESUME_PLAN}.lock"; then
+        # swallow-ok: a busy plan lock means a resume is in flight; the plan write is advisory
+        flock -x -w 5 "$_fd" 2>/dev/null || true
+    fi
+    _tmp=$(mktemp "${BENCH_RESUME_PLAN}.tmp.XXXXXX") || _tmp=""
+    if [[ -n "$_tmp" ]] && printf '%s\n' "${_resolved[@]}" > "$_tmp" \
+        && mv -f "$_tmp" "$BENCH_RESUME_PLAN"; then
+        :
+    else
+        echo "bench-rows: cannot write resume plan $BENCH_RESUME_PLAN — sweep is not resumable" >&2
+        [[ -n "$_tmp" ]] && rm -f "$_tmp"
+        _bench_plan_content=""
+    fi
+    if [[ "$_fd" =~ ^[0-9]+$ ]]; then
+        # swallow-ok: releasing the brief plan lock; a second release is harmless
+        flock -u "$_fd" 2>/dev/null || true
+        # swallow-ok: closing the plan lock fd; closing twice is harmless
+        { exec {_fd}>&-; } 2>/dev/null || true
+    fi
+    return 0
+}
+
+# _bench_plan_clear — on success, remove the plan ONLY if it still holds
+# exactly what this sweep wrote, under the plan flock.  A plan written
+# during the sweep is a newer sweep's gate and must survive this success.
+_bench_plan_clear() {
+    [[ "${BENCH_RESUME_CLAIMED:-0}" == "1" ]] && return 0
+    [[ -n "$_bench_plan_content" ]] || return 0
+    local _fd=""
+    if command -v flock >/dev/null 2>&1 && exec {_fd}>>"${BENCH_RESUME_PLAN}.lock"; then
+        # swallow-ok: a busy plan lock leaves the plan; the next resume re-runs or adopts it
+        flock -x -w 5 "$_fd" 2>/dev/null || true
+    fi
+    if [[ -f "$BENCH_RESUME_PLAN" && "$(cat "$BENCH_RESUME_PLAN")" == "$_bench_plan_content" ]]; then
+        # swallow-ok: clearing an absent plan is the outcome sought; the bench already succeeded
+        rm -f "$BENCH_RESUME_PLAN" 2>/dev/null || true
+    elif [[ -f "$BENCH_RESUME_PLAN" ]]; then
+        echo "bench-rows: a newer resume plan exists at $BENCH_RESUME_PLAN — keeping it" >&2
+    fi
+    if [[ "$_fd" =~ ^[0-9]+$ ]]; then
+        # swallow-ok: releasing the brief plan lock; a second release is harmless
+        flock -u "$_fd" 2>/dev/null || true
+        # swallow-ok: closing the plan lock fd; closing twice is harmless
+        { exec {_fd}>&-; } 2>/dev/null || true
+    fi
+    return 0
+}
+
+_bench_plan_write "$@"
 
 # Name the log after the FIRST and LAST row, and keep the name bounded.  `$*` joined EVERY
 # argument, and rows are addressed by .gguf FILE NAME (the durable identity), so a 6-row
@@ -187,8 +272,9 @@ cd "$REPO" || exit 1
 {
     echo "=== bench-validate ${#} row(s): $*"
     echo "=== started $(date -Iseconds)"
-    # swallow-ok: the ledger is boot-scoped and absent before the first autotune of a boot; absent means zero cycles, and this only reports it
-    echo "=== ledger (autotune cycles, NOT charged by this path): $(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)"
+    # swallow-ok: the ledger is boot-scoped and absent before the first charge of a boot; absent means zero
+    _bench_ledger="$(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)"
+    echo "=== ledger (CUDA cycles; bench launches charge it): $_bench_ledger"
     echo "=== lane held down: $LANE   suspend: $SUSPEND"
     echo "=== TAC_BENCH_FIT=${TAC_BENCH_FIT:-off} (off = measure the CERTIFIED configuration)"
     echo "=== log: $LOG"
@@ -227,8 +313,7 @@ echo "=== card at start: $(_tac_gpu_used_mib) MiB used" >> "$LOG"
 "$REPO/bin/tac-exec" model bench "$@" >> "$LOG" 2>&1
 rc=$?
 if (( rc == 0 )); then
-    # swallow-ok: clearing an absent plan is the outcome sought; the bench already succeeded
-    rm -f "$BENCH_RESUME_PLAN" 2>/dev/null || true
+    _bench_plan_clear
 fi
 {
     echo "=== bench exited $rc at $(date -Iseconds)"

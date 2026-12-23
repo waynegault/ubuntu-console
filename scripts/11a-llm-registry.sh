@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 32
+# Module Version: 33
+#   v33 (2026-12-23): registry writers take a shared bounded flock
+#     (__llm_registry_lock_acquire/_release, __llm_registry_with_lock) across
+#     the whole read->rewrite->mv, so two writers cannot lose each other's
+#     update.  The lock is re-entrant per shell (depth counter) because
+#     __renumber_registry and __model_scan call sync_state/remap nested;
+#     a nested lock on a DIFFERENT registry is refused by name rather than
+#     risking a lock-ordering deadlock.  Writers in 11b/11e/09f and
+#     bin/autotune-resume.sh take the same "<registry>.lock" file.
 #   v32 (2026-12-22): classified 6 silent swallows.
 #   v31 (2026-12-22): loaded-now witness covers every lane. sync_state
 #     counted only Basalt-loaded and the model-use port, so production
@@ -81,6 +89,133 @@
 [[ -n "${__TAC_MOD_11A_LLM_REGISTRY_LOADED:-}" ]] && return 0
 __TAC_MOD_11A_LLM_REGISTRY_LOADED=1
 
+
+# ---------------------------------------------------------------------------
+# Registry write lock — ONE bounded flock for every registry read-modify-write.
+#
+# The per-writer mktemp files (v23) stopped writers interleaving each other's
+# TEMP file, but nothing serialised the read->rewrite->mv itself: two writers
+# could both read the same registry, rewrite different rows, and the second
+# mv silently discarded the first writer's update.  Every writer now runs
+# under this lock: __llm_registry_set_field, __llm_registry_sync_state and
+# __renumber_registry here; the profile save / mark-state / remap in
+# 11b-llm-autotune.sh; __model_scan in 11e-llm-model.sh; the restore mv in
+# 09f-oc-misc.sh; and the indicative-cap rewrite in bin/autotune-resume.sh
+# (a standalone script, so it opens the same "<registry>.lock" file itself —
+# the FILE is the protocol, this helper is only its sourced-shell form).
+#
+# The lock file is a never-unlinked sibling ("<registry>.lock"), the same
+# mutex idiom as the bench lock: unlinking the flocked file on release would
+# let a waiter hold the old inode while a third writer locks a fresh one.
+#
+# RE-ENTRANCY: writers nest in one shell (__renumber_registry and
+# __model_scan call sync_state/remap while already holding the lock), and a
+# second flock on a new fd in the same process would deadlock against
+# itself, so the hold is depth-counted per shell.  A nested acquire for a
+# DIFFERENT registry is refused by name: two processes nesting in opposite
+# orders is the classic deadlock, and no caller needs it.  A subshell
+# inherits the fd and the depth; its release only decrements its own copy,
+# and closing its inherited fd does not drop the parent's lock (verified:
+# flock is held per open-file-description, released when the last duplicate
+# closes or on explicit unlock by the holder).
+#
+# BOUNDED: flock -w $LLM_REGISTRY_LOCK_WAIT_SECONDS (default 30).  A writer
+# that cannot get the lock in that bound REFUSES by name and returns 3
+# (lock busy, as bin/heavy-job) instead of queueing unboundedly behind a
+# scan or overwriting anyway.  No flock binary is also a named refusal:
+# silently degrading to the unlocked race is the failure this closes.
+# @returns 0 when the lock is held (or the depth was raised), 3 on refusal.
+# ---------------------------------------------------------------------------
+# Conditional init, as in bin/_tac-bin-lib.sh: never reset a held lock.
+: "${__LLM_REGISTRY_LOCK_FD:=}"
+: "${__LLM_REGISTRY_LOCK_PATH:=}"
+: "${__LLM_REGISTRY_LOCK_DEPTH:=0}"
+
+# __llm_registry_lock_refuse <message> — name a lock refusal on the console
+# when the UI helpers are loaded, on stderr when they are not (a test or a
+# standalone consumer sourcing 11a alone must still hear the refusal).
+function __llm_registry_lock_refuse() {
+    if declare -F __tac_info >/dev/null 2>&1; then
+        __tac_info "Registry" "[$1]" "${C_Error:-}"
+    else
+        printf 'registry lock: %s\n' "$1" >&2
+    fi
+}
+
+# __llm_registry_lock_acquire [registry] — take (or nest) the registry lock.
+function __llm_registry_lock_acquire() {
+    local _reg="${1:-${LLM_REGISTRY:-}}"
+    local _wait="${LLM_REGISTRY_LOCK_WAIT_SECONDS:-30}"
+    if [[ -z "$_reg" ]]; then
+        __llm_registry_lock_refuse "REFUSING registry write — no registry path is set"
+        return 3
+    fi
+    if (( __LLM_REGISTRY_LOCK_DEPTH > 0 )); then
+        if [[ "$__LLM_REGISTRY_LOCK_PATH" == "$_reg" ]]; then
+            __LLM_REGISTRY_LOCK_DEPTH=$(( __LLM_REGISTRY_LOCK_DEPTH + 1 ))
+            return 0
+        fi
+        __llm_registry_lock_refuse \
+            "REFUSING nested registry lock on $_reg — this shell already holds ${__LLM_REGISTRY_LOCK_PATH}"
+        return 3
+    fi
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=30
+    if ! command -v flock >/dev/null 2>&1; then
+        __llm_registry_lock_refuse \
+            "REFUSING registry write to $_reg — flock is not available to serialise writers"
+        return 3
+    fi
+    local _fd=""
+    if ! exec {_fd}>>"${_reg}.lock"; then
+        __llm_registry_lock_refuse "REFUSING registry write to $_reg — cannot open lock file ${_reg}.lock"
+        return 3
+    fi
+    if ! flock -x -w "$_wait" "$_fd"; then
+        # swallow-ok: closing the fd of a lock we never took; nothing else can release it
+        { exec {_fd}>&-; } 2>/dev/null || true
+        __llm_registry_lock_refuse \
+            "REFUSING registry write to $_reg — another writer held ${_reg}.lock for over ${_wait}s"
+        return 3
+    fi
+    __LLM_REGISTRY_LOCK_FD="$_fd"
+    __LLM_REGISTRY_LOCK_PATH="$_reg"
+    __LLM_REGISTRY_LOCK_DEPTH=1
+    return 0
+}
+
+# __llm_registry_lock_release — drop one nesting level; unlock at depth zero.
+function __llm_registry_lock_release() {
+    (( __LLM_REGISTRY_LOCK_DEPTH > 0 )) || return 0
+    __LLM_REGISTRY_LOCK_DEPTH=$(( __LLM_REGISTRY_LOCK_DEPTH - 1 ))
+    (( __LLM_REGISTRY_LOCK_DEPTH > 0 )) && return 0
+    local _fd="$__LLM_REGISTRY_LOCK_FD"
+    __LLM_REGISTRY_LOCK_FD=""
+    __LLM_REGISTRY_LOCK_PATH=""
+    if [[ "$_fd" =~ ^[0-9]+$ ]]; then
+        # swallow-ok: releasing a lock this shell holds; a second release is harmless
+        flock -u "$_fd" 2>/dev/null || true
+        # swallow-ok: closing the lock fd after unlock; closing twice is harmless
+        { exec {_fd}>&-; } 2>/dev/null || true
+    fi
+    return 0
+}
+
+# __llm_registry_with_lock <registry> <command> [args...] — run a registry
+# writer body under the lock, releasing on every exit path the body takes.
+# The body's exit code is the result; a lock refusal is 3 and the body
+# never runs.  This wrapper is why the writer bodies below keep their
+# original multi-return shape: the lock is taken around them, not threaded
+# through every return.
+function __llm_registry_with_lock() {
+    local _reg="$1"
+    shift
+    __llm_registry_lock_acquire "$_reg" || return $?
+    local _rc=0
+    "$@" || _rc=$?
+    __llm_registry_lock_release
+    return "$_rc"
+}
+
 # ---------------------------------------------------------------------------
 # __llm_registry_set_field <row_num|model_file> <field_index> <value> — Rewrite one
 # field of one registry row, atomically.  Used by __save_model_ctx (field 8).  Its
@@ -101,6 +236,14 @@ __TAC_MOD_11A_LLM_REGISTRY_LOADED=1
 #   distinguish the two.
 # ---------------------------------------------------------------------------
 function __llm_registry_set_field() {
+    # Cheap guards first, mirroring the body: an unusable call must fail as
+    # it always did, not queue behind another writer for the lock.
+    [[ -n "${1:-}" && "${2:-}" =~ ^[0-9]+$ && -f "$LLM_REGISTRY" ]] || return 1
+    __llm_registry_with_lock "$LLM_REGISTRY" __llm_registry_set_field_locked "$@"
+}
+
+# __llm_registry_set_field_locked — the set_field body; caller holds the lock.
+function __llm_registry_set_field_locked() {
     local row_ref="$1" field_index="$2" value="$3"
     [[ -n "$row_ref" && "$field_index" =~ ^[0-9]+$ && -f "$LLM_REGISTRY" ]] || return 1
 
@@ -506,6 +649,14 @@ function __llm_loaded_file() {
 # @returns 0 on success or when registry is unavailable.
 # ---------------------------------------------------------------------------
 function __llm_registry_sync_state() {
+    # Absent registry stays the documented no-op (rc 0) without taking a lock
+    # beside a file that does not exist.
+    [[ -f "$LLM_REGISTRY" ]] || return 0
+    __llm_registry_with_lock "$LLM_REGISTRY" __llm_registry_sync_state_locked
+}
+
+# __llm_registry_sync_state_locked — the sync_state body; caller holds the lock.
+function __llm_registry_sync_state_locked() {
     [[ -f "$LLM_REGISTRY" ]] || return 0
 
     local _reg_tmp
@@ -613,6 +764,13 @@ function __llm_registry_sync_state() {
 # described __llm_autotune_profiles_file, which lives in 11b-llm-autotune.sh.
 # ---------------------------------------------------------------------------
 function __renumber_registry() {
+    [[ -f "$LLM_REGISTRY" ]] || return 1
+    __llm_registry_with_lock "$LLM_REGISTRY" __renumber_registry_locked "$@"
+}
+
+# __renumber_registry_locked — the renumber body; caller holds the lock.  Its
+# nested remap and sync_state calls re-enter the same lock by depth.
+function __renumber_registry_locked() {
     local target="$1"
     local old_registry_snapshot
     old_registry_snapshot=$(mktemp "${LLM_REGISTRY}.old.XXXXXX") || return 1

@@ -1039,3 +1039,131 @@ HARNESS
     run bash -c "set -o pipefail; source '$REPO_ROOT/scripts/01-constants.sh'; source '$REPO_ROOT/scripts/11e-llm-model.sh'; __model_is_embedding '$chat' qwen3"
     [ "$status" -eq 1 ] || { echo "a chat model was misread as an embedding: $output"; return 1; }
 }
+
+# ---------------------------------------------------------------------------
+# P1 locking (2026-12-23): registry writers serialise on a bounded flock.
+# The holder in these cases is a real flock(1) process that signals
+# readiness only after taking the lock, so contention is deterministic —
+# no sleeps racing a writer.
+# ---------------------------------------------------------------------------
+
+# _hold_registry_lock — start a flock holder on $LLM_REGISTRY.lock and wait
+# until it provably holds it.  Sets _HOLDER_PID.
+_hold_registry_lock() {
+    local ready="$TMPDIR_BATS/lock-ready"
+    rm -f "$ready"
+    setsid flock -x "$LLM_REGISTRY.lock" -c "touch '$ready'; sleep 30" &
+    _HOLDER_PID=$!
+    local i
+    for i in $(seq 1 100); do
+        [[ -e "$ready" ]] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+@test "registry lock: a writer refuses by name (rc 3) while another writer holds the lock" {
+    _hold_registry_lock
+    local before
+    before="$(cat "$LLM_REGISTRY")"
+    run env LLM_REGISTRY_LOCK_WAIT_SECONDS=0 bash -c "
+        source '$REPO_ROOT/scripts/01-constants.sh'
+        source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+        source '$REPO_ROOT/scripts/11b-llm-autotune.sh'
+        export LLM_REGISTRY='$LLM_REGISTRY'
+        __llm_registry_set_field alpha.gguf 9 8192
+    "
+    local rc="$status" out="$output"
+    kill -- "-$_HOLDER_PID" 2>/dev/null
+    [ "$rc" -eq 3 ] || { echo "expected lock refusal rc 3, got $rc: $out"; return 1; }
+    [[ "$out" == *"REFUSING registry write"* ]] || { echo "refusal not named: $out"; return 1; }
+    [ "$(cat "$LLM_REGISTRY")" = "$before" ] || { echo "registry changed under a refused write"; return 1; }
+}
+
+@test "registry lock: mark_state refuses under a held lock, then lands once it is free" {
+    _hold_registry_lock
+    run env LLM_REGISTRY_LOCK_WAIT_SECONDS=0 bash -c "
+        source '$REPO_ROOT/scripts/01-constants.sh'
+        source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+        source '$REPO_ROOT/scripts/11b-llm-autotune.sh'
+        export LLM_REGISTRY='$LLM_REGISTRY'
+        __llm_autotune_mark_state alpha.gguf unacceptable
+    "
+    local rc="$status"
+    kill -- "-$_HOLDER_PID" 2>/dev/null
+    wait "$_HOLDER_PID" 2>/dev/null || true
+    # The holder's sleep child inherits the lock fd, so killing flock alone
+    # does not free it; wait for the lock, bounded, before the control arm.
+    local i
+    for i in $(seq 1 700); do
+        flock -n "$LLM_REGISTRY.lock" -c true 2>/dev/null && break
+        sleep 0.05
+    done
+    [ "$rc" -eq 3 ] || { echo "expected rc 3 under held lock, got $rc: $output"; return 1; }
+    run bash -c "
+        source '$REPO_ROOT/scripts/01-constants.sh'
+        source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+        source '$REPO_ROOT/scripts/11b-llm-autotune.sh'
+        export LLM_REGISTRY='$LLM_REGISTRY'
+        __llm_autotune_mark_state alpha.gguf unacceptable
+    "
+    [ "$status" -eq 0 ] || { echo "mark_state failed after lock freed: $output"; return 1; }
+    [ "$(awk -F'|' -v f=alpha.gguf '$3 == f {print $45}' "$LLM_REGISTRY")" = "unacceptable" ]
+}
+
+@test "registry lock: nesting the same registry is depth-counted, a different one refused" {
+    run bash -c "
+        source '$REPO_ROOT/scripts/01-constants.sh'
+        source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+        export LLM_REGISTRY='$LLM_REGISTRY'
+        __llm_registry_lock_acquire \"\$LLM_REGISTRY\" || exit 9
+        __llm_registry_lock_acquire \"\$LLM_REGISTRY\" || exit 10
+        __llm_registry_lock_acquire '$TMPDIR_BATS/other.conf' && exit 11
+        __llm_registry_lock_release
+        # Still held at depth 1: an outside writer must still refuse.
+        LLM_REGISTRY_LOCK_WAIT_SECONDS=0 bash -c \"
+            source '$REPO_ROOT/scripts/01-constants.sh'
+            source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+            export LLM_REGISTRY='$LLM_REGISTRY'
+            __llm_registry_set_field alpha.gguf 9 8192
+        \" && exit 12
+        __llm_registry_lock_release
+        __llm_registry_set_field alpha.gguf 9 8192 || exit 13
+    "
+    [ "$status" -eq 0 ] || { echo "nesting case failed rc=$status: $output"; return 1; }
+    [[ "$output" == *"REFUSING nested registry lock"* ]]
+    [ "$(awk -F'|' -v f=alpha.gguf '$3 == f {print $9}' "$LLM_REGISTRY")" = "8192" ]
+}
+
+@test "registry lock: model scan dry-run stays unlocked, a real scan refuses under a held lock" {
+    _hold_registry_lock
+    run env LLM_REGISTRY_LOCK_WAIT_SECONDS=0 bash -c "
+        source '$REPO_ROOT/scripts/01-constants.sh'
+        source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+        source '$REPO_ROOT/scripts/03-design-tokens.sh'
+        source '$REPO_ROOT/scripts/05-ui-engine.sh'
+        source '$REPO_ROOT/scripts/11e-llm-model.sh'
+        export LLM_REGISTRY='$LLM_REGISTRY'
+        __LLAMA_DRIVE_MOUNTED=1
+        __model_scan_locked() { echo scan-body-ran; return 7; }
+        __model_scan --dry-run
+    "
+    local dry_rc="$status" dry_out="$output"
+    run env LLM_REGISTRY_LOCK_WAIT_SECONDS=0 bash -c "
+        source '$REPO_ROOT/scripts/01-constants.sh'
+        source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+        source '$REPO_ROOT/scripts/03-design-tokens.sh'
+        source '$REPO_ROOT/scripts/05-ui-engine.sh'
+        source '$REPO_ROOT/scripts/11e-llm-model.sh'
+        export LLM_REGISTRY='$LLM_REGISTRY'
+        __LLAMA_DRIVE_MOUNTED=1
+        __model_scan_locked() { echo scan-body-ran; return 7; }
+        __model_scan
+    "
+    local real_rc="$status" real_out="$output"
+    kill -- "-$_HOLDER_PID" 2>/dev/null
+    [ "$dry_rc" -eq 7 ] && [[ "$dry_out" == *"scan-body-ran"* ]] \
+        || { echo "dry-run did not run unlocked: rc=$dry_rc $dry_out"; return 1; }
+    [ "$real_rc" -eq 3 ] && [[ "$real_out" != *"scan-body-ran"* ]] \
+        || { echo "real scan ran under a held lock: rc=$real_rc $real_out"; return 1; }
+}
