@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-power-scheme ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-23): every powercfg.exe call is timeout-wrapped
+#     (TAC_POWERCFG_TIMEOUT, default 10 s) — a wedged interop call used to
+#     hang acquire/release, and with it the job, unbounded.  An unknown AC
+#     state now warns by name before proceeding fail-open; the Dell
+#     no-scheme path still returns earlier and is unchanged.
 #   v1 (2026-12-22): first cut.  Wayne: switch into the AlwaysOn-LLM power
 #     scheme for investigator / autotune / bench runs and back out afterwards,
 #     after Windows Modern Standby clamped the GPU during a Glimmer autotune
@@ -86,6 +91,7 @@
 #   TAC_POWER_SCHEME_GUID       target GUID, skipping name discovery
 #   TAC_POWER_SCHEME_STATE      state file (/tmp/tac-power-scheme.state)
 #   TAC_POWERCFG                powercfg.exe path override
+#   TAC_POWERCFG_TIMEOUT        per-call powercfg timeout seconds (10)
 #   TAC_POWERSHELL              powershell.exe path override (AC check)
 #
 # CALLING CONTRACT.  Source this file, call _tac_power_scheme_acquire from
@@ -101,6 +107,17 @@
 # hand-written redirect.
 _tac_power_warn() {
     printf 'power-scheme: %s\n' "$*" >&2
+}
+
+# _tac_power_run <argv...> — one powercfg.exe call under a hard timeout.
+# Interop calls can wedge (host busy, Modern Standby transition); unbounded,
+# that hang sat inside acquire/release and therefore inside the job's start
+# and exit.  A timeout reads exactly like a failed call to every caller,
+# which is already the fail-open answer each one handles.
+_tac_power_run() {
+    local _t="${TAC_POWERCFG_TIMEOUT:-10}"
+    [[ "$_t" =~ ^[0-9]+$ ]] && (( _t >= 1 )) || _t=10
+    timeout -k 2 "$_t" "$@"
 }
 
 # _tac_power_state_path — the state file path, env-overridable for tests.
@@ -193,7 +210,7 @@ _tac_power_valid_guid() {
 _tac_power_active_guid() {
     local out=""
     # swallow-ok: a failed read is reported by the caller as fail-open
-    out="$("$1" /getactivescheme 2>/dev/null)" || return 1
+    out="$(_tac_power_run "$1" /getactivescheme 2>/dev/null)" || return 1
     _tac_power_parse_guid "$out"
 }
 
@@ -211,7 +228,7 @@ _tac_power_target_guid() {
         return 1
     fi
     # swallow-ok: a failed list is reported by the caller as fail-open
-    out="$("$1" /list 2>/dev/null)" || return 1
+    out="$(_tac_power_run "$1" /list 2>/dev/null)" || return 1
     while IFS= read -r line; do
         case "$line" in
             *"($name)"* | *"($name) "*)
@@ -371,6 +388,13 @@ _tac_power_scheme_acquire() {
         _tac_power_warn "on battery — not switching to $name (it never sleeps)"
         return 0
     fi
+    if [[ "$ac" != "ac" ]]; then
+        # Loud, not silent (v2): unknown proceeds fail-open (see AC ONLY),
+        # but the operator must be able to see that the battery guard did
+        # not actually check anything on this run.
+        _tac_power_warn "AC state unknown — switching to $name anyway (fail-open);"
+        _tac_power_warn "if this box is on battery, $name never sleeps"
+    fi
     state="$(_tac_power_state_path)"
     if ! _tac_power_lock_state "$state"; then
         _tac_power_warn "cannot lock $state.lock — running without the $name scheme"
@@ -414,7 +438,7 @@ _tac_power_scheme_acquire() {
     fi
     if [[ "$current" != "$target" ]]; then
         # swallow-ok: a failed switch is classified by the read-back below
-        "$bin" /setactive "$target" >/dev/null 2>&1 || true
+        _tac_power_run "$bin" /setactive "$target" >/dev/null 2>&1 || true
         # swallow-ok: an unreadable read-back is a failed switch, handled below
         current="$(_tac_power_active_guid "$bin")" || current=""
         if [[ "$current" != "$target" ]]; then
@@ -506,7 +530,7 @@ _tac_power_scheme_release() {
         return 0
     fi
     # swallow-ok: a failed restore is classified by the read-back below
-    "$bin" /setactive "$previous" >/dev/null 2>&1 || true
+    _tac_power_run "$bin" /setactive "$previous" >/dev/null 2>&1 || true
     # swallow-ok: an unreadable read-back is a failed restore, handled below
     current="$(_tac_power_active_guid "$bin")" || current=""
     if [[ "$current" != "$previous" ]]; then

@@ -88,11 +88,11 @@ rm -rf "$bench_log_dir"
 
 
 def test_runner_rc_reaches_the_caller_and_a_sane_card_has_no_note() -> None:
-    """rc=3 is reported as rc 3, and a card at full clock yields an empty note."""
+    """rc=3 is reported as rc 3; no clock samples reads unjudged, not sane."""
     res = _run(_harness(runner_rc=3))
     assert res.returncode == 0, res.stderr
     assert "RC=[3]" in res.stdout, res.stdout
-    assert "NOTE=[]" in res.stdout, res.stdout
+    assert "NOTE=[clock unjudged (n=0 loaded sample(s) < 10)]" in res.stdout, res.stdout
     assert "REASON3=[burn failed]" in res.stdout, res.stdout
 
 
@@ -111,7 +111,9 @@ def test_one_loaded_sample_cannot_call_a_clamp() -> None:
     samples = "460, 2100, 55\n" + "900, 2100, 39\n" * 99
     res = _run(_harness(runner_rc=0, clock_samples=samples))
     assert res.returncode == 0, res.stderr
-    assert "NOTE=[]" in res.stdout, res.stdout
+    # v23: too few loaded samples is recorded as unjudged (n named), never
+    # as the empty note a judged-sane card carries — and never as VOID.
+    assert "NOTE=[clock unjudged (n=1 loaded sample(s) < 10)]" in res.stdout, res.stdout
     assert "clamped" not in res.stdout, res.stdout
 
 

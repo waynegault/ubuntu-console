@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 22
+# Module Version: 23
+#   v23 (2026-12-23): P2 fail-closed eval + clock note.  An unanswered
+#     /v1/models no longer falls back to the file name (which passed the
+#     identity guard by construction): the eval is skipped and named.
+#     Outcomes/contract artefacts reach latest/ (and outcomes/) only on a
+#     complete rc-0 phase, as perf already required — a timed-out or
+#     partial artefact stays in the per-run directory.  A clock window
+#     with too few loaded samples records 'clock unjudged (n=...)' in the
+#     row note instead of reading as sane; only a VOID note retries.
 #   v22 (2026-12-22): __bench_clock_level needs a minimum loaded-sample
 #     count before it may call a clamp.  Dell CPU-bound MoE eval: ONE
 #     loaded sample (util>=50) at 22% among the first ~100 samples
@@ -1074,7 +1082,9 @@ function __bench_clock_level() {
     printf '%s\n' "${_pct[$((${#_pct[@]} / 2))]}"
 }
 
-# __bench_clock_note <log> — set __BENCH_CLK_NOTE to the row's clock verdict (empty = sane).
+# __bench_clock_note <log> — set __BENCH_CLK_NOTE to the row's clock verdict.
+# Empty = judged sane; 'VOID: ...' = clamped; 'clock unjudged (n=...)' = too
+# few loaded samples to judge (v23: that used to read as sane).
 #
 # A CLAMPED CARD IS NOT A MEASUREMENT (Wayne, 2026-12-02: "there is absolutely no point running
 # bench when the pc is clamped ... i'd prefer" lifting it).  The level comes from the samples
@@ -1085,12 +1095,23 @@ function __bench_clock_level() {
 # OUT-PARAM, NOT STDOUT (v185).  This used to echo the note, so the caller captured it with
 # $(...) — and that subshell discarded __bench_row_attempt's __BENCH_ROW_RC with it.
 function __bench_clock_note() {
-    local _log="$1" _pct _floor
+    local _log="$1" _pct _floor _n=0 _min
     __BENCH_CLK_NOTE=""
     _pct=$(__bench_clock_level "$_log")
     _floor="${LLM_BENCH_CLOCK_FLOOR_PCT:-60}"
     [[ "$_floor" =~ ^[0-9]+$ ]] || _floor=60
-    if [[ ! "$_pct" =~ ^[0-9]+$ ]] || (( _pct >= _floor ))
+    if [[ ! "$_pct" =~ ^[0-9]+$ ]]
+    then
+        _min="${LLM_BENCH_CLOCK_MIN_LOADED_SAMPLES:-10}"
+        [[ "$_min" =~ ^[0-9]+$ ]] && (( _min >= 1 )) || _min=10
+        if [[ -f "$_log" ]]
+        then
+            _n=$(awk -F', *' '$3 + 0 >= 50 && $2 + 0 > 0 { n++ } END { print n + 0 }' "$_log")
+        fi
+        __BENCH_CLK_NOTE="clock unjudged (n=${_n} loaded sample(s) < ${_min})"
+        return 0
+    fi
+    if (( _pct >= _floor ))
     then
         return 0
     fi
@@ -1109,7 +1130,7 @@ function __bench_clock_note() {
 
 # __bench_row_attempt <i> — one run of row <i> plus that attempt's clock verdict.
 # SETS TWO GLOBALS: __BENCH_ROW_RC (the runner's rc; 0 means the row ran) and
-# __BENCH_CLK_NOTE (the clock verdict; empty when the card is sane).  Extracted so the clamp
+# __BENCH_CLK_NOTE (empty = judged sane, VOID = clamped, unjudged = too few samples).
 # wait can re-run a row without duplicating the launch, the sampler and the cleanup.
 #
 # CALL IT AS A PLAIN STATEMENT — never in $(...).  It used to echo the note, so the caller
@@ -1282,22 +1303,31 @@ function __bench_eval_row() {
 
     # The id the served endpoint reports is the identity the outcomes artefact
     # records, and the one llm_selection_report.py joins on (basename-normalised
-    # there).  An unanswered probe falls back to the file name; the eval still runs.
+    # there).  FAIL CLOSED (v23): an unanswered probe used to fall back to the
+    # file name, which then passed the identity guard below by construction —
+    # the one case the guard exists for (nothing, or something foreign, on the
+    # port) was the case it could never catch.  Unverified identity skips the
+    # eval and names itself; the bench row still stands.
     local _models=""
-    # swallow-ok: an unanswered /v1/models falls back to the file name; the eval still runs
+    # swallow-ok: an unanswered /v1/models is the named skip directly below
     _models=$(curl -fsS --max-time 10 "$_base/v1/models" 2>/dev/null) || _models=""
     local _served=""
     _served=$(jq -r '.data[0].id // empty' <<< "$_models" 2>>"$_log") || _served=""
-    [[ -n "$_served" ]] || _served="${_file##*/}"
+    if [[ -z "$_served" ]]
+    then
+        _notes="${_notes:+$_notes; }eval skipped: /v1/models unanswered"
+        _notes+=" (served identity unverified)"
+        __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+        return 0
+    fi
 
     # IDENTITY GUARD (v187): the eval scores whatever answers
     # 127.0.0.1:$LLM_PORT, and the stage is on by default now — so a stale or
     # foreign listener must be NAMED, not scored.  The served id names this
-    # row's file when it is the GGUF path/basename the launcher passed; an
-    # empty /v1/models already fell back to the file name above, which always
-    # matches.  The skip fires only when the endpoint POSITIVELY reports a
-    # different .gguf — an alias-style id ("llama3", a display name) cannot
-    # prove a mismatch and must not lock the stage out.
+    # row's file when it is the GGUF path/basename the launcher passed.  The
+    # skip fires only when the endpoint POSITIVELY reports a different .gguf
+    # — an alias-style id ("llama3", a display name) cannot prove a mismatch
+    # and must not lock the stage out.
     local _served_base="${_served##*/}" _file_base="${_file##*/}"
     if [[ "$_served_base" == *.gguf && "$_served_base" != "$_file_base" \
         && "$_served" != *"$_file_base"* ]]
@@ -1380,14 +1410,17 @@ function __bench_eval_outcomes() {
         --write "$_out_json" \
         --json \
         --timeout "$_req_timeout" >>"$_log" 2>&1 || _out_rc=$?
-    if [[ -f "$_out_json" ]]
+    # Gate latest/ on rc 0, as perf does (v23): existence alone promoted a
+    # timed-out/partial artefact over the last complete one.  The per-run
+    # file stays either way — it is the record of what happened.
+    if [[ "$_out_rc" -eq 0 && -f "$_out_json" ]]
     then
         # swallow-ok: the per-run artefact is the record; latest/ is a convenience copy
         cp "$_out_json" "$_eval_root/latest/${_safe}.outcomes.json" 2>/dev/null || true
         # swallow-ok: the outcomes/ copy feeds llm_selection_report.py; the per-run artefact is already saved
         cp "$_out_json" "${LLM_STATE_DIR}/outcomes/${_safe}.json" 2>/dev/null || true
     else
-        _notes="${_notes:+$_notes; }outcomes failed (rc=${_out_rc})"
+        _notes="${_notes:+$_notes; }outcomes failed (rc=${_out_rc}); latest/ not updated"
     fi
     return 0
 }
@@ -1406,7 +1439,7 @@ function __bench_eval_contract() {
     [[ "$_repeat" =~ ^[0-9]+$ ]] || _repeat=3
     (( _repeat < 1 )) && _repeat=1
     local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:256,temperature:0}'
-    local _work _probe _payload _resp _resp_file _checker_out _got=0
+    local _work _probe _payload _resp _resp_file _checker_out _got=0 _checker_rc=0 _con_bad=0
     local -a _con_files=()
     for _work in legal agentic
     do
@@ -1439,8 +1472,11 @@ function __bench_eval_contract() {
             _checker_out="$_run_dir/${_safe}.contract.${_work}.json"
             local -a _tk=("$_py" "$TACTICAL_REPO_ROOT/tools/llm_task_quality.py"
                 --workload "$_work" --repeat "$_got" --json)
-            # swallow-ok: the checker's exit status IS the verdict; --json output is the artefact either way
-            "${_tk[@]}" < "$_resp_file" > "$_checker_out" 2>>"$_log" || true
+            # The checker's rc IS the verdict (0 pass / 1 fail); anything
+            # else is a broken checker, and its output is not a verdict.
+            _checker_rc=0
+            "${_tk[@]}" < "$_resp_file" > "$_checker_out" 2>>"$_log" || _checker_rc=$?
+            (( _checker_rc <= 1 )) || _con_bad=1
             _con_files+=("$_checker_out")
         else
             _notes="${_notes:+$_notes; }contract-${_work}: no responses"
@@ -1451,22 +1487,36 @@ function __bench_eval_contract() {
         _notes="${_notes:+$_notes; }contract produced no verdicts"
         return 0
     fi
-    local _con_json="$_run_dir/${_safe}.contract.json"
+    local _con_json="$_run_dir/${_safe}.contract.json" _merge_rc=0
     "$_py" - "$_run_dir" "$_safe" "$_served" "${_con_files[@]}" <<'PYEOF' > "$_con_json" 2>>"$_log"
 import json, os, sys
 d, safe, model = sys.argv[1], sys.argv[2], sys.argv[3]
 out = {"model": model, "policy": "strict"}
+bad = False
 for path in sys.argv[4:]:
     workload = os.path.basename(path).rsplit(".", 2)[-2]
     try:
         with open(path, encoding="utf-8") as handle:
             out[workload] = json.load(handle)
-    except Exception as exc:  # a missing verdict file is data, not a crash
+    except Exception as exc:  # a missing verdict is recorded, and gates latest/
         out[workload] = {"error": str(exc)}
+        bad = True
 print(json.dumps(out))
+sys.exit(1 if bad else 0)
 PYEOF
-    # swallow-ok: latest/ is a convenience copy; the per-run artefact is the record
-    cp "$_con_json" "$_eval_root/latest/${_safe}.contract.json" 2>/dev/null || true
+    _merge_rc=$?
+    # Gate latest/ on a COMPLETE contract (v23): both workloads judged, no
+    # broken checker, merge rc 0.  A partial artefact stays per-run only,
+    # instead of overwriting the last complete verdict in latest/.
+    if [[ "$_merge_rc" -eq 0 && "$_con_bad" -eq 0 && ${#_con_files[@]} -eq 2 \
+        && -s "$_con_json" ]]
+    then
+        # swallow-ok: latest/ is a convenience copy; the per-run artefact is the record
+        cp "$_con_json" "$_eval_root/latest/${_safe}.contract.json" 2>/dev/null || true
+    else
+        _notes="${_notes:+$_notes; }contract partial"
+        _notes+=" (${#_con_files[@]}/2 workloads, merge rc=${_merge_rc}); latest/ not updated"
+    fi
     return 0
 }
 
@@ -1887,7 +1937,10 @@ PYEOF
             _attempt_rc=$__BENCH_ROW_RC
             _clk_note=$__BENCH_CLK_NOTE
             bench_reason=$(__bench_rc_reason "$_attempt_rc" "$i")
-            [[ -n "$_clk_note" ]] || break
+            # Only a VOID (clamped) note waits/retries.  'clock unjudged'
+            # is recorded below, not retried: re-running a CPU-bound row
+            # cannot manufacture loaded samples (v23).
+            [[ "$_clk_note" == VOID:* ]] || break
             if (( _bench_eval_only == 1 ))
             then
                 # eval-only: the capability eval already ran inside the attempt
@@ -1910,6 +1963,10 @@ PYEOF
                 "[clamped - waiting ${_left}s for the host to lift it, then retrying the row]" "$C_Warning"
             sleep "$_left"
         done
+        if [[ "$_clk_note" == "clock unjudged"* ]]
+        then
+            bench_reason="${bench_reason:+$bench_reason; }$_clk_note"
+        fi
         # ONLY THIS ROW'S OUTPUT.  A run that never started a server leaves the previous row's
         # log in place; copying it filed row 4's Bolt-74B transcript under row 5's Super-VL name
         # (measured 2026-12-02).

@@ -712,6 +712,20 @@ SH
     [[ "$output" == *"0 unclassified"* ]]
 }
 
+@test "seed: swallows — a denylisted marker reason is caught by the quality ratchet" {
+    # ENFORCED by swallows (2026-12-23): marker quality is ratcheted per
+    # file — a new "see note above" reason (a pointer, not a reason) fails
+    # even though it classifies its site.
+    cat >> "$FIXTURE/scripts/01-alpha.sh" <<'SH'
+
+# swallow-ok: see note above
+probe_quality() { command -v y 2>/dev/null || true; }
+SH
+    run "$CHECKER" swallows --repo "$FIXTURE"
+    [[ "$status" -eq 1 ]]
+    [[ "$output" == *"quality-see swallow-ok marker(s)"* ]]
+}
+
 @test "seed: swallows — a missing group with no baseline rows warns but does not fail" {
     # A configured corpus group whose directory is absent is NAMED (card 74051862).
     # Nothing in the baseline references bin/, so its absence is a WARNING, not a
