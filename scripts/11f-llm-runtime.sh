@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11f-llm-runtime ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 20
+# Module Version: 21
+#   v21 (2026-12-23): serve guards a missing flag value — `serve --ctx-size`
+#     with nothing after it used to fail the shift 2 and loop forever; it now
+#     names the flag and returns 2. --help/-h prints usage at rc 0, and an
+#     unknown option returns 2 like the other dispatcher guards.
+#     Falsifiers in tests/unit/115-p1-ux-guards.bats.
 #   v20 (2026-12-22): classified 20 silent swallows.
 #   v19 (2026-12-22): chat/burn post to __llm_chat_url so a loaded
 #     Basalt pack is reached on BASALT_PORT, not the stood-down llama lane.
@@ -33,18 +38,34 @@ function serve() {
     while [[ $# -gt 0 ]]
     do
         case "$1" in
-            --ctx-size|--ctx)
-                ctx_override="$2"
+            --ctx-size|--ctx|--idle-timeout|--idle)
+                # A trailing flag with no value must not reach the shift 2:
+                # with one argument left the shift fails, $# never drops,
+                # and this loop spins forever (P1 UX guard).
+                if [[ $# -lt 2 ]]
+                then
+                    printf '%s\n' "${C_Error}[Missing value: '$1' needs an argument]${C_Reset}"
+                    printf '%s\n' \
+                        "  ${C_Dim}Usage: serve [MODEL_NUM] [--ctx-size N] [--idle-timeout S]${C_Reset}"
+                    return 2
+                fi
+                if [[ "$1" == --ctx-size || "$1" == --ctx ]]
+                then
+                    ctx_override="$2"
+                else
+                    idle_override="$2"
+                fi
                 shift 2
                 ;;
-            --idle-timeout|--idle)
-                idle_override="$2"
-                shift 2
+            --help|-h|help)
+                printf '%s\n' "Usage: serve [MODEL_NUM] [--ctx-size N] [--idle-timeout S]"
+                printf '%s\n' "  Start model MODEL_NUM (or the default) via 'model use'."
+                return 0
                 ;;
             -*)
                 printf '%s\n' "${C_Error}[Unknown option: '$1']${C_Reset}"
                 printf '%s\n' "  ${C_Dim}Usage: serve [MODEL_NUM] [--ctx-size N] [--idle-timeout S]${C_Reset}"
-                return 1
+                return 2
                 ;;
             *)
                 model_arg="$1"

@@ -2,7 +2,14 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 86
+# Module Version: 87
+#   v87 (2026-12-23): claimed-success mutations now check their rc (P1 fix 5):
+#     plugin hard-reset fetch/reset are checked separately with a HEAD ==
+#     origin/HEAD read-back before [OVERWRITTEN]; a failed apt autoremove
+#     counts as an error and leaves the cooldown unset so the next run
+#     retries the cleanup; cl's systemctl reset-failed and npm cache verify
+#     report [RESET FAILED]/[VERIFY FAILED] instead of unconditional success.
+#     Falsifiers in tests/unit/115-p1-ux-guards.bats.
 #   v86 (2026-12-13): three `up` rows that fired on a healthy box — measured with one
 #     maintenance run at 13:29 GMT and each warning reproduced by hand.
 #     * [15/20] the disk audit skips READ-ONLY mounts.  WSL mounts its kernel-headers
@@ -439,17 +446,31 @@ function __up_apt_update() {
             local apt_rc=$?
             if (( apt_rc == 0 ))
             then
-                sudo apt autoremove -y >/dev/null 2>&1
-                if (( upgradable > 0 ))
+                # The autoremove rc is part of the verdict: it used to be
+                # silenced and unread, so a failed cleanup still printed
+                # [PACKAGES UPDATED] and set the cooldown that suppressed
+                # the retry (claimed success, P1 fix 5).
+                local _autoremove_rc=0
+                sudo apt autoremove -y >/dev/null 2>&1 || _autoremove_rc=$?
+                if (( _autoremove_rc != 0 ))
+                then
+                    __tac_line "[2/20] Linux Update" \
+                        "[AUTOREMOVE FAILED - upgrade done, cleanup owed]" "$C_Warning"
+                    _up_err=$(( _up_err + 1 ))
+                    # No cooldown: the next run must retry the cleanup
+                    # rather than read this one as fully done.
+                elif (( upgradable > 0 ))
                 then
                     __tac_line "[2/20] Linux Update" "[PACKAGES UPDATED]" "$C_Success"
+                    __set_cooldown "apt" "$now"
+                    # apt upgrade does not refresh the package index — only mark
+                    # the index fresh when this run actually refreshed it.
+                    (( apt_did_update == 1 )) && __set_cooldown "apt_index" "$now"
                 else
                     __tac_line "[2/20] Linux Update" "[ALREADY UP TO DATE]" "$C_Success"
+                    __set_cooldown "apt" "$now"
+                    (( apt_did_update == 1 )) && __set_cooldown "apt_index" "$now"
                 fi
-                __set_cooldown "apt" "$now"
-                # apt upgrade does not refresh the package index — only mark the
-                # index fresh when this run actually refreshed it.
-                (( apt_did_update == 1 )) && __set_cooldown "apt_index" "$now"
             else
                 __tac_line "[2/20] Linux Update" "[FAILED]" "$C_Error"
                 _up_err=$(( _up_err + 1 ))
@@ -949,9 +970,33 @@ function __update_plugin_prompt_changes() {
             fi
             ;;
         2)
-            # Hard reset to remote
-            git -C "$_path" fetch origin >/dev/null 2>&1
-            git -C "$_path" reset --hard origin/HEAD >/dev/null 2>&1
+            # Hard reset to remote. Fetch and reset are checked separately
+            # and HEAD is read back: both commands used to be silenced with
+            # their rc unread, so an offline fetch still printed
+            # [OVERWRITTEN] over a checkout that never moved (P1 fix 5).
+            if ! git -C "$_path" fetch origin >/dev/null 2>&1
+            then
+                __tac_line "$_status_line" \
+                    "[OVERWRITE FAILED - fetch failed, local changes kept]" "$C_Error"
+                return 2  # 2 = FAILED: nothing was overwritten
+            fi
+            if ! git -C "$_path" reset --hard origin/HEAD >/dev/null 2>&1
+            then
+                __tac_line "$_status_line" \
+                    "[OVERWRITE FAILED - reset to origin/HEAD failed]" "$C_Error"
+                return 2  # 2 = FAILED: the reset did not land
+            fi
+            local _head="" _remote_head=""
+            # swallow-ok: unreadable HEAD reads empty, and empty fails the comparison below
+            _head=$(git -C "$_path" rev-parse HEAD 2>/dev/null)
+            # swallow-ok: same read-back — an unreadable origin/HEAD must fail the comparison, not pass it
+            _remote_head=$(git -C "$_path" rev-parse origin/HEAD 2>/dev/null)
+            if [[ -z "$_head" || "$_head" != "$_remote_head" ]]
+            then
+                __tac_line "$_status_line" \
+                    "[OVERWRITE FAILED - HEAD is not origin/HEAD after reset]" "$C_Error"
+                return 2  # 2 = FAILED: reset claimed success, read-back disagrees
+            fi
             __update_plugin_npm_deps "$_path" "$_status_line" || _dep_failed=1
             __tac_line "$_status_line" "[OVERWRITTEN (local changes discarded)]" "$C_Warning"
             if (( _dep_failed == 1 ))
@@ -2336,20 +2381,31 @@ function cl() {
             docker system prune -f --volumes
     fi
 
-    # Systemd ghost reset (safe - just clears failed state)
+    # Systemd ghost reset (safe - just clears failed state). The rc decides
+    # the row: [RESET] used to print whether or not the reset ran (P1 fix 5).
+    # No read-back of the failed list — a unit failing anew after the reset
+    # is not this step failing.
     if command -v systemctl >/dev/null 2>&1
     then
-        systemctl --user reset-failed >/dev/null 2>&1
-        __tac_info "Systemd ghosts" "[RESET]" "$C_Success"
-        deep_count=$(( deep_count + 1 ))
+        if systemctl --user reset-failed >/dev/null 2>&1
+        then
+            __tac_info "Systemd ghosts" "[RESET]" "$C_Success"
+            deep_count=$(( deep_count + 1 ))
+        else
+            __tac_info "Systemd ghosts" "[RESET FAILED]" "$C_Error"
+        fi
     fi
 
-    # NPM cache cleanup (safe - regenerates on demand)
+    # NPM cache cleanup (safe - regenerates on demand); same rc rule.
     if command -v npm >/dev/null 2>&1
     then
-        npm cache verify --silent >/dev/null 2>&1
-        __tac_info "NPM cache" "[VERIFIED]" "$C_Success"
-        deep_count=$(( deep_count + 1 ))
+        if npm cache verify --silent >/dev/null 2>&1
+        then
+            __tac_info "NPM cache" "[VERIFIED]" "$C_Success"
+            deep_count=$(( deep_count + 1 ))
+        else
+            __tac_info "NPM cache" "[VERIFY FAILED]" "$C_Error"
+        fi
     fi
 
     # Thumbnail cache (safe - regenerates on demand)

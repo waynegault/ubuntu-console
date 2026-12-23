@@ -574,6 +574,7 @@ jobs:
                tests/unit/112-autotune-split-shard.bats \
                tests/unit/113-all-models-dispatch.bats \
                tests/unit/114-bare-path.bats \
+               tests/unit/115-p1-ux-guards.bats \
                tests/unit/91-health-timeout.bats \
                tests/unit/91-llm-rebuild-monthly-order.bats \
                tests/unit/92-autotune-ledger-restart.bats \

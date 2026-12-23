@@ -1,4 +1,12 @@
 #!/bin/bash
-# Thin wrapper — delegates to the real 'so' function via tac-exec
+# Thin wrapper — delegates to the real 'so' function via tac-exec.
+# Resolve tac-exec beside this script, so a worktree or relocated checkout
+# runs its own code; fall back to the canonical checkout only when the
+# sibling is absent (this file copied alone onto PATH).
+_tac_bin_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [[ -x "$_tac_bin_dir/tac-exec" ]]
+then
+    exec "$_tac_bin_dir/tac-exec" so "$@"
+fi
 exec ~/github-wsl/ubuntu-console/bin/tac-exec so "$@"
 # end of file
