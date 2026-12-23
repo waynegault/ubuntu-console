@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-spark-observer ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-23): wrap the move-aside swallow so its marker stays inside 120
+#     characters (§18.3 8.1.8) — the new file became TRACKED in 54a07b3c and the
+#     whole-tree ratchet then counted the line it had not counted while untracked.
 #   v1 (2026-12-23): first cut.  Wayne approved wiring SparkHelper
 #     observer-only CSV capture into autotune/bench after the read-only
 #     trial on the ASUS ProArt P16 (RTX Spark) showed sane 1 Hz telemetry:
@@ -173,7 +176,7 @@ _tac_spark_observer_stop() {
             local _moved=0 _try=0
             while (( _try < 10 )); do
                 if mv -f "$_TAC_SPARK_OBSERVER_TMP_CSV" \
-                        "$_TAC_SPARK_OBSERVER_CSV" 2>/dev/null; then # swallow-ok: failed move retries, then warns by name
+                        "$_TAC_SPARK_OBSERVER_CSV" 2>/dev/null; then # swallow-ok: failed move retries, then warns
                     _moved=1
                     break
                 fi
