@@ -1,4 +1,5 @@
 """Enforce the console's contracts. See the script header for scope per subcommand."""
+
 import importlib
 import os
 import re
@@ -63,6 +64,7 @@ class _CheckerOptions(TypedDict):
     print_baseline: bool
     dump_sites: bool
 
+
 COMMENT = re.compile(r"^\s*#")
 ENTRY_LINE = re.compile(r"^\s*- (?:name|path):", re.M)
 # An assignment must be *of the token*: NAME=<...token...>.  The name may sit
@@ -72,7 +74,8 @@ ENTRY_LINE = re.compile(r"^\s*- (?:name|path):", re.M)
 # "no write" on a healthy file).
 ASSIGN = re.compile(
     r"(?:^|[\s;&|(])(?:export\s+|local\s+|declare\s+|readonly\s+|typeset\s+)?"
-    r"[A-Za-z_][A-Za-z0-9_]*=(.*)$")
+    r"[A-Za-z_][A-Za-z0-9_]*=(.*)$"
+)
 REDIRECT = re.compile(r">>?\s*(\S+)")
 # `rm` is deliberately NOT here: a delete must never satisfy a PRODUCER edge —
 # that is what `invalidators:` exists for.  Measured 2026-09-22: with `rm` in this
@@ -81,7 +84,11 @@ REDIRECT = re.compile(r">>?\s*(\S+)")
 # scripts/11e-llm-model.sh was NOT caught — the exact silent regression this
 # checker exists to catch.  DELETE below is the invalidator side.
 MUTATE = re.compile(r"\b(?:mv|touch|truncate|tee|cp|dd)\b[^;|&]*")
-DELETE = re.compile(r"\b(?:rm|unlink)\b[^;|&]*")
+# The suspend helpers are the reviewed delete for watchdog markers: the P1
+# locking pass replaced direct `rm` of the marker with owner-checked
+# _tac_suspend_clear_own/_tac_suspend_release, and the invalidator edge must
+# recognise the helper call as the delete it is (2026-12-23).
+DELETE = re.compile(r"\b(?:rm|unlink|_tac_suspend_clear_own|_tac_suspend_release)\b[^;|&]*")
 SUBMODULE_CALL = re.compile(r"__tac_source_submodules\b")
 SUBMODULE_ARG = re.compile(r"\b(\d\d[a-z]?-[a-z0-9][a-z0-9-]*)\b")
 
