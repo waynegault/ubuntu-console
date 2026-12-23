@@ -95,6 +95,20 @@ TARGET_GLOBS = (
 BACKUP_DIR = Path("~/.local/lib/vscode-bats-timeout/backups").expanduser()
 
 
+def _atomic_write_text():
+    """fsutil.atomic_write_text resolved by path — this script runs standalone,
+    so ``tools`` is not importable; ``tools/fsutil.py`` is two levels up."""
+    import importlib.util as _ilu
+
+    fsutil = Path(__file__).resolve().parent.parent / "fsutil.py"
+    spec = _ilu.spec_from_file_location("_vscode_bats_timeout_fsutil", fsutil)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no loader for {fsutil}")
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.atomic_write_text
+
+
 @dataclass(frozen=True)
 class Patch:
     """One literal replacement, with the text that proves it landed.
@@ -256,7 +270,7 @@ def apply(path: Path) -> str:
     landed = {patch.name: _patch_state(patched, patch) for patch in PATCHES}
     if any(value != "patched" for value in landed.values()):
         return f"REFUSED: a replacement did not land exactly once ({landed})"
-    path.write_text(patched, encoding="utf-8")
+    _atomic_write_text()(path, patched)
     ok, note = _syntax_ok(path)
     if not ok:
         shutil.copy2(backup, path)

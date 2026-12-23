@@ -48,7 +48,22 @@ TARGET_GLOBS = (
     "~/.vscode/extensions/ms-python.python-*/python_files/vscode_pytest/run_pytest_script.py",
 )
 
-BLOCK = f'''{MARK_BEGIN}
+
+def _atomic_write_text():
+    """fsutil.atomic_write_text resolved by path — this script runs standalone,
+    so ``tools`` is not importable; ``tools/fsutil.py`` is two levels up."""
+    import importlib.util as _ilu
+
+    fsutil = Path(__file__).resolve().parent.parent / "fsutil.py"
+    spec = _ilu.spec_from_file_location("_vscode_pytest_log_patch_fsutil", fsutil)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no loader for {fsutil}")
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.atomic_write_text
+
+
+BLOCK = f"""{MARK_BEGIN}
 # LOCAL ADDITION (not Microsoft's): record this run to a JSON results file, so a Testing
 # run is readable from outside VS Code and one in progress can be observed.  It only
 # wraps pytest.main; if the recorder cannot be imported, it says so and pytest runs
@@ -84,7 +99,7 @@ if _vpl_recorder is not None:
 
     pytest.main = _vpl_main
 {MARK_END}
-'''
+"""
 
 
 def targets() -> list[Path]:
@@ -119,7 +134,7 @@ def apply(path: Path) -> str:
     patched = text.replace(ANCHOR, BLOCK + ANCHOR, 1)
     if patched.count(MARK_BEGIN) != 1 or patched.count(MARK_END) != 1:
         return "REFUSED: the insertion did not land exactly once"
-    path.write_text(patched, encoding="utf-8")
+    _atomic_write_text()(path, patched)
     # Verify by the tool's own parser, then read the file back.
     try:
         py_compile.compile(str(path), doraise=True, cfile="/tmp/.vpl-compile.pyc")

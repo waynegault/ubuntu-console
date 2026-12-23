@@ -178,13 +178,32 @@ def stratify(
     return out
 
 
+def _atomic_write_text():
+    """fsutil.atomic_write_text resolved by path, not `from tools.fsutil import ...`.
+
+    This file runs two ways: imported as ``tools.kgraph_deadcode_audit`` (tests,
+    ``pythonpath = .``) and as a bare script (``python3 tools/kgraph_deadcode_audit.py``),
+    where ``tools`` is not importable.  ``tools/fsutil.py`` sits in this file's own
+    directory, so it is loaded by path and behaves the same under both.
+    """
+    import importlib.util as _ilu
+
+    fsutil = Path(__file__).resolve().parent / "fsutil.py"
+    spec = _ilu.spec_from_file_location("_kgraph_deadcode_audit_fsutil", fsutil)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no loader for {fsutil}")
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.atomic_write_text
+
+
 def emit(sample: list[dict[str, str]], path: Path) -> int:
     """Write the sample with an EMPTY truth column for a human to fill."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["\t".join(COLUMNS)]
     for d in sample:
         lines.append("\t".join((d["lang"], d["name"], d["defined_in"], d["kgraph"], d["callers"], "", "")))
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _atomic_write_text()(path, "\n".join(lines) + "\n")
     print(f"wrote {len(sample)} rows to {path}")
     print("truth is BLANK on purpose: fill it from the call sites you read, not from this tool.")
     return 0

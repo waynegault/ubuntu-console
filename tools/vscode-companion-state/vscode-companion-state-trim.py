@@ -58,6 +58,20 @@ KEY = "qwenlm.qwen-code-vscode-ide-companion"
 DEFAULT_KEEP_DAYS = 90
 
 
+def _atomic_write_bytes():
+    """fsutil.atomic_write_bytes resolved by path — this script runs standalone,
+    so ``tools`` is not importable; ``tools/fsutil.py`` is two levels up."""
+    import importlib.util as _ilu
+
+    fsutil = Path(__file__).resolve().parent.parent / "fsutil.py"
+    spec = _ilu.spec_from_file_location("_vscode_companion_state_fsutil", fsutil)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no loader for {fsutil}")
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.atomic_write_bytes
+
+
 def candidate_user_dirs(explicit: str | None = None) -> list[Path]:
     """The VS Code user-data dir(s) to search, most specific first."""
     if explicit:
@@ -145,8 +159,7 @@ def apply_trim(db: Path, state: dict, keep: list, backup_dir: Path) -> dict:
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     backup = backup_dir / f"companion-conversations-{stamp}.json.gz"
-    with gzip.open(backup, "wb") as fh:
-        fh.write(json.dumps(state, separators=(",", ":")).encode())
+    _atomic_write_bytes()(backup, gzip.compress(json.dumps(state, separators=(",", ":")).encode()))
     payload = projected(state, keep)
     conn = sqlite3.connect(db, timeout=20)
     try:
@@ -191,8 +204,15 @@ def vacuum_db(db: Path, backup_dir: Path) -> dict:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     slug = db.parent.parent.parent.name or "state"
     backup = backup_dir / f"state-vscdb-{slug}-{stamp}.sqlite.gz"
-    with db.open("rb") as src, gzip.open(backup, "wb") as dst:
+    # Streamed to a .part sibling then renamed: the DB can be hundreds of MB, so
+    # it cannot be buffered for fsutil.atomic_write_bytes; os.replace gives the
+    # same never-a-partial-file guarantee.
+    part = backup.with_name(backup.name + ".part")
+    with db.open("rb") as src, gzip.open(part, "wb") as dst:
         shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+    os.replace(part, backup)
     conn = sqlite3.connect(db, timeout=60)
     try:
         conn.execute("VACUUM")

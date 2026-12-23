@@ -44,12 +44,15 @@ from __future__ import annotations
 import csv
 import datetime
 import hashlib
+import io
 import json
 import os
 import random
 import sys
 from dataclasses import dataclass
 from typing import Any, Iterable
+
+from tools.fsutil import atomic_write_text
 
 from .constants import GRAPH_DB_DEFAULT
 from .graph_db import load_from_graph_db, read_graph_meta_value
@@ -197,27 +200,28 @@ def write_sample(sample: Sample, directory: str, *, provenance: dict[str, Any]) 
     """
     os.makedirs(directory, exist_ok=True)
     paths = {name: os.path.join(directory, name) for name in (_SAMPLE_FILE, _SIGNALS_FILE, _PROVENANCE_FILE)}
-    with open(paths[_SAMPLE_FILE], "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=["edge_id", "source_label", "target_label", "relation", "real"],
-        )
-        writer.writeheader()
-        writer.writerows(sample.rows)
-    with open(paths[_SIGNALS_FILE], "w", encoding="utf-8") as handle:
-        json.dump(sample.signals, handle, indent=2, sort_keys=True)
-    with open(paths[_PROVENANCE_FILE], "w", encoding="utf-8") as handle:
-        json.dump(
+    buf = io.StringIO()
+    writer = csv.DictWriter(
+        buf,
+        fieldnames=["edge_id", "source_label", "target_label", "relation", "real"],
+    )
+    writer.writeheader()
+    writer.writerows(sample.rows)
+    atomic_write_text(paths[_SAMPLE_FILE], buf.getvalue())
+    atomic_write_text(paths[_SIGNALS_FILE], json.dumps(sample.signals, indent=2, sort_keys=True))
+    atomic_write_text(
+        paths[_PROVENANCE_FILE],
+        json.dumps(
             {
                 **provenance,
                 "population": sample.population,
                 "drawn": len(sample.rows),
                 "per_signal": sample.per_signal,
             },
-            handle,
             indent=2,
             sort_keys=True,
-        )
+        ),
+    )
     return [paths[_SAMPLE_FILE], paths[_SIGNALS_FILE], paths[_PROVENANCE_FILE]]
 
 
@@ -539,8 +543,7 @@ def main(argv: list[str] | None = None) -> Result:
             rejected=rejected,
         )
         if args.report:
-            with open(args.report, "w", encoding="utf-8") as handle:
-                handle.write(report)
+            atomic_write_text(args.report, report)
         return Result(output=report, code=0 if any(item.point for item in derived) else 2)
 
     return Result(error=parser.format_help(), code=1)
