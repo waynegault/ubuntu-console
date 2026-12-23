@@ -1,7 +1,19 @@
-# hold-awake.ps1 — hold ONE system power request for as long as a measurement needs the card.
+# hold-awake.ps1 — hold system+display power requests for as long as a measurement needs the card.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-23): hold ES_DISPLAY_REQUIRED as well as ES_SYSTEM_REQUIRED.  Measured
+#     2026-12-22/23 during the Nemotron autotune: the keeper held SYSTEM_REQUIRED for the
+#     whole run (22:53-00:55, hold-check rc=0) and AlwaysOn-LLM was active with VIDEOIDLE /
+#     STANDBYIDLE / HIBERNATEIDLE all 0 on AC, yet Kernel-Power 506 entered Modern Standby
+#     (Reason: Idle Timeout) at 22:55, 23:00, 23:04, 23:17, 23:22, 23:41 and 23:59, exiting
+#     on human-presence / touchpad / power button; Sleep Study names the entry Video Idle
+#     Timeout and the box was on AC throughout.  `powercfg /requests` during a live hold
+#     showed SYSTEM held and DISPLAY: None.  On this S0-only box the display-off transition
+#     is the Modern Standby entry, and a SYSTEM request alone does not stop it; the SM clock
+#     clamped to 721/3003 MHz and the row collapsed 17.45 -> 6.77 tps and was refused.
+#     With the DISPLAY flag added, `powercfg /requests` shows the holder under both DISPLAY
+#     and SYSTEM (measured 2026-12-23).
 #   v1 (2026-12-16): first cut, replacing the synthetic F15 tap as the keeper's defence.  The
 #   flags are built as [uint32] because `0x80000000` parses as a NEGATIVE Int32 in PowerShell 5.1
 #   and the first attempt threw on the cast while still printing that it was holding.
@@ -59,7 +71,8 @@ public class TacAwake {
 # 0x80000000 does not fit an Int32 literal, so build the mask in its own unsigned type.
 [uint32]$ES_CONTINUOUS = 2147483648
 [uint32]$ES_SYSTEM_REQUIRED = 1
-[uint32]$HOLD = $ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED
+[uint32]$ES_DISPLAY_REQUIRED = 2
+[uint32]$HOLD = $ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED -bor $ES_DISPLAY_REQUIRED
 [uint32]$RELEASE = $ES_CONTINUOUS
 
 # The return value is the PREVIOUS thread execution state; 0 means the call failed.
@@ -75,7 +88,7 @@ if ($prev -eq 0) {
     Write-Output "hold-awake: the host REFUSED the execution-state request (returned 0)"
     exit 1
 }
-Write-Output ("hold-awake: holding SYSTEM_REQUIRED (previous state 0x{0:X})" -f $prev)
+Write-Output ("hold-awake: holding SYSTEM_REQUIRED|DISPLAY_REQUIRED (previous state 0x{0:X})" -f $prev)
 
 if ($Check) {
     $null = [TacAwake]::SetThreadExecutionState($RELEASE)

@@ -270,7 +270,8 @@ SH
     keeper_with 0 25
     wait_for "$STUB_STATE/keeper.log" "holder started" 5 \
         || { echo "the keeper never reported a started holder (got: $(cat "$STUB_STATE/keeper.log"))"; return 1; }
-    grep -q "SYSTEM_REQUIRED held" "$STUB_STATE/keeper.log" || { echo "the started holder must name what it holds"; return 1; }
+    grep -q "SYSTEM_REQUIRED|DISPLAY_REQUIRED held" "$STUB_STATE/keeper.log" \
+        || { echo "the started holder must name what it holds"; return 1; }
 
     pid=$(head -1 "$STUB_STATE/holder_pids")
     kill "$pid" 2>/dev/null
@@ -294,4 +295,15 @@ SH
         || { echo "the keeper must not drive the F15 tap (it does not reach the host from a unit)"; return 1; }
     grep -q 'hold-awake\.ps1' "$REPO_ROOT/bin/standby-keeper.sh" \
         || { echo "the keeper must name the holder it depends on"; return 1; }
+}
+
+@test "the holder requests DISPLAY as well as SYSTEM" {
+    # Catches: SYSTEM_REQUIRED alone, which measured 2026-12-22/23 does NOT stop this
+    # S0-only box entering Modern Standby on Video Idle Timeout (seven Kernel-Power 506
+    # entries during one autotune, SM clamped to 721/3003 MHz, row refused).  The display
+    # request is the load-bearing half; dropping it must red here, not in a measurement.
+    grep -q 'ES_DISPLAY_REQUIRED = 2' "$REPO_ROOT/dotfiles/hold-awake.ps1" \
+        || { echo "hold-awake.ps1 must define ES_DISPLAY_REQUIRED"; return 1; }
+    grep -qE 'HOLD = .*ES_SYSTEM_REQUIRED.*ES_DISPLAY_REQUIRED' "$REPO_ROOT/dotfiles/hold-awake.ps1" \
+        || { echo "the held mask must include both SYSTEM and DISPLAY requests"; return 1; }
 }

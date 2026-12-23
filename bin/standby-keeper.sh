@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # standby-keeper.sh — keep this box OUT of Windows Modern Standby (S0ix) while a run is in progress.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-23): the holder now also holds ES_DISPLAY_REQUIRED (hold-awake.ps1 v2).
+#     v6 held SYSTEM_REQUIRED alone for the whole Nemotron autotune and the box still
+#     entered Modern Standby on Video Idle Timeout seven times, clamping SM to 721 MHz;
+#     on this S0-only box display-off IS the standby entry, so the display request is
+#     load-bearing, not cosmetic.  Evidence in dotfiles/hold-awake.ps1 v2 header.
 #   v6 (2026-12-16): a requested stop exits 0.  v5's TERM trap exited 128+SIGTERM, and systemd
 #     recorded `Failed with result 'exit-code'` on every stop the lifecycle asks for, leaving
 #     standby-keeper.service `failed` in `is-active`.  Measured immediately after v5 landed.
@@ -49,7 +54,7 @@
 # an execution-state request both work by keeping the host's idle timer from expiring, but only the
 # request is available to a process with no Windows desktop.  The keeper is started by a systemd
 # user timer, so it has none, and the tap it used to send was measured not to arrive — while
-# reporting success.  dotfiles/hold-awake.ps1 holds ES_CONTINUOUS|ES_SYSTEM_REQUIRED and is
+# reporting success.  dotfiles/hold-awake.ps1 holds ES_CONTINUOUS|ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED and is
 # installed beside the nudge by install.sh; an elevated `powercfg /requests` on this box has
 # already shown a SYSTEM request inhibiting Modern Standby outright (measured 2026-12-08).
 #
@@ -179,7 +184,7 @@ then
     _KEEPER_HOLD_PID=""
     exit 1
 fi
-__keeper_state "holder started (pid $_KEEPER_HOLD_PID) — SYSTEM_REQUIRED held"
+__keeper_state "holder started (pid $_KEEPER_HOLD_PID) — SYSTEM_REQUIRED|DISPLAY_REQUIRED held"
 while true; do
   # The holder is the defence, so its death is an EVENT, not a retry to hide: restart it, and
   # record both the death and the restart with the pids.
