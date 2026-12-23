@@ -869,8 +869,14 @@ EOF
     local tsv
     tsv=$(ls -1 "$SANDBOX/state"/bench_*.tsv | head -1)
     [ -f "$tsv" ]
-    awk -F'\t' '$1=="1"{exit ($4=="FAIL_AUTOTUNE" && $5 ~ /^autotune failed:/ ? 0 : 1)}' "$tsv"
-    awk -F'\t' '$1=="2"{exit ($4=="42.0 tps" && $5 ~ /^window mismatch:/ ? 0 : 1)}' "$tsv"
+    # F10 intent is INDEX ALIGNMENT, not note prefix: 11g joins bench_reason and
+    # the window note with "; " (_row_note), so a clock/reason term legitimately
+    # precedes "window mismatch:" on the passing row.  Anchoring ^ made this case
+    # fail on a correctly-aligned TSV (CI 2026-12-23) while a shifted b_notes
+    # would still be caught: row 2 carrying row 1's "autotune failed" (or row 1
+    # carrying the window note) matches neither assertion below.
+    awk -F'\t' '$1=="1"{exit ($4=="FAIL_AUTOTUNE" && $5 ~ /autotune failed:/ && $5 !~ /window mismatch:/ ? 0 : 1)}' "$tsv"
+    awk -F'\t' '$1=="2"{exit ($4=="42.0 tps" && $5 ~ /window mismatch:/ && $5 !~ /autotune failed:/ ? 0 : 1)}' "$tsv"
 }
 
 @test "bench --check names the lock holder it recorded, not 'unknown'" {
