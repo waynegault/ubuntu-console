@@ -40,6 +40,10 @@ SCOPE (say what the number does not cover):
     a benchmark.  It is enough to catch a model that is fast and confidently
     wrong, and it is not enough to rank two good models apart.  `--cases` prints
     the full set so the size is never a surprise.
+  * Every result carries the response text (bounded) and finish_reason, so an
+    `invalid` verdict is auditable after the run instead of a bare count; a
+    response cut off at max_tokens before any ANSWER line is coded
+    `outcome-truncated`, distinct from a model that answered in the wrong shape.
   * These cases are not factual or legal advice and do not test domain expertise;
     they test whether the model produces the right answer to a small, closed
     question asked in the same shape the console actually uses.
@@ -102,6 +106,7 @@ OUTCOMES = (OUTCOME_CORRECT, OUTCOME_INCORRECT, OUTCOME_ABSTAIN, OUTCOME_INVALID
 # report can never confuse "the model abstained" with "the checker could not read
 # the answer".
 CODE_NO_ANSWER_MARKER = "outcome-no-answer-marker"
+CODE_TRUNCATED = "outcome-truncated"
 CODE_WRONG_TOOL = "wrong-tool"
 CODE_WRONG_ARGUMENT = "wrong-argument"
 
@@ -490,8 +495,32 @@ def _score_tool_call(
     return result(OUTCOME_CORRECT, CODE_OK, "expected tool call", observed)
 
 
+def _finish_reason(response: Any) -> str:
+    if isinstance(response, dict):
+        choices = response.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            reason = choices[0].get("finish_reason")
+            if isinstance(reason, str):
+                return reason
+    return ""
+
+
 def score_response(case: Case, response: Any) -> CaseResult:
     """Score one response against one case. Pure: no I/O, no clock, no judge."""
+    result = _score_response(case, response)
+    # Auditability: an invalid count without the text that earned it cannot
+    # be checked after the run (Dell MoE row, 10 invalid, nothing to read).
+    text = content_of(response) or ""
+    result.extra["response_text"] = text[:4000]
+    if len(text) > 4000:
+        result.extra["response_truncated"] = True
+    reason = _finish_reason(response)
+    if reason:
+        result.extra["finish_reason"] = reason
+    return result
+
+
+def _score_response(case: Case, response: Any) -> CaseResult:
     text = content_of(response)
     contract_code = ""
     contract_ok = True
@@ -515,12 +544,13 @@ def score_response(case: Case, response: Any) -> CaseResult:
 
     stripped = text.strip()
     if not stripped:
+        truncated = _finish_reason(response) == "length"
         return CaseResult(
             case_id=case.id,
             workload=case.workload,
             outcome=OUTCOME_INVALID,
-            code=CODE_EMPTY,
-            detail="assistant text is empty",
+            code=CODE_TRUNCATED if truncated else CODE_EMPTY,
+            detail="response cut off at max_tokens with no assistant text" if truncated else "assistant text is empty",
             expected=case.expect,
             contract_code=contract_code,
             policy=policy,
@@ -552,6 +582,10 @@ def score_response(case: Case, response: Any) -> CaseResult:
             outcome = OUTCOME_ABSTAIN
             detail = "declined without an ANSWER marker"
             code = "abstain-lexical"
+        elif _finish_reason(response) == "length":
+            outcome = OUTCOME_INVALID
+            detail = "response cut off at max_tokens before any ANSWER: line"
+            code = CODE_TRUNCATED
         else:
             outcome = OUTCOME_INVALID
             detail = "no ANSWER: line, so the response cannot be scored"

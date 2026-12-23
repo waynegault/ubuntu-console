@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 71
+# Module Version: 72
+#   v72 (2026-12-22): depth-confirm persists finalists to a pending
+#     record before probing; a kill leaves it for depth-confirm-resume
+#     (no full re-autotune), completion clears it.
 #   v71 (2026-12-22): depth-confirm killed by signal (130/143) is
 #     reported as killed, not 'could not run', and the rc propagates
 #     so the advisory caller can name it.  Provisional stands.
@@ -782,8 +785,10 @@ function __autotune_depth_confirm_finalists() {
     }
     _py="${_py_repo%%|*}"
     _repo="${_py_repo#*|}"
+    local _pending="${_out%.json}.pending.json"
     local -a _args=(--model "$_model" --depths "${AUTOTUNE_DEPTH_CONFIRM_DEPTHS:-0,8192}"
-        --reps "${AUTOTUNE_DEPTH_CONFIRM_REPS:-3}" --out "$_out")
+        --reps "${AUTOTUNE_DEPTH_CONFIRM_REPS:-3}" --out "$_out"
+        --pending-out "$_pending" --registry "${LLM_REGISTRY:-}")
     # Scoring + sampled telemetry ride the same probe: a clamped finalist
     # forces provisional, scoring disagreement is reported per depth.
     [[ "${AUTOTUNE_DEPTH_CONFIRM_SCORE:-1}" != "0" ]] && _args+=(--score)
@@ -802,6 +807,8 @@ function __autotune_depth_confirm_finalists() {
         warn "autotune: depth confirmation PROVISIONAL (see $_out) — do not certify on empty-context probes alone"
     elif [[ $_rc -eq 130 || $_rc -eq 143 ]]; then
         warn "autotune: depth confirmation KILLED by signal (rc=$_rc) — result stays provisional; saved row unchanged"
+        warn "autotune: resume without re-autotune:"
+        warn "  cd $_repo && $_py -m tools.autotune depth-confirm-resume --pending $_pending"
         return $_rc
     elif [[ $_rc -ne 0 ]]; then
         warn "autotune: depth confirmation could not run (rc=$_rc) — result stays provisional"

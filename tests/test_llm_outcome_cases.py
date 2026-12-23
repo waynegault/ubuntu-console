@@ -306,3 +306,20 @@ def test_repeat_rejects_invalid_values_and_responses_mode(monkeypatch, tmp_path,
         llm_outcome_cases.main()
     assert excinfo2.value.code == 2
     assert "--repeat only applies to --run mode" in capsys.readouterr().err
+
+
+# ── auditability: invalid must be readable after the run ──
+def test_invalid_result_carries_response_text_and_finish_reason():
+    envelope = {"choices": [{"message": {"content": "rambling, no marker"}, "finish_reason": "stop"}]}
+    result = score_response(_case("chat-arithmetic"), envelope)
+    assert result.outcome == "invalid"
+    assert result.as_dict()["response_text"] == "rambling, no marker"
+    assert result.as_dict()["finish_reason"] == "stop"
+
+
+def test_truncated_response_is_coded_distinctly():
+    case = _case("chat-arithmetic")
+    envelope = {"choices": [{"message": {"content": "thinking aloud and then"}, "finish_reason": "length"}]}
+    result = score_response(case, envelope)
+    assert result.outcome == "invalid"
+    assert result.code == "outcome-truncated"

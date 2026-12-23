@@ -40,6 +40,13 @@ from tools.autotune.depth_confirm import (
     find_llama_bench,
     parse_finalist,
 )
+from tools.autotune.depth_pending import (
+    build_pending,
+    clear_pending,
+    load_pending,
+    validate_pending,
+    write_pending,
+)
 from tools.autotune.depth_probe import DepthProbeError, DepthProbeRecord, parse_depths, run_depth_probe
 from tools.autotune.estimate import (
     RowReading,
@@ -394,6 +401,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--headroom", default="", help="NAME=bytes,... measured memory headroom")
     p_dc.add_argument("--load-time", default="", help="NAME=seconds,... measured load time")
     p_dc.add_argument("--fits", default="", help="NAME=yes|no,... measured memory fit")
+    p_dc.add_argument(
+        "--pending-out",
+        default="",
+        help="write finalists here BEFORE probing; cleared on completion, "
+        "left behind by a kill for depth-confirm-resume",
+    )
+    p_dc.add_argument("--registry", default="", help="registry path recorded in the pending record for stale-row guard")
+
+    p_dcr = sub.add_parser(
+        "depth-confirm-resume",
+        help="Resume a killed depth-confirm from its pending record (no re-autotune)",
+    )
+    p_dcr.add_argument("--pending", required=True, help="pending record written by depth-confirm --pending-out")
+    p_dcr.add_argument("--llama-bench", default="", help="override the recorded llama-bench path")
 
     p_sn = sub.add_parser(
         "surrogate-next",
@@ -457,6 +478,113 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rt.add_argument("--json", action="store_true", help="Machine-readable output")
 
     return parser
+
+
+def _dispatch_depth_confirm(args: argparse.Namespace) -> int:
+    """Probe finalists at depth; pending record survives a kill."""
+    try:
+        finalists = [parse_finalist(f) for f in args.finalist]
+        depths = parse_depths(args.depths)
+        executable = find_llama_bench(args.llama_bench)
+        supplied_telemetry = {}
+        for spec in args.telemetry:
+            name, sep, samples = spec.partition("=")
+            if not sep or not name.strip():
+                raise ValueError("--telemetry must be NAME=samples.csv")
+            supplied_telemetry[name.strip()] = telemetry_from_samples(samples.strip() or None)
+        sampled: dict[str, ProbeTelemetry] = {}
+        measure = None
+        telemetry_for = None
+        if args.sample_telemetry:
+
+            def measure(finalist: Finalist) -> list[DepthProbeRecord]:
+                sampler = ClockSampler(smi=args.smi)
+                try:
+                    with sampler:
+                        return run_depth_probe(
+                            args.model,
+                            depths=depths,
+                            reps=args.reps,
+                            ngl=args.ngl,
+                            extra=finalist.extra,
+                            executable=executable,
+                        )
+                finally:
+                    sampled[finalist.name] = sampler.telemetry
+
+            def telemetry_for(finalist: Finalist) -> ProbeTelemetry | None:
+                return sampled.get(finalist.name)
+
+        if getattr(args, "pending_out", ""):
+            write_pending(
+                args.pending_out,
+                build_pending(
+                    model=args.model,
+                    finalists=list(args.finalist),
+                    depths=args.depths,
+                    reps=args.reps,
+                    rounds=args.rounds,
+                    ngl=args.ngl,
+                    score=bool(args.score),
+                    sample_telemetry=bool(args.sample_telemetry),
+                    llama_bench=args.llama_bench,
+                    out=args.out,
+                    registry=getattr(args, "registry", "") or "",
+                ),
+            )
+        _dc_started = time.monotonic()
+
+        def _dc_progress(message: str) -> None:
+            print(
+                f"[autotune] {message} (elapsed {time.monotonic() - _dc_started:.0f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        depth_record = confirm_finalists_at_depth(
+            args.model,
+            finalists,
+            depths=depths,
+            reps=args.reps,
+            rounds=args.rounds,
+            ngl=args.ngl,
+            executable=executable,
+            measure=measure,
+            telemetry=supplied_telemetry or None,
+            telemetry_for=telemetry_for,
+            progress=_dc_progress,
+        )
+        if args.score:
+            try:
+                depth_record["scoring"] = score_depth_record(
+                    depth_record,
+                    headroom_bytes=parse_name_float_spec(args.headroom, label="headroom") or None,
+                    load_time_s=parse_name_float_spec(args.load_time, label="load-time") or None,
+                    fits_memory=parse_fits_spec(args.fits) or None,
+                )
+            except ValueError as exc:
+                # Scoring unavailable is named, never invented, and
+                # never upgrades or downgrades the depth verdict.
+                depth_record["scoring"] = {"status": "unavailable", "reason": str(exc)}
+    except (DepthProbeError, ValueError) as exc:
+        print(f"[autotune] depth-confirm failed: {exc}", file=sys.stderr)
+        return 1
+    text = json.dumps(depth_record, sort_keys=True)
+    print(text)
+    if args.out:
+        atomic_write_text(args.out, text + "\n")
+    # A written record completes the probe: the pending record has
+    # done its job.  A kill never reaches here, so it survives.
+    if getattr(args, "pending_out", "") and not depth_record.get("errors"):
+        clear_pending(args.pending_out)
+    elif getattr(args, "pending_out", ""):
+        print(
+            f"[autotune] probe errors recorded; pending kept for resume: {args.pending_out}",
+            file=sys.stderr,
+        )
+    # 0 = certified at depth; 3 = provisional (see provisional_reasons).
+    # The sweep must not treat 3 as certification.
+    return 0 if depth_record["status"] == "certified" else 3
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -766,83 +894,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if cmd == "depth-confirm":
+        return _dispatch_depth_confirm(args)
+
+    if cmd == "depth-confirm-resume":
+        # Rebuild the depth-confirm invocation from the pending record a
+        # killed probe left behind.  Stale guards first: a changed model
+        # file or registry row refuses, naming the reason, rather than
+        # probing finalists measured against a different row.
         try:
-            finalists = [parse_finalist(f) for f in args.finalist]
-            depths = parse_depths(args.depths)
-            executable = find_llama_bench(args.llama_bench)
-            supplied_telemetry = {}
-            for spec in args.telemetry:
-                name, sep, samples = spec.partition("=")
-                if not sep or not name.strip():
-                    raise ValueError("--telemetry must be NAME=samples.csv")
-                supplied_telemetry[name.strip()] = telemetry_from_samples(samples.strip() or None)
-            sampled: dict[str, ProbeTelemetry] = {}
-            measure = None
-            telemetry_for = None
-            if args.sample_telemetry:
-
-                def measure(finalist: Finalist) -> list[DepthProbeRecord]:
-                    sampler = ClockSampler(smi=args.smi)
-                    try:
-                        with sampler:
-                            return run_depth_probe(
-                                args.model,
-                                depths=depths,
-                                reps=args.reps,
-                                ngl=args.ngl,
-                                extra=finalist.extra,
-                                executable=executable,
-                            )
-                    finally:
-                        sampled[finalist.name] = sampler.telemetry
-
-                def telemetry_for(finalist: Finalist) -> ProbeTelemetry | None:
-                    return sampled.get(finalist.name)
-
-            _dc_started = time.monotonic()
-
-            def _dc_progress(message: str) -> None:
-                print(
-                    f"[autotune] {message} (elapsed {time.monotonic() - _dc_started:.0f}s)",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-            depth_record = confirm_finalists_at_depth(
-                args.model,
-                finalists,
-                depths=depths,
-                reps=args.reps,
-                rounds=args.rounds,
-                ngl=args.ngl,
-                executable=executable,
-                measure=measure,
-                telemetry=supplied_telemetry or None,
-                telemetry_for=telemetry_for,
-                progress=_dc_progress,
-            )
-            if args.score:
-                try:
-                    depth_record["scoring"] = score_depth_record(
-                        depth_record,
-                        headroom_bytes=parse_name_float_spec(args.headroom, label="headroom") or None,
-                        load_time_s=parse_name_float_spec(args.load_time, label="load-time") or None,
-                        fits_memory=parse_fits_spec(args.fits) or None,
-                    )
-                except ValueError as exc:
-                    # Scoring unavailable is named, never invented, and
-                    # never upgrades or downgrades the depth verdict.
-                    depth_record["scoring"] = {"status": "unavailable", "reason": str(exc)}
-        except (DepthProbeError, ValueError) as exc:
-            print(f"[autotune] depth-confirm failed: {exc}", file=sys.stderr)
-            return 1
-        text = json.dumps(depth_record, sort_keys=True)
-        print(text)
-        if args.out:
-            atomic_write_text(args.out, text + "\n")
-        # 0 = certified at depth; 3 = provisional (see provisional_reasons).
-        # The sweep must not treat 3 as certification.
-        return 0 if depth_record["status"] == "certified" else 3
+            pending = load_pending(args.pending)
+        except (OSError, ValueError) as exc:
+            print(f"[autotune] depth-confirm-resume failed: {exc}", file=sys.stderr)
+            return 2
+        problems = validate_pending(pending)
+        if problems:
+            for problem in problems:
+                print(f"[autotune] depth-confirm-resume refused: {problem}", file=sys.stderr)
+            return 2
+        print(
+            f"[autotune] resuming depth-confirm for {pending['model']} "
+            f"({len(pending['finalists'])} finalists, recorded {pending.get('created_at', '?')})",
+            file=sys.stderr,
+        )
+        resume_args = argparse.Namespace(
+            model=pending["model"],
+            finalist=list(pending["finalists"]),
+            depths=pending.get("depths") or "0,8192",
+            reps=int(pending.get("reps") or 3),
+            rounds=int(pending.get("rounds") or 1),
+            ngl=pending.get("ngl"),
+            llama_bench=args.llama_bench or pending.get("llama_bench") or "",
+            out=pending.get("out") or "",
+            telemetry=[],
+            sample_telemetry=bool(pending.get("sample_telemetry")),
+            smi="nvidia-smi",
+            score=bool(pending.get("score")),
+            headroom="",
+            load_time="",
+            fits="",
+            pending_out=args.pending,
+            registry=pending.get("registry") or "",
+        )
+        # Re-enter the depth-confirm handler with the rebuilt args; its
+        # pending write refreshes the record and completion clears it.
+        return _dispatch_depth_confirm(resume_args)
 
     if cmd == "basalt-probe":
         try:
