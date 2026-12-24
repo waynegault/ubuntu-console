@@ -875,6 +875,9 @@ EOS
             exit "$2"
         }
         warn() { printf "%s\n" "$*"; }
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_live_server_resident)"'
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_quiescent_free)"'
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_drift_guard)"'
         '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" _cuda_guard_or_exit)"'
         _cuda_guard_or_exit
     ' _ "$REPO_ROOT"
@@ -914,6 +917,83 @@ EOS
         || { echo "a collapse now reboots the box, which the field evidence does not support"; return 1; }
     [[ "$collapse" != *'HALT_EXIT="$EXIT_BUDGET"'* ]] \
         || { echo "a collapse must not return the budget code, or the restart arms on it"; return 1; }
+}
+
+
+# Captured-log falsifiers for v283 (2026-12-24 row 3, fresh boot, ledger 3/60):
+# baseline 21384 free of the 24576 MiB carve, three Phase-1 probes left the
+# live server resident (v275 reuse), free read 451, and the guard called the
+# model's own footprint "drift 20933 MiB >= 1536", halted, armed a restart,
+# resumed, and halted identically.  The stub below replays those exact
+# readings; the first case is red on the pre-v283 guard.
+_drift_guard_run() {
+    # $1 baseline contents, $2 smi total, $3 smi free, $4 quiescent contents or ""
+    local bin="$SANDBOX/drift-bin" base_file="$SANDBOX/vram-baseline"
+    mkdir -p "$bin"
+    cat > "$bin/nvidia-smi" <<EOS
+#!/usr/bin/env bash
+case "\$*" in
+    *memory.total*) printf '%s\n' "$2" ;;
+    *) printf '%s\n' "$3" ;;
+esac
+EOS
+    chmod +x "$bin/nvidia-smi"
+    printf '%s\n' "$1" > "$base_file"
+    if [[ -n "$4" ]]; then printf '%s\n' "$4" > "$SANDBOX/quiescent"; else rm -f "$SANDBOX/quiescent"; fi
+    run env TAC_SMI_BIN="$bin/nvidia-smi" _VRAM_BOOT_BASELINE_FILE="$base_file" \
+        LLM_AUTOTUNE_LIVE_SERVER_FILE="$SANDBOX/live-server" \
+        LLM_AUTOTUNE_QUIESCENT_FREE_FILE="$SANDBOX/quiescent" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        _PREFLIGHT_STAGE="guarded"; _EXIT3_REASON=""; BEST_COMBO="x"; BEST_CTX=1048576
+        CUDA_CYCLE_BUDGET=60; CUDA_DEGRADE_CONSECUTIVE_STALLS=3
+        LLM_AUTOTUNE_MAX_DRIFT_MIB=1536; AUTOTUNE_SELFTEST=1
+        _cuda_cycles() { echo 3; }
+        _cuda_stalls() { echo 0; }
+        _tac_dxg_health_check() { return 0; }
+        _preflight_refuse() {
+            printf "REFUSE cls=%s rc=%s reason=%s detail=%s\n" "$1" "$2" "$_EXIT3_REASON" "$3"
+            exit "$2"
+        }
+        warn() { printf "%s\n" "$*"; }
+        sleep 5 >/dev/null 2>&1 &
+        printf "%s\t%s\t%s\t%s\n" "$!" "sig" "log" "on" > "$LLM_AUTOTUNE_LIVE_SERVER_FILE"
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_live_server_resident)"'
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_quiescent_free)"'
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_live_server_resident)"'
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_quiescent_free)"'
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" __autotune_drift_guard)"'
+        '"$(_fn "$REPO_ROOT/scripts/autotune-model.sh" _cuda_guard_or_exit)"'
+        _cuda_guard_or_exit
+        echo GUARD_OK
+    ' _ "$REPO_ROOT"
+}
+
+@test "vram_drift: a resident live server is not drift (captured 2026-12-24 row 3)" {
+    _drift_guard_run "21384 24576" 24576 451 ""
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"GUARD_OK"* ]]
+    [[ "$output" == *"not drift; verdict deferred to the next clear"* ]]
+    [[ "$output" != *"REFUSE"* ]]
+}
+
+@test "vram_drift: quiescent drift still halts, even with a live server resident" {
+    # Same captured baseline; the clear-point sample is the low one and the
+    # live reading is healthy — the verdict must come from the quiescent
+    # sample, proving the resident exemption is not a blanket disable.
+    _drift_guard_run "21384 24576" 24576 21384 451
+    [ "$status" -eq 3 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"REFUSE cls=adapter_degraded rc=3 reason=vram_drift"* ]]
+    [[ "$output" == *"quiescent free 451 vs baseline 21384"* ]]
+}
+
+@test "vram_drift: a geometry re-seed never seeds from a resident footprint" {
+    # Baseline from the old 32768 carve; card now 24576 with our server
+    # resident (free 451) and no quiescent sample.  The baseline must be
+    # left alone, not re-seeded to the model's footprint.
+    _drift_guard_run "32000 32768" 24576 451 ""
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [[ "$output" == *"GUARD_OK"* ]]
+    [ "$(cat "$SANDBOX/vram-baseline")" = "32000 32768" ]
 }
 
 @test "ci gate: 'c' settles once the cancelled job's Worker log cools, and refuses when it never does (F6)" {

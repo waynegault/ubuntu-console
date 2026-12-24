@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 282
+# Module Version: 283
+#   v283 (2026-12-24): VRAM drift is sampled QUIESCENT, never against a
+#     resident live server.  v275 reuse leaves a successful probe's server
+#     up; the guard after Phase 1 then read baseline-free minus
+#     resident-free as "drift" — measured row 3, fresh boot, ledger 3/60:
+#     baseline 21384 of the 24576 MiB carve, drift 20933 MiB, halt,
+#     restart armed, resume, same halt (the loop).  Night bench same
+#     shape: 22843 MiB.  That number is the model's own footprint in the
+#     carve, not dxgkrnl VA leak.  Drift now compares the boot baseline
+#     with the last QUIESCENT free reading (preflight census, and after
+#     every cleanup_gpu clear); a live sample taken while our own server
+#     is resident is unattributable and never halts, and a geometry
+#     re-seed never seeds from a resident footprint.  Genuine drift
+#     still halts at the next clear/preflight, where it is defined.
 #   v282 (2026-12-23): _HOST_FREE_MB was set only in the else branch, so on a box
 #     whose host profile exports TAC_HOST_RAM_AVAIL_BYTES (the ASUS) the unified-pool
 #     budget line hit `set -u` and aborted every run — measured e2e at 17:59 GMT:
@@ -1771,6 +1784,125 @@ _bump_cuda_cycle() {
     return 0
 }
 
+# __autotune_live_server_resident — 0 when our recorded live server is alive.
+__autotune_live_server_resident() {
+    local _f="${LLM_AUTOTUNE_LIVE_SERVER_FILE:-/tmp/at-live-server-$$}" _pid=""
+    [[ -r "$_f" ]] || return 1
+    # swallow-ok: a torn record reads empty and answers "not resident"
+    IFS=$'\t' read -r _pid _ < "$_f" 2>/dev/null || _pid=""
+    [[ "$_pid" =~ ^[0-9]+$ ]] || return 1
+    # swallow-ok: a dead recorded pid is not resident
+    kill -0 "$_pid" 2>/dev/null
+}
+
+# __autotune_quiescent_free — last free-VRAM reading taken with no probe
+# server resident (preflight census / after a cleanup_gpu clear), or empty.
+__autotune_quiescent_free() {
+    local _f="${LLM_AUTOTUNE_QUIESCENT_FREE_FILE:-/tmp/at-vram-quiescent-$$}" _v=""
+    [[ -r "$_f" ]] || return 0
+    # swallow-ok: a torn sample reads empty and the guard falls back
+    read -r _v < "$_f" 2>/dev/null || _v=""
+    [[ "$_v" =~ ^[0-9]+$ ]] && printf '%s\n' "$_v"
+    return 0
+}
+
+# __autotune_record_quiescent_free [free_mib] — record a quiescent sample.
+__autotune_record_quiescent_free() {
+    local _f="${LLM_AUTOTUNE_QUIESCENT_FREE_FILE:-/tmp/at-vram-quiescent-$$}" _v="${1:-}"
+    if [[ ! "$_v" =~ ^[0-9]+$ ]]; then
+        declare -f _tac_gpu_free_mib >/dev/null 2>&1 || return 0
+        _v=$(_tac_gpu_free_mib)
+    fi
+    [[ "$_v" =~ ^[0-9]+$ ]] || return 0
+    # swallow-ok: a lost sample only defers the drift verdict to the next clear
+    printf '%s\n' "$_v" > "$_f" 2>/dev/null || true
+    return 0
+}
+
+# __autotune_drift_guard — the quiescent VRAM-drift arm of the guard (v283).
+__autotune_drift_guard() {
+    if [[ -f "$_VRAM_BOOT_BASELINE_FILE" ]]; then
+        local _init_free _init_total _curr_free _curr_total _vram_drift
+        local _quiescent_free="" _live_resident=0
+        if declare -f __autotune_quiescent_free >/dev/null 2>&1; then
+            _quiescent_free=$(__autotune_quiescent_free)
+        fi
+        if declare -f __autotune_live_server_resident >/dev/null 2>&1 \
+            && __autotune_live_server_resident; then
+            _live_resident=1
+        fi
+        # The baseline carries "FREE TOTAL" (v203).  WSL2's unified-memory CARVE is not
+        # constant: measured 2026-12-11, the file written at 18:02 said 32000 MiB free
+        # while the card then reported a 24576 MiB TOTAL, so init-free - now-free read
+        # 10504 MiB of "drift" that was a geometry change, and the guard refused a row on
+        # a fresh boot whose ledger read absent.  Drift is only defined WITHIN one geometry;
+        # a changed total re-seeds the baseline and says so.
+        # swallow-ok: baseline file read failure skips drift check
+        read -r _init_free _init_total < "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null || true
+        # swallow-ok: an unreadable card leaves this empty, and the numeric test below then skips
+        _curr_total=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" 2>/dev/null \
+            --query-gpu=memory.total --format=csv,noheader,nounits | tr -d ' ' | head -1)
+        if [[ "$_curr_total" =~ ^[0-9]+$ ]] \
+            && { { [[ "$_init_total" =~ ^[0-9]+$ ]] && (( _init_total != _curr_total )); } \
+                 || { [[ -z "$_init_total" && "$_init_free" =~ ^[0-9]+$ ]] && (( _init_free > _curr_total )); }; }
+        then
+            # Re-seed only from a QUIESCENT reading: seeding from a resident
+            # server's footprint would bake the model into the baseline and
+            # call every later clear a negative drift.
+            _curr_free="$_quiescent_free"
+            if [[ ! "$_curr_free" =~ ^[0-9]+$ && $_live_resident -eq 0 ]]; then
+                _curr_free=$(_tac_gpu_free_mib)
+            fi
+            if [[ "$_curr_free" =~ ^[0-9]+$ ]]; then
+                warn "note: boot VRAM baseline (${_init_free} MiB free of ${_init_total:-?} MiB)" \
+                     "predates a carve change to ${_curr_total} MiB — re-seeding; drift across" \
+                     "geometries is not drift."
+                # swallow-ok: re-seeding is best-effort and a failure is reported on the next line
+                if ! printf '%s %s\n' "$_curr_free" "$_curr_total" > "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null; then
+                    warn "note: could not re-seed $_VRAM_BOOT_BASELINE_FILE; drift check skipped"
+                fi
+            fi
+            _init_free=""
+        fi
+        if [[ "$_init_free" =~ ^[0-9]+$ ]] && declare -f _tac_gpu_free_mib >/dev/null 2>&1; then
+            # DRIFT IS DEFINED QUIESCENT (v283).  Prefer the last clear-point
+            # sample; a live sample is only attributable when no probe server
+            # of ours is resident — otherwise it measures the model, and on
+            # the 24576 MiB carve that read 20933 MiB of "drift" at ledger
+            # 3/60 on a fresh boot and looped restart/resume/halt.
+            _curr_free="$_quiescent_free"
+            if [[ ! "$_curr_free" =~ ^[0-9]+$ ]]; then
+                _curr_free=$(_tac_gpu_free_mib)
+                if [[ $_live_resident -eq 1 && "$_curr_free" =~ ^[0-9]+$ ]] \
+                    && (( _init_free - _curr_free >= LLM_AUTOTUNE_MAX_DRIFT_MIB )); then
+                    local _noted="/tmp/at-drift-resident-noted-$$"
+                    if [[ ! -f "$_noted" ]]; then
+                        warn "note: free VRAM is $(( _init_free - _curr_free )) MiB below the" \
+                             "boot baseline while our live server is resident — that is the" \
+                             "model in the carve, not drift; verdict deferred to the next clear"
+                        # swallow-ok: the once-only note marker is cosmetic
+                        : > "$_noted" 2>/dev/null || true
+                    fi
+                    _curr_free=""
+                fi
+            fi
+            if [[ "$_curr_free" =~ ^[0-9]+$ ]] && (( _init_free > _curr_free )); then
+                _vram_drift=$(( _init_free - _curr_free ))
+                if (( _vram_drift >= LLM_AUTOTUNE_MAX_DRIFT_MIB )); then
+                    warn "ERROR: Cumulative post-boot VRAM drift (${_vram_drift} MiB" \
+                         ">= ${LLM_AUTOTUNE_MAX_DRIFT_MIB} MiB, quiescent free" \
+                         "${_curr_free} vs baseline ${_init_free} MiB)."
+                    warn "       WSL2 dxgkrnl GPU VA fragmentation limit reached. Restart WSL ('wsl --shutdown')."
+                    _EXIT3_REASON="vram_drift"
+                    _preflight_refuse adapter_degraded 3 \
+                        "cumulative post-boot VRAM drift ${_vram_drift} MiB >= ${LLM_AUTOTUNE_MAX_DRIFT_MIB} MiB (quiescent free ${_curr_free} vs baseline ${_init_free} MiB); restart WSL"
+                fi
+            fi
+        fi
+    fi
+    return 0
+}
+
 # _cuda_guard_or_exit [after-cert] — halt BEFORE the next spawn when the ledger says the
 # budget is spent, or launches have stalled, or the kernel log carries dxg errors.
 #
@@ -1843,52 +1975,8 @@ _cuda_guard_or_exit() {
                 "WSL2 dxgkrnl kernel GPU errors in dmesg (-12/-75/wait timeout); restart WSL"
         fi
     fi
-    if [[ -f "$_VRAM_BOOT_BASELINE_FILE" ]]; then
-        local _init_free _init_total _curr_free _curr_total _vram_drift
-        # The baseline carries "FREE TOTAL" (v203).  WSL2's unified-memory CARVE is not
-        # constant: measured 2026-12-11, the file written at 18:02 said 32000 MiB free
-        # while the card then reported a 24576 MiB TOTAL, so init-free - now-free read
-        # 10504 MiB of "drift" that was a geometry change, and the guard refused a row on
-        # a fresh boot whose ledger read absent.  Drift is only defined WITHIN one geometry;
-        # a changed total re-seeds the baseline and says so.
-        # swallow-ok: baseline file read failure skips drift check
-        read -r _init_free _init_total < "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null || true
-        # swallow-ok: an unreadable card leaves this empty, and the numeric test below then skips
-        _curr_total=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" 2>/dev/null \
-            --query-gpu=memory.total --format=csv,noheader,nounits | tr -d ' ' | head -1)
-        if [[ "$_curr_total" =~ ^[0-9]+$ ]] \
-            && { { [[ "$_init_total" =~ ^[0-9]+$ ]] && (( _init_total != _curr_total )); } \
-                 || { [[ -z "$_init_total" && "$_init_free" =~ ^[0-9]+$ ]] && (( _init_free > _curr_total )); }; }
-        then
-            # The reader returns EMPTY on failure, which the numeric test handles — no
-            # redirection here, so there is no swallow to classify.
-            _curr_free=$(_tac_gpu_free_mib)
-            if [[ "$_curr_free" =~ ^[0-9]+$ ]]; then
-                warn "note: boot VRAM baseline (${_init_free} MiB free of ${_init_total:-?} MiB)" \
-                     "predates a carve change to ${_curr_total} MiB — re-seeding; drift across" \
-                     "geometries is not drift."
-                # swallow-ok: re-seeding is best-effort and a failure is reported on the next line
-                if ! printf '%s %s\n' "$_curr_free" "$_curr_total" > "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null; then
-                    warn "note: could not re-seed $_VRAM_BOOT_BASELINE_FILE; drift check skipped"
-                fi
-            fi
-            _init_free=""
-        fi
-        if [[ "$_init_free" =~ ^[0-9]+$ ]] && declare -f _tac_gpu_free_mib >/dev/null 2>&1; then
-            # Empty on an unreadable card; the numeric test on the next line is the branch.
-            _curr_free=$(_tac_gpu_free_mib)
-            if [[ "$_curr_free" =~ ^[0-9]+$ ]] && (( _init_free > _curr_free )); then
-                _vram_drift=$(( _init_free - _curr_free ))
-                if (( _vram_drift >= LLM_AUTOTUNE_MAX_DRIFT_MIB )); then
-                    warn "ERROR: Cumulative post-boot VRAM drift (${_vram_drift} MiB" \
-                         ">= ${LLM_AUTOTUNE_MAX_DRIFT_MIB} MiB)."
-                    warn "       WSL2 dxgkrnl GPU VA fragmentation limit reached. Restart WSL ('wsl --shutdown')."
-                    _EXIT3_REASON="vram_drift"
-                    _preflight_refuse adapter_degraded 3 \
-                        "cumulative post-boot VRAM drift ${_vram_drift} MiB >= ${LLM_AUTOTUNE_MAX_DRIFT_MIB} MiB; restart WSL"
-                fi
-            fi
-        fi
+    if declare -f __autotune_drift_guard >/dev/null 2>&1; then
+        __autotune_drift_guard
     fi
     return 0
 }
@@ -2034,6 +2122,11 @@ if [[ ! -f "$_VRAM_BOOT_BASELINE_FILE" && "$FREE_VRAM" =~ ^[0-9]+$ ]]; then
     # one carve, and this box's unified-memory total moves with it.
     # swallow-ok: recording initial post-boot VRAM baseline is best-effort
     printf '%s %s\n' "$FREE_VRAM" "$VRAM_TOTAL" > "$_VRAM_BOOT_BASELINE_FILE" 2>/dev/null || true
+fi
+# The preflight census is a quiescent reading (lanes stood down, no probe
+# server yet): it is this row's first drift sample (v283).
+if declare -f __autotune_record_quiescent_free >/dev/null 2>&1; then
+    __autotune_record_quiescent_free "$FREE_VRAM"
 fi
 # Trust check: after clearing, free VRAM must sit ~at the card total.  A
 BASELINE_GAP_MAX=${LLM_AUTOTUNE_BASELINE_GAP_MAX:-800}
@@ -4354,7 +4447,13 @@ cleanup_gpu() {
     local cleanup_port="${AUTOTUNE_PORT:-18082}"
         while [[ $waited -lt 20 ]]; do
             # swallow-ok: failed ss probe treats port as occupied and keeps waiting
-            if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)$cleanup_port\$"; then return 0; fi
+            if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)$cleanup_port\$"; then
+                # Card cleared and port free: a quiescent drift sample (v283).
+                if declare -f __autotune_record_quiescent_free >/dev/null 2>&1; then
+                    __autotune_record_quiescent_free
+                fi
+                return 0
+            fi
             sleep 1; waited=$((waited + 1))
         done
 
