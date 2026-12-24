@@ -1,5 +1,9 @@
 #!/usr/bin/env bats
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-24): the fixture stages EVERY bin/_tac-*.sh helper (a named subset missed
+#     _tac-mem-guard.sh, so 11e could not source it), and the fake git CREATES .git on
+#     `git init` — mkproj reads the directory back, so an `exit 0` stub reddened the
+#     dependency-install case.  Both were nightly failures on 2026-12-24.
 #   v3 (2026-12-11): the library split copies its new modules too.  _build_test_profile
 #     staged only bin/_tac-bin-lib.sh into the fixture, so a sandboxed shell sourcing it
 #     found none of the files it now sources (_tac-lib-gpu.sh, _tac-lib-ci.sh,
@@ -191,8 +195,12 @@ _build_test_profile() {
     # the module fails to source and every path it defines (LLAMA_MODEL_DIR, QUANT_GUIDE)
     # stays unset, reddening the constants cases.
     mkdir -p "$TAC_TEST_TMPDIR/bin"
-    cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$TAC_TEST_TMPDIR/bin/_tac-bin-lib.sh"
-    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$TAC_TEST_TMPDIR/bin/"
+    # EVERY underscore helper, not a named subset: the modules source bin/_tac-bin-lib.sh,
+    # bin/_tac-lib-*.sh AND bin/_tac-mem-guard.sh by realpath from their own location, so a
+    # helper added later left the scaffold unable to source it — measured 2026-12-24:
+    # "/tmp/.../bin/_tac-mem-guard.sh: No such file or directory" reddened
+    # "deployment: mkproj fails if virtualenv dependency install fails" in the nightly.
+    cp "$REPO_ROOT/bin/_tac-"*.sh "$TAC_TEST_TMPDIR/bin/"
     # Replace 13-init with a minimal stub — skip expensive runtime
     # side-effects (pwsh.exe bridge, loopback, sha256, completions)
     # that are irrelevant to unit tests.
@@ -2443,8 +2451,16 @@ exec /usr/bin/python3 "$@"
 EOF
     chmod +x "$fakebin/python3"
 
+    # The fake git must MODEL the effect, not just return 0: mkproj now reads .git back
+    # (the silenced, unread rc used to print [SUCCESS] over a scaffold with no repository),
+    # so an `exit 0` stub left the case reddening on "GIT INIT FAILED" at the very first
+    # row — measured 2026-12-24.
     cat > "$fakebin/git" << 'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "init" ]]
+then
+    mkdir -p .git
+fi
 exit 0
 EOF
     chmod +x "$fakebin/git"
