@@ -413,12 +413,15 @@ def _request_stream(
     }
     start = time.perf_counter()
     first_token: float | None = None
+    first_generated: float | None = None
     usage: dict[str, Any] | None = None
 
     try:
         for chunk in _llm.stream_url(endpoint, payload, timeout=timeout_seconds, api_key=api_key):
             if chunk.usage is not None:
                 usage = chunk.usage
+            if (chunk.content or chunk.reasoning_content) and first_generated is None:
+                first_generated = time.perf_counter()
             if chunk.content and first_token is None:
                 first_token = time.perf_counter()
             if chunk.done:
@@ -447,7 +450,7 @@ def _request_stream(
 
     elapsed = end - start
     ttft = first_token - start
-    decode_seconds = end - first_token
+    decode_seconds = end - (first_generated if first_generated is not None else first_token)
     return {
         "status": "ok",
         "prompt_tokens": prompt_tokens,

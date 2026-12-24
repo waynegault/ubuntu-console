@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-24): a held suspend marker refuses BEFORE the heavy-job lock.
+#     A measure job waiting on CI holds that lock; this refusal queued behind
+#     it and wedged CI suite 95 for the full 900s per-file bound (twice).
 #   v10 (2026-12-22): `set -euo pipefail`.  Every command that can legitimately
 #       fail was already guarded — probes answer through `|| return`, `if !`,
 #       `|| _win_rc=$?`, or the PIPESTATUS capture on the measurement pipeline —
@@ -340,6 +343,14 @@ if (( PRINT_PLAN == 1 )); then
     echo "baseline: $( _arm_argv baseline )" || exit 1
     echo "spec:     $( _arm_argv spec )" || exit 1
     exit 0
+fi
+
+# A held suspend marker refuses immediately, before any lock: queueing for
+# the heavy-job lock behind the very job that holds the marker (e.g. an
+# autotune waiting on CI) deadlocks against CI itself.
+if [[ "${HEAVY_JOB_HELD:-}" != "measure" && "${HEAVY_JOB_HELD:-}" != "1" && -e "$SUSPEND" ]]; then
+    _ab_warn "bench-spec-ab: REFUSING — suspend marker held ($SUSPEND)"
+    exit 1
 fi
 
 # ── Harness freeze & box-wide heavy-job serialisation ────────────────────────

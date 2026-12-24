@@ -24,6 +24,12 @@ class _StreamingHandler(SilentHTTPHandler):
         events: tuple[Mapping[str, object], ...]
         if prompt == "server-error":
             events = ({"error": {"message": prompt}},)
+        elif prompt == "reasoning-first":
+            events = (
+                {"choices": [{"delta": {"reasoning_content": "thinking"}}]},
+                {"choices": [{"delta": {"content": "answer"}}]},
+                {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 17, "completion_tokens": 4}},
+            )
         elif prompt == "missing-usage":
             events = ({"choices": [{"delta": {"content": "answer"}}]},)
         else:
@@ -35,7 +41,7 @@ class _StreamingHandler(SilentHTTPHandler):
         for event in events:
             self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
             self.wfile.flush()
-            time.sleep(0.01)
+            time.sleep(0.2 if prompt == "reasoning-first" and "reasoning_content" in json.dumps(event) else 0.01)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
@@ -469,3 +475,21 @@ def test_compare_without_samples_keeps_the_median_rule(tmp_path):
 
     assert report["passed"] is False
     assert report["checked"][0]["method"] == "median"
+
+
+def test_decode_rate_counts_reasoning_time_not_just_content_burst(streaming_server):
+    # Captured 2026-12-24: Nemotron perf median read 894 tps because all
+    # completion tokens (mostly reasoning) were divided by the short
+    # content-only interval after a ~25s reasoning phase.
+    endpoint = llm_benchmark._local_endpoint(streaming_server)
+    workload = {
+        "id": "reasoning",
+        "prompt": "reasoning-first",
+        "system": "",
+        "max_tokens": 8,
+        "temperature": 0.0,
+    }
+    sample = llm_benchmark._request_stream(endpoint, workload, 2, None)
+    assert sample["completion_tokens"] == 4
+    assert sample["ttft_ms"] > 150
+    assert sample["decode_tokens_per_second"] < 100

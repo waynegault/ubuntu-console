@@ -77,7 +77,16 @@ plan() {
 
 @test "a held suspend marker refuses the run instead of measuring" {
     printf '%s\n' "$$" > "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
-    run bash "$SCRIPT" --set agentic --reps 1
+    # The refusal must not queue behind the heavy-job lock: the job holding
+    # the marker may itself be waiting on CI, and this suite wedged CI for
+    # the full 900s bound twice (2026-12-24) doing exactly that.
+    local lock="$BATS_TEST_TMPDIR/heavy.lock"
+    ( flock -x 9; sleep 10 ) 9>"$lock" &
+    local holder=$!
+    sleep 0.2
+    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$lock" timeout 5 bash "$SCRIPT" --set agentic --reps 1
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
     rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
     [ "$status" -eq 1 ]
     [[ "$output" == *"REFUSING"* ]]

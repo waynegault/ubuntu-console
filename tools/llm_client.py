@@ -97,6 +97,7 @@ class ChatCompletionResponse(BaseModel):
 @dataclass(frozen=True)
 class StreamChunk:
     content: str = ""
+    reasoning_content: str = ""
     usage: dict[str, Any] | None = None
     done: bool = False
 
@@ -261,8 +262,13 @@ def stream_url(
                 raise LLMServerError(f"{url} returned an error event")
             usage = event.get("usage")
             content = _delta_content(event)
-            if content or isinstance(usage, dict):
-                yield StreamChunk(content=content, usage=usage if isinstance(usage, dict) else None)
+            reasoning = _delta_reasoning_content(event)
+            if content or reasoning or isinstance(usage, dict):
+                yield StreamChunk(
+                    content=content,
+                    reasoning_content=reasoning,
+                    usage=usage if isinstance(usage, dict) else None,
+                )
 
 
 def _delta_content(event: dict[str, Any]) -> str:
@@ -274,6 +280,20 @@ def _delta_content(event: dict[str, Any]) -> str:
         return ""
     content = delta.get("content")
     return content if isinstance(content, str) else ""
+
+
+def _delta_reasoning_content(event: dict[str, Any]) -> str:
+    choices = event.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    delta = choices[0].get("delta")
+    if not isinstance(delta, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 def extract_text(response: dict[str, Any]) -> str:
