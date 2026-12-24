@@ -63,6 +63,17 @@ setup() {
        "$REPO_ROOT/tests/fixtures/memory-index-v0308-builder-chunk.js" "$CHUNKS_0308/"
     PATCHED_0308_CAPS="$CHUNKS_0308/memory-index-v0308-constants-chunk.js"
     PATCHED_0308_BUILD="$CHUNKS_0308/memory-index-v0308-builder-chunk.js"
+    # 0.31.1 (measured 2026-12-24) MERGED the split back into one chunk and added `titlePolicy`
+    # to the line builder and all three builders, and `truncateIndexLine` no longer exists.
+    # Both halves sit in ONE directory: the cross-chunk post-condition refuses a run in which a
+    # hunk has no host anywhere, so the builder alone reds on bytecap/linecap by design (that
+    # refusal has its own case below).
+    CHUNKS_0311="$WORK/chunks-0311"
+    mkdir -p "$CHUNKS_0311"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-v0311-chunk.js" \
+       "$REPO_ROOT/tests/fixtures/memory-index-v0311-constants-chunk.js" "$CHUNKS_0311/"
+    PATCHED_0311="$CHUNKS_0311/memory-index-v0311-chunk.js"
+    PATCHED_0311_CAPS="$CHUNKS_0311/memory-index-v0311-constants-chunk.js"
     # node is the patcher's OWN dependency (it runs `node --check` after every edit), and the
     # repo's runtime prepends linuxbrew to PATH (scripts/01-constants.sh).  Do the same here so
     # the suite is full-strength under a runner whose PATH does not already carry it.
@@ -911,6 +922,85 @@ EOPY
     [ "$status" -eq 0 ]
     [ "$caps_before" = "$(sha256sum "$PATCHED_0308_CAPS" | cut -d' ' -f1)" ]
     [ "$build_before" = "$(sha256sum "$PATCHED_0308_BUILD" | cut -d' ' -f1)" ]
+}
+
+# ==============================================================================
+# 0.31.1 — 2026-12-24.  Measured on the live companion: the split merged back into one chunk,
+# `truncateIndexLine` is GONE (so hunk 1 is upstream-satisfied), and `titlePolicy` was added to
+# docIndexLine and to all three builders.  Before v32 every 0.30.8 anchor missed, so --check read
+# `truncator: UNKNOWN; titlecap: stock; corefilter: stock` and the apply refused the chunk with
+# "no known auto-memory index builder body (UNKNOWN shape)" — the caps were fine, the builders
+# were not, and nothing on the box could patch them.
+#
+# The expected values come from the patch's contract, not from the script: the title is budgeted
+# from the path, the filter emits only core notes with ONE pointer, and the detailed builder's
+# indexChars/omittedPaths survive because callers read them.
+# ==============================================================================
+
+@test "index patch: a 0.31.1 pair reads NEEDS, each chunk judged on the hunks it hosts" {
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS_0311" bash "$PATCHER" --check
+    [ "$status" -eq 1 ]
+    # The constants chunk hosts the two caps and nothing that shapes a line.
+    [[ "$output" == *"constants-chunk.js (truncator: n/a; pathcap: n/a; bytecap: stock; titlecap: n/a; linecap: stock)"* ]]
+    # The builder hosts the line and the filter. truncator is UPSTREAM (0.31.1 has no
+    # truncateIndexLine at all and budgets the line once, as `titleBudget`), pathcap is applied
+    # upstream (the path is no longer capped), and both of its OWN hunks are stock.
+    [[ "$output" == *"v0311-chunk.js (truncator: upstream; pathcap: applied; bytecap: n/a; titlecap: stock; linecap: n/a)"* ]]
+    [[ "$output" == *"corefilter: stock"* ]]
+    [[ "$output" != *"has no host"* ]]
+}
+
+@test "index patch: the 0.31.1 chunk patches, keeps titlePolicy, and --check then reads ok" {
+    command -v node >/dev/null || skip "node is required by the patcher's own syntax check"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS_0311" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"patched  titlecap"* ]]
+    [[ "$output" == *"patched  corefilter"* ]]
+
+    # titlecap: the title is budgeted from the path, and upstream's titlePolicy is CARRIED THROUGH
+    # (dropping it would change every caller's rendering).
+    grep -qF 'function docIndexLine(doc,others=[],titlePolicy="preserve"){' "$PATCHED_0311"
+    grep -qF 'Math.max(8,MAX_INDEX_LINE_CHARS-6-target.length)' "$PATCHED_0311"
+    # corefilter: BOTH builders route through the filter, and the detailed builder keeps the
+    # contract's own return members.
+    grep -qF 'function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],includeNoticeInBudget=false,skipped=[],titlePolicy="preserve"){/*LOCAL PATCH' "$PATCHED_0311"
+    grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[],titlePolicy="preserve"){/*LOCAL PATCH' "$PATCHED_0311"
+    grep -qF 'indexChars:content.length' "$PATCHED_0311"
+    grep -qF 'omittedPaths' "$PATCHED_0311"
+    # The caps, from the constants chunk — the value every shape is raised to.
+    grep -qF 'var MAX_INDEX_LINES=500' "$PATCHED_0311_CAPS"
+    grep -qF 'var MAX_INDEX_CHARS=256000' "$PATCHED_0311_CAPS"
+
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS_0311" bash "$PATCHER" --check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"titlecap: applied"* ]]
+    [[ "$output" == *"corefilter: applied"* ]]
+    [[ "$output" == *"bytecap: applied"* ]]
+    [[ "$output" == *"linecap: applied"* ]]
+}
+
+@test "index patch: the 0.31.1 builder chunk ALONE is refused — bytecap has no host" {
+    # The cross-chunk post-condition, on this shape. The builder declares no cap, so with no
+    # constants chunk beside it `bytecap` and `linecap` are `n/a` everywhere — which must read as
+    # a refusal, never as a clean run over an unpatched file.
+    command -v node >/dev/null || skip "node is required by the patcher's own syntax check"
+    lone="$WORK/chunks-0311-lone"
+    mkdir -p "$lone"
+    cp "$REPO_ROOT/tests/fixtures/memory-index-v0311-chunk.js" "$lone/"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$lone" bash "$PATCHER"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"hunk bytes has no host on this box"* ]]
+    [[ "$output" == *"hunk lines has no host on this box"* ]]
+}
+
+@test "index patch: a second 0.31.1 apply is idempotent" {
+    command -v node >/dev/null || skip "node is required by the patcher's own syntax check"
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS_0311" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    before=$(sha256sum "$PATCHED_0311" | cut -d' ' -f1)
+    run env QWEN_INDEX_PATCH_CHUNK_DIRS="$CHUNKS_0311" bash "$PATCHER"
+    [ "$status" -eq 0 ]
+    [ "$before" = "$(sha256sum "$PATCHED_0311" | cut -d' ' -f1)" ]
 }
 
 @test "index patch: a hunk with NO host anywhere is refused, not skipped" {

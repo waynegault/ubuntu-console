@@ -138,7 +138,28 @@
 # reviewable (and re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 31
+# Module Version: 32
+#   v32 (2026-12-24): teach the patcher the 0.31.1 shape. The companion merged the 0.30.8 split
+#   back into one chunk (chunk-JN6JZX63.js, 23,691 bytes) and added `titlePolicy` to the line
+#   builder and to all three builders, and `truncateIndexLine` is GONE from the whole tree. Every
+#   v31 anchor missed, so `--check` read `truncator: UNKNOWN; titlecap: stock; corefilter: stock`
+#   and the apply refused the chunk with "no known auto-memory index builder body (UNKNOWN shape)".
+#   The caps were already right (the constants chunk holds 256000/500 against its .orig's
+#   25e3/200) -- this is the builders, not the caps, and reading the cap grep would have said
+#   "fine" about a chunk that could never be filtered.
+#     * truncator: `truncateIndexLine` is absent and the line is budgeted ONCE as `titleBudget`,
+#       so hunk 1 is UPSTREAM-satisfied. UPSTREAM_ROOM_CALC gains that spelling on BOTH sides
+#       (shell state and the Python apply): the old regex named only
+#       `room=MAX_INDEX_LINE_CHARS-link2.length`, and one predicate implemented twice is how
+#       0.26.1 came to read `upstream` in the report while the apply refused the same bytes.
+#     * titlecap: a 0.31.1 head regex captures `titlePolicy` and emits it back. The title is
+#       still uncapped in `preserve` mode, so the defect is intact; dropping the parameter would
+#       have been a silent change to every caller's rendering.
+#     * corefilter: a 0.31.1 stock/patched pair for the detailed and team builders, threading
+#       `titlePolicy` into `docIndexLine` and preserving indexChars/omittedPaths. The stock pair
+#       joins the post-condition loop AND the Python early exit's stock list -- without the
+#       latter, a chunk whose managed builder still enumerated every note would print "already
+#       corefilter" and write nothing (the 2026-11-28 defect in its third shape).
 #   v31 (2026-12-20): teach the patcher the 0.30.8 SPLIT, and stop the per-file all-or-nothing
 #   rule from refusing both halves of it. 0.30.8 divided the five hunks between a constants chunk
 #   (chunk-URBZWDTM.js: MAX_INDEX_LINES, MAX_INDEX_CHARS, trimIndexToBudget*) and a builder chunk
@@ -466,6 +487,19 @@ STOCK_TEAM_BUILDER='return assembleIndex(groupTeamDocsByDescription(docs)'
 # `corefilter: stock` state and its 0.30.8 anchor share this one spelling.
 STOCK_MANAGED_0308_HEAD='function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],'\
 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]'
+# 0.31.1 (measured 2026-12-24): the same head with upstream's FIFTH parameter, `titlePolicy`,
+# between `skipped` and the body. Without this the chunk read `corefilter: stock` on the 0.30.8
+# literal's failure alone -- correct state, no anchor -- and the apply then refused it as an
+# UNKNOWN shape, which is the pair disagreeing about the same bytes.
+STOCK_MANAGED_0311_HEAD='function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],'\
+'includeNoticeInBudget=false,skipped=[],titlePolicy="preserve"){const ordered=[...docs]'
+STOCK_TEAM_0311_HEAD='function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[],'\
+'titlePolicy="preserve"){return assembleIndex'
+# 0.31.1's stock docIndexLine head, for the titlecap state: the same uncapped title as 0.30.8,
+# behind upstream's THIRD parameter. Without it the chunk read `titlecap: UNKNOWN` -- a state
+# the apply could never reach, because its own regex did match the same bytes.
+TITLE_STOCK_0311='function docIndexLine(doc,others=[],titlePolicy="preserve"){'\
+'const title=sanitizeIndexField(doc.title)||doc.type;'
 # 0.29.0..0.30.8's stock docIndexLine head, for the titlecap state: the title is sanitized and
 # used UNCAPPED, and the room below is computed around the link only.
 TITLE_STOCK_0308='function docIndexLine\(doc,others=\[\]\)\{const title=sanitizeIndexField'\
@@ -514,7 +548,11 @@ UPSTREAM_FIELD_TRUNC='function truncateIndexField('
 # bundle report `truncator: UNKNOWN` -> the guard red every tick. An anchor spelled with a
 # build-specific index turns a re-minified-but-correct bundle into a defect report, which is
 # a fixture standing in for its subject. Match the shape, wildcard the index.
-UPSTREAM_ROOM_CALC='room=MAX_INDEX_LINE_CHARS-link[0-9]*\.length'
+# 0.31.1 (measured 2026-12-24) computes the line budget ONCE, as `titleBudget`, and derives the
+# hook's room from the LABEL (`room=titleBudget-label.length-suffixLength-…`) instead of naming
+# MAX_INDEX_LINE_CHARS and the link again. Same property -- the link is never cut because the
+# budget is taken before it -- so the alternation is the property, not a version string.
+UPSTREAM_ROOM_CALC='room=MAX_INDEX_LINE_CHARS-link[0-9]*\.length|const titleBudget=MAX_INDEX_LINE_CHARS-'
 
 # warn — this script's single stderr writer. `cat` rather than an inline `echo … >&2`, the same
 # shape bin/llm-idle-release.sh uses, so §18.3 10.7 counts no hand-written redirect here.
@@ -765,6 +803,11 @@ for f in "${files[@]}"; do
     # apply's own anchor list had nothing that matched, so --check and --apply disagreed about
     # the same bytes (they must not).
     elif grep -qE "$TITLE_STOCK_0308" "$f"; then st_title="stock"
+    # 0.31.1 (measured 2026-12-24) carries a third parameter, `titlePolicy`, before the same
+    # uncapped title -- the 0.30.8 literal above does not match it, so the chunk fell through to
+    # `UNKNOWN` while the apply refused it as an UNKNOWN shape. Reading it as `stock` here is what
+    # makes the check and the apply agree that the hunk is OWED rather than unrecognisable.
+    elif grep -qF "$TITLE_STOCK_0311" "$f"; then st_title="stock"
     elif ! grep -qF 'function docIndexLine(' "$f"; then st_title="n/a"; fi
 
     # `upstream` counts as satisfied: on 0.25.0 the builder already does what hunks 1-2 asked
@@ -841,7 +884,8 @@ bytes_described = "describeDroppedIndexEntries" in src
 # bodies and refused the chunk.  One predicate, two implementations, one of them fixed: the guard
 # said the build was fine and the tool refused to touch it, about the same file, in the same run.
 UPSTREAM = ("function truncateIndexField(" in src
-            and re.search(r"room=MAX_INDEX_LINE_CHARS-link[0-9]*\.length", src) is not None)
+            and re.search(r"room=MAX_INDEX_LINE_CHARS-link[0-9]*\.length"
+                          r"|const titleBudget=MAX_INDEX_LINE_CHARS-", src) is not None)
 
 # --- hunk 2: drop the 120-char path cap in encodeIndexPathTarget (two spellings) ---
 PATHCAP = {
@@ -1137,6 +1181,35 @@ TITLE_HEAD_0308 = re.compile(
 )
 
 
+# 0.31.1 (measured 2026-12-24) added a THIRD parameter, `titlePolicy`, and computes `target`
+# BEFORE the title, so the 0.30.8 regex matched nothing and the hunk refused the chunk as an
+# UNKNOWN shape. The title is still UNCAPPED (`const title=sanitizeIndexField(doc.title)||doc.type;`)
+# and `room` is still derived without it, so the defect this hunk exists to fix is intact.
+# Both the policy parameter and the `target` line are CAPTURED and emitted back: the policy
+# selects how the title is rendered, so dropping it would change every caller's output.
+TITLE_HEAD_0311 = re.compile(
+    r"function docIndexLine\(doc,others=\[\],(titlePolicy=\"[a-z]+\")\)\{"
+    r"const title=sanitizeIndexField\(doc\.title\)\|\|doc\.type;"
+    r"const target=encodeIndexPathTarget\(doc\.relativePath\);"
+)
+
+
+def titlecap_0311_body(policy: str) -> str:
+    """The 0.31.1 docIndexLine head, with the title budgeted from the path.
+
+    `titlePolicy` is carried through unchanged, and the rest of upstream's body (the `also:`
+    loop, the `room` calculation, the hook) stays as it is: this hunk owns the title's budget,
+    not the description's.
+    """
+    return (
+        "function docIndexLine(doc,others=[]," + policy + "){"
+        "/* LOCAL PATCH 2026-10-11 (qwen-memory-index-titlecap) */"
+        "const target=encodeIndexPathTarget(doc.relativePath);"
+        "const title=truncateIndexField(sanitizeIndexField(doc.title)||doc.type,"
+        "Math.max(8,MAX_INDEX_LINE_CHARS-6-target.length));"
+    )
+
+
 def titlecap_0308_body(link: str) -> str:
     """The 0.30.8 docIndexLine head, with the title budgeted from the path.
 
@@ -1356,8 +1429,14 @@ else:
         # 0.26.1 (link4) -- so capture the NAME and emit it back unchanged.
         mt = TITLE_HEAD_0308.search(src)
         if mt is None:
-            raise SystemExit("refusing to patch: no known docIndexLine title anchor (UNKNOWN shape)")
-        src = src[:mt.start()] + titlecap_0308_body(mt.group(1)) + src[mt.end():]
+            # 0.31.1's head: `titlePolicy` as the third parameter, `target` computed before the
+            # title. Checked AFTER the 0.30.8 shape so a 0.30.8 chunk keeps its own replacement.
+            m31 = TITLE_HEAD_0311.search(src)
+            if m31 is None:
+                raise SystemExit("refusing to patch: no known docIndexLine title anchor (UNKNOWN shape)")
+            src = src[:m31.start()] + titlecap_0311_body(m31.group(1)) + src[m31.end():]
+        else:
+            src = src[:mt.start()] + titlecap_0308_body(mt.group(1)) + src[mt.end():]
     applied.append("titlecap")
 
 # hunk 5 (linecap)
@@ -1918,6 +1997,7 @@ for f in "${files[@]}"; do
     if grep -qF 'memoryCoreSplit' "$f" \
         && ! grep -qF 'includeNoticeInBudget=false){const ordered=[...docs]' "$f" \
         && ! grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        && ! grep -qF "$STOCK_MANAGED_0311_HEAD" "$f" \
         && ! grep -qF "$STOCK_MANAGED_0308_HEAD" "$f" \
         && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex' "$f" \
         && ! grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
@@ -1931,6 +2011,8 @@ for f in "${files[@]}"; do
     elif grep -qF "$STOCK_MANAGED_BUILDER" "$f" || grep -qF "$STOCK_TEAM_BUILDER" "$f" \
         || grep -qF "$STOCK_MANAGED_BUILDER_0251" "$f" \
         || grep -qF 'includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]' "$f" \
+        || grep -qF "$STOCK_MANAGED_0311_HEAD" "$f" \
+        || grep -qF "$STOCK_TEAM_0311_HEAD" "$f" \
         || grep -qF "$STOCK_MANAGED_0308_HEAD" "$f" \
         || grep -qF 'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[]){return assembleIndex' "$f"; then
         st_core="stock"
@@ -1981,6 +2063,12 @@ _STOCK_BODIES = (
     # printed "patched corefilter; syntax verified". A success message with no write, produced by
     # the check that exists to catch it.
     "includeNoticeInBudget=false,skipped=[]){const ordered=[...docs]",
+    # 0.31.1 (measured 2026-12-24) adds `titlePolicy` as the FIFTH parameter of the detailed
+    # builder and the FOURTH of the team builder. Same defect as the 0.30.8 line above it: with
+    # neither literal here, a chunk whose managed builder still enumerated every note read
+    # `marker present + nothing stock`, printed "already corefilter" and wrote nothing.
+    'includeNoticeInBudget=false,skipped=[],titlePolicy="preserve"){const ordered=[...docs]',
+    'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[],titlePolicy="preserve")',
     "function buildTeamAutoMemoryIndex(docs,omitted=[]){return assembleIndex",
     "function buildManagedAutoMemoryIndex(docs,_metadata,omitted=[]){",
 )
@@ -2275,6 +2363,69 @@ NEW_TEAM_030 = (
     '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
 )
 
+# 0.31.1 (measured 2026-12-24) MERGED the split back into one chunk and added `titlePolicy` to
+# the line builder and to all three builders. Measured on chunk-JN6JZX63.js of the live 0.31.1
+# companion: the managed builder reads
+# `buildManagedAutoMemoryIndexDetailed(docs,omitted=[],includeNoticeInBudget=false,skipped=[],titlePolicy="preserve")`
+# and threads the policy into `docIndexLine(doc,[],titlePolicy)`; the team builder takes it as a
+# FOURTH parameter. No 0.30.8 anchor matched, so the hunk reported `corefilter: stock` and the
+# apply refused the chunk with "no known auto-memory index builder body (UNKNOWN shape)".
+# `titlePolicy` is PRESERVED into docIndexLine exactly as upstream passes it: it selects whether
+# the title is fitted to the line, and dropping it would silently change the caller's rendering.
+STOCK_MANAGED_0311 = (
+    "function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],includeNoticeInBudget=false,skipped=[],"
+    'titlePolicy="preserve"){'
+    "const ordered=[...docs].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const assembled=assembleIndexDetailed(ordered.map(doc=>docIndexLine(doc,[],titlePolicy)),"
+    "describeScanOmissions(ordered,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    "const omittedPaths=[...assembled.droppedIndices.map(index=>ordered[index].relativePath),"
+    "...omitted.map(doc=>doc.relativePath)];"
+    "return{content:assembled.content,indexChars:assembled.content.length,omittedPaths}}"
+    '__name(buildManagedAutoMemoryIndexDetailed,"buildManagedAutoMemoryIndexDetailed");'
+)
+STOCK_TEAM_0311 = (
+    'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[],titlePolicy="preserve"){'
+    "return assembleIndex(groupTeamDocsByDescription(docs).map(({primary,others})=>"
+    "docIndexLine(primary,others,titlePolicy)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped)}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+NEW_MANAGED_0311 = (
+    "function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],includeNoticeInBudget=false,skipped=[],"
+    'titlePolicy="preserve"){'
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const ordered=[...emit].sort((a,b)=>Number(isImportedMemoryDocument(a))"
+    "-Number(isImportedMemoryDocument(b)));"
+    "const firstImported=ordered.findIndex(isImportedMemoryDocument);"
+    "const assembled=assembleIndexDetailed(ordered.map(doc=>docIndexLine(doc,[],titlePolicy)),"
+    "describeScanOmissions(docs,omitted),omitted.length,"
+    "firstImported<0?0:firstImported,includeNoticeInBudget,skipped);"
+    "const omittedPaths=[...assembled.droppedIndices.map(index=>ordered[index].relativePath),"
+    "...omitted.map(doc=>doc.relativePath)];"
+    "if(fallback){const content=assembled.content+memoryCoreFallbackNotice(docs);"
+    "return{content,indexChars:content.length,omittedPaths}}"
+    "const more=hidden.length+omitted.length;"
+    "const content=more>0?assembled.content+\"\\n\\n\"+memoryCorePointerLine(docs,more):assembled.content;"
+    "return{content,indexChars:content.length,omittedPaths}}"
+    '__name(buildManagedAutoMemoryIndexDetailed,"buildManagedAutoMemoryIndexDetailed");'
+)
+NEW_TEAM_0311 = (
+    'function buildTeamAutoMemoryIndex(docs,omitted=[],skipped=[],titlePolicy="preserve"){'
+    "/*" + marker + "*/"
+    "const{core,hidden,fallback}=memoryCoreSplit(docs);"
+    "const emit=fallback?docs:core;"
+    "const content=assembleIndex(groupTeamDocsByDescription(emit).map(({primary,others})=>"
+    "docIndexLine(primary,others,titlePolicy)),describeScanOmissions(docs,omitted),omitted.length,0,false,skipped);"
+    "if(fallback){return content+memoryCoreFallbackNotice(docs)}"
+    "const more=hidden.length+omitted.length;"
+    "return more>0?content+\"\\n\\n\"+memoryCorePointerLine(docs,more):content}"
+    '__name(buildTeamAutoMemoryIndex,"buildTeamAutoMemoryIndex");'
+)
+
 NEW_MANAGED_0308 = (
     "function buildManagedAutoMemoryIndexDetailed(docs,omitted=[],includeNoticeInBudget=false,skipped=[]){"
     "/*" + marker + "*/"
@@ -2300,7 +2451,8 @@ NEW_MANAGED_0308 = (
 )
 
 hits = 0
-for stock, new in ((STOCK_MANAGED_0308, NEW_MANAGED_0308),
+for stock, new in ((STOCK_MANAGED_0311, NEW_MANAGED_0311), (STOCK_TEAM_0311, NEW_TEAM_0311),
+                   (STOCK_MANAGED_0308, NEW_MANAGED_0308),
                    (STOCK_MANAGED_030, NEW_MANAGED_030), (STOCK_TEAM_030, NEW_TEAM_030),
                    (STOCK_MANAGED_0301, NEW_MANAGED_0301),
                    (STOCK_TEAM_0301, NEW_TEAM_0301),
@@ -2346,7 +2498,8 @@ if src.count("function memoryCoreSplit(") != 1:
 # two, so a fixed `>= 3` refused a correct patch — measured 2026-11-17.
 if src.count("memoryCorePointerLine(") < hits + 1:
     raise SystemExit("refusing to patch: the pointer line is not wired into every patched builder")
-for stock in (STOCK_MANAGED_0308, STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_0301, STOCK_TEAM_0301,
+for stock in (STOCK_MANAGED_0311, STOCK_TEAM_0311,
+              STOCK_MANAGED_0308, STOCK_MANAGED_030, STOCK_TEAM_030, STOCK_MANAGED_0301, STOCK_TEAM_0301,
               STOCK_MANAGED_029, STOCK_MANAGED, STOCK_TEAM,
               STOCK_MANAGED_0251, STOCK_TEAM_0251):
     if stock in src:
