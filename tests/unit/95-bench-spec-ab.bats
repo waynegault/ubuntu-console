@@ -84,12 +84,22 @@ plan() {
     ( flock -x 9; sleep 10 ) 9>"$lock" &
     local holder=$!
     sleep 0.2
-    run env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$lock" timeout 5 bash "$SCRIPT" --set agentic --reps 1
+    # CAPTURE THROUGH A FILE, not bats' `run` (measured 2026-12-24).  `run` reads the
+    # command's stdout through a pipe, so any grandchild that outlives the bounded child
+    # and inherited stdout keeps that pipe open and `run` blocks until it exits — proven
+    # on a two-case probe: `run bash -c '( sleep 6 ) & echo hi'` took 6 s, the same
+    # command with file capture took 0 s.  This file hit run-bats-bounded's 900 s bound
+    # at THIS case (cases 1-2 logged at 14:56:48, silence until 15:11:47), and the bound
+    # below turns any remaining hang into a failing case rather than a wedged file.
+    local out="$BATS_TEST_TMPDIR/c3.out" rc=0
+    env -u HEAVY_JOB_HELD HEAVY_JOB_LOCK="$lock" timeout 30 bash "$SCRIPT" --set agentic --reps 1 \
+        >"$out" 2>&1 || rc=$?
     kill "$holder" 2>/dev/null || true
     wait "$holder" 2>/dev/null || true
     rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"REFUSING"* ]]
+    printf '%s\n' "$(cat "$out")" >&2
+    [ "$rc" -eq 1 ]
+    grep -q 'REFUSING' "$out"
 }
 
 @test "--help and --print-plan succeed immediately even when heavy-job lock is held (F11)" {
@@ -101,16 +111,21 @@ plan() {
     local holder=$!
     sleep 0.2
 
-    run env -u HEAVY_JOB_HELD TAC_HEAVY_JOB_LOCK="$lock" timeout 3 bash "$SCRIPT" --help
-    [ "$status" -eq 0 ]
-
-    run env -u HEAVY_JOB_HELD TAC_HEAVY_JOB_LOCK="$lock" timeout 3 bash "$SCRIPT" --print-plan --set agentic
-    local rc=$status
+    # Same file capture, for the same pipe reason as the case above.
+    local help_out="$BATS_TEST_TMPDIR/help.out" plan_out="$BATS_TEST_TMPDIR/plan.out"
+    local rc_help=0 rc_plan=0
+    env -u HEAVY_JOB_HELD TAC_HEAVY_JOB_LOCK="$lock" timeout 30 bash "$SCRIPT" --help \
+        >"$help_out" 2>&1 || rc_help=$?
+    env -u HEAVY_JOB_HELD TAC_HEAVY_JOB_LOCK="$lock" timeout 30 bash "$SCRIPT" --print-plan --set agentic \
+        >"$plan_out" 2>&1 || rc_plan=$?
     kill "$holder" 2>/dev/null || true
     wait "$holder" 2>/dev/null || true
 
-    [ "$rc" -eq 0 ]
-    [[ "$output" == *"baseline:"* ]]
+    printf '%s\n' "$(cat "$help_out")" >&2
+    printf '%s\n' "$(cat "$plan_out")" >&2
+    [ "$rc_help" -eq 0 ]
+    [ "$rc_plan" -eq 0 ]
+    grep -q 'baseline:' "$plan_out"
 }
 
 @test "failed measurement arm exits non-zero (not masked by tee) and SIGTERM runs restore (F11)" {
@@ -139,11 +154,16 @@ EOF
 [Service]
 ExecStart=/bin/false --port 18087
 UNIT
+    # BOUNDED (2026-12-24).  This arm waits for health before the stub unit dies, so on
+    # a loaded CI runner it can burn the script's own 300 s budget; the two refusal cases
+    # above have always had a `timeout`, this one did not.  A hang is also NOT a pass:
+    # status 124 is the timeout's own, and the run must fail on its own merits.
     run env HEAVY_JOB_HELD=1 TAC_HARNESS_ORIG_REPO="$sb" REPO="$sb" \
         BENCH_SPEC_AB_UNIT_TEXT="$sb/unit-fail.service" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sb/susp.marker" \
-        bash "$sb/bin/bench-spec-ab.sh" --set agentic --reps 1
+        timeout 120 bash "$sb/bin/bench-spec-ab.sh" --set agentic --reps 1
     [ "$status" -ne 0 ]
+    [ "$status" -ne 124 ]
     [ ! -e "$sb/susp.marker" ]
     grep -q '^RESTORED$' "$restore_log"
 
@@ -152,10 +172,15 @@ UNIT
 [Service]
 ExecStart=/bin/sleep 20 --port 18087
 UNIT
+    # BOUNDED, and this is the one that wedged CI: run-bats-bounded kills a FILE at
+    # 900 s, and an unbounded background run plus an unbounded `wait` meant a stuck
+    # restore took the whole suite down with 0 failed (measured 2026-12-24, run
+    # 51605288978: "0 failed, 1 wedged").  SIGTERM at 1 s is the test's point; a hang
+    # now ends in a visible failure of THIS case instead of a wedged file.
     HEAVY_JOB_HELD=1 TAC_HARNESS_ORIG_REPO="$sb" REPO="$sb" \
         BENCH_SPEC_AB_UNIT_TEXT="$sb/unit-sleep.service" \
         LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sb/susp.marker" \
-        bash "$sb/bin/bench-spec-ab.sh" --set agentic --reps 1 >/dev/null 2>&1 &
+        timeout 60 bash "$sb/bin/bench-spec-ab.sh" --set agentic --reps 1 >/dev/null 2>&1 &
     local pid=$!
     sleep 1
     kill -TERM "$pid" 2>/dev/null || true
