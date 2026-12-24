@@ -446,6 +446,17 @@ def test_model_bench_aggregates_row_failures_into_exit_code(tmp_path: Path) -> N
             "TAC_CACHE_DIR": str(tmp_path / "cache"),
             "LLM_BENCH_PID_FILE": str(tmp_path / "bench.pid"),
             "LLM_BENCH_LOCK_FILE": str(tmp_path / "bench.lock"),
+            # The BOX-WIDE locks belong in the sandbox too: unpinned they resolve to
+            # /tmp/heavy-job.lock(.serve), so this case read the real box's holder record
+            # (the sibling unwritable-state-dir case stubs the cleanup away for the same
+            # reason).  Measured 2026-12-24: this case alone passes in 0.44 s and inside
+            # its own file in 2.5 s, but it stalled >90 s in the CI suite.
+            "HEAVY_JOB_LOCK": str(tmp_path / "heavy.lock"),
+            "HEAVY_JOB_SERVE_LOCK": str(tmp_path / "heavy.lock.serve"),
+            # A closed port and a 1 s eval bound: nothing this case runs may reach the
+            # live lane, whose health answers on 18091 while a runner job is in flight.
+            "LLM_PORT": "1",
+            "LLM_BENCH_EVAL_REQUEST_TIMEOUT": "1",
             "LLM_BENCH_WATCHDOG_TIMER": "nonexistent-test-timer.timer",
             "LLAMA_WATCHDOG_CUDA_SUSPEND_FILE": str(tmp_path / "cuda.suspend"),
             "LLM_BENCH_COOLDOWN_SEC": "0",
@@ -472,6 +483,9 @@ _tac_cleanroom_enter() {{ return 0; }}
 _tac_cleanroom_restore() {{ return 0; }}
 __llm_backend_normalize() {{ printf '%s\\n' "${{1:-native}}"; }}
 __llm_autotune_done_for_model() {{ return 0; }}
+# Stubbed for the same reason the sibling case stubs it: the real sweep reaps stale
+# holders under /tmp, and this case must not consult the box's lock state at all.
+__tac_cleanup_stale_locks() {{ return 0; }}
 __llm_quant_rating() {{ printf 'good\\n'; }}
 __llm_health_timeout() {{ printf '30\\n'; }}
 __llm_burn_request_timeout() {{ printf '30\\n'; }}
