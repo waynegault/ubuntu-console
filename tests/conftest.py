@@ -311,7 +311,13 @@ def ensure_heavy_job_session(
         # while a live sweep held the lock — the panel showed "0 test(s), exit 3" and the ten
         # cases that never touch the card were lost with the one that needed it.  The lock
         # exists to keep a measurement uncontended, and only BATS items saturate: so those are
-        # skipped BY NAME with the holder quoted, and the rest run.
+        # refused BY NAME with the holder quoted, and the rest run.
+        #
+        # THEY FAIL, NOT SKIP (Wayne, 2026-12-25: "these should not skip").  Marking them
+        # `pytest.mark.skip` made a 15-test selection read "2 passed, 13 skipped ... exit 0" —
+        # a green run that measured almost nothing, which is the same silent-zero the original
+        # refusal existed to prevent.  A BATS item the gate could not run is set up to FAIL with
+        # the holder named (see pytest_runtest_setup), so the run is red and says why.
         #
         # An all-BATS selection keeps the old refusal, because then nothing could run and a
         # silent zero would read as a pass.  Returncode 3 still means NOT-RUN.
@@ -325,9 +331,9 @@ def ensure_heavy_job_session(
                 returncode=3,
             )
         for _item in bats_items:
-            _item.add_marker(pytest.mark.skip(reason=f"heavy-job: the box is held by {exc}"))
+            setattr(_item, "_heavy_job_busy_reason", f"heavy-job: the box is held by {exc}")
         print(
-            f"heavy-job: {len(bats_items)} BATS case(s) skipped — the box is held;"
+            f"heavy-job: {len(bats_items)} BATS case(s) REFUSED — the box is held;"
             f" ran the {len(other_items)} that need no GPU."
             f" Holder: {_holder_text(lock_path) or 'unnamed'}",
             file=sys.stderr,
@@ -714,6 +720,20 @@ def _is_full_run(config: pytest.Config) -> bool:
         or getattr(option, "ff", False)
         or getattr(option, "deselect", None)
     )
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """FAIL a BATS item the busy-box gate could not run — never skip it.
+
+    Wayne, 2026-12-25: "these should not skip", after a panel selection of 15 tests came back
+    "2 passed, 13 skipped ... exit 0": the heavy-job wait had expired and the 13 BATS-bridge
+    cases were marked skipped, which reads as a green run that measured almost nothing.  A
+    case the box could not run is a refusal with the holder named, so it fails (rc 1) and says
+    which lock and which process held it.
+    """
+    reason = getattr(item, "_heavy_job_busy_reason", None)
+    if reason:
+        pytest.fail(reason, pytrace=False)
 
 
 @pytest.hookimpl(hookwrapper=True)

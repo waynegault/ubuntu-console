@@ -383,16 +383,19 @@ def _run_selection(lock_path: Path, selection: list[str]) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
-def test_a_busy_box_skips_only_the_bats_cases_and_still_runs_the_rest(tmp_path: Path) -> None:
-    """Catches the measured 2026-12-13 panel run that executed NOTHING.
+def test_a_busy_box_fails_the_bats_cases_and_still_runs_the_rest(tmp_path: Path) -> None:
+    """Catches the measured 2026-12-13 panel run that executed NOTHING, and the 2026-12-25 one
+    that came back "2 passed, 13 skipped ... exit 0".
 
-    A VS Code selection carried one BATS-bridge case plus ten pure-Python cases while a live
+    A VS Code selection carried one BATS-bridge case plus pure-Python cases while a live
     autotune held the lock; the old gate called ``pytest.exit(returncode=3)`` for the WHOLE
-    session, so the ten cases that never touch the card were lost with the one that needed it
-    and the panel showed "0 test(s), exit 3".
+    session, so the Python cases that never touch the card were lost with the one that needed
+    it. The gate narrowed instead — but it marked the BATS items SKIPPED, which is a green run
+    that measured nothing (Wayne, 2026-12-25: "these should not skip"). The BATS item must FAIL
+    with the holder named, and the pure-Python case must still run and pass.
 
-    Wrong outcome detected: rc != 0 (the whole session cancelled) or the Python case not
-    reported, when only one item in the selection needs the box.
+    Wrong outcome detected: rc == 0 (a green run with the BATS item skipped), "skipped" for
+    the BATS item, or the Python case not reported.
     """
     rc, combined = _run_selection(
         tmp_path / "heavy-job.lock",
@@ -402,10 +405,13 @@ def test_a_busy_box_skips_only_the_bats_cases_and_still_runs_the_rest(tmp_path: 
             "dxg_tight_budget or test_the_queue_bound_is_an_hour_for_every_runner_including_the_panel",
         ],
     )
-    assert rc == 0, f"a mixed selection was cancelled instead of narrowed (rc={rc}):\n{combined}"
+    assert rc == 1, f"a BATS item the box could not run must fail the run (rc={rc}):\n{combined}"
     assert "1 passed" in combined, combined
-    assert "1 skipped" in combined, combined
-    assert "BATS case(s) skipped" in combined, combined
+    # pytest reports a pytest.fail raised in setup as an ERROR, not a FAILED: red either way.
+    assert "1 error" in combined, combined
+    assert "ERROR at setup of" in combined, combined
+    assert "skipped" not in combined, combined
+    assert "BATS case(s) REFUSED" in combined, combined
 
 
 def test_an_all_bats_selection_still_refuses_rather_than_reporting_a_silent_zero(tmp_path: Path) -> None:
