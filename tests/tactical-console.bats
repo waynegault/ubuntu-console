@@ -1,5 +1,9 @@
 #!/usr/bin/env bats
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-25): the two llm-guard cases stub __llm_basalt_lane_loaded and __test_port.
+#     __require_llm accepts a loaded Basalt pack, LLM_PORT, OR the production service lane,
+#     so pinning LLM_PORT alone let a live 18091 answer and both cases reddened on the box
+#     while passing in CI where that lane was stopped.
 #   v5 (2026-12-25): the scaffold stages tools/host-profile.sh, tools/arch.sh and
 #     config/hosts.d — 01-constants.sh sources the first from TACTICAL_REPO_ROOT, so a
 #     runner without TACTICAL_REPO_ROOT exported could not load the host profile and
@@ -2529,15 +2533,27 @@ EOF
 # ─────────────────────────────────────────────────────────────────────────────
 
 @test "llm-guard: __require_llm fails when LLM server is offline" {
-    # Force an offline condition regardless of host services.
+    # Force an offline condition regardless of host services.  __require_llm accepts THREE
+    # serving surfaces — a loaded Basalt pack, LLM_PORT, and the production service lane on
+    # LLM_SERVICE_PORT — so pinning LLM_PORT alone left the live production lane answering
+    # and the case went red on any box where that lane was UP (measured 2026-12-25: two reds
+    # in the full suite with 18091 serving; CI passed only because the lane was stopped).
+    # Stub both probes rather than trusting the box to be quiet.
+    __llm_basalt_lane_loaded() { return 1; }
+    __test_port() { return 1; }
     local _orig_llm_port="$LLM_PORT"
     LLM_PORT=0
     run __require_llm
     LLM_PORT="$_orig_llm_port"
+    unset -f __llm_basalt_lane_loaded __test_port
     [ "$status" -ne 0 ]
 }
 
 @test "llm-guard: __require_llm checks for jq" {
+    # Same three surfaces as the case above: with a live production lane the offline branch
+    # is never reached, so the jq path is untested (measured 2026-12-25).
+    __llm_basalt_lane_loaded() { return 1; }
+    __test_port() { return 1; }
     local _orig_llm_port="$LLM_PORT"
     LLM_PORT=0
     if ! command -v jq >/dev/null 2>&1; then
@@ -2548,6 +2564,7 @@ EOF
         # jq is installed; __require_llm should fail on the offline port check.
         run __require_llm
         LLM_PORT="$_orig_llm_port"
+        unset -f __llm_basalt_lane_loaded __test_port
         [ "$status" -ne 0 ]
     fi
 }
