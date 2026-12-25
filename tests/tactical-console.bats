@@ -1,5 +1,9 @@
 #!/usr/bin/env bats
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-25): the scaffold stages tools/host-profile.sh, tools/arch.sh and
+#     config/hosts.d — 01-constants.sh sources the first from TACTICAL_REPO_ROOT, so a
+#     runner without TACTICAL_REPO_ROOT exported could not load the host profile and
+#     "model: model scan fails gracefully when no model directory" reddened nightly.
 #   v4 (2026-12-24): the fixture stages EVERY bin/_tac-*.sh helper (a named subset missed
 #     _tac-mem-guard.sh, so 11e could not source it), and the fake git CREATES .git on
 #     `git init` — mkproj reads the directory back, so an `exit 0` stub reddened the
@@ -201,6 +205,18 @@ _build_test_profile() {
     # "/tmp/.../bin/_tac-mem-guard.sh: No such file or directory" reddened
     # "deployment: mkproj fails if virtualenv dependency install fails" in the nightly.
     cp "$REPO_ROOT/bin/_tac-"*.sh "$TAC_TEST_TMPDIR/bin/"
+    # The same family gap, one directory over: 01-constants.sh sources
+    # "$TACTICAL_REPO_ROOT/tools/host-profile.sh" (and that file sources arch.sh beside it
+    # and resolves ../config/hosts.d from its own location).  The scaffold staged scripts/
+    # and bin/ but never tools/ or config/.  A shell with TACTICAL_REPO_ROOT exported hid
+    # it; the runner has none, so the module could not source the host profile and
+    # "model: model scan fails gracefully when no model directory" reddened (measured in
+    # the nightly of 2026-12-25: "/tmp/tmp.*/scripts/01-constants.sh: line 283: .../tools/
+    # host-profile.sh: No such file or directory" then "tac_host_profile_apply: command
+    # not found").
+    mkdir -p "$TAC_TEST_TMPDIR/tools" "$TAC_TEST_TMPDIR/config"
+    cp "$REPO_ROOT/tools/host-profile.sh" "$REPO_ROOT/tools/arch.sh" "$TAC_TEST_TMPDIR/tools/"
+    cp -R "$REPO_ROOT/config/hosts.d" "$TAC_TEST_TMPDIR/config/"
     # Replace 13-init with a minimal stub — skip expensive runtime
     # side-effects (pwsh.exe bridge, loopback, sha256, completions)
     # that are irrelevant to unit tests.
