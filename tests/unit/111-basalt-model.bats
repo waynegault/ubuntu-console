@@ -798,6 +798,15 @@ PY
     printf '%s\n' "$basalt_file" > "$LLM_DEFAULT_FILE"
     export LLM_SERVICE_PORT=18091
     in_vram_of() { awk -F'|' -v n="$1" '$1 == n {print $21; exit}' "$LLM_REGISTRY"; }
+    # Row markers sit at column 0 once colour is stripped; legend lines are
+    # indented, so anchor every marker grep there. The unanchored
+    # '>[ *][0-9]' matched the EVAL legend's "only if > 0" (added dfbd7780;
+    # CI case 37 read the default row's '*' as a loaded claim) and matched
+    # no single-digit loaded row (">  1", ">* 2"), so it was a false
+    # positive and vacuous at once. The positive arms below use the same
+    # anchored shape, so a pattern that matches nothing fails there first.
+    # list_plain: the last __model_list output with ANSI colour stripped.
+    list_plain() { sed -E 's/\x1b\[[0-9;]*m//g' <<< "$output"; }
 
     # Production serving alpha, no active pointer: alpha gets '>'.
     rm -f "$ACTIVE_LLM_FILE"
@@ -811,6 +820,10 @@ PY
     [ "$(in_vram_of "$basalt_n")" = "no" ]
     run __model_list
     [[ "$output" == *"> loaded now"* ]] || { echo "legend lost: $output"; return 1; }
+    list_plain | grep -qE "^> +${alpha_num} " \
+        || { echo "production row must show '> ${alpha_num}': $output"; return 1; }
+    list_plain | grep -qE "^\\* +${basalt_n} " \
+        || { echo "default row must keep '* ${basalt_n}' unloaded: $output"; return 1; }
 
     # Orphan pack pointer, pack unloaded, production still serving alpha.
     printf '%s\n' "$basalt_file" > "$ACTIVE_LLM_FILE"
@@ -826,7 +839,7 @@ PY
     [ "$(in_vram_of "$basalt_n")" = "yes" ]
     [ "$(in_vram_of "$alpha_num")" = "no" ]
     run __model_list
-    grep -q '>\* [0-9]' <<< "$output" \
+    list_plain | grep -qE "^>\\* *${basalt_n} " \
         || { echo "loaded default must show >*: $output"; return 1; }
 
     # Model-use port serving alpha (identity unreported: pointer record).
@@ -846,9 +859,9 @@ PY
     [ "$(in_vram_of "$alpha_num")" = "no" ]
     [ "$(in_vram_of "$basalt_n")" = "no" ]
     run __model_list
-    ! grep -qE '>[ *][0-9]' <<< "$output" \
+    ! list_plain | grep -qE '^>[* ] *[0-9]' \
         || { echo "nothing serving but a row claims loaded: $output"; return 1; }
-    grep -qE '\* +[0-9]' <<< "$output" \
+    list_plain | grep -qE "^\\* +${basalt_n} " \
         || { echo "default mark lost when nothing loaded: $output"; return 1; }
 }
 
