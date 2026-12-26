@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 248
+# Module Version: 249
+#   v249 (2026-12-26): image creators are not llama rows. Qwen-Image
+#     scanned in as row 4 (arch qwen_image), llama autotune failed it
+#     with 'tensor name too long' and recorded strike 1 for being a
+#     diffusion model. Scan now tags backend=comfyui, list shows
+#     ENGINE=comfyui / VERDICT=image / TUNED=-, and `model autotune N`
+#     routes the row to bin/image-autotune.py (ComfyUI sweep) instead
+#     of the llama clean-room; bench/eval skip it by name.
 #   v248 (2026-12-26): model delete/archive move the file rm/mv
 #     and the renumber under ONE registry-lock hold, rechecking
 #     that the row number still names the confirmed file before
@@ -1417,6 +1424,53 @@ function __model_is_basalt_row() {
     [[ "${1:-}" == "basalt" || "${2,,}" == *.basalt ]]
 }
 
+# __model_is_image_creator <name> <file> <arch> — true for a diffusion
+# image GGUF (Qwen-Image, Flux, SDXL...). It is not a llama.cpp model:
+# llama-server cannot read its tensors (measured 2026-12-26, row 4:
+# "tensor name 2 is too long: 71 >= 64", strike 1 recorded). Arch is
+# the strong signal; name/file hints mirror the NOTES column.
+function __model_is_image_creator() {
+    local _hay="${1,,} ${2,,}" _arch="${3,,}"
+    case "$_arch" in
+        qwen_image|qwen-image|flux|sdxl|stable-diffusion|sd3|z_image)
+            return 0 ;;
+        *) ;;
+    esac
+    case "$_hay" in
+        *qwen-image*|*stable-diffusion*|*sdxl*|*flux*|*text-to-image*|\
+        *image-gen*|*z-image*|*hunyuan-image*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# __model_image_row_is <num> — true when registry row N is an image creator.
+function __model_image_row_is() {
+    local _row _n _name _file _rest _arch
+    [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]] || return 1
+    _row=$(awk -F'|' -v n="$1" '$1 == n {print; exit}' "$LLM_REGISTRY")
+    [[ -n "$_row" ]] || return 1
+    _name=$(cut -d'|' -f2 <<< "$_row")
+    _file=$(cut -d'|' -f3 <<< "$_row")
+    _arch=$(cut -d'|' -f6 <<< "$_row")
+    local _backend
+    _backend=$(cut -d'|' -f15 <<< "$_row")
+    [[ "$_backend" == "comfyui" ]] && return 0
+    __model_is_image_creator "$_name" "$_file" "$_arch"
+}
+
+# __model_image_autotune <row> — the ComfyUI sweep lane for image rows.
+function __model_image_autotune() {
+    local _lane
+    _lane="$(__autotune_script_path ../bin/image-autotune.py)"
+    # PIL lives in the ComfyUI venv; fall back to system python3.
+    local _py="python3"
+    if [[ -x "$HOME/github-wsl/ComfyUI/.venv/bin/python" ]]
+    then
+        _py="$HOME/github-wsl/ComfyUI/.venv/bin/python"
+    fi
+    "$_py" "$_lane" --row "$1" --registry "$LLM_REGISTRY"
+}
+
 # __model_basalt_host_supported — true only on the Spark/aarch64 profile.
 # Basalt v0.8.0 is a linux-arm64 Blackwell (sm_121) build; the Dell
 # (intel-xe-cuda, x86_64, sm_86) must never be offered a pack it cannot load.
@@ -2828,6 +2882,15 @@ function __model_scan_locked() {
         # undo a name the operator set.  A genuinely new file still takes the GGUF's name
         # on its first scan, which is what makes the name editable at all.
         local _row_name="${_pname:-${_mname:-$fname}}"
+        # An image creator keeps its row (visible, NOTES=image creator)
+        # but its engine is ComfyUI, never llama: backend=comfyui is the
+        # tag autotune/bench/eval exclusion keys on.
+        if __model_is_image_creator "$_row_name" "$rel" "$march"
+        then
+            prev_backend="comfyui"
+            prev_autotuned="no"
+            prev_meas_state=""
+        fi
         # gguf_ctx (8) is the window THIS file declares, read fresh from its header on
         # every scan — never a carried value: the file is the authority, and a re-quant
         # that changed the ceiling must change this column rather than keep the old one.
@@ -3077,6 +3140,7 @@ function __model_scan_locked() {
             [[ "$_qfile" == "$active_file" ]] && continue
             # A .basalt pack is not a GGUF quant: the guide rates GGUF filenames.
             [[ "$_qbe" == "basalt" || "${_qfile,,}" == *.basalt ]] && continue
+            [[ "$_qbe" == "comfyui" ]] && continue
             local _qrating=""
             local _r _pat _d
             while IFS='|' read -r _r _pat _d
@@ -3629,11 +3693,10 @@ function __model_list_eval_cell() {
 function __model_list_notes() {
     local _hay="${1,,} ${2,,}" _arch="${3,,}"
     local -a _notes=()
-    case "$_hay" in
-        *qwen-image*|*stable-diffusion*|*sdxl*|*flux*|*text-to-image*|*image-gen*)
-            _notes+=("image creator") ;;
-        *) ;;
-    esac
+    if __model_is_image_creator "$1" "$2" "$3"
+    then
+        _notes+=("image creator")
+    fi
     case "$_arch" in
         qwen2vl|qwen2_vl|qwen25vl|qwen2.5vl|qwen3vl|qwen3_vl|qwen3vlmoe|inkling2|inkling2_loop|\
         muse-glimmer|muse.glimmer|llava*|bakllava|minicpmv*|gemma3*|mllama*|pixtral*|idefics*|\
@@ -3850,6 +3913,12 @@ function __model_list() {
         _gguf_disp="-"
         [[ -n "$gguf_ctx" ]] && _gguf_disp=$(__model_list_ctx "$gguf_ctx")
         local _tuned_disp="${autotuned:-no}"
+        if __model_is_image_creator "$name" "$file" "$arch" \
+            || [[ "${_backend:-}" == "comfyui" ]]
+        then
+            _verdict_disp="image"
+            _tuned_disp="-"
+        fi
         # 999 is the registry's "every layer" sentinel (LLAMA_GPU_LAYERS=999); a reader
         # cannot act on the number, and a partial offload is the fact worth seeing.
         local _offload_disp="-"
@@ -3897,6 +3966,11 @@ function __model_list() {
         _r_contract+=("$_contract_disp"); _r_notes+=("$_notes_disp")
         local _engine_disp="llama"
         __model_is_basalt_row "$_backend" "$file" && _engine_disp="basalt"
+        if __model_is_image_creator "$name" "$file" "$arch" \
+            || [[ "${_backend:-}" == "comfyui" ]]
+        then
+            _engine_disp="comfyui"
+        fi
         _r_engine+=("$_engine_disp")
         _r_color+=("$color")
         (( ${#name} > _w_name )) && _w_name=${#name}
@@ -3966,7 +4040,9 @@ function __model_list() {
         "GPU      \"all\" = every layer runs on the card; a number = the rest runs on the CPU."
         "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
         "ENGINE   llama = a GGUF served by llama.cpp; basalt = a .basalt pack served"
-        "         through bin/basalt-lane.sh (Spark/aarch64 only; KV autotune)."
+        "         through bin/basalt-lane.sh (Spark/aarch64 only; KV autotune);"
+        "         comfyui = an image creator (VERDICT=image, TUNED=-): not a llama"
+        "         row, never llama-autotuned; 'model autotune N' sweeps it in ComfyUI."
         ""
         "> loaded now"
         "*  default"
@@ -8455,6 +8531,7 @@ function __llm_build_rollback_tree() {
 # refuses it. Every named row must reach its own engine exactly once.
 function __model_partition_rows() {
     _PART_BASALT=()
+    _PART_IMAGE=()
     _PART_OTHER=()
     local _a
     for _a in "$@"
@@ -8462,6 +8539,9 @@ function __model_partition_rows() {
         if [[ "$_a" =~ ^[0-9]+$ ]] && __model_basalt_row_is "$_a"
         then
             _PART_BASALT+=("$_a")
+        elif [[ "$_a" =~ ^[0-9]+$ ]] && __model_image_row_is "$_a"
+        then
+            _PART_IMAGE+=("$_a")
         else
             _PART_OTHER+=("$_a")
         fi
@@ -8823,6 +8903,17 @@ function model() {
                         _at_rc=$(__model_aggregate_rc "$_at_rc" "$_at_b_rc")
                     done < <(awk -F'|' '$15 == "basalt" || $3 ~ /\.basalt$/ {print $1}' "$LLM_REGISTRY")
                 fi
+                if (( _at_rc != 3 && _at_rc != 4 )) && [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]]
+                then
+                    local _at_irow_all
+                    while IFS= read -r _at_irow_all
+                    do
+                        [[ -n "$_at_irow_all" ]] || continue
+                        local _at_ia_rc=0
+                        __model_image_autotune "$_at_irow_all" || _at_ia_rc=$?
+                        _at_rc=$(__model_aggregate_rc "$_at_rc" "$_at_ia_rc")
+                    done < <(awk -F'|' '$15 == "comfyui" {print $1}' "$LLM_REGISTRY")
+                fi
                 if (( _at_rc == 0 ))
                 then
                     __tac_info "Autotune All" "[Complete — all untuned models processed]" "$C_Success"
@@ -8910,6 +9001,16 @@ function model() {
                 local _basalt_msg="[Basalt row(s) ${_PART_BASALT[*]} not run — GGUF stop "
                 _basalt_msg+="(exit ${_at_final}); re-run after the WSL restart]"
                 __tac_info "Autotune" "$_basalt_msg" "$C_Warning"
+            fi
+            if (( _at_final != 3 && _at_final != 4 ))
+            then
+                local _at_irow
+                for _at_irow in "${_PART_IMAGE[@]}"
+                do
+                    local _at_i_rc=0
+                    __model_image_autotune "$_at_irow" || _at_i_rc=$?
+                    _at_final=$(__model_aggregate_rc "$_at_final" "$_at_i_rc")
+                done
             fi
             return "$_at_final"
             ;;

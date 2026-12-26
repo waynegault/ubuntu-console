@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 61
+# Module Version: 62
+#   v62 (2026-12-26): image-creator rows (backend=comfyui, arch
+#     qwen_image/flux/sdxl...) excluded from derived scopes and refused
+#     explicitly — llama autotune failed Qwen-Image row 4 with 'tensor
+#     name too long' + a strike; 'model autotune N' routes to ComfyUI.
 #   v61 (2026-12-22): re-arm clears the stale transient unit first. Measured
 #     18:26 GMT: the fired timer/service was still loaded, so systemd-run
 #     refused 'already loaded or has a fragment file', the service failed and
@@ -450,7 +454,9 @@ case "${1:-}" in
         shift
         mapfile -t ROWS < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
             $1 ~ /^[0-9]+$/ && $19 != "yes" && !($19 == "slow" && $45 != "indicative") \
-                && $15 != "basalt" && tolower($3) !~ /\.basalt$/ \
+                && $15 != "basalt" && $15 != "comfyui" && tolower($3) !~ /\.basalt$/ \
+                && tolower($6) !~ /^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$/ \
+                && tolower($2 " " $3) !~ /(qwen-image|stable-diffusion|sdxl|text-to-image|image-gen)/ \
                 && tolower($6) !~ /embedding/ \
                 && index(" " draft_archs " ", " " tolower($6) " ") == 0 {print $3}
         ' "$REGISTRY" | sort)
@@ -459,7 +465,9 @@ case "${1:-}" in
     --all)
         shift
         mapfile -t ROWS < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
-            $1 ~ /^[0-9]+$/ && $15 != "basalt" && tolower($3) !~ /\.basalt$/ \
+            $1 ~ /^[0-9]+$/ && $15 != "basalt" && $15 != "comfyui" && tolower($3) !~ /\.basalt$/ \
+                && tolower($6) !~ /^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$/ \
+                && tolower($2 " " $3) !~ /(qwen-image|stable-diffusion|sdxl|text-to-image|image-gen)/ \
                 && tolower($6) !~ /embedding/ \
                 && index(" " draft_archs " ", " " tolower($6) " ") == 0 {print $3}
         ' "$REGISTRY" | sort)
@@ -501,6 +509,35 @@ then
             warn "row '$_r' is RETIRED: ${_rwhy:-no reason recorded}"
             warn "  running it because you named it explicitly; a derived scope needs"
             warn "  TAC_RESUME_INCLUDE_RETIRED=1 to re-add a retired row instead"
+        fi
+    done
+fi
+# Image creators named explicitly: refuse before any clean-room/ledger
+# spend — this wrapper drives llama.cpp, which cannot load them.
+if [[ "$DERIVED" != 1 ]]
+then
+    for _r in "${ROWS[@]}"
+    do
+        _rrow=""
+        if [[ "$_r" =~ ^[0-9]+$ ]]
+        then
+            _rrow="$(awk -F'|' -v n="$_r" '$1 == n {print; exit}' "$REGISTRY")"
+        else
+            _rrow="$(awk -F'|' -v f="$_r" '$3 == f {print; exit}' "$REGISTRY")"
+        fi
+        [[ -n "$_rrow" ]] || continue
+        _rbe="$(cut -d'|' -f15 <<< "$_rrow")"
+        _rarch="$(cut -d'|' -f6 <<< "$_rrow")"
+        _rname="$(cut -d'|' -f2 <<< "$_rrow")"
+        _rfile2="$(cut -d'|' -f3 <<< "$_rrow")"
+        if [[ "$_rbe" == "comfyui" ]] \
+            || [[ "${_rarch,,}" =~ ^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$ ]] \
+            || [[ "${_rname,,} ${_rfile2,,}" == *qwen-image* ]]
+        then
+            warn "autotune-rows: row '$_r' (${_rname}) is an image creator"
+            warn "  llama autotune cannot load it; use 'model autotune ${_r}'"
+            warn "  (ComfyUI image lane). Nothing run, no ledger spent."
+            exit 2  # 2 = wrong lane for this row
         fi
     done
 fi

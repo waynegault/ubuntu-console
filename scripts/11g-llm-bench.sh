@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 30
+# Module Version: 31
+#   v31 (2026-12-26): image-creator rows (backend=comfyui) are skipped
+#     like .basalt packs — the GGUF bench launches llama.cpp, which
+#     cannot read diffusion tensors; 'model autotune N' is their lane.
 #   v30 (2026-12-26): the suspend release fallback no longer rm's
 #     the marker with no owner check when _tac_suspend_release is
 #     unloaded — it refuses by name and leaves the marker for the
@@ -1036,6 +1039,17 @@ function __model_bench() {
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         [[ ! -f "$LLAMA_MODEL_DIR/$file" ]] && continue
+        if [[ "${_backend:-}" == "comfyui" ]]
+        then
+            if (( ${#bench_selectors[@]} > 0 ))
+            then
+                local _bench_img_msg="[#${num} ${name} is an image creator —"
+                _bench_img_msg+=" llama bench cannot read it;"
+                _bench_img_msg+=" use 'model autotune ${num}' (ComfyUI lane)]"
+                __tac_info "Bench" "$_bench_img_msg" "$C_Warning"
+            fi
+            continue
+        fi
         if [[ "${_backend:-}" == "basalt" || "${file,,}" == *.basalt ]]
         then
             if (( ${#bench_selectors[@]} > 0 ))
