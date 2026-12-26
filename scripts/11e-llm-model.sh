@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 247
+# Module Version: 248
+#   v248 (2026-12-26): model delete/archive move the file rm/mv
+#     and the renumber under ONE registry-lock hold, rechecking
+#     that the row number still names the confirmed file before
+#     touching it.  The row was resolved, confirmed at leisure,
+#     the file deleted/moved, and only then renumbered by number:
+#     a scan/renumber in between deleted one model's file and
+#     removed another model's row (audit batch C).
 #   v247 (2026-12-26): ledger charging warns when the charge helper is
 #     missing, and the duplicate-delete renumber checks its rc (audit
 #     batch B).  The bench/eval launch charge was guarded by
@@ -7457,6 +7464,71 @@ function __model_recommend() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_delete_locked <target> <file> <name> — the delete body; caller
+# holds the registry lock (via __llm_registry_with_lock).  Rechecks that
+# row <target> still names <file> and that <file> has not become the
+# default/active model since the confirmation, then removes the files
+# and renumbers in the same hold, so no writer can renumber between
+# the file rm and the row removal.
+function __model_delete_locked() {
+    local target="$1" file="$2" name="$3"
+    local entry _n _name _file _rest
+    entry=$(__llm_registry_entry_by_num "$target")
+    IFS='|' read -r _n _name _file _rest <<< "$entry"
+    if [[ "$_file" != "$file" ]]
+    then
+        __tac_info "Error" \
+            "[REFUSING delete: row #${target} now names ${_file:-nothing}, not ${file} -" \
+            "the registry changed since confirmation; nothing deleted]" \
+            "$C_Error"
+        return 1
+    fi
+    local _def_file=""
+    # swallow-ok: missing default-model file leaves _def_file empty so delete proceeds
+    _def_file=$(__llm_default_file 2>/dev/null || true)
+    if [[ -n "$_def_file" && "$file" == "$_def_file" ]]
+    then
+        __tac_info "Error" \
+            "[#${target} ${name} is now the default LLM - change the default first]" \
+            "$C_Error"
+        return 1
+    fi
+    local active_file=""
+    # swallow-ok: absent pointer file means no model is currently recorded as active
+    active_file=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null || true)
+    if [[ -n "$active_file" && "$file" == "$active_file" ]]
+    then
+        __tac_info "Error" \
+            "[REFUSING delete: ${file} became the active model since confirmation]" \
+            "$C_Error"
+        return 1
+    fi
+    local -a _del_files=()
+    mapfile -t _del_files < <(__model_row_files "$LLAMA_MODEL_DIR" "$file")
+    if (( ${#_del_files[@]} > 0 ))
+    then
+        # swallow-ok: failure branch explicitly reports permission denied and returns 1
+        if rm -f "${_del_files[@]}" 2>/dev/null
+        then
+            __tac_info "File" "[DELETED]" "$C_Success"
+        else
+            __tac_info "File" "[DELETE FAILED - permission denied]" "$C_Error"
+            return 1
+        fi
+    fi
+    local remaining _renum_rc=0
+    remaining=$(__renumber_registry "$target") || _renum_rc=$?
+    if (( _renum_rc != 0 ))
+    then
+        __tac_info "Registry" \
+            "[RENUMBER FAILED (rc ${_renum_rc}) - the file is deleted but row " \
+            "#${target} was NOT removed; fix the registry by hand]" \
+            "$C_Error"
+        return 1
+    fi
+    __tac_info "Registry" "[Removed and renumbered - ${remaining} models remain]" "$C_Success"
+}
+
 # __model_delete
 # @description Delete a model from disk and renumber the registry after confirmation.
 # @returns 0 on success or cancellation, 1 if validation or deletion fails.
@@ -7564,29 +7636,22 @@ function __model_delete() {
         __model_stop
     fi
 
-    if (( ${#_del_files[@]} > 0 ))
+    # File rm + renumber under ONE registry-lock hold, with the row
+    # identity rechecked inside it (__model_delete_locked): unlocked,
+    # a scan between the confirmation and here could renumber the
+    # registry so the rm took this file and the renumber removed a
+    # different model's row.  A missing lock helper refuses by name
+    # rather than deleting unlocked.
+    if ! declare -F __llm_registry_with_lock >/dev/null 2>&1
     then
-        # swallow-ok: failure branch explicitly reports permission denied and returns 1
-        if rm -f "${_del_files[@]}" 2>/dev/null
-        then
-            __tac_info "File" "[DELETED]" "$C_Success"
-        else
-            __tac_info "File" "[DELETE FAILED - permission denied]" "$C_Error"
-            return 1
-        fi
-    fi
-
-    local remaining _renum_rc=0
-    remaining=$(__renumber_registry "$target") || _renum_rc=$?
-    if (( _renum_rc != 0 ))
-    then
-        __tac_info "Registry" \
-            "[RENUMBER FAILED (rc ${_renum_rc}) - the file is deleted but row " \
-            "#${target} was NOT removed; fix the registry by hand]" \
+        __tac_info "Error" \
+            "[REFUSING delete: __llm_registry_with_lock is not loaded -" \
+            "the file and row cannot be removed atomically; nothing deleted]" \
             "$C_Error"
         return 1
     fi
-    __tac_info "Registry" "[Removed and renumbered - ${remaining} models remain]" "$C_Success"
+    __llm_registry_with_lock "$LLM_REGISTRY" \
+        __model_delete_locked "$target" "$file" "$name"
 }
 
 # ---------------------------------------------------------------------------
@@ -7905,6 +7970,74 @@ function __model_download_target() {
 }
 
 # ---------------------------------------------------------------------------
+# __model_archive_locked <target> <file> <name> — the archive body;
+# caller holds the registry lock.  Same recheck contract as
+# __model_delete_locked: the row must still name the confirmed file
+# and it must not have become default/active, then the mv and the
+# renumber happen in the same hold.
+function __model_archive_locked() {
+    local target="$1" file="$2" name="$3"
+    local archive_dir="$LLAMA_ARCHIVE_DIR"
+    local entry _n _name _file _rest
+    entry=$(__llm_registry_entry_by_num "$target")
+    IFS='|' read -r _n _name _file _rest <<< "$entry"
+    if [[ "$_file" != "$file" ]]
+    then
+        __tac_info "Error" \
+            "[REFUSING archive: row #${target} now names ${_file:-nothing}, not ${file} -" \
+            "the registry changed since confirmation; nothing moved]" \
+            "$C_Error"
+        return 1
+    fi
+    local _def_file=""
+    # swallow-ok: missing default-model file leaves _def_file empty so archive proceeds
+    _def_file=$(__llm_default_file 2>/dev/null || true)
+    if [[ -n "$_def_file" && "$file" == "$_def_file" ]]
+    then
+        __tac_info "Error" \
+            "[#${target} ${name} is now the default LLM - change the default first]" \
+            "$C_Error"
+        return 1
+    fi
+    local active_file=""
+    # swallow-ok: absent pointer file means no model is currently recorded as active
+    active_file=$(cat "$ACTIVE_LLM_FILE" 2>/dev/null || true)
+    if [[ -n "$active_file" && "$file" == "$active_file" ]]
+    then
+        __tac_info "Error" \
+            "[REFUSING archive: ${file} became the active model since confirmation]" \
+            "$C_Error"
+        return 1
+    fi
+    mkdir -p "$archive_dir"
+    local -a _arc_files=()
+    mapfile -t _arc_files < <(__model_row_files "$LLAMA_MODEL_DIR" "$file")
+    if (( ${#_arc_files[@]} > 0 ))
+    then
+        # swallow-ok: failure branch explicitly reports move error and returns 1
+        if mv "${_arc_files[@]}" "$archive_dir/" 2>/dev/null
+        then
+            __tac_info "File" "[MOVED]" "$C_Success"
+        else
+            __tac_info "File" "[MOVE FAILED - drive root not writable: sudo chown -R \$USER $LLAMA_DRIVE_ROOT]" "$C_Error"
+            return 1
+        fi
+    else
+        __tac_info "File" "[NOT ON DISK - removing from registry only]" "$C_Warning"
+    fi
+    local remaining _renum_rc=0
+    remaining=$(__renumber_registry "$target") || _renum_rc=$?
+    if (( _renum_rc != 0 ))
+    then
+        __tac_info "Registry" \
+            "[RENUMBER FAILED (rc ${_renum_rc}) - the file is archived but row " \
+            "#${target} was NOT removed; fix the registry by hand]" \
+            "$C_Error"
+        return 1
+    fi
+    __tac_info "Registry" "[Archived and renumbered - ${remaining} models remain]" "$C_Success"
+}
+
 # __model_archive
 # @description Move a model into the archive directory and renumber the registry.
 # @returns 0 on success or cancellation, 1 if validation or move fails.
@@ -8002,32 +8135,19 @@ function __model_archive() {
         __model_stop
     fi
 
-    mkdir -p "$archive_dir"
-    if (( ${#_arc_files[@]} > 0 ))
+    # File mv + renumber under ONE registry-lock hold, identity
+    # rechecked inside it — see __model_delete for the race this
+    # closes.  A missing lock helper refuses by name.
+    if ! declare -F __llm_registry_with_lock >/dev/null 2>&1
     then
-        # swallow-ok: failure branch explicitly reports move error and returns 1
-        if mv "${_arc_files[@]}" "$archive_dir/" 2>/dev/null
-        then
-            __tac_info "File" "[MOVED]" "$C_Success"
-        else
-            __tac_info "File" "[MOVE FAILED - drive root not writable: sudo chown -R \$USER $LLAMA_DRIVE_ROOT]" "$C_Error"
-            return 1
-        fi
-    else
-        __tac_info "File" "[NOT ON DISK - removing from registry only]" "$C_Warning"
-    fi
-
-    local remaining _renum_rc=0
-    remaining=$(__renumber_registry "$target") || _renum_rc=$?
-    if (( _renum_rc != 0 ))
-    then
-        __tac_info "Registry" \
-            "[RENUMBER FAILED (rc ${_renum_rc}) - the file is archived but row " \
-            "#${target} was NOT removed; fix the registry by hand]" \
+        __tac_info "Error" \
+            "[REFUSING archive: __llm_registry_with_lock is not loaded -" \
+            "the file and row cannot be moved atomically; nothing moved]" \
             "$C_Error"
         return 1
     fi
-    __tac_info "Registry" "[Archived and renumbered - ${remaining} models remain]" "$C_Success"
+    __llm_registry_with_lock "$LLM_REGISTRY" \
+        __model_archive_locked "$target" "$file" "$name"
 }
 
 # ---------------------------------------------------------------------------

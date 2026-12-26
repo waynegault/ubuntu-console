@@ -505,3 +505,42 @@ EOF
         return 1
     }
 }
+
+@test "ledger: a busy ledger lock REFUSES the charge by name, count untouched" {
+    # Charging unlocked could overwrite a locked charger's increment;
+    # the refusal loses exactly this one cycle and says so.
+    local ledger="$SANDBOX/cycles-busy"
+    printf '41\n' > "$ledger"
+    local ready="$SANDBOX/ledger-ready"
+    setsid flock -x "$ledger.lock" -c "touch '$ready'; sleep 30" &
+    local holder=$!
+    local i
+    for i in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.05; done
+    run env CUDA_CYCLE_FILE="$ledger" TAC_CUDA_LEDGER_LOCK_WAIT_S=0 bash -c \
+        "source '$REPO_ROOT/bin/_tac-bin-lib.sh' 2>/dev/null; _tac_cuda_cycle_bump"
+    local rc="$status" out="$output"
+    kill -- "-$holder" 2>/dev/null
+    [ "$rc" -eq 0 ] || { echo "a refused charge must not fail the launch, rc=$rc: $out"; return 1; }
+    [[ "$out" == *"NOT charged"* && "$out" == *"refusing an unlocked charge"* ]] \
+        || { echo "refusal not named: $out"; return 1; }
+    [ "$(cat "$ledger")" = "41" ] \
+        || { echo "ledger moved under a held lock: $(cat "$ledger")"; return 1; }
+    for i in $(seq 1 700); do
+        flock -n "$ledger.lock" -c true 2>/dev/null && break
+        sleep 0.05
+    done
+    run env CUDA_CYCLE_FILE="$ledger" bash -c \
+        "source '$REPO_ROOT/bin/_tac-bin-lib.sh' 2>/dev/null; _tac_cuda_cycle_bump"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$ledger")" = "42" ]
+}
+
+@test "ledger: autotune's missing-helper fallback refuses, never truncates the ledger" {
+    local body
+    body="$(awk '/^_bump_cuda_cycle\(\)/,/^}/' "$REPO_ROOT/scripts/autotune-model.sh")"
+    [[ -n "$body" ]] || { echo "_bump_cuda_cycle not found"; return 1; }
+    [[ "$body" != *'> "$_CUDA_CYCLE_FILE"'* ]] \
+        || { echo "autotune still truncates the ledger unlocked: $body"; return 1; }
+    [[ "$body" == *"NOT charged"* ]] \
+        || { echo "autotune fallback refusal is not named: $body"; return 1; }
+}

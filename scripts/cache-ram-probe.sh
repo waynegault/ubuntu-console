@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 24
+# Module Version: 25
+#   v25 (2026-12-26): each CUDA arm spawn charges the CUDA cycle
+#     ledger (__probe_charge_cycle) — the probe spawns a fresh
+#     llama-server per arm exactly as bench-spec-ab does, but its
+#     cycles were never charged, so a BABA run spent four contexts
+#     the boot budget never saw (audit batch C).  A non-CUDA lane
+#     and an explicit ngl=0 arm charge nothing; a missing charge
+#     helper is named.
 #   v24 (2026-12-20): pass spec_draft_sampling (col 53) to __spec_launch_flags.
 #   v22 (2026-12-03): the ledger drain line says "card at start", not "card free before start" —
 #     it prints a USED figure, so the old label inverted its own direction.
@@ -713,6 +720,32 @@ __probe_exit_cleanup() {
 # house limit (tools/count-ratchet.sh item 8.1.8).
 _PF_PARSE="import sys,json;print(json.load(sys.stdin).get('usage',{}).get('completion_tokens',0))"
 
+# __probe_charge_cycle <argv...> — charge ONE CUDA context cycle for an
+# arm spawn, through the shared ledger writer.  The probe's arms are
+# fresh llama-server spawns on the card, the same dxgkrnl leak the
+# ledger budgets; bench-spec-ab charges per arm for the same reason.
+# Exempt: a non-CUDA lane (NEEDS_CUDA_CARD=0, the iGPU --from-unit
+# case) and an explicit --n-gpu-layers 0 arm (no CUDA context).  A
+# missing helper is named, never silent; the spawn already happened,
+# so this never fails the arm.
+__probe_charge_cycle() {
+    (( NEEDS_CUDA_CARD )) || return 0
+    local _i
+    for (( _i = 1; _i <= $#; _i++ )); do
+        if [[ "${!_i}" == "--n-gpu-layers" || "${!_i}" == "-ngl" ]]; then
+            local _next=$(( _i + 1 ))
+            [[ "${!_next:-}" == "0" ]] && return 0
+        fi
+    done
+    if declare -F _tac_cuda_cycle_bump >/dev/null 2>&1; then
+        _tac_cuda_cycle_bump
+    else
+        warn "WARNING: CUDA cycle ledger NOT charged for this arm:" \
+            "_tac_cuda_cycle_bump is not loaded"
+    fi
+    return 0
+}
+
 # run_arm <arm-label> <cache-ram VALUE or empty> <position-index>
 run_arm() {
     local label="$1" cram_val="$2" pos="$3"
@@ -741,6 +774,7 @@ run_arm() {
     printf '    argv: %s\n' "${argv[*]}"
     "${argv[@]}" > "$out_dir/server.log" 2>&1 &
     pid=$!
+    __probe_charge_cycle "${argv[@]}"
     # The exit trap needs this pid: a SIGTERM must not leave the arm's server holding
     # the lane port (measured 2026-10-22 — the unit then failed to bind).
     _PROBE_ARM_PID="$pid"

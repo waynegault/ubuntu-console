@@ -396,3 +396,26 @@ _cl_stubs() {
     grep -qx "clean-room qwen" "$CALLS"
     [[ -z "$(trap -p INT)" ]]
 }
+
+@test "fix5: cl does not count thumbnail/trash steps whose rm refused" {
+    _cl_stubs 0 0
+    # Empty dirs: the read-back passes, so the summary prints and the
+    # count is observable.  rm refuses only the two deletion paths.
+    mkdir -p "$HOME/.cache/thumbnails" "$HOME/.local/share/Trash/files" \
+        "$HOME/.local/share/Trash/info"
+    rm() {
+        case "$*" in
+            *thumbnails*|*Trash*) return 1 ;;
+            *) command rm "$@" ;;
+        esac
+    }
+    run cl --yes
+    [[ "$output" == *"NOT CLEARED - rm refused"* ]] \
+        || { echo "thumbnail refusal not named: $output"; return 1; }
+    [[ "$output" == *"NOT EMPTIED - rm refused"* ]] \
+        || { echo "trash refusal not named: $output"; return 1; }
+    # 4 tool steps + reset + verify = 6; the two refused deletions
+    # must not inflate it to 8.
+    [[ "$output" == *"6 subsystems cleaned"* ]] \
+        || { echo "refused deletions were counted as cleaned: $output"; return 1; }
+}

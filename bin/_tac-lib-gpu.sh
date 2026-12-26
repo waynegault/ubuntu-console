@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-26): _tac_cuda_cycle_bump refuses by name when the
+#     ledger lock cannot be taken, instead of charging unlocked —
+#     an unlocked read->rename can overwrite a locked charger's
+#     increment, losing more than the one cycle a named refusal
+#     loses (audit batch C).
 #   v2 (2026-12-23): _tac_cuda_cycle_file/_tac_cuda_cycles/
 #     _tac_cuda_cycle_bump — the ONE ledger writer.  The bump is flock +
 #     tmp-rename, so concurrent spawns cannot lose a charge or leave a
@@ -742,25 +747,28 @@ _tac_cuda_cycles() {
 # rename means a reader never sees a torn or empty count.  Best-effort by
 # contract: the launch has already happened when this is called, so a
 # failed charge is LOGGED by name and returns 0 rather than failing a
-# measurement that already spent the cycle.  No flock degrades to the
-# rename alone (still tear-free, no longer loss-free) and says so.
+# measurement that already spent the cycle.  A lock that cannot be
+# taken REFUSES the charge by name (audit batch C): charging unlocked
+# read the count outside the mutex, so its rename could overwrite a
+# locked charger's increment — losing other spawns' charges, not just
+# this one.  One named lost cycle is the honest bound.
 _tac_cuda_cycle_bump() {
     local _f _fd="" _n _tmp
     _f="$(_tac_cuda_cycle_file)"
-    if command -v flock >/dev/null 2>&1; then
-        if exec {_fd}>>"${_f}.lock"; then
-            if ! flock -x -w "${TAC_CUDA_LEDGER_LOCK_WAIT_S:-10}" "$_fd"; then
-                log "cuda-ledger: lock ${_f}.lock busy over ${TAC_CUDA_LEDGER_LOCK_WAIT_S:-10}s — charging unlocked"
-                # swallow-ok: closing the fd of a lock we never took
-                { exec {_fd}>&-; } 2>/dev/null || true
-                _fd=""
-            fi
-        else
-            log "cuda-ledger: cannot open ${_f}.lock — charging unlocked"
-            _fd=""
-        fi
-    else
-        log "cuda-ledger: flock unavailable — charging unlocked"
+    if ! command -v flock >/dev/null 2>&1; then
+        log "cuda-ledger: NOT charged — flock unavailable, refusing an unlocked charge to $_f"
+        return 0
+    fi
+    if ! exec {_fd}>>"${_f}.lock"; then
+        log "cuda-ledger: NOT charged — cannot open ${_f}.lock, refusing an unlocked charge"
+        return 0
+    fi
+    if ! flock -x -w "${TAC_CUDA_LEDGER_LOCK_WAIT_S:-10}" "$_fd"; then
+        log "cuda-ledger: NOT charged — lock ${_f}.lock busy over" \
+            "${TAC_CUDA_LEDGER_LOCK_WAIT_S:-10}s, refusing an unlocked charge"
+        # swallow-ok: closing the fd of a lock we never took
+        { exec {_fd}>&-; } 2>/dev/null || true
+        return 0
     fi
     _n="$(_tac_cuda_cycles)"
     _tmp=$(mktemp "${_f}.tmp.XXXXXX") || _tmp=""

@@ -283,3 +283,74 @@ _hold_marker_mutex() {
     [ "$rc" -eq 1 ]
     [ "$(cat "$MARK")" = "$owner" ]
 }
+
+# ---------------------------------------------------------------------------
+# Audit batch C (2026-12-26): no unlocked delete of the marker, anywhere.
+# ---------------------------------------------------------------------------
+
+@test "mutex: release REFUSES by name under a held mutex, marker left standing" {
+    # The old fallback did an unlocked pid-check+rm here, which could
+    # delete a marker a takeover acquirer stamped between check and rm.
+    _hold_marker_mutex
+    run env TAC_SUSPEND_LOCK_WAIT_S=0 TAC_GPU_BUSY_SH=/bin/true \
+        bash -c "source '$LIB' 2>/dev/null; printf '%s %s measure test\n' \"\$\$\" \"\$(sed 's/^.*) //' /proc/\$\$/stat | awk '{print \$20}')\" > '$MARK'; _tac_suspend_release '$MARK'"
+    local rc="$status" out="$output"
+    kill -- "-$_HOLDER_PID" 2>/dev/null
+    [ "$rc" -eq 1 ] || { echo "expected refusal rc 1, got $rc: $out"; return 1; }
+    [[ "$out" == *"REFUSING release"* ]] || { echo "refusal not named: $out"; return 1; }
+    [ -e "$MARK" ] || { echo "marker was deleted without the mutex"; return 1; }
+}
+
+@test "mutex: a failed rm in clear_own/release is named, rc 1, no release journalled" {
+    # rm is stubbed to fail: the old code journalled a release and
+    # returned 0 over a marker still standing.
+    run env TAC_GPU_BUSY_SH=/bin/true bash -c "
+        source '$LIB' 2>/dev/null
+        _tac_suspend_acquire '$MARK' || exit 9
+        rm() { return 1; }
+        _tac_suspend_clear_own '$MARK'; echo clear_rc=\$?
+        _tac_suspend_release '$MARK'; echo release_rc=\$?
+    "
+    [[ "$output" == *"clear_rc=1"* ]] || { echo "clear_own hid the rm failure: $output"; return 1; }
+    [[ "$output" == *"release_rc=1"* ]] || { echo "release hid the rm failure: $output"; return 1; }
+    [[ "$output" == *"FAILED to remove own marker"* ]] \
+        || { echo "rm failure not named: $output"; return 1; }
+    [ -e "$MARK" ]
+    if [ -f "$TAC_SUSPEND_JOURNAL" ]; then
+        ! grep -q ' release pid=' "$TAC_SUSPEND_JOURNAL" \
+            || { echo "a release was journalled for a marker still standing"; return 1; }
+    fi
+}
+
+@test "retune: release_suspend clears only its own marker, through the locked helper" {
+    local retune="$REPO_ROOT/scripts/retune-band-chunk.sh"
+    ! grep -qE '^[[:space:]]*rm -f "\$SUSPEND"' "$retune" \
+        || { echo "retune still rm's the marker unlocked"; return 1; }
+    grep -q '_tac_suspend_clear_own "$SUSPEND"' "$retune" \
+        || { echo "retune does not use the locked clear"; return 1; }
+    local fns="$BATS_TEST_TMPDIR/retune-fns.sh"
+    awk '/^release_suspend\(\)/,/^}/' "$retune" > "$fns"
+    grep -q 'release_suspend' "$fns"
+    run bash -c "
+        source '$LIB' 2>/dev/null
+        SUSPEND='$MARK'
+        source '$fns'
+        _tac_suspend_acquire \"\$SUSPEND\" || exit 9
+        release_suspend || exit 10
+        [[ ! -e \"\$SUSPEND\" ]] || exit 11
+        printf '1\n' > \"\$SUSPEND\"
+        release_suspend || exit 12
+        [[ -e \"\$SUSPEND\" ]] || exit 13
+    "
+    [ "$status" -eq 0 ] || { echo "retune release_suspend misbehaved rc=$status: $output"; return 1; }
+}
+
+@test "11g: the bench suspend fallback refuses by name, never an unowned rm" {
+    local bench="$REPO_ROOT/scripts/11g-llm-bench.sh"
+    ! grep -q 'rm -f "$_bench_cuda_suspend"' "$bench" \
+        || { echo "11g still rm's the suspend marker with no owner check"; return 1; }
+    grep -q 'REFUSING to remove' "$bench" \
+        || { echo "11g fallback refusal is not named"; return 1; }
+    [ "$(grep -c '__bench_suspend_release_own$' "$bench")" -eq 2 ] \
+        || { echo "expected both bench teardowns to call the helper"; return 1; }
+}

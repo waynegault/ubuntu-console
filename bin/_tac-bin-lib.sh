@@ -16,7 +16,12 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 71
+# Module Version: 72
+#   v72 (2026-12-26): suspend release/clear_own refuse by name when
+#     the marker mutex cannot be taken or the rm does not land — the
+#     unlocked check+rm fallback could delete a new owner's marker,
+#     and an unchecked rm journalled a release that never happened
+#     (audit batch C).
 #   v71 (2026-12-23): suspend acquire/held/release serialise on a flock
 #     ("<marker>.lock", never unlinked) across check+stamp, stale-clear
 #     and owner-check+remove.  The check-then-overwrite acquire let two
@@ -846,6 +851,21 @@ _tac_suspend_journal() {
     return 0
 }
 
+# _tac_suspend_stale_clear <file> <reason> — remove a stale marker; caller
+# holds the marker mutex.  "Cleared" is claimed only on read-back: an
+# unchecked rm logged a clear that never happened, once per reader tick.
+# The NOT HELD answer stands either way (the owner is gone); a marker
+# that survives is named and retried by the next reader.
+_tac_suspend_stale_clear() {
+    local _f="$1" _reason="$2"
+    if rm -f "$_f" && [[ ! -e "$_f" ]]; then
+        log "suspend: NOT HELD — $_reason ($_f); cleared the stale marker"
+    else
+        log "suspend: NOT HELD — $_reason ($_f); FAILED to clear the stale marker"
+    fi
+    return 0
+}
+
 # _tac_suspend_stale_owner <file> <pid> — 0 = stale (cleared), 1 = live owner.
 _tac_suspend_stale_owner() {
     local _f="$1" _pid="$2"
@@ -856,9 +876,8 @@ _tac_suspend_stale_owner() {
     if [[ "$_rec_start" =~ ^[0-9]+$ ]]; then
         _live_start="$(_tac_proc_start "$_pid")"
         if [[ -n "$_live_start" && "$_live_start" != "$_rec_start" ]]; then
-            rm -f "$_f" 2>/dev/null   # swallow-ok: stale clear, answer is the result
-            log "suspend: NOT HELD — owner pid $_pid was recycled" \
-                "(start-time mismatch) ($_f); cleared the stale marker"
+            _tac_suspend_stale_clear "$_f" \
+                "owner pid $_pid was recycled (start-time mismatch)"
             return 0
         fi
     fi
@@ -882,9 +901,8 @@ _tac_suspend_stale_owner() {
             # no *) arm: any other comm is a live owner, held by default
             bash|sh|zsh|fish|-bash|-zsh)
                 if (( _age > _stale_s )); then
-                    rm -f "$_f" 2>/dev/null   # swallow-ok: stale clear, answer is the result
-                    log "suspend: NOT HELD — legacy marker owned by bare shell" \
-                        "pid $_pid, aged ${_age}s > ${_stale_s}s ($_f); cleared it"
+                    _tac_suspend_stale_clear "$_f" \
+                        "legacy marker owned by bare shell pid $_pid, aged ${_age}s > ${_stale_s}s"
                     return 0
                 fi
                 ;;
@@ -946,9 +964,7 @@ _tac_suspend_held_locked() {
         # per tick — measured 25 times in one night on a marker whose pid 3495129
         # had been dead for hours.  Safe because the answer was already decided
         # from /proc, and an acquirer writes its own LIVE pid.
-        # swallow-ok: best-effort clear; the NOT HELD answer is what callers act on
-        rm -f "$_f" 2>/dev/null
-        log "suspend: NOT HELD — owner pid $_pid is gone ($_f); cleared the stale marker"
+        _tac_suspend_stale_clear "$_f" "owner pid $_pid is gone"
         return 1
     fi
     local _state
@@ -960,10 +976,8 @@ _tac_suspend_held_locked() {
         # v31: same reasoning as the gone-owner branch above — an unreaped dead
         # owner cannot release its own hold either, so nothing else will ever
         # clean this up.
-        # swallow-ok: as above — no other cleaner exists for an unreaped owner
-        rm -f "$_f" 2>/dev/null
-        log "suspend: NOT HELD — owner pid $_pid has EXITED (state $_state, unreaped) ($_f);" \
-            "cleared the stale marker"
+        _tac_suspend_stale_clear "$_f" \
+            "owner pid $_pid has EXITED (state $_state, unreaped)"
         return 1
     fi
     if _tac_suspend_stale_owner "$_f" "$_pid"; then return 1; fi
@@ -1049,15 +1063,25 @@ _tac_suspend_acquire_locked() {
 # it; _tac_suspend_release's wait would stall that hand-off).  The unlocked
 # pid-check-then-rm this replaces could delete a marker stamped by a new
 # owner between the check and the rm.
-# @returns 0 removed, 1 not ours (or mutex unavailable; marker left).
+# @returns 0 removed, 1 not ours (or mutex unavailable / rm failed;
+# marker left, refusal named, no release journalled).
 _tac_suspend_clear_own() {
     local _f="$1"
-    _tac_suspend_lock "$_f" || return 1
+    if ! _tac_suspend_lock "$_f"; then
+        log "suspend: REFUSING clear of $_f without the marker mutex (lock unavailable) — marker left"
+        return 1
+    fi
     if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]]; then
         _tac_suspend_unlock
         return 1
     fi
-    rm -f "$_f" 2>/dev/null   # swallow-ok: best-effort; the return below is the result
+    # The rm rc AND a read-back decide: an unchecked rm journalled a
+    # release for a marker still standing (audit batch C).
+    if ! rm -f "$_f" || [[ -e "$_f" ]]; then
+        _tac_suspend_unlock
+        log "suspend: FAILED to remove own marker $_f — marker left, no release recorded"
+        return 1
+    fi
     _tac_suspend_unlock
     _tac_suspend_journal release "$_f"
     return 0
@@ -1108,21 +1132,24 @@ _tac_suspend_release() {
     # Owner-check and remove under the marker mutex: unlocked, a takeover
     # acquirer could stamp its own live marker between the check above and
     # this rm, and the release would delete the NEW owner's hold.  A mutex
-    # that cannot be taken falls back to the unlocked check+rm (logged):
-    # release must not wedge, and a marker left behind is stale-cleared by
-    # the next reader once this pid is gone.
-    if _tac_suspend_lock "$_f"; then
-        if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]]; then
-            _tac_suspend_unlock
-            return 1
-        fi
-        rm -f "$_f" 2>/dev/null   # swallow-ok: best-effort; the return below is the result
-        _tac_suspend_unlock
-    else
-        log "suspend: releasing $_f without the marker mutex (lock unavailable)"
-        [[ "$(_tac_suspend_pid "$_f")" == "$$" ]] || return 1
-        rm -f "$_f" 2>/dev/null   # swallow-ok: best-effort; the return below is the result
+    # that cannot be taken REFUSES by name and leaves the marker (audit
+    # batch C): the old unlocked fallback traded that race for a marker
+    # a stale-clear removes once this pid is gone, and a named refusal
+    # is recoverable where deleting a live owner's hold is not.
+    if ! _tac_suspend_lock "$_f"; then
+        log "suspend: REFUSING release of $_f without the marker mutex (lock unavailable) — marker left"
+        return 1
     fi
+    if [[ "$(_tac_suspend_pid "$_f")" != "$$" ]]; then
+        _tac_suspend_unlock
+        return 1
+    fi
+    if ! rm -f "$_f" || [[ -e "$_f" ]]; then
+        _tac_suspend_unlock
+        log "suspend: FAILED to remove own marker $_f — marker left, no release recorded"
+        return 1
+    fi
+    _tac_suspend_unlock
     _tac_suspend_journal release "$_f"
     return 0
 }

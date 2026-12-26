@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 29
+# Module Version: 30
+#   v30 (2026-12-26): the suspend release fallback no longer rm's
+#     the marker with no owner check when _tac_suspend_release is
+#     unloaded — it refuses by name and leaves the marker for the
+#     stale-clear, since an unowned rm can delete a new owner's
+#     hold (audit batch C).
 #   v29 (2026-12-26): bench env save/restore + clock-lock teardown
 #     (audit batch B).  The row loop exports safe overrides and the
 #     autotune hand-off vars and unsets them afterwards, destroying
@@ -903,6 +908,26 @@ function __model_bench() {
                 "$C_Warning"
         fi
     }
+    # __bench_suspend_release_own — release this bench's suspend hold
+    # through the owner-checked helper ONLY.  The old fallback rm'd
+    # the marker when the helper was unloaded, with no owner check:
+    # a takeover acquirer's live marker could be deleted by a bench
+    # that no longer owned it.  Refuse by name and leave it — the
+    # stale-clear removes it once this pid is gone.
+    __bench_suspend_release_own() {
+        (( _bench_acquired_suspend == 1 )) || return 0
+        _bench_acquired_suspend=0
+        if declare -f _tac_suspend_release &>/dev/null
+        then
+            # swallow-ok: release of our own hold; the helper names any refusal itself
+            _tac_suspend_release "$_bench_cuda_suspend" >/dev/null 2>&1 || true
+        else
+            __tac_info "Cleanup" \
+                "[WARNING: _tac_suspend_release is not loaded - REFUSING to remove" \
+                "$_bench_cuda_suspend without an owner check; marker left]" \
+                "$C_Warning"
+        fi
+    }
     # shellcheck disable=SC2329  # false positive: only referenced from the
     # quoted EXIT/INT/TERM traps below, never called directly. Shellcheck 0.9.0
     # raised the same false positive as SC2317.
@@ -935,17 +960,7 @@ function __model_bench() {
         # under driver DVFS, not under a lock this bench forced.
         __bench_clock_lock_reset_if_applied
         # Release the CUDA suspend hold only when this bench run acquired it.
-        if (( _bench_acquired_suspend == 1 ))
-        then
-            if declare -f _tac_suspend_release &>/dev/null
-            then
-                # swallow-ok: cleanup release of our own hold; an already-removed marker is harmless
-                _tac_suspend_release "$_bench_cuda_suspend" >/dev/null 2>&1 || true
-            else
-                rm -f "$_bench_cuda_suspend"
-            fi
-            _bench_acquired_suspend=0
-        fi
+        __bench_suspend_release_own
         # Restore clean-room (watchdogs, tenants, CI runners, fleet model) if we entered it.
         if (( _bench_cleanroom_entered == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null
         then
@@ -2545,17 +2560,7 @@ PYEOF
     fi
 
     # Release our bench suspend hold before restoring the prior model (now outside __BENCH_MODE).
-    if (( _bench_acquired_suspend == 1 ))
-    then
-        if declare -f _tac_suspend_release &>/dev/null
-        then
-            # swallow-ok: normal-exit release before restoring prior model; absence is harmless
-            _tac_suspend_release "$_bench_cuda_suspend" >/dev/null 2>&1 || true
-        else
-            rm -f "$_bench_cuda_suspend"
-        fi
-        _bench_acquired_suspend=0
-    fi
+    __bench_suspend_release_own
 
     if [[ -n "$_bench_prev_file" ]]
     then

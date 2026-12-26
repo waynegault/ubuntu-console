@@ -2,7 +2,11 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 87
+# Module Version: 88
+#   v88 (2026-12-26): cl counts the thumbnail/trash steps only
+#     when their rm succeeds — deep_count incremented outside the
+#     rc branch, so a refused rm still counted as a cleaned
+#     subsystem in the summary (audit batch C).
 #   v87 (2026-12-23): claimed-success mutations now check their rc (P1 fix 5):
 #     plugin hard-reset fetch/reset are checked separately with a HEAD ==
 #     origin/HEAD read-back before [OVERWRITTEN]; a failed apt autoremove
@@ -2415,10 +2419,10 @@ function cl() {
         if rm -rf ~/.cache/thumbnails/* 2>/dev/null
         then
             __tac_info "Thumbnail cache" "[CLEARED]" "$C_Success"
+            deep_count=$(( deep_count + 1 ))
         else
             __tac_info "Thumbnail cache" "[NOT CLEARED - rm refused]" "$C_Warning"
         fi
-        deep_count=$(( deep_count + 1 ))
     fi
 
     # Trash (safe - user-initiated cleanup)
@@ -2428,10 +2432,10 @@ function cl() {
         if rm -rf ~/.local/share/Trash/files/* ~/.local/share/Trash/info/* 2>/dev/null
         then
             __tac_info "Trash" "[EMPTIED]" "$C_Success"
+            deep_count=$(( deep_count + 1 ))
         else
             __tac_info "Trash" "[NOT EMPTIED - rm refused]" "$C_Warning"
         fi
-        deep_count=$(( deep_count + 1 ))
     fi
 
     # The two home-directory deletions above claim [CLEARED]/[EMPTIED] from rm's exit

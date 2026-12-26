@@ -3,6 +3,14 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.34 (2026-12-26, keeper units installed, timer not enabled): the
+#   autotune-resume-keeper service+timer are linked explicitly and by
+#   name, and the installer deliberately does NOT enable the timer —
+#   Wayne's decision: arming the keeper is his call, not a side effect
+#   of an install.  Checked on the ASUS 2026-12-26 the service was
+#   linked but the timer was not, so the keeper could not even be
+#   enabled by name; an existing enable is left as the operator set it.
+#   VERSION reconciled to the changelog (it read 1.29 at v1.33).
 # v1.33 (2026-12-16, the standby defender holds a power request): dotfiles/hold-awake.ps1 joins
 #   the installed pair and both land in %LOCALAPPDATA%\qwen from one loop.  The keeper's F15 tap
 #   was measured NOT to arrive from a process with no Windows input desktop (an agent shell and
@@ -157,7 +165,7 @@
 #   systemd/* linking loop (it ran before it, so on a FIRST install the target
 #   units did not exist yet and every alias was skipped), and a skipped alias now
 #   names its missing target on stderr instead of passing silently.
-VERSION="1.29"
+VERSION="1.34"
 # The pre-commit RUNNER, not a hook: .pre-commit-config.yaml pins the hook repos (ruff
 # v0.15.20, pre-commit-hooks v5.0.0) and this pins the binary that executes them.
 # precommit_install below puts it in the repo venv; the version matters because a
@@ -741,6 +749,23 @@ do
     link "systemd/$_bn" "$HOME/.config/systemd/user/$_bn"
 done
 unset _unit_profile
+
+# The autotune keeper units, explicitly and by name (v1.34): the loop
+# above links every shared unit, but checked on the ASUS 2026-12-26
+# the keeper .service was linked and its .timer was not, so
+# `systemctl --user is-enabled autotune-resume-keeper.timer` answered
+# not-found and the keeper could not be armed even deliberately.
+# Both units are installed here; the timer is deliberately NOT
+# enabled — Wayne's decision, arming the keeper is his call, not an
+# install side effect.  An enable the operator already set is left
+# exactly as found.
+for _keeper_unit in autotune-resume-keeper.service autotune-resume-keeper.timer
+do
+    link "systemd/$_keeper_unit" "$HOME/.config/systemd/user/$_keeper_unit"
+done
+unset _keeper_unit
+echo "  autotune-resume-keeper.timer - installed, deliberately NOT enabled by the installer"
+echo "    (Wayne's decision; arm it with: systemctl --user enable --now autotune-resume-keeper.timer)"
 
 # ── Restart-resume panel reveal (tools/vscode-extensions/qwen-autofocus) ────
 # The reveal has to run INSIDE VS Code's extension host: a background process cannot drive the command

@@ -220,3 +220,29 @@ STUB
     [ -f "$dest" ]
     cmp -s "$REPO_ROOT/systemd/openclaw-node-stop-budget.conf" "$dest"
 }
+
+@test "keeper: service+timer units are installed, the timer is NOT enabled" {
+    # Wayne's decision (2026-12-26): install.sh installs both keeper
+    # units so the keeper CAN be armed by name, and deliberately does
+    # not enable the timer.  Checked on the ASUS that day the service
+    # was linked but the timer was not (is-enabled: not-found).
+    local _log="$BATS_TEST_TMPDIR/systemctl.log"
+    : > "$_log"
+    cat > "$STUB_DIR/systemctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$_log"
+exit 0
+STUB
+    chmod +x "$STUB_DIR/systemctl"
+
+    run_installer
+    [ "$status" -eq 0 ] || { echo "out: $output"; return 1; }
+    [ -L "$FAKE_HOME/.config/systemd/user/autotune-resume-keeper.service" ] \
+        || { echo "keeper service not installed"; return 1; }
+    [ -L "$FAKE_HOME/.config/systemd/user/autotune-resume-keeper.timer" ] \
+        || { echo "keeper timer not installed"; return 1; }
+    [[ "$output" == *"autotune-resume-keeper.timer - installed, deliberately NOT enabled"* ]] \
+        || { echo "the not-enabled decision is not stated: $output"; return 1; }
+    ! grep -q 'enable.*autotune-resume-keeper' "$_log" \
+        || { echo "installer enabled the keeper: $(grep keeper "$_log")"; return 1; }
+}

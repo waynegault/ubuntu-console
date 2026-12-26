@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-26): release_suspend goes through the locked,
+#     owner-checked _tac_suspend_clear_own instead of an unlocked
+#     pid-check-then-rm, and a failed clear is named rather than
+#     reported as released (audit batch C).  The state contract's
+#     invalidator edge recognises the helper as the delete.
 #   v13 (2026-12-19): heavy-job entry is class-aware — pass through only
 #     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
 #     inside batch/serve it re-execs through `heavy-job --class measure`,
@@ -129,12 +134,27 @@ if ! _tac_suspend_acquire "$SUSPEND"; then
     echo "[retune] REFUSING: $SUSPEND is held by a live run (owner pid ${_owner_pid:-unknown}) - another bench may own the card." >&2
     exit 1
 fi
-# release_suspend — remove the hold ONLY when THIS run owns it (card 7d3e7b95).
-# Silent, so it is safe as the EXIT trap; it keeps the literal delete here so
-# state-contracts.yaml's invalidator check can see retune still removes the path.
+# warn — the one stderr writer for the release paths below (the redirect
+# sits on the closing brace, so this definition is not itself a site).
+warn() {
+    {
+        printf '%s\n' "$*"
+    } >&2
+}
+
+# release_suspend — remove the hold ONLY when THIS run owns it (card 7d3e7b95),
+# through the locked owner-checked clear: the unlocked pid-check-then-rm
+# could delete a marker a takeover acquirer stamped between check and rm.
+# Silent on success/not-ours, so it is safe as the EXIT trap; a clear that
+# fails is named.  state-contracts.yaml's invalidator check recognises
+# _tac_suspend_clear_own as the reviewed delete for this path.
 release_suspend() {
     [[ "$(_tac_suspend_pid "$SUSPEND")" == "$$" ]] || return 0
-    rm -f "$SUSPEND" 2>/dev/null  # swallow-ok: rm -f is best-effort and the owner check above is the guard
+    if _tac_suspend_clear_own "$SUSPEND"; then
+        return 0
+    fi
+    warn "[retune] WARNING: could not clear own suspend marker $SUSPEND - marker left"
+    return 1
 }
 # Release on ANY exit, SIGINT/SIGTERM included: a hold left behind keeps the CUDA
 # lane down until someone notices, which is the failure this guards (card 7d3e7b95).
@@ -151,8 +171,11 @@ echo "[retune] CUDA lane suspended for this chunk ($SUSPEND, owner $$)"
 # card cannot be freed.
 release_lane() {
     if [[ "$(_tac_suspend_pid "$SUSPEND")" == "$$" ]]; then
-        release_suspend
-        echo "[retune] CUDA lane released ($SUSPEND removed) - the watchdog may start it again"
+        if release_suspend; then
+            echo "[retune] CUDA lane released ($SUSPEND removed) - the watchdog may start it again"
+        else
+            warn "[retune] CUDA lane NOT released ($SUSPEND still stands) - see the warning above"
+        fi
     else
         # Not ours (or already released): leave another run's hold in place.
         echo "[retune] $SUSPEND is held by another run - leaving it in place" >&2

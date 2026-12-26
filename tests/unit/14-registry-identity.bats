@@ -1229,3 +1229,65 @@ _hold_registry_lock() {
     [ -f "$LLAMA_ARCHIVE_DIR/beta.gguf" ]
     grep -q '^2|Beta|' "$LLM_REGISTRY"
 }
+
+@test "model delete/archive: a row that changed since confirmation refuses, file intact" {
+    # The locked body rechecks identity: row 1 names alpha.gguf, so a
+    # delete confirmed for beta.gguf at row 1 (a renumber in between)
+    # must refuse rather than delete beta's file and remove alpha's row.
+    printf 'alpha-bytes\n' > "$LLAMA_MODEL_DIR/alpha.gguf"
+    printf 'beta-bytes\n' > "$LLAMA_MODEL_DIR/beta.gguf"
+    export LLAMA_ARCHIVE_DIR="$TMPDIR_BATS/archived"
+    export ACTIVE_LLM_FILE="$TMPDIR_BATS/active_llm"
+    export LLM_DEFAULT_FILE="$TMPDIR_BATS/default_llm"
+    mkdir -p "$LLAMA_ARCHIVE_DIR"
+
+    run __llm_registry_with_lock "$LLM_REGISTRY" \
+        __model_delete_locked 1 beta.gguf Beta
+    [ "$status" -eq 1 ] || { echo "delete rc=$status: $output"; return 1; }
+    [[ "$output" == *"REFUSING delete"* && "$output" == *"nothing deleted"* ]] \
+        || { echo "delete refusal not named: $output"; return 1; }
+    [ -f "$LLAMA_MODEL_DIR/beta.gguf" ]
+    grep -q '^1|Alpha|' "$LLM_REGISTRY"
+
+    run __llm_registry_with_lock "$LLM_REGISTRY" \
+        __model_archive_locked 1 beta.gguf Beta
+    [ "$status" -eq 1 ] || { echo "archive rc=$status: $output"; return 1; }
+    [[ "$output" == *"REFUSING archive"* && "$output" == *"nothing moved"* ]] \
+        || { echo "archive refusal not named: $output"; return 1; }
+    [ -f "$LLAMA_MODEL_DIR/beta.gguf" ]
+    [ ! -f "$LLAMA_ARCHIVE_DIR/beta.gguf" ]
+    grep -q '^1|Alpha|' "$LLM_REGISTRY"
+}
+
+@test "model delete: under a held registry lock the file is NOT deleted first" {
+    # The rm used to run before (and outside) the renumber's lock, so
+    # a lock refusal left the file deleted and the row standing.  Now
+    # the whole body is inside the hold: refusal means nothing moved.
+    printf 'alpha-bytes\n' > "$LLAMA_MODEL_DIR/alpha.gguf"
+    export ACTIVE_LLM_FILE="$TMPDIR_BATS/active_llm"
+    export LLM_DEFAULT_FILE="$TMPDIR_BATS/default_llm"
+    _hold_registry_lock
+    run env LLM_REGISTRY_LOCK_WAIT_SECONDS=0 bash -c "
+        source '$REPO_ROOT/scripts/01-constants.sh'
+        source '$REPO_ROOT/scripts/11a-llm-registry.sh'
+        source '$REPO_ROOT/scripts/03-design-tokens.sh'
+        source '$REPO_ROOT/scripts/05-ui-engine.sh'
+        source '$REPO_ROOT/scripts/_startup-env.sh'
+        source '$REPO_ROOT/scripts/prompt-sets.sh'
+        source '$REPO_ROOT/scripts/11d-llm-gpu.sh'
+        source '$REPO_ROOT/scripts/11e-llm-model.sh'
+        export LLM_REGISTRY='$LLM_REGISTRY'
+        export LLAMA_MODEL_DIR='$LLAMA_MODEL_DIR'
+        export ACTIVE_LLM_FILE='$ACTIVE_LLM_FILE'
+        export LLM_DEFAULT_FILE='$LLM_DEFAULT_FILE'
+        __model_delete 1 <<< y
+    "
+    local rc="$status" out="$output"
+    kill -- "-$_HOLDER_PID" 2>/dev/null
+    [ "$rc" -eq 3 ] || { echo "expected lock refusal rc 3, got $rc: $out"; return 1; }
+    [[ "$out" == *"REFUSING registry write"* ]] \
+        || { echo "lock refusal not named: $out"; return 1; }
+    [ -f "$LLAMA_MODEL_DIR/alpha.gguf" ] \
+        || { echo "file was deleted despite the lock refusal"; return 1; }
+    grep -q '^1|Alpha|' "$LLM_REGISTRY"
+}

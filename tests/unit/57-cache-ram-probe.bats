@@ -55,11 +55,13 @@ setup() {
         awk '/^is_interleaved\(\)/,/^}/' "$PROBE"
         awk '/^parse_order\(\)/,/^}/' "$PROBE"
         awk '/^assert_argv\(\)/,/^}/' "$PROBE"
+        awk '/^__probe_charge_cycle\(\)/,/^}/' "$PROBE"
     } > "$SANDBOX/fns.sh"
     grep -q 'warn' "$SANDBOX/fns.sh" || { echo "FAIL: warn not extracted from $PROBE"; return 1; }
     grep -q 'parse_order' "$SANDBOX/fns.sh" || { echo "FAIL: parse_order not extracted from $PROBE"; return 1; }
     grep -q 'is_interleaved' "$SANDBOX/fns.sh" || { echo "FAIL: is_interleaved not extracted from $PROBE"; return 1; }
     grep -q 'assert_argv' "$SANDBOX/fns.sh" || { echo "FAIL: assert_argv not extracted from $PROBE"; return 1; }
+    grep -q '__probe_charge_cycle' "$SANDBOX/fns.sh" || { echo "FAIL: __probe_charge_cycle not extracted from $PROBE"; return 1; }
     # ORDER_DEFAULT is a top-level scalar, not inside a function — carry it across.
     ORDER_DEFAULT="$(sed -n 's/^ORDER_DEFAULT="\(.*\)"$/\1/p' "$PROBE")"
     export ORDER_DEFAULT
@@ -861,4 +863,39 @@ EOS
     grep -q "trap '__probe_exit_cleanup' EXIT" "$PROBE"
     grep -q "trap 'exit 130' INT" "$PROBE"
     grep -q "trap 'exit 143' TERM" "$PROBE"
+}
+
+# ── the cycle ledger charge (audit batch C) ─────────────────────────────────
+# Each arm is a fresh llama-server spawn on the card; uncharged, a BABA
+# run spent four CUDA contexts the boot budget never saw.
+@test "ledger: a CUDA arm charges once; ngl=0 and non-CUDA arms charge nothing" {
+    local calls="$SANDBOX/charge-calls"; : > "$calls"
+    _tac_cuda_cycle_bump() { printf 'charged\n' >> "$calls"; }
+    NEEDS_CUDA_CARD=1
+    run __probe_charge_cycle /stub/llama-server --n-gpu-layers 999
+    [[ "$status" -eq 0 ]]
+    [ "$(grep -c charged "$calls")" -eq 1 ]
+    run __probe_charge_cycle /stub/llama-server --n-gpu-layers 0
+    [[ "$status" -eq 0 ]]
+    [ "$(grep -c charged "$calls")" -eq 1 ] \
+        || { echo "an ngl=0 arm charged the CUDA ledger"; return 1; }
+    NEEDS_CUDA_CARD=0
+    run __probe_charge_cycle /stub/llama-server --n-gpu-layers 999
+    [[ "$status" -eq 0 ]]
+    [ "$(grep -c charged "$calls")" -eq 1 ] \
+        || { echo "a non-CUDA lane charged the CUDA ledger"; return 1; }
+    local body
+    body="$(sed -n '/^run_arm()/,/^}/p' "$PROBE")"
+    [[ "$body" == *'__probe_charge_cycle "${argv[@]}"'* ]] \
+        || { echo "run_arm does not charge per arm spawn"; return 1; }
+}
+
+@test "ledger: a missing charge helper is named, and the arm still proceeds" {
+    NEEDS_CUDA_CARD=1
+    unset -f _tac_cuda_cycle_bump
+    run __probe_charge_cycle /stub/llama-server --n-gpu-layers 999
+    [[ "$status" -eq 0 ]] \
+        || { echo "a missing helper must not fail the arm, rc=$status: $output"; return 1; }
+    [[ "$output" == *"NOT charged"* && "$output" == *"_tac_cuda_cycle_bump is not loaded"* ]] \
+        || { echo "missing helper not named: $output"; return 1; }
 }

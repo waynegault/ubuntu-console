@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 283
+# Module Version: 284
+#   v284 (2026-12-26): _bump_cuda_cycle refuses by name when the
+#     shared ledger writer is unloaded, instead of a truncating
+#     unlocked printf over the ledger — a reader mid-write saw an
+#     empty count and a racing locked charge could be overwritten
+#     (audit batch C).
 #   v283 (2026-12-24): VRAM drift is sampled QUIESCENT, never against a
 #     resident live server.  v275 reuse leaves a successful probe's server
 #     up; the guard after Phase 1 then read baseline-free minus
@@ -1777,10 +1782,13 @@ _bump_cuda_cycle() {
         _tac_cuda_cycle_bump
         return 0
     fi
-    # Partial tree without the bin library: keep the old best-effort write
-    # rather than charging nothing.
-    # swallow-ok: best-effort cycle ledger append on transient /dev/shm file
-    printf '%s\n' "$(( $(_cuda_cycles) + 1 ))" > "$_CUDA_CYCLE_FILE" 2>/dev/null
+    # Partial tree without the bin library: refuse by name rather than
+    # the old truncating unlocked write, which a reader could catch
+    # mid-truncate (empty = 0) and whose rename-free overwrite could
+    # discard a locked charger's increment.  The launch already
+    # happened, so this warns and returns 0 like the shared writer.
+    warn "cuda-ledger: NOT charged — _tac_cuda_cycle_bump is not loaded," \
+        "refusing a truncating unlocked write to $_CUDA_CYCLE_FILE"
     return 0
 }
 

@@ -244,10 +244,14 @@ files:
       - scripts/11e-llm-model.sh
       - scripts/11g-llm-bench.sh
       - scripts/retune-band-chunk.sh
-    format: empty marker file
+    format: 'owner marker: pid, /proc start-time, purpose, cmd (first line)'
     semantics: 'presence pins the CUDA card to the caller: the watchdog stands the
       CUDA lane down, model use/bench takes it, and the chunk releases it.  This is the
-      one watchdog file with genuine cross-handler producers AND consumers.'
+      one watchdog file with genuine cross-handler producers AND consumers.  Every
+      release/clear is owner-checked under the marker mutex
+      (_tac_suspend_release/_tac_suspend_clear_own); a mutex or rm failure refuses
+      by name and leaves the marker for the stale-clear — no path deletes it
+      unlocked or unowned (2026-12-26).'
 
   - path: /dev/shm/llama-watchdog-cuda.strikes
     bindings: [STRIKE_CUDA]

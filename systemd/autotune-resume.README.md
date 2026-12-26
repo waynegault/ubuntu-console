@@ -120,11 +120,13 @@ reached, or the lock could not be taken at all (`flock` missing/unopenable) — 
 decides. A no-op run is exit 0 by design: a green unit means the keeper ran, not that it
 found a broken promise.
 
-**Install (a deliberate owner decision — shipping this file enables nothing).**
-`ln -sfn …/autotune-resume-keeper.{service,timer} ~/.config/systemd/user/`, `daemon-reload`,
+**Install (units installed, timer deliberately not enabled — Wayne's decision).**
+`install.sh` (v1.34) links both `autotune-resume-keeper.{service,timer}` into
+`~/.config/systemd/user/` explicitly and by name, and does **not** enable the timer:
+arming the keeper stays Wayne's call, not a side effect of an install or a code change.
+An enable already set by the operator is left as found. To arm it:
 `systemctl --user enable --now autotune-resume-keeper.timer`. An earlier revision of this
-file claimed that was done on 2026-10-18; checked on the ASUS 2026-12-26 it is **not** so:
-the keeper `.service` is linked into `~/.config/systemd/user/`, but the keeper `.timer` is
-not linked there, `systemctl --user is-enabled autotune-resume-keeper.timer` answers
-`not-found`, and the timer is inactive — the keeper is not running on that box. Enabling it
-stays Wayne's call, not a side effect of a code change.
+file claimed that was done on 2026-10-18; checked on the ASUS 2026-12-26 it was **not** so:
+the keeper `.service` was linked into `~/.config/systemd/user/`, but the keeper `.timer`
+was not linked there, `systemctl --user is-enabled autotune-resume-keeper.timer` answered
+`not-found`, and the timer was inactive — the keeper was not running on that box.
