@@ -495,6 +495,28 @@ __row_full() {  # <num> <file> <gguf_ctx> <ctx> <tps> <autotuned>
     [[ "$(cut -d'|' -f19 <<< "$row")" == "yes" ]]
 }
 
+@test "renumber: remap warning goes to stderr, stdout is the remaining count alone" {
+    # Callers capture remaining=$(__renumber_registry); a warning on
+    # stdout lands inside the count.  The warning must still be NAMED.
+    __llm_autotune_profiles_remap_by_registry() { return 1; }
+    local err="$TMPDIR_BATS/renumber.err" remaining
+    remaining=$(__renumber_registry 2 2>"$err")
+    [ "$remaining" = "2" ]
+    grep -q "tuning-column remap failed" "$err"
+}
+
+@test "renumber: a failed final mv returns 1 and leaves the registry untouched" {
+    # The mv was unchecked: a failed replace still remapped, synced and
+    # echoed a remaining count behind rc 0.
+    mv() { return 1; }
+    run __renumber_registry 2
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"RENUMBER FAILED"* ]]
+    # All three original rows still stand, unrenumbered.
+    [ "$(grep -c '^[0-9]|' "$LLM_REGISTRY")" -eq 3 ]
+    grep -q '^2|Beta|' "$LLM_REGISTRY"
+}
+
 @test "renumber: a failed tuning remap is NAMED, not swallowed (card e0579318)" {
     # Catches: the `|| true` that hid a remap failure — the renumber would look
     # healthy while every row lost its tuning.  Seed the failure by refusing the

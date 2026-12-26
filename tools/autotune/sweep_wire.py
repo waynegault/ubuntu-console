@@ -22,9 +22,10 @@ uses, kept fail-soft and honest:
   invented to fill the table. Scoring never upgrades a provisional
   record, and a depth disagreement is reported, not averaged.
 - :class:`ClockSampler` samples ``nvidia-smi`` clocks *during* a
-  finalist's depth probe, in the exact CSV shape the Basalt lane
-  already captures (``clocks.sm,clocks.max.sm,temperature.gpu``,
-  spaces stripped), so the clamp gate judges the window the probe
+  finalist's depth probe, in the CSV shape the Basalt lane captures
+  (``clocks.sm,clocks.max.sm,temperature.gpu`` plus the throttle mask
+  here; the lane itself appends power/bus/utilization.gpu), so the
+  clamp gate judges the window the probe
   actually ran in. Absent/malformed samples read ``unknown``.
 """
 
@@ -49,7 +50,7 @@ from tools.autotune.multi_objective import (
 from tools.autotune.surrogate import rank_candidates
 from tools.autotune.telemetry import ProbeTelemetry, telemetry_from_samples
 
-#: The captured nvidia-smi query shape (bin/basalt-lane.sh sampler), plus the throttle mask.
+#: The nvidia-smi query shape: the Basalt sampler's sm/max/temp head, plus the throttle mask.
 #:
 #: THE MASK IS COLUMN 4 BECAUSE A THERMAL SHARE MUST EXPLAIN A LOW CLOCK (2026-12-23, Dell
 #: `model autotune 17 18`).  With only sm/max/temp there were no bits to read, so the gate judged

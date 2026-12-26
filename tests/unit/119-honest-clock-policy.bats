@@ -156,3 +156,266 @@ _clock_note() {
     # The floor itself did not move.
     grep -q 'LLM_BENCH_CLOCK_FLOOR_PCT:-60' "$REPO_ROOT/scripts/11g-llm-bench.sh"
 }
+
+# ── Audit batch B: clock-lock teardown, bench env restore, gpu-clock-lock ──
+# Stubs use the captured shapes: nvidia-smi max-clock query answers a bare
+# "3003"; the helper answers its exact locked/cleared lines.  Only rc and
+# the recorded argument order are judged — never a real clock.
+
+# _clock_stubs — sudo/helper/smi stubs in $BATS_TEST_TMPDIR/stubbin.
+# Helper rc is driven by $HELPER_RESET_RC / $HELPER_LOCK_RC (default 0);
+# every helper call is logged to $HELPER_LOG.
+_clock_stubs() {
+    STUBBIN="$BATS_TEST_TMPDIR/stubbin"
+    mkdir -p "$STUBBIN"
+    HELPER_LOG="$BATS_TEST_TMPDIR/helper.log"
+    : > "$HELPER_LOG"
+    cat > "$STUBBIN/sudo" <<'EOS'
+#!/bin/sh
+[ "$1" = "-n" ] && shift
+exec "$@"
+EOS
+    cat > "$STUBBIN/gpu-clock-lock.sh" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >> "$HELPER_LOG"
+if [ "$1" = "--reset" ]; then
+    printf 'gpu-clock-lock: clock lock cleared — the driver manages the clock again\n'
+    exit "${HELPER_RESET_RC:-0}"
+fi
+printf 'gpu-clock-lock: locked at %s MHz (max 3003 MHz)\n' "$1"
+exit "${HELPER_LOCK_RC:-0}"
+EOS
+    cat > "$STUBBIN/nvidia-smi" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SMI_LOG"
+case "$*" in
+    *clocks.max.sm*) printf '3003\n' ;;
+    *--reset-gpu-clocks*) exit "${SMI_RESET_RC:-0}" ;;
+    *--lock-gpu-clocks=*) exit "${SMI_LOCK_RC:-0}" ;;
+esac
+exit 0
+EOS
+    chmod +x "$STUBBIN/sudo" "$STUBBIN/gpu-clock-lock.sh" "$STUBBIN/nvidia-smi"
+    SMI_LOG="$BATS_TEST_TMPDIR/smi.log"
+    : > "$SMI_LOG"
+    export HELPER_LOG SMI_LOG
+}
+
+# _unclamp_defs — the real __bench_unclamp extracted from 11g.
+_unclamp_defs() {
+    _fn11g __bench_unclamp > "$BATS_TEST_TMPDIR/unclamp.sh"
+    printf '%s\n' "$BATS_TEST_TMPDIR/unclamp.sh"
+}
+
+@test "unclamp: reset-first success records NO lock of ours" {
+    _clock_stubs
+    local defs; defs="$(_unclamp_defs)"
+    run env PATH="$STUBBIN:$PATH" LLM_NVIDIA_SMI="$STUBBIN/nvidia-smi" \
+        LLM_GPU_CLOCK_LOCK="$STUBBIN/gpu-clock-lock.sh" HELPER_RESET_RC=0 \
+        bash -c '
+            __tac_info() { printf "%s %s\n" "$1" "$2"; }
+            C_Dim="" __bench_clock_lock_applied=0
+            source "$1"
+            __bench_unclamp; echo "rc=$? applied=$__bench_clock_lock_applied"
+        ' _ "$defs"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"rc=0 applied=0"* ]]
+    # Reset was the only helper call: no forced lock was attempted.
+    [ "$(cat "$HELPER_LOG")" = "--reset" ]
+}
+
+@test "unclamp: forced lock after a refused reset is recorded; both refused records nothing" {
+    _clock_stubs
+    local defs; defs="$(_unclamp_defs)"
+    run env PATH="$STUBBIN:$PATH" LLM_NVIDIA_SMI="$STUBBIN/nvidia-smi" \
+        LLM_GPU_CLOCK_LOCK="$STUBBIN/gpu-clock-lock.sh" \
+        HELPER_RESET_RC=1 HELPER_LOCK_RC=0 \
+        bash -c '
+            __tac_info() { printf "%s %s\n" "$1" "$2"; }
+            C_Dim="" __bench_clock_lock_applied=0
+            source "$1"
+            __bench_unclamp; echo "rc=$? applied=$__bench_clock_lock_applied"
+        ' _ "$defs"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"rc=0 applied=1"* ]]
+    # 3003 max - 200 = the forced value, after the refused reset.
+    [ "$(cat "$HELPER_LOG")" = "--reset
+2803" ]
+
+    : > "$HELPER_LOG"
+    run env PATH="$STUBBIN:$PATH" LLM_NVIDIA_SMI="$STUBBIN/nvidia-smi" \
+        LLM_GPU_CLOCK_LOCK="$STUBBIN/gpu-clock-lock.sh" \
+        HELPER_RESET_RC=1 HELPER_LOCK_RC=1 \
+        bash -c '
+            __tac_info() { printf "%s %s\n" "$1" "$2"; }
+            C_Dim="" __bench_clock_lock_applied=0
+            source "$1"
+            __bench_unclamp; echo "rc=$? applied=$__bench_clock_lock_applied"
+        ' _ "$defs"
+    [[ "$output" == *"rc=1 applied=0"* ]]
+}
+
+# _cleanup_defs — env snapshot helpers + the real nested __bench_cleanup.
+_cleanup_defs() {
+    local defs="$BATS_TEST_TMPDIR/cleanup-defs.sh"
+    awk '/^__BENCH_ENV_VARS=\(/{on=1} on{print} on&&/^__BENCH_ENV_SNAPSHOT_TAKEN=0/{exit}' \
+        "$REPO_ROOT/scripts/11g-llm-bench.sh" > "$defs"
+    _fn11g __bench_env_snapshot >> "$defs"
+    _fn11g __bench_env_restore >> "$defs"
+    awk '/^    __bench_clock_lock_reset_if_applied\(\) \{/{on=1} on{print} on&&/^    \}$/{exit}' \
+        "$REPO_ROOT/scripts/11g-llm-bench.sh" >> "$defs"
+    awk '/^    __bench_cleanup\(\) \{/{on=1} on{print} on&&/^    \}$/{exit}' \
+        "$REPO_ROOT/scripts/11g-llm-bench.sh" >> "$defs"
+    printf '%s\n' "$defs"
+}
+
+# _run_cleanup <applied> — drive __bench_cleanup as the INT trap does,
+# with the operator env snapshotted and then mutated as a row mutates it.
+_run_cleanup() {
+    local defs; defs="$(_cleanup_defs)"
+    run env PATH="$STUBBIN:$PATH" \
+        LLM_GPU_CLOCK_LOCK="$STUBBIN/gpu-clock-lock.sh" APPLIED="$1" \
+        bash -c '
+            __tac_info() { printf "%s %s\n" "$1" "$2"; }
+            __bench_heavy_lock_release() { :; }
+            __bench_restore_traps() { :; }
+            C_Dim="" C_Warning=""
+            bench_cleanup_spawned_pids=()
+            __bench_signal_rc=130 __bench_cleaned=0
+            __bench_clock_lock_applied="$APPLIED"
+            _bench_acquired_suspend=0 _bench_cleanroom_entered=0
+            _bench_watchdog_was_active=0 bench_lock_fd=""
+            bench_pid_file="$BATS_TEST_TMPDIR/bench.pid"
+            bench_lock_file="$BATS_TEST_TMPDIR/bench.lock"
+            source "$1"
+            # Operator state: one exported, one set-unexported, rest unset.
+            export LLAMA_GPU_LAYERS=999
+            TAC_CTX_SIZE=8192
+            __bench_env_snapshot
+            # Row mutations: safe overrides + autotune hand-off + marker.
+            export LLAMA_GPU_LAYERS=0 TAC_CTX_SIZE=4096 LLAMA_BATCH_SIZE=512
+            export LLAMA_UBATCH_SIZE=128 LLAMA_PARALLEL_SLOTS=1 __BENCH_MODE=1
+            export LLM_AUTOTUNE_RESTORE_PREV=0 LLM_AUTOTUNE_SKIP_LOCK=1
+            trap "__bench_cleanup; declare -p LLAMA_GPU_LAYERS TAC_CTX_SIZE; \
+                [[ -v __BENCH_MODE ]] && echo BENCH_MODE-SET || echo BENCH_MODE-unset; \
+                [[ -v LLM_AUTOTUNE_SKIP_LOCK ]] && echo SKIP_LOCK-SET || echo SKIP_LOCK-unset; \
+                exit 130" INT
+            kill -INT $$
+        ' _ "$defs"
+}
+
+@test "cleanup (signal path): resets only a lock this bench applied, restores env exactly" {
+    _clock_stubs
+    _run_cleanup 1
+    [ "$status" -eq 130 ]
+    [[ "$output" == *"clock lock this bench applied cleared"* ]]
+    [ "$(cat "$HELPER_LOG")" = "--reset" ]
+    # Env restored on the signal path: exported stays exported, the
+    # unexported var loses the bench export, bench-only vars are unset.
+    [[ "$output" == *'declare -x LLAMA_GPU_LAYERS="999"'* ]]
+    [[ "$output" == *'declare -- TAC_CTX_SIZE="8192"'* ]]
+    [[ "$output" == *"BENCH_MODE-unset"* ]]
+    [[ "$output" == *"SKIP_LOCK-unset"* ]]
+
+    : > "$HELPER_LOG"
+    _run_cleanup 0
+    [ "$status" -eq 130 ]
+    # No lock of ours: cleanup must not reset someone elses.
+    [ ! -s "$HELPER_LOG" ]
+    # The normal end duplicates teardown without __bench_cleanup, so it
+    # must call the reset itself: two call sites plus the definition.
+    [ "$(grep -c '__bench_clock_lock_reset_if_applied' \
+        "$REPO_ROOT/scripts/11g-llm-bench.sh")" -ge 3 ]
+}
+
+@test "bench env snapshot/restore: value, unset state and export attribute all round-trip" {
+    local defs; defs="$(_cleanup_defs)"
+    run bash -c '
+        source "$1"
+        export LLAMA_GPU_LAYERS=999          # exported
+        TAC_CTX_SIZE="8192 ctx"              # set, unexported, with a space
+        LLAMA_BATCH_SIZE=""                  # set but empty, unexported
+        export LLM_AUTOTUNE_SKIP_LOCK=7      # exported hand-off var
+        # LLAMA_UBATCH_SIZE, LLAMA_PARALLEL_SLOTS, __BENCH_MODE,
+        # LLM_AUTOTUNE_RESTORE_PREV stay unset.
+        __bench_env_snapshot
+        export LLAMA_GPU_LAYERS=0 TAC_CTX_SIZE=4096 LLAMA_BATCH_SIZE=512
+        export LLAMA_UBATCH_SIZE=128 LLAMA_PARALLEL_SLOTS=1 __BENCH_MODE=1
+        export LLM_AUTOTUNE_RESTORE_PREV=0 LLM_AUTOTUNE_SKIP_LOCK=1
+        __bench_env_restore
+        declare -p LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLM_AUTOTUNE_SKIP_LOCK
+        for v in LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS __BENCH_MODE LLM_AUTOTUNE_RESTORE_PREV; do
+            [[ -v $v ]] && echo "$v STILL SET" || echo "$v unset"
+        done
+        # Idempotent: a second restore (cleanup after normal end) is a no-op.
+        export LLAMA_GPU_LAYERS=5
+        __bench_env_restore
+        echo "after-second=$LLAMA_GPU_LAYERS"
+    ' _ "$defs"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'declare -x LLAMA_GPU_LAYERS="999"'* ]]
+    [[ "$output" == *'declare -- TAC_CTX_SIZE="8192 ctx"'* ]]
+    [[ "$output" == *'declare -- LLAMA_BATCH_SIZE=""'* ]]
+    [[ "$output" == *'declare -x LLM_AUTOTUNE_SKIP_LOCK="7"'* ]]
+    [[ "$output" == *"LLAMA_UBATCH_SIZE unset"* ]]
+    [[ "$output" == *"__BENCH_MODE unset"* ]]
+    [[ "$output" == *"LLM_AUTOTUNE_RESTORE_PREV unset"* ]]
+    [[ "$output" == *"after-second=5"* ]]
+}
+
+@test "gpu-clock-lock: bounds, reset and refusal against a stub smi (captured shapes)" {
+    [ "$(id -u)" -ne 0 ] || skip "the stub seam is non-root only, by design"
+    _clock_stubs
+    local lock="$REPO_ROOT/bin/gpu-clock-lock.sh"
+    run env GPU_CLOCK_LOCK_SMI="$STUBBIN/nvidia-smi" bash "$lock" --reset
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"clock lock cleared"* ]]
+    grep -q -- '--reset-gpu-clocks' "$SMI_LOG"
+
+    run env GPU_CLOCK_LOCK_SMI="$STUBBIN/nvidia-smi" bash "$lock" 2803
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"locked at 2803 MHz (max 3003 MHz)"* ]]
+    grep -q -- '--lock-gpu-clocks=2803' "$SMI_LOG"
+
+    # Above the device max and below the floor are refused BEFORE any lock.
+    : > "$SMI_LOG"
+    run env GPU_CLOCK_LOCK_SMI="$STUBBIN/nvidia-smi" bash "$lock" 3004
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"outside the device range 1000-3003"* ]]
+    run env GPU_CLOCK_LOCK_SMI="$STUBBIN/nvidia-smi" bash "$lock" 999
+    [ "$status" -eq 1 ]
+    ! grep -q -- '--lock-gpu-clocks' "$SMI_LOG"
+
+    # A driver refusal is named, rc 1 (the measured WSL shape).
+    run env GPU_CLOCK_LOCK_SMI="$STUBBIN/nvidia-smi" SMI_LOCK_RC=1 bash "$lock" 2803
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"refused to lock the clock at 2803 MHz"* ]]
+    run env GPU_CLOCK_LOCK_SMI="$STUBBIN/nvidia-smi" bash "$lock" banana
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"whole number of MHz"* ]]
+}
+
+@test "11e ledger charge: bench GPU launch charges, missing helper warns, others silent" {
+    local defs="$BATS_TEST_TMPDIR/charge.sh"
+    awk '/^function __model_use_charge_ledger\(\) \{/{on=1} on{print} on&&/^\}/{exit}' \
+        "$REPO_ROOT/scripts/11e-llm-model.sh" > "$defs"
+    [ -s "$defs" ]
+    run bash -c '
+        __tac_info() { printf "%s %s\n" "$1" "$2"; }
+        C_Warning=""
+        source "$1"
+        # Helper present: one charge for a bench GPU launch.
+        _tac_cuda_cycle_bump() { echo CHARGED; }
+        __BENCH_MODE=1 __model_use_charge_ledger 999
+        # Interactive and CPU-only launches charge nothing, say nothing.
+        __BENCH_MODE= __model_use_charge_ledger 999
+        __BENCH_MODE=1 __model_use_charge_ledger 0
+        # Helper missing on a bench GPU launch: named, not silent.
+        unset -f _tac_cuda_cycle_bump
+        __BENCH_MODE=1 __model_use_charge_ledger 24
+        echo done
+    ' _ "$defs"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c CHARGED <<< "$output")" -eq 1 ]
+    [[ "$output" == *"CUDA cycle ledger NOT charged: _tac_cuda_cycle_bump is not loaded"* ]]
+}

@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-12-26): the clock sampler captures the canonical 7-column
+#     shape (sm,max,temp,throttle,power,util.memory,utilization.gpu).
+#     With sm/max/temp alone, clocks.py judged the idle gaps BETWEEN
+#     probe requests — utilisation ~0, clock parked — as a clamp;
+#     utilization.gpu as column 7 lets it judge loaded samples only.
+#     Columns 4-6 keep their canonical meanings (throttle mask, power,
+#     bus) so no reader misreads utilisation as a throttle mask.
 #   v19 (2026-12-22): lane restart semantics — a Basalt python server that
 #     outlived its lane wrapper (own session, PPID 1) held the port
 #     unloaded, the replacement died 'port in use', and wait-loaded polled
@@ -470,13 +477,19 @@ __basalt_start() {
 
 # __basalt_sample_clocks <csv> — background SM clock sampler for the
 # thermal clamp gate; echoes its pid.  Absent nvidia-smi = no samples,
-# which telemetry reads as unknown, never fabricated.
+# which telemetry reads as unknown, never fabricated.  The query is the
+# canonical clocks.py shape with utilization.gpu LAST (column 7): the
+# judge keeps loaded samples only, so the idle gaps between probe
+# requests (util ~0, clock parked) are not read as a clamp.
 __basalt_sample_clocks() {
     local _csv="$1"
     : > "$_csv"
     (
         while :; do
-            nvidia-smi --query-gpu=clocks.sm,clocks.max.sm,temperature.gpu \
+            local _q="clocks.sm,clocks.max.sm,temperature.gpu"
+            _q+=",clocks_throttle_reasons.active,power.draw"
+            _q+=",utilization.memory,utilization.gpu"
+            nvidia-smi --query-gpu="$_q" \
                 --format=csv,noheader,nounits \
                 2>/dev/null | tr -d ' ' >> "$_csv" # swallow-ok: missing row
             sleep 1

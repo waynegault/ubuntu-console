@@ -1,7 +1,18 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 28
+# Module Version: 29
+#   v29 (2026-12-26): bench env save/restore + clock-lock teardown
+#     (audit batch B).  The row loop exports safe overrides and the
+#     autotune hand-off vars and unsets them afterwards, destroying
+#     whatever the operator's shell had (value AND export attribute);
+#     a signal mid-row leaked them outright.  __bench_env_snapshot
+#     records all eight vars (unset state included) before the traps
+#     are armed and __bench_env_restore puts them back on the normal
+#     end and in __bench_cleanup (the signal path).  And a forced
+#     clock lock __bench_unclamp applied is now recorded, so cleanup
+#     --resets exactly the lock this bench applied — never a lock it
+#     did not, and never leaves its own standing.
 #   v26 (2026-12-26): the eval note var is `_eval_notes`, not `_notes`.  Sharing a name with
 #     the global `b_notes` ARRAY made ShellCheck read the family as an array
 #     (SC2178/SC2128/SC2179) and at runtime made `${_notes:+$_notes; }` count only the
@@ -652,6 +663,76 @@ function __bench_watchdog_hold() {
     fi
 }
 
+# The env vars the bench loop mutates: safe overrides, the autotune
+# hand-off, and the bench marker itself.  Snapshot state lives in globals
+# because __bench_cleanup runs from traps, outside any one frame's locals.
+__BENCH_ENV_VARS=(LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE
+    LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS __BENCH_MODE
+    LLM_AUTOTUNE_RESTORE_PREV LLM_AUTOTUNE_SKIP_LOCK)
+declare -gA __BENCH_ENV_SAVED_SET=() __BENCH_ENV_SAVED_VALUE=()
+declare -gA __BENCH_ENV_SAVED_EXPORTED=()
+__BENCH_ENV_SNAPSHOT_TAKEN=0
+
+# __bench_env_snapshot — record value, set-state and export attribute of
+# every bench-mutated env var, once.  A nested bench keeps the OUTER
+# snapshot: the operator's shell is the state to restore, not the
+# enclosing bench's overrides.
+function __bench_env_snapshot() {
+    (( __BENCH_ENV_SNAPSHOT_TAKEN == 1 )) && return 0
+    local _v _decl
+    for _v in "${__BENCH_ENV_VARS[@]}"
+    do
+        if [[ -v $_v ]]
+        then
+            __BENCH_ENV_SAVED_SET["$_v"]=1
+            __BENCH_ENV_SAVED_VALUE["$_v"]="${!_v}"
+            # A var that vanished since the -v test reads unexported;
+            # the restore still puts its value back.
+            # swallow-ok: declare -p failure here means not exported
+            _decl=$(declare -p "$_v" 2>/dev/null) || _decl=""
+            if [[ "$_decl" =~ ^declare\ -[a-zA-Z]*x ]]
+            then
+                __BENCH_ENV_SAVED_EXPORTED["$_v"]=1
+            else
+                __BENCH_ENV_SAVED_EXPORTED["$_v"]=0
+            fi
+        else
+            __BENCH_ENV_SAVED_SET["$_v"]=0
+            __BENCH_ENV_SAVED_VALUE["$_v"]=""
+            __BENCH_ENV_SAVED_EXPORTED["$_v"]=0
+        fi
+    done
+    __BENCH_ENV_SNAPSHOT_TAKEN=1
+}
+
+# __bench_env_restore — put every snapshotted var back exactly as found:
+# unset stays unset, a set-but-unexported var loses the export attribute
+# the bench's `export` gave it, an exported var keeps it.  Idempotent:
+# the normal end and __bench_cleanup both call it, the second is a no-op.
+function __bench_env_restore() {
+    (( __BENCH_ENV_SNAPSHOT_TAKEN == 1 )) || return 0
+    local _v
+    for _v in "${__BENCH_ENV_VARS[@]}"
+    do
+        if [[ "${__BENCH_ENV_SAVED_SET[$_v]:-0}" == "1" ]]
+        then
+            printf -v "$_v" '%s' "${__BENCH_ENV_SAVED_VALUE[$_v]}"
+            if [[ "${__BENCH_ENV_SAVED_EXPORTED[$_v]:-0}" == "1" ]]
+            then
+                export "${_v?}"
+            else
+                export -n "${_v?}"
+            fi
+        else
+            unset "$_v"
+        fi
+    done
+    __BENCH_ENV_SAVED_SET=()
+    __BENCH_ENV_SAVED_VALUE=()
+    __BENCH_ENV_SAVED_EXPORTED=()
+    __BENCH_ENV_SNAPSHOT_TAKEN=0
+}
+
 # __model_bench — bench the selected registry rows one at a time, restoring traps after each.
 function __model_bench() {
     local -a bench_selectors=("$@")
@@ -766,6 +847,12 @@ function __model_bench() {
     local _bench_halt_rc=1
     local __bench_signal_rc=0
     local __bench_cleaned=0
+    # Set by __bench_unclamp only when its FORCED lock was accepted;
+    # __bench_cleanup --resets the clock only while this stands.
+    local __bench_clock_lock_applied=0
+    # Record the operator's env before any row mutates it; cleanup (the
+    # signal path) and the normal end both restore from this snapshot.
+    __bench_env_snapshot
     local __bench_prev_int_trap=""
     local __bench_prev_term_trap=""
     local __bench_prev_exit_trap=""
@@ -793,6 +880,27 @@ function __model_bench() {
             eval "$__bench_prev_exit_trap"
         else
             trap - EXIT
+        fi
+    }
+    # __bench_clock_lock_reset_if_applied — hand the clock back to the
+    # driver ONLY if this bench forced a lock (__bench_unclamp records
+    # it): a reset-first success left nothing of ours standing, and
+    # resetting a lock someone else applied would be its own
+    # interference.  Called from __bench_cleanup (signal/early paths)
+    # AND the normal end, which duplicates teardown without cleanup —
+    # a forced lock must not outlive either.
+    __bench_clock_lock_reset_if_applied() {
+        (( __bench_clock_lock_applied == 1 )) || return 0
+        __bench_clock_lock_applied=0
+        local _bench_clock_helper="${LLM_GPU_CLOCK_LOCK:-/usr/local/sbin/gpu-clock-lock.sh}"
+        # swallow-ok: the failure branch names the lock left standing
+        if sudo -n "$_bench_clock_helper" --reset >/dev/null 2>&1
+        then
+            __tac_info "Cleanup" "[clock lock this bench applied cleared]" "$C_Dim"
+        else
+            __tac_info "Cleanup" \
+                "[WARNING: could not clear the clock lock this bench applied - it may still stand]" \
+                "$C_Warning"
         fi
     }
     # shellcheck disable=SC2329  # false positive: only referenced from the
@@ -823,6 +931,9 @@ function __model_bench() {
             # swallow-ok: a stop performed as part of cleanup must not fail the cleanup
             __model_stop >/dev/null 2>&1 || true
         fi
+        # Before the clean-room restore, so the returning lane starts
+        # under driver DVFS, not under a lock this bench forced.
+        __bench_clock_lock_reset_if_applied
         # Release the CUDA suspend hold only when this bench run acquired it.
         if (( _bench_acquired_suspend == 1 ))
         then
@@ -865,6 +976,10 @@ function __model_bench() {
         # eval functions themselves stay defined like every other __bench_*
         # helper — only the export attribute and the env vars are per-run.
         unset __BENCH_EVAL_RUN_ID __BENCH_EVAL_LOG_DIR __BENCH_EVAL_TSV
+        # The signal path lands here mid-row, with safe overrides and
+        # autotune hand-off vars exported: restore the operator's env
+        # (value, unset state, export attribute) before returning.
+        __bench_env_restore
         __bench_restore_traps
         return "$_exit_code"
     }
@@ -1489,12 +1604,19 @@ function __bench_unclamp() {
     # swallow-ok: a refusal IS the answer when the sudoers entry is absent; the caller prints the grant
     if sudo -n "$_helper" --reset >/dev/null 2>&1
     then
+        # Nothing of ours stands now — including a lock an earlier row of
+        # this same bench forced, which this reset just cleared.
+        __bench_clock_lock_applied=0
         __tac_info "Bench" "[clock lock cleared - the driver's own DVFS raises it under load]" "$C_Dim"
         return 0
     fi
     # swallow-ok: the forced lock is the fallback attempt; a driver that refuses both is reported below
     if sudo -n "$_helper" "$_want" >/dev/null 2>&1
     then
+        # Recorded so __bench_cleanup --resets exactly this lock; an
+        # unrecorded forced lock outlived the bench and pinned the
+        # returning lane's clock.
+        __bench_clock_lock_applied=1
         __tac_info "Bench" "[clock locked at ${_want} MHz to leave the standby clamp]" "$C_Dim"
         return 0
     fi
@@ -2336,7 +2458,14 @@ PYEOF
             break
         fi
     done
-    unset __BENCH_MODE
+    # The normal end duplicates teardown without __bench_cleanup, so
+    # the clock lock this bench forced is cleared here too, before the
+    # prior model is restored under it.
+    __bench_clock_lock_reset_if_applied
+    # Restore the operator's env (the __BENCH_MODE marker included)
+    # before the summary and the prior-model restore: that restore is
+    # serving, not bench, and must run under the shell's own values.
+    __bench_env_restore
 
     echo ""
     printf "${C_Dim}  %-4s %-30s %-7s %s${C_Reset}\n" "#" "MODEL" "SIZE" "TPS"

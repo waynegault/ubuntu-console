@@ -398,6 +398,61 @@ def test_every_window_statistic_trims_the_same_cold_head(tmp_path: Path) -> None
     assert ev2 is not None and ev2.clamped is True and ev2.sample_count == 20
 
 
+def test_loaded_samples_only_when_utilization_column_present(tmp_path: Path) -> None:
+    """Idle gaps between probe requests are not a clamp (Basalt sampler, v20).
+
+    Captured shape (bin/basalt-lane.sh, canonical 7 columns):
+    sm,max,temp,throttle,power,util.memory,utilization.gpu — spaces stripped.
+    Loaded decode on this box reads ~2587/3003 MHz at util 90 / ~48 W; the
+    gap between requests parks at 663 MHz, util 0, ~3.35 W.  A window that
+    is mostly gap must judge by its loaded samples, while a window loaded
+    AND held low (the Modern Standby shape: 87-95% busy at 663 MHz) must
+    still read clamped — both directions, so neither verdict is vacuous.
+    """
+    gappy = tmp_path / "basalt_gappy.csv"
+    gappy.write_text(
+        "".join(["663,3003,42,0x0000000000000001,3.35,0,0\n"] * 30)  # idle gaps
+        + "".join(["2587,3003,62,0x0000000000000001,48.14,0,90\n"] * 20),  # decode
+        encoding="utf-8",
+    )
+    assert clock_low_pct(gappy) == 86
+    st = clock_state_from_samples(gappy)
+    assert st is not None and st.pct_of_max == 86 and st.sm_med_mhz == 2587
+    ev = clamp_evidence(gappy)
+    assert ev is not None
+    assert (ev.clamped, ev.sample_count, ev.low_clock_samples) == (False, 20, 0)
+    assert clock_throttle_counts_from_samples(gappy) == (0, 20)
+
+    # Loaded and held low with a cap bit: the genuine clamp still refuses.
+    clamped = tmp_path / "basalt_clamped.csv"
+    clamped.write_text(
+        "".join(["663,3003,42,0x0000000000000004,3.35,0,95\n"] * 20),
+        encoding="utf-8",
+    )
+    assert clock_low_pct(clamped) == 22
+    ev2 = clamp_evidence(clamped)
+    assert ev2 is not None and ev2.clamped is True and ev2.sample_count == 20
+
+    # Idle-only (or utilisation unreadable): unknown, never a fabricated clamp.
+    idle = tmp_path / "basalt_idle.csv"
+    idle.write_text(
+        "".join(["663,3003,42,0x0000000000000001,3.35,0,0\n"] * 20),
+        encoding="utf-8",
+    )
+    assert clock_low_pct(idle) is None
+    assert clock_state_from_samples(idle) is None
+    assert clamp_evidence(idle) is None
+    na = tmp_path / "basalt_na.csv"
+    na.write_text("663,3003,42,0x1,3.35,0,[N/A]\n663,3003,42,0x1,3.35,0,[N/A]\n", encoding="utf-8")
+    assert clock_low_pct(na) is None
+
+    # Legacy shape without column 7 is judged whole, exactly as before:
+    # the same parked rows in 3-column form still read held-low.
+    legacy = tmp_path / "legacy.csv"
+    legacy.write_text("".join(["663,3003,42\n"] * 20), encoding="utf-8")
+    assert clock_low_pct(legacy) == 22
+
+
 def test_sample_spread_and_position_drift() -> None:
     s1 = sample_spread([85.29, 89.62, 84.22, 59.08, 90.48])
     assert s1.full_pct == pytest.approx(34.70, abs=0.01)

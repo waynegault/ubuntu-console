@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 246
+# Module Version: 247
+#   v247 (2026-12-26): ledger charging warns when the charge helper is
+#     missing, and the duplicate-delete renumber checks its rc (audit
+#     batch B).  The bench/eval launch charge was guarded by
+#     `declare -F _tac_cuda_cycle_bump`, so a tree where the bin
+#     library never loaded spent CUDA cycles the ledger never saw,
+#     silently — the exact undercount the charge exists to prevent.
+#     __model_use_charge_ledger now names the missing helper; an
+#     interactive or CPU-only launch still charges nothing and says
+#     nothing.  The duplicate-delete path also read
+#     remaining=$(__renumber_registry) unchecked, unlike delete/archive.
 #   v246 (2026-12-26): __model_delete/__model_archive check
 #     __renumber_registry's rc before claiming success.  Both read
 #     `remaining=$(__renumber_registry ...)` and printed "Removed/
@@ -3259,8 +3269,15 @@ function __model_duplicate_delete() {
         __tac_info "Duplicate" "[DELETE FAILED — permission denied]" "$C_Error"
         return 1
     fi
-    local remaining
-    remaining=$(__renumber_registry "$num")
+    local remaining _renum_rc=0
+    remaining=$(__renumber_registry "$num") || _renum_rc=$?
+    if (( _renum_rc != 0 ))
+    then
+        __tac_info "Duplicate" \
+            "[#${num} files deleted but RENUMBER FAILED (rc ${_renum_rc}) - row not removed]" \
+            "$C_Error"
+        return 1
+    fi
     __tac_info "Duplicate" "[#${num} deleted — ${remaining} models remain]" "$C_Success"
     return 0
 }
@@ -5648,6 +5665,26 @@ function __model_use_build_command() {
     fi
 }
 
+# __model_use_charge_ledger <gpu_layers> — charge one CUDA cycle for a
+# bench/eval launch.  Interactive `model use` and CPU-only launches are
+# outside the ledger's campaign scope and charge nothing.  A bench launch
+# whose charge helper (_tac_cuda_cycle_bump, bin/_tac-lib-gpu.sh) is not
+# loaded WARNS by name: silently skipping the charge is how a sweep
+# spends the adapter past the budget the next autotune halts on.
+function __model_use_charge_ledger() {
+    local _gpu_layers="${1:-0}"
+    [[ -n "${__BENCH_MODE:-}" ]] || return 0
+    [[ "$_gpu_layers" =~ ^[0-9]+$ ]] && (( _gpu_layers > 0 )) || return 0
+    if declare -F _tac_cuda_cycle_bump >/dev/null 2>&1
+    then
+        _tac_cuda_cycle_bump
+    else
+        __tac_info "Warning" \
+            "[CUDA cycle ledger NOT charged: _tac_cuda_cycle_bump is not loaded]" \
+            "$C_Warning"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # __model_use_launch_server
 # @description Print startup info, launch server with stdin FIFO keeper, save PID.
@@ -5826,11 +5863,7 @@ function __model_use_launch_server() {
     # marker (eval-only runs through the bench harness); interactive
     # `model use` is not charged, matching the ledger's campaign scope.
     # Autotune spawns never pass through here, so nothing double-charges.
-    if [[ -n "${__BENCH_MODE:-}" ]] && (( gpu_layers > 0 )) \
-        && declare -F _tac_cuda_cycle_bump >/dev/null 2>&1
-    then
-        _tac_cuda_cycle_bump
-    fi
+    __model_use_charge_ledger "$gpu_layers"
     # Save the model subshell PID so __model_stop can kill it.
     # Include our own PID to prevent stale PIDs from overlapping runs.
     echo "$model_shell_pid" > "${LLM_MODELSHELL_PID_DIR:-/tmp}/llm-modelshell.$$.pid"

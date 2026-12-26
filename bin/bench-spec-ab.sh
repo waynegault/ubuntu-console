@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-26): each arm launch charges the CUDA cycle ledger
+#     (audit batch B).  The arms spawn the lane argv directly, never
+#     through 11e's __model_use_launch_server, so two CUDA contexts
+#     per run leaked dxgkrnl VA the ledger never counted — the same
+#     undercount bench/eval charging closed in 11e.  One charge per
+#     arm spawn (the autotune contract: charge at spawn, even if the
+#     arm then fails to load); an explicit --n-gpu-layers 0 arm is
+#     CPU-only and charges nothing; a missing charge helper warns by
+#     name instead of skipping silently.  No double charge: nothing
+#     else in this script launches a server, and the window's lane
+#     restore is serving, outside the ledger's campaign scope.
 #   v13 (2026-12-24): a held suspend marker refuses BEFORE the heavy-job lock.
 #     A measure job waiting on CI holds that lock; this refusal queued behind
 #     it and wedged CI suite 95 for the full 900s per-file bound (twice).
@@ -251,6 +262,34 @@ _ab_ask() {
     printf '%s\n' "$_code"
 }
 
+# _ab_charge_ledger <argv...> — charge ONE CUDA cycle for an arm spawn.
+# Called immediately after the spawn, mirroring autotune's _bump_cuda_cycle
+# placement: the context exists whether or not the arm becomes healthy.
+_ab_charge_ledger() {
+    local _prev=""
+    local _tok
+    for _tok in "$@"; do
+        case "$_prev" in
+            --n-gpu-layers|--gpu-layers|-ngl)
+                # An explicit CPU-only arm creates no CUDA context.
+                [[ "$_tok" == "0" ]] && return 0
+                ;;
+            *) ;;
+        esac
+        case "$_tok" in
+            --n-gpu-layers=0|--gpu-layers=0|-ngl=0) return 0 ;;
+            *) ;;
+        esac
+        _prev="$_tok"
+    done
+    if declare -F _tac_cuda_cycle_bump >/dev/null 2>&1; then
+        _tac_cuda_cycle_bump
+    else
+        _ab_warn "bench-spec-ab: WARNING — CUDA cycle ledger NOT charged:" \
+            "_tac_cuda_cycle_bump is not loaded"
+    fi
+}
+
 # _ab_measure <arm> — start the arm, send the prompt set REPS times, print rows.
 # Rows: <arm>\t<prompt>\t<rep>\t<tg>\t<draft>\t<accepted>\t<sha>
 _ab_measure() {
@@ -262,6 +301,7 @@ _ab_measure() {
     "${_args[@]}" >/dev/null 2>&1 &
     _pid=$!
     _AB_ACTIVE_PID="$_pid"
+    _ab_charge_ledger "${_args[@]}"
     _ab_wait_up "$_pid" 300 || { _ab_stop "$_pid"; _AB_ACTIVE_PID=""; return 1; }
     # One discard request so CUDA graph capture is not counted as a measurement.  A
     # failure here aborts: /health answered but the server cannot complete a request,

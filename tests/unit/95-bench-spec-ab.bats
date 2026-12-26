@@ -188,3 +188,88 @@ UNIT
     [ ! -e "$sb/susp.marker" ]
     grep -q '^RESTORED$' "$restore_log"
 }
+
+@test "each arm launch charges the CUDA ledger once; ngl=0 and a missing helper do not silently pass" {
+    # The arms spawn the lane argv directly, never through 11e, so before
+    # v14 two CUDA contexts per run went uncharged.  Sandbox shape mirrors
+    # the failed-arm case above; the stub server answers /health and chat
+    # completions in the real response shape (timings.*), so BOTH arms run
+    # and the ledger must read exactly 2 — one per spawn, no double.
+    local sb="$BATS_TEST_TMPDIR/sb-ledger"
+    mkdir -p "$sb/bin" "$sb/scripts" "$sb/state" "$sb/logs"
+    cp "$REPO_ROOT/bin/bench-spec-ab.sh" "$sb/bin/bench-spec-ab.sh"
+    cp "$REPO_ROOT/bin/_tac-bin-lib.sh" "$sb/bin/_tac-bin-lib.sh"
+    cp "$REPO_ROOT/bin/_tac-lib-"*.sh "$sb/bin/"
+    cp "$REPO_ROOT/bin/_tac-freeze.sh" "$sb/bin/_tac-freeze.sh"
+    cp "$REPO_ROOT/scripts/prompt-sets.sh" "$sb/scripts/prompt-sets.sh"
+    cat > "$sb/scripts/01-constants.sh" <<EOF
+export LLM_STATE_DIR="$sb/state"
+export LLAMA_CUDA_LANE_UNIT="fake-lane.service"
+EOF
+    cat >> "$sb/bin/_tac-bin-lib.sh" <<'EOF'
+_tac_gpu_foreign_owner() { return 1; }
+_tac_ci_gate() { return 0; }
+_tac_cleanroom_enter() { return 0; }
+_tac_cleanroom_restore() { return 0; }
+_tac_gpu_wait_baseline() { printf 'reason=ok\n'; return 0; }
+EOF
+    cat > "$sb/stub-server.py" <<'EOF'
+#!/usr/bin/env python3
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+port = int(sys.argv[sys.argv.index("--port") + 1])
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = json.dumps({"choices": [{"message": {"content": "ok"}}],
+            "timings": {"predicted_per_second": 42.0, "draft_n": 0,
+                        "draft_n_accepted": 0}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers(); self.wfile.write(body)
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+EOF
+    chmod +x "$sb/stub-server.py"
+    cat > "$sb/unit.service" <<EOF
+[Service]
+ExecStart=$sb/stub-server.py --port 18087 --n-gpu-layers 999
+EOF
+    run env HEAVY_JOB_HELD=1 TAC_HARNESS_ORIG_REPO="$sb" REPO="$sb" \
+        BENCH_SPEC_AB_UNIT_TEXT="$sb/unit.service" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sb/susp.marker" \
+        CUDA_CYCLE_FILE="$sb/cycles" \
+        bash "$sb/bin/bench-spec-ab.sh" --set physics --reps 1 --port 18191
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(cat "$sb/cycles")" = "2" ]
+
+    # Explicit CPU-only arm: no CUDA context, no charge.
+    cat > "$sb/unit-cpu.service" <<'EOF'
+[Service]
+ExecStart=/bin/false --port 18087 --n-gpu-layers 0
+EOF
+    run env HEAVY_JOB_HELD=1 TAC_HARNESS_ORIG_REPO="$sb" REPO="$sb" \
+        BENCH_SPEC_AB_UNIT_TEXT="$sb/unit-cpu.service" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sb/susp.marker" \
+        CUDA_CYCLE_FILE="$sb/cycles-cpu" \
+        bash "$sb/bin/bench-spec-ab.sh" --set physics --reps 1 --port 18192
+    [ "$status" -ne 0 ]
+    [ ! -e "$sb/cycles-cpu" ]
+
+    # Helper missing on a GPU arm: warned by name, ledger untouched.
+    printf 'unset -f _tac_cuda_cycle_bump\n' >> "$sb/bin/_tac-bin-lib.sh"
+    cat > "$sb/unit-gpu.service" <<'EOF'
+[Service]
+ExecStart=/bin/false --port 18087 --n-gpu-layers 999
+EOF
+    run env HEAVY_JOB_HELD=1 TAC_HARNESS_ORIG_REPO="$sb" REPO="$sb" \
+        BENCH_SPEC_AB_UNIT_TEXT="$sb/unit-gpu.service" \
+        LLAMA_WATCHDOG_CUDA_SUSPEND_FILE="$sb/susp.marker" \
+        CUDA_CYCLE_FILE="$sb/cycles-missing" \
+        bash "$sb/bin/bench-spec-ab.sh" --set physics --reps 1 --port 18193
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"CUDA cycle ledger NOT charged"* ]]
+    [ ! -e "$sb/cycles-missing" ]
+}

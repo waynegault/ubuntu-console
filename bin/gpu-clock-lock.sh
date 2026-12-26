@@ -22,7 +22,13 @@
 # codes, and a refusal here needs no distinction the text does not already carry).
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 3
+# Module Version: 4
+# v4 (2026-12-26): GPU_CLOCK_LOCK_SMI overrides the nvidia-smi path for
+#   NON-ROOT runs only (the test seam: first tests drive this script
+#   against a stub with captured output shapes).  Under sudo the script
+#   runs as root and the override is ignored, so the NOPASSWD grant
+#   still names exactly one fixed command — an env var a caller could
+#   point at their own binary would void the narrowness above.
 # v3 (2026-12-02): MEASURED — this driver refuses `--lock-gpu-clocks` at ANY value under WSL:
 #   1000 MHz and 2803 MHz both answer "refused to lock the clock", while the card sat at 2236 MHz
 #   by its own DVFS.  The lock flag is advertised in --help and not implemented, so `--reset` is
@@ -37,6 +43,10 @@
 set -euo pipefail
 
 SMI=/usr/lib/wsl/lib/nvidia-smi
+if (( EUID != 0 )) && [[ -n "${GPU_CLOCK_LOCK_SMI:-}" ]]
+then
+    SMI="$GPU_CLOCK_LOCK_SMI"
+fi
 FLOOR_MHZ=1000
 
 # _err — the ONLY stderr write in this file: one place to widen, one place the counter sees.

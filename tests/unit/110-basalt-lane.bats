@@ -122,3 +122,13 @@ teardown() {
     [[ "$output" == *"foreign pid"* ]] || { echo "must name the foreign holder: $output"; return 1; }
     kill -0 "$(cat "$STUB_DIR/fake.pid")"
 }
+
+@test "clock sampler captures utilization.gpu as column 7 of the canonical shape" {
+    # Catches: a sampler without utilization.gpu, whose idle gaps between
+    # probe requests clocks.py judged as a clamp; and utilization landing
+    # in column 4, where the judge reads the throttle mask.  The query is
+    # built in two pieces, so pin both pieces and their order.
+    grep -q '_q="clocks.sm,clocks.max.sm,temperature.gpu"' "$SCRIPT"
+    grep -q '_q+=",clocks_throttle_reasons.active,power.draw"' "$SCRIPT"
+    grep -q '_q+=",utilization.memory,utilization.gpu"' "$SCRIPT"
+}

@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 33
+# Module Version: 34
+#   v34 (2026-12-26): __renumber_registry_locked checks its final mv
+#     and keeps stdout for the remaining count alone (audit batch B).
+#     The mv was unchecked, so a failed replace still remapped, synced
+#     and echoed a remaining count behind rc 0.  And its warnings went
+#     through __tac_info to STDOUT, which callers capture as
+#     remaining=$(__renumber_registry) — a remap warning landed inside
+#     the count ("Registry ... 2 models remain").  Warnings now go to
+#     stderr; stdout is the number and nothing else.
 #   v33 (2026-12-23): registry writers take a shared bounded flock
 #     (__llm_registry_lock_acquire/_release, __llm_registry_with_lock) across
 #     the whole read->rewrite->mv, so two writers cannot lose each other's
@@ -797,11 +805,19 @@ function __renumber_registry_locked() {
     } > "$_reg_tmp2"
     rm -f "$_reg_tmp"
     # Safety: refuse to replace registry with header-only output.
+    # stdout is the remaining count the caller captures, so every
+    # diagnostic in this function goes to stderr.
     if [[ -s "$_reg_tmp2" ]] && [[ "$(wc -l < "$_reg_tmp2")" -ge 2 ]]
     then
-        mv "$_reg_tmp2" "$LLM_REGISTRY"
+        if ! mv "$_reg_tmp2" "$LLM_REGISTRY"
+        then
+            __tac_info "Registry" "[RENUMBER FAILED: could not replace $LLM_REGISTRY]" "$C_Error" >&2
+            rm -f "$_reg_tmp2"
+            rm -f "$old_registry_snapshot"
+            return 1
+        fi
     else
-        __tac_info "Registry" "[Refusing to overwrite — would leave $(wc -l < "$_reg_tmp2") lines]" "$C_Error"
+        __tac_info "Registry" "[Refusing to overwrite — would leave $(wc -l < "$_reg_tmp2") lines]" "$C_Error" >&2
         rm -f "$_reg_tmp2"
         rm -f "$old_registry_snapshot"
         return 1
@@ -819,7 +835,7 @@ function __renumber_registry_locked() {
         if (( _remap_rc == 0 )); then break; fi
     done
     if (( _remap_rc != 0 )); then
-        __tac_info "Registry" "[tuning-column remap failed after 2 attempts (rc=${_remap_rc}) — the renumbered rows keep the scan's values, not the previous tuning]" "$C_Warning"
+        __tac_info "Registry" "[tuning-column remap failed after 2 attempts (rc=${_remap_rc}) — the renumbered rows keep the scan's values, not the previous tuning]" "$C_Warning" >&2
     fi
     rm -f "$old_registry_snapshot"
     rm -f "$ACTIVE_LLM_FILE"

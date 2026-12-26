@@ -58,6 +58,11 @@ def _read_lines(path: Path) -> list[str] | None:
 
 _DEFAULT_FLOOR_PCT = 60
 
+#: A sample is LOADED at this ``utilization.gpu`` share or above — the same
+#: evidence bar ``__bench_clock_level`` uses (11g): below it the card is
+#: between requests and its clock is DVFS parking, not clamp evidence.
+_LOADED_UTIL_PCT = 50
+
 
 def _sm_pct(line: str) -> int | None:
     """SM clock as a percentage of max for one sample row, or ``None`` if unreadable."""
@@ -71,8 +76,41 @@ def _sm_pct(line: str) -> int | None:
     return (int(raw_sm) * 100) // mx if mx > 0 else None
 
 
+def _loaded_lines(lines: list[str]) -> list[str]:
+    """Keep only LOADED samples when the file carries ``utilization.gpu`` (column 7).
+
+    THE IDLE GAP IS NOT A CLAMP.  The Basalt sampler (bin/basalt-lane.sh) runs
+    across a whole depth probe, including the gaps BETWEEN requests, where
+    utilisation falls to ~0 and the clock parks at its idle level (663 MHz of
+    3003 on this box).  Judged over every sample, those gaps read as a card
+    held at 22% of max — a clamp verdict on a window whose loaded samples sat
+    at 86%.  A genuine Modern Standby clamp holds the clock low while the
+    card is 87-95% busy (measured 2026-12-02), so judging loaded samples
+    only loses no clamp evidence and stops condemning idle time.
+
+    Column 7 is append-only: 1 sm, 2 max, 3 temp, 4 throttle mask, 5 power,
+    6 utilization.memory (bus), 7 utilization.gpu.  A legacy file with no
+    seventh column cannot say which samples were loaded, so it is judged
+    whole, exactly as before.  A file WITH the column whose samples are all
+    idle (or whose utilisation is unreadable, ``[N/A]``) yields no loaded
+    samples: the statistics then answer ``None``/unknown rather than
+    fabricating a clamp from a parked card.
+    """
+    if not any(len(line.split(",")) >= 7 for line in lines):
+        return lines
+    loaded: list[str] = []
+    for line in lines:
+        parts = line.split(",")
+        if len(parts) < 7:
+            continue
+        raw = parts[6].strip()
+        if _INT_RE.match(raw) and int(raw) >= _LOADED_UTIL_PCT:
+            loaded.append(line)
+    return loaded
+
+
 def _working_lines(lines: list[str], floor_pct: int = _DEFAULT_FLOOR_PCT) -> list[str]:
-    """Drop the cold head ONCE, for every window statistic over this sample file.
+    """Loaded samples only, cold head dropped ONCE, for every window statistic.
 
     The sampler truncates the file when the bench spawns and starts sampling
     immediately, while the card is still parking at its idle clock (see
@@ -86,6 +124,7 @@ def _working_lines(lines: list[str], floor_pct: int = _DEFAULT_FLOOR_PCT) -> lis
     finding, not a head to trim), as is one that touches the floor only on its
     last usable sample (no working stretch follows it).
     """
+    lines = _loaded_lines(lines)
     pcts = [_sm_pct(line) for line in lines]
     start = next((i for i, v in enumerate(pcts) if v is not None and v >= floor_pct), None)
     if start is None or start == 0:
