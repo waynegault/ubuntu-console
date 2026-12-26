@@ -51,7 +51,8 @@
 #   autotune-resume.sh --help | --version
 #
 # EXIT CODES
-#   exit 0 = nothing to do, the campaign finished, or it continues (a restart armed)
+#   exit 0 = nothing to do, the campaign finished, or it continues (a restart armed);
+#            for --ensure-armed, a busy instance lock is also 0 (campaign moving)
 #   exit 1 = a plan exists but nothing in it is runnable, or the entry point is missing
 #   exit 2 = a bad argument
 #   exit 3 = the chunk stopped for the ADAPTER with the budget unspent (propagated)
@@ -60,7 +61,13 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 41
+# Module Version: 42
+#   v42 (2026-12-26): --ensure-armed on a busy instance lock is rc 0:
+#     the holder IS the campaign moving, so the keeper unit must not
+#     read failed for expected state (audit batch A).  Run/--plan keep
+#     the named EXIT_PAUSED refusal; flock missing/unopenable still
+#     pauses every mode.  The keeper README's installed claim is
+#     corrected in the same change (timer not enabled on the ASUS).
 #   v41 (2026-12-23): P1 locking.  Mutating modes (--plan, run,
 #     --ensure-armed) serialise on a non-blocking flock
 #     ("$STATE_DIR/autotune-resume.lock") with a named refusal
@@ -297,6 +304,8 @@ EXIT_ADAPTER=3 # the chunk stalled with the cycle budget UNSPENT: a person looks
 # so (SC2034).  The VALUE still matters: it is what the chunk returns, and the Module Version note
 # above records it.  EXIT_PAUSED keeps that value for the paths that genuinely stop.
 EXIT_PAUSED=4  # the campaign PAUSED: the cap, a CI job that will not drain, or an unwritable plan
+LOCK_BUSY=5    # INTERNAL only, never an exit code: acquire_resume_lock found a live holder;
+               # main() translates it per mode (keeper 0, run/--plan EXIT_PAUSED)
 # The CHUNK exit 4 is the cycle-budget halt (autotune-rows.sh owns that code): the one
 # non-zero exit that means "this boot spent its measuring budget" rather than "this boot
 # could not start".  See the no-progress guard in continue_after.
@@ -1439,6 +1448,7 @@ RESUME_LOCK_FD=""
 # the lock also covers an orphaned chunk until it exits.  --status stays
 # unlocked: reading state must never queue behind a campaign.
 acquire_resume_lock() {
+    local _mode="${1:-}"
     mkdir -p "$STATE_DIR" || return "$EXIT_PAUSED"
     if ! command -v flock >/dev/null 2>&1; then
         printf 'REFUSING: flock is unavailable — not running autotune-resume unlocked\n'
@@ -1449,20 +1459,41 @@ acquire_resume_lock() {
         return "$EXIT_PAUSED"
     fi
     if ! flock -n "$RESUME_LOCK_FD"; then
-        printf 'REFUSING: another autotune-resume holds %s/autotune-resume.lock\n' "$STATE_DIR"
-        printf '  it owns the plan/claim/arm decisions until it exits — nothing was touched\n'
-        return "$EXIT_PAUSED"
+        # The keeper gets no REFUSING line: for it a live holder is the
+        # campaign already moving, and main() names that as a no-op.
+        if [[ "$_mode" != "keeper" ]]; then
+            printf 'REFUSING: another autotune-resume holds %s/autotune-resume.lock\n' "$STATE_DIR"
+            printf '  it owns the plan/claim/arm decisions until it exits — nothing was touched\n'
+        fi
+        return "$LOCK_BUSY"
     fi
     return 0
 }
 
 # Argument parsing only; the default action is the unit's ExecStart.
 main() {
+    local _lock_rc=0
     case "${1:-}" in
-        --plan)    acquire_resume_lock || return $?; reset_restart_count; write_plan ;;
+        --plan)
+            acquire_resume_lock || _lock_rc=$?
+            if (( _lock_rc == LOCK_BUSY )); then return "$EXIT_PAUSED"; fi
+            (( _lock_rc == 0 )) || return "$_lock_rc"
+            reset_restart_count; write_plan ;;
         --status)  show_status ;;
-        --ensure-armed) acquire_resume_lock || return $?; ensure_armed ;;
-        "")        acquire_resume_lock || return $?; run_plan ;;
+        --ensure-armed)
+            acquire_resume_lock keeper || _lock_rc=$?
+            if (( _lock_rc == LOCK_BUSY )); then
+                printf 'keeper: another autotune-resume holds the instance lock - '
+                printf 'the campaign is already moving, nothing to do\n'
+                return 0
+            fi
+            (( _lock_rc == 0 )) || return "$_lock_rc"
+            ensure_armed ;;
+        "")
+            acquire_resume_lock || _lock_rc=$?
+            if (( _lock_rc == LOCK_BUSY )); then return "$EXIT_PAUSED"; fi
+            (( _lock_rc == 0 )) || return "$_lock_rc"
+            run_plan ;;
         --help|-h) usage; return 0 ;;
         --version|-V) printf 'autotune-resume %s\n' "$VERSION"; return 0 ;;
         *) printf 'ERROR: unknown argument: %s\n' "$1"; usage; return "$EXIT_USAGE" ;;

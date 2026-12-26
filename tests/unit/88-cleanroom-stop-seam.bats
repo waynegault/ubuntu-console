@@ -865,3 +865,50 @@ STUB
     grep -q "start llama-watchdog.timer" "$TRACE_LOG" \
         || { echo "watchdogs never released after failed health:"; cat "$TRACE_LOG"; return 1; }
 }
+
+
+@test "restore: an invalid health timeout falls back to 240s and the report agrees" {
+    # v11 raised the default 90 -> 240 but left the invalid-value fallback
+    # at 90, while the failure message echoed the raw invalid value: the
+    # wait and its own report disagreed.  sleep is stubbed to advance
+    # SECONDS by 100 per call, so the bound actually waited is countable
+    # in curl probes without waiting it out: a 90s fallback stops after
+    # 2 probes, the 240s fallback needs at least 3.
+    export PROBE_LOG="$BATS_TEST_TMPDIR/health-probes.log"
+    : > "$PROBE_LOG"
+    run env TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S=banana bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() {
+            if [[ "$2" == "cat" ]]; then
+                printf "ExecStart=/bin/llama-server --port 18081\n"
+            fi
+            return 0
+        }
+        curl() { printf "probe\n" >> "$PROBE_LOG"; return 1; }
+        sleep() { SECONDS=$(( SECONDS + 100 )); }
+        printf "resolved=%s\n" "$(_tac_cleanroom_restore_health_timeout)"
+        _tac_cleanroom_tenant_health_report llama-cuda-llama32-3b-chat.service
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ] || { echo "report rc=$status: $output"; return 1; }
+    [[ "$output" == *"resolved=240"* ]] \
+        || { echo "invalid timeout did not resolve to 240: $output"; return 1; }
+    [[ "$output" == *"did not pass health within 240s"* ]] \
+        || { echo "report does not name the waited bound: $output"; return 1; }
+    [[ "$output" != *"banana"* ]] \
+        || { echo "report echoes the invalid value: $output"; return 1; }
+    local probes
+    probes=$(wc -l < "$PROBE_LOG")
+    [ "$probes" -ge 3 ] \
+        || { echo "only $probes probes: the wait fell back short of 240s"; return 1; }
+    # Valid values still tune the bound; unset is the same 240 default.
+    run bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S=7 _tac_cleanroom_restore_health_timeout
+        TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S=-5 _tac_cleanroom_restore_health_timeout
+        TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S=1.5 _tac_cleanroom_restore_health_timeout
+        unset TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S
+        _tac_cleanroom_restore_health_timeout
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'7\n240\n240\n240' ] || { echo "resolver matrix wrong: $output"; return 1; }
+}

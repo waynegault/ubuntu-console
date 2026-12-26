@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 245
+# Module Version: 246
+#   v246 (2026-12-26): __model_delete/__model_archive check
+#     __renumber_registry's rc before claiming success.  Both read
+#     `remaining=$(__renumber_registry ...)` and printed "Removed/
+#     Archived and renumbered" unconditionally, so a lock refusal or
+#     a failed rewrite left the row in place behind a success line
+#     and rc 0, with the file already deleted/moved.  A renumber
+#     failure now names itself, states the file side already
+#     happened, and returns 1 (audit batch A).
 #   v245 (2026-12-26): `model list` EVAL/CONTRACT/NOTES layout. The one
 #     cryptic EVAL cell ("69% 9/13 1inv 1abs · c5/6", right-aligned so the
 #     % wandered row to row) splits into EVAL (" 69%  9/13 (1 inv, 1 abs)" —
@@ -7535,8 +7543,16 @@ function __model_delete() {
         fi
     fi
 
-    local remaining
-    remaining=$(__renumber_registry "$target")
+    local remaining _renum_rc=0
+    remaining=$(__renumber_registry "$target") || _renum_rc=$?
+    if (( _renum_rc != 0 ))
+    then
+        __tac_info "Registry" \
+            "[RENUMBER FAILED (rc ${_renum_rc}) - the file is deleted but row " \
+            "#${target} was NOT removed; fix the registry by hand]" \
+            "$C_Error"
+        return 1
+    fi
     __tac_info "Registry" "[Removed and renumbered - ${remaining} models remain]" "$C_Success"
 }
 
@@ -7968,8 +7984,16 @@ function __model_archive() {
         __tac_info "File" "[NOT ON DISK - removing from registry only]" "$C_Warning"
     fi
 
-    local remaining
-    remaining=$(__renumber_registry "$target")
+    local remaining _renum_rc=0
+    remaining=$(__renumber_registry "$target") || _renum_rc=$?
+    if (( _renum_rc != 0 ))
+    then
+        __tac_info "Registry" \
+            "[RENUMBER FAILED (rc ${_renum_rc}) - the file is archived but row " \
+            "#${target} was NOT removed; fix the registry by hand]" \
+            "$C_Error"
+        return 1
+    fi
     __tac_info "Registry" "[Archived and renumbered - ${remaining} models remain]" "$C_Success"
 }
 

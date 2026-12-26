@@ -983,4 +983,30 @@ EOS
     [ "$(awk '{print $2}' "$TAC_RESUME_STATE_DIR/autotune-resume.indicative-streak")" -eq 2 ]
 }
 
+
+@test "autotune-resume: --ensure-armed on a busy instance lock is rc 0 (campaign moving)" {
+    # The keeper timer fires every 15 minutes; while a campaign instance
+    # holds the lock that is EXPECTED state, not a failure — the unit must
+    # not read failed for it.  Run/--plan keep the rc 4 refusal (case
+    # above); only the keeper stands down green, and it touches nothing.
+    printf 'one.gguf\n' > "$TAC_RESUME_PLAN"
+    { _row_state indicative 1 one.gguf 25.00 yes 25.00; } > "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/one.gguf"
+    local ready="$SANDBOX/keeper-lock-ready"
+    setsid flock -x "$TAC_RESUME_STATE_DIR/autotune-resume.lock" -c "touch '$ready'; sleep 30" &
+    local holder=$!
+    local i
+    for i in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.05; done
+    run "$SCRIPT" --ensure-armed 2>&1
+    local keeper_rc="$status" keeper_out="$output"
+    kill -- "-$holder" 2>/dev/null
+    [ "$keeper_rc" -eq 0 ] || { echo "keeper rc=$keeper_rc: $keeper_out"; return 1; }
+    [[ "$keeper_out" == *"keeper:"*"campaign is already moving"* ]] \
+        || { echo "keeper stand-down not named: $keeper_out"; return 1; }
+    [[ "$keeper_out" != *"REFUSING"* ]] \
+        || { echo "keeper still refuses like a mutating mode: $keeper_out"; return 1; }
+    [ "$(cat "$TAC_RESUME_PLAN")" = "one.gguf" ]
+    [ -z "$(ls "$TAC_RESUME_PLAN".claimed-* 2>/dev/null)" ]
+}
+
 # end of file

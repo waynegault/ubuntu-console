@@ -183,4 +183,48 @@ _snapshot() {
     [ "$output" = "OLD-BAK" ]
 }
 
+
+# _registry_snapshot — a snapshot carrying only .llm/models.conf, with a
+# live registry already in place, so the registry-restore branch is the
+# whole restore under test.
+_registry_snapshot() {
+    local stage="$SANDBOX/stage-registry"
+    rm -rf "$stage"
+    mkdir -p "$stage/.llm" "$(dirname "$LLM_REGISTRY")"
+    printf 'RESTORED-REGISTRY\n' > "$stage/.llm/models.conf"
+    printf 'ORIGINAL-REGISTRY\n' > "$LLM_REGISTRY"
+    ( cd "$stage" && zip -qr "$OC_BACKUPS/snapshot_reg.zip" .llm )
+}
+
+@test "oc-restore: registry restore is REFUSED when the 11a lock helper is not loaded" {
+    # A shell without 11a must not write the registry unlocked — the 11b
+    # writers refuse by name in that shell, and the restore now does too.
+    # The property: the live registry bytes survive, the refusal is named.
+    _registry_snapshot
+    unset -f __llm_registry_with_lock
+
+    run oc-restore <<< "y"
+
+    [[ "$output" == *"registry restore REFUSED"* ]] \
+        || { echo "unlocked refusal not named: $output"; return 1; }
+    [[ "$output" == *"not loaded"* && "$output" == *"models.conf left as it was"* ]] \
+        || { echo "refusal does not name the missing helper: $output"; return 1; }
+    run cat "$LLM_REGISTRY"
+    [ "$output" = "ORIGINAL-REGISTRY" ]
+}
+
+@test "oc-restore: registry restore still lands when the 11a lock helper is loaded" {
+    # The other direction: the refusal above must not break the normal
+    # locked restore env.sh provides.
+    _registry_snapshot
+    declare -F __llm_registry_with_lock >/dev/null
+
+    run oc-restore <<< "y"
+
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"registry restore REFUSED"* ]]
+    run cat "$LLM_REGISTRY"
+    [ "$output" = "RESTORED-REGISTRY" ]
+}
+
 # end of file

@@ -1167,3 +1167,43 @@ _hold_registry_lock() {
     [ "$real_rc" -eq 3 ] && [[ "$real_out" != *"scan-body-ran"* ]] \
         || { echo "real scan ran under a held lock: rc=$real_rc $real_out"; return 1; }
 }
+
+
+@test "model delete: a failed renumber is named and rc 1, never a success claim" {
+    # The file side already happened when the renumber runs, so its
+    # failure must not hide behind "Removed and renumbered" + rc 0 with
+    # the row still in the registry.
+    printf 'alpha-bytes\n' > "$LLAMA_MODEL_DIR/alpha.gguf"
+    export ACTIVE_LLM_FILE="$TMPDIR_BATS/active_llm"
+    export LLM_DEFAULT_FILE="$TMPDIR_BATS/default_llm"
+    __renumber_registry() { return 3; }
+
+    run __model_delete 1 <<< "y"
+
+    [ "$status" -eq 1 ] || { echo "delete rc=$status: $output"; return 1; }
+    [[ "$output" == *"RENUMBER FAILED (rc 3)"* && "$output" == *"was NOT removed"* ]] \
+        || { echo "renumber failure not named: $output"; return 1; }
+    [[ "$output" != *"Removed and renumbered"* ]] \
+        || { echo "success claimed over a failed renumber: $output"; return 1; }
+    [ ! -f "$LLAMA_MODEL_DIR/alpha.gguf" ]
+    grep -q '^1|Alpha|' "$LLM_REGISTRY"
+}
+
+@test "model archive: a failed renumber is named and rc 1, never a success claim" {
+    printf 'beta-bytes\n' > "$LLAMA_MODEL_DIR/beta.gguf"
+    export LLAMA_ARCHIVE_DIR="$TMPDIR_BATS/archived"
+    export ACTIVE_LLM_FILE="$TMPDIR_BATS/active_llm"
+    export LLM_DEFAULT_FILE="$TMPDIR_BATS/default_llm"
+    mkdir -p "$LLAMA_ARCHIVE_DIR"
+    __renumber_registry() { return 3; }
+
+    run __model_archive 2 <<< "y"
+
+    [ "$status" -eq 1 ] || { echo "archive rc=$status: $output"; return 1; }
+    [[ "$output" == *"RENUMBER FAILED (rc 3)"* && "$output" == *"was NOT removed"* ]] \
+        || { echo "renumber failure not named: $output"; return 1; }
+    [[ "$output" != *"Archived and renumbered"* ]] \
+        || { echo "success claimed over a failed renumber: $output"; return 1; }
+    [ -f "$LLAMA_ARCHIVE_DIR/beta.gguf" ]
+    grep -q '^2|Beta|' "$LLM_REGISTRY"
+}

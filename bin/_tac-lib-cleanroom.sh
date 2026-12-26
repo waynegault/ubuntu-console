@@ -6,7 +6,14 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-26): an invalid TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S
+#     falls back to 240, not the pre-v11 90, and the failure message
+#     prints the validated bound actually waited — v11 raised the
+#     default but left the invalid-value fallback at 90 while the
+#     report echoed the raw (invalid) value, so the wait and its
+#     own report disagreed.  One resolver now feeds both
+#     (audit batch A).
 #   v11 (2026-12-23): restore health wait defaults to 240s (was 90s).
 #     Measured 2026-12-23: the Qwen4-35B chat tenant needed ~110s to load
 #     after a bench stop, so the 90s bound released watchdogs against a
@@ -413,6 +420,17 @@ _tac_cleanroom_tenant_port() {
     fi
 }
 
+# _tac_cleanroom_restore_health_timeout — print the validated health-wait bound.
+# Unset or invalid (non-numeric, negative, fractional) means the 240s default:
+# a typo in the knob must not silently shorten the wait to a bound the report
+# then misstates.  The report reads this same resolver, so the seconds it
+# names are the seconds actually waited.
+_tac_cleanroom_restore_health_timeout() {
+    local _timeout="${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-240}"
+    [[ "$_timeout" =~ ^[0-9]+$ ]] || _timeout=240
+    printf '%s\n' "$_timeout"
+}
+
 # _tac_cleanroom_tenant_healthy <unit> — bounded wait for a restored tenant to serve.
 # A started unit is not a restored lane: llama-server reports active while still
 # loading, and that loading is exactly the GPU activity the watchdog mistook for a
@@ -421,8 +439,8 @@ _tac_cleanroom_tenant_port() {
 # TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S (default 240) so a tenant that never comes
 # up cannot hold the watchdogs down forever; the caller releases them either way.
 _tac_cleanroom_tenant_healthy() {
-    local _unit="$1" _port _timeout="${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-240}"
-    [[ "$_timeout" =~ ^[0-9]+$ ]] || _timeout=90
+    local _unit="$1" _port _timeout
+    _timeout="$(_tac_cleanroom_restore_health_timeout)"
     _port="$(_tac_cleanroom_tenant_port "$_unit")"
     local _deadline=$(( SECONDS + _timeout ))
     while :; do
@@ -447,12 +465,14 @@ _tac_cleanroom_tenant_healthy() {
 # permanently suspended watchdog is a worse outage than a lane the retry timer
 # and the watchdog itself can then work on.
 _tac_cleanroom_tenant_health_report() {
+    local _timeout
+    _timeout="$(_tac_cleanroom_restore_health_timeout)"
     if _tac_cleanroom_tenant_healthy "$1"; then
         _tac_cleanroom_msg "clean-room: tenant $1 healthy"
     else
         _tac_cleanroom_warn \
             "clean-room: tenant $1 did not pass health within" \
-            "${TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S:-240}s - releasing watchdogs anyway"
+            "${_timeout}s - releasing watchdogs anyway"
     fi
 }
 

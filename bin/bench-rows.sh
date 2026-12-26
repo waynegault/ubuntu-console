@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 26
+# Module Version: 27
+#   v27 (2026-12-26): a busy/unopenable resume-plan flock SKIPS the
+#     plan write/clear by name instead of proceeding unlocked.  v26
+#     waited 5s, swallowed the timeout, and wrote/cleared anyway —
+#     the exact interleaving the plan flock exists to prevent, so a
+#     concurrent resume could have its plan overwritten or cleared.
+#     The plan stays advisory (the sweep still runs); only the
+#     restart safety net is dropped, and now it says so.  The wait is
+#     BENCH_PLAN_LOCK_WAIT_S (default 5) so tests need not wait it out
+#     (audit batch A).
 #   v26 (2026-12-23): P1 locking.  The resume plan stores model FILE
 #     NAMES (row numbers resolved at write time), is written tmp+rename
 #     under a brief plan flock, and success clears it only when its
@@ -166,6 +175,8 @@ fi
 # Survive a restart: the plan is the gate bench-resume.sh --run claims after a boot.
 _state_dir="${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}"
 BENCH_RESUME_PLAN="${BENCH_RESUME_PLAN:-$_state_dir/bench-resume.rows}"
+_bench_plan_lock_wait="${BENCH_PLAN_LOCK_WAIT_S:-5}"
+[[ "$_bench_plan_lock_wait" =~ ^[0-9]+$ ]] || _bench_plan_lock_wait=5
 _bench_plan_content=""
 
 # _bench_plan_write <arg>... — record the sweep as a resume plan of model
@@ -198,8 +209,19 @@ _bench_plan_write() {
     }
     local _fd="" _tmp
     if command -v flock >/dev/null 2>&1 && exec {_fd}>>"${BENCH_RESUME_PLAN}.lock"; then
-        # swallow-ok: a busy plan lock means a resume is in flight; the plan write is advisory
-        flock -x -w 5 "$_fd" 2>/dev/null || true
+        if ! flock -x -w "$_bench_plan_lock_wait" "$_fd"; then
+            echo "bench-rows: resume plan lock busy after ${_bench_plan_lock_wait}s" \
+                "— skipping plan write (not writing unlocked); sweep is not resumable" >&2
+            # swallow-ok: closing the fd of a lock we never took
+            { exec {_fd}>&-; } 2>/dev/null || true
+            _bench_plan_content=""
+            return 0
+        fi
+    else
+        echo "bench-rows: cannot open resume plan lock ${BENCH_RESUME_PLAN}.lock" \
+            "— skipping plan write (not writing unlocked); sweep is not resumable" >&2
+        _bench_plan_content=""
+        return 0
     fi
     _tmp=$(mktemp "${BENCH_RESUME_PLAN}.tmp.XXXXXX") || _tmp=""
     if [[ -n "$_tmp" ]] && printf '%s\n' "${_resolved[@]}" > "$_tmp" \
@@ -227,8 +249,17 @@ _bench_plan_clear() {
     [[ -n "$_bench_plan_content" ]] || return 0
     local _fd=""
     if command -v flock >/dev/null 2>&1 && exec {_fd}>>"${BENCH_RESUME_PLAN}.lock"; then
-        # swallow-ok: a busy plan lock leaves the plan; the next resume re-runs or adopts it
-        flock -x -w 5 "$_fd" 2>/dev/null || true
+        if ! flock -x -w "$_bench_plan_lock_wait" "$_fd"; then
+            echo "bench-rows: resume plan lock busy after ${_bench_plan_lock_wait}s" \
+                "— skipping plan clear (not clearing unlocked); the plan is kept" >&2
+            # swallow-ok: closing the fd of a lock we never took
+            { exec {_fd}>&-; } 2>/dev/null || true
+            return 0
+        fi
+    else
+        echo "bench-rows: cannot open resume plan lock ${BENCH_RESUME_PLAN}.lock" \
+            "— skipping plan clear (not clearing unlocked); the plan is kept" >&2
+        return 0
     fi
     if [[ -f "$BENCH_RESUME_PLAN" && "$(cat "$BENCH_RESUME_PLAN")" == "$_bench_plan_content" ]]; then
         # swallow-ok: clearing an absent plan is the outcome sought; the bench already succeeded

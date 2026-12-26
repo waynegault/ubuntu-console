@@ -113,10 +113,18 @@ running (the campaign is moving; arming would cut it).
 keeper cannot resurrect it, and a running campaign's record is cleared at boot. Four
 re-arms per boot, then it stops with exit 4 and prints the manual command.
 
-**Exit codes.** 0 = nothing to do or a re-arm landed. 4 = the Task Scheduler could not be
-read, or the re-arm cap was reached — a person decides. A no-op run is exit 0 by design: a
-green unit means the keeper ran, not that it found a broken promise.
+**Exit codes.** 0 = nothing to do, a re-arm landed, or the instance lock was busy — a live
+holder is the campaign already moving, so the keeper stands down green rather than reading
+`failed` for expected state. 4 = the Task Scheduler could not be read, the re-arm cap was
+reached, or the lock could not be taken at all (`flock` missing/unopenable) — a person
+decides. A no-op run is exit 0 by design: a green unit means the keeper ran, not that it
+found a broken promise.
 
-**Install.** `ln -sfn …/autotune-resume-keeper.{service,timer} ~/.config/systemd/user/`,
-`daemon-reload`, `systemctl --user enable --now autotune-resume-keeper.timer`. Installed and
-enabled 2026-10-18 17:15, first real run `Result=success`, `keeper: no arm outstanding`.
+**Install (a deliberate owner decision — shipping this file enables nothing).**
+`ln -sfn …/autotune-resume-keeper.{service,timer} ~/.config/systemd/user/`, `daemon-reload`,
+`systemctl --user enable --now autotune-resume-keeper.timer`. An earlier revision of this
+file claimed that was done on 2026-10-18; checked on the ASUS 2026-12-26 it is **not** so:
+the keeper `.service` is linked into `~/.config/systemd/user/`, but the keeper `.timer` is
+not linked there, `systemctl --user is-enabled autotune-resume-keeper.timer` answers
+`not-found`, and the timer is inactive — the keeper is not running on that box. Enabling it
+stays Wayne's call, not a side effect of a code change.

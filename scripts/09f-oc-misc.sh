@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # --- Module: 09f-oc-misc ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-12-26): oc-restore REFUSES the registry restore when the
+#     11a lock helper is not loaded, exactly as the 11b writers refuse
+#     (rc 3 there): v18 fell through to an unlocked mv in that shell,
+#     which is the write the flock exists to prevent.  The refusal is
+#     named, models.conf is left as it was, and the rest of the
+#     restore proceeds (audit batch A).
 #   v18 (2026-12-23): oc-restore's registry mv takes the shared registry
 #     flock (11a) when the helper is loaded, so a restore cannot land in
 #     the middle of another writer's read->rewrite->mv and be silently
@@ -685,7 +691,9 @@ function oc-restore() {
                     "[registry restore REFUSED — registry lock not taken; models.conf left as it was]" "$C_Warning"
             fi
         else
-            mv "$tmp_restore/.llm/models.conf" "$LLM_REGISTRY"
+            __tac_info "State Rollback" \
+                "[registry restore REFUSED — registry lock helper (11a) is not loaded; " \
+                "models.conf left as it was, not written unlocked]" "$C_Warning"
         fi
     fi
     # Restore shell profile and standalone scripts if present

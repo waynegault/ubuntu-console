@@ -179,3 +179,56 @@ EOS
         return 1
     }
 }
+
+
+@test "bench-rows: a busy plan lock skips the plan write and clear by name, never unlocked" {
+    # bench-rows' plan helpers are extracted verbatim (the script runs a
+    # sweep on source, so it cannot be sourced) and driven against a REAL
+    # held flock.  A timeout must skip both mutations by name: writing or
+    # clearing unlocked is the interleaving the plan flock exists to stop.
+    printf 'delta.gguf\n' > "$BENCH_RESUME_PLAN"
+    local ready="$BATS_TEST_TMPDIR/bench-plan-lock-ready"
+    setsid flock -x "$BENCH_RESUME_PLAN.lock" -c "touch '$ready'; sleep 30" &
+    local holder=$!
+    local i
+    for i in $(seq 1 100); do [[ -e "$ready" ]] && break; sleep 0.05; done
+    run bash -c '
+        BENCH_RESUME_PLAN="$1"
+        LLM_REGISTRY="$2"
+        _bench_plan_lock_wait=0
+        _bench_plan_content="delta.gguf"
+        eval "$(awk "/^_bench_plan_write\(\)/,/^}/" "$3")"
+        eval "$(awk "/^_bench_plan_clear\(\)/,/^}/" "$3")"
+        _bench_plan_write zeta.gguf
+        printf "content-after-write=[%s]\n" "$_bench_plan_content"
+        _bench_plan_content="delta.gguf"
+        _bench_plan_clear
+    ' _ "$BENCH_RESUME_PLAN" "$BENCH_RESUME_REGISTRY" "$REPO_ROOT/bin/bench-rows.sh"
+    local busy_rc="$status" busy_out="$output"
+    kill -- "-$holder" 2>/dev/null
+    [ "$busy_rc" -eq 0 ] || { echo "busy-lock helpers rc=$busy_rc: $busy_out"; return 1; }
+    [[ "$busy_out" == *"skipping plan write (not writing unlocked)"* ]] \
+        || { echo "plan write skip not named: $busy_out"; return 1; }
+    [[ "$busy_out" == *"skipping plan clear (not clearing unlocked)"* ]] \
+        || { echo "plan clear skip not named: $busy_out"; return 1; }
+    [[ "$busy_out" == *"content-after-write=[]"* ]] \
+        || { echo "skipped write still claims resumable content: $busy_out"; return 1; }
+    # Neither mutation landed under the held lock.
+    [ "$(cat "$BENCH_RESUME_PLAN")" = "delta.gguf" ]
+    # The other direction, lock free: write lands, clear removes it.
+    run bash -c '
+        BENCH_RESUME_PLAN="$1"
+        LLM_REGISTRY="$2"
+        _bench_plan_lock_wait=0
+        _bench_plan_content=""
+        eval "$(awk "/^_bench_plan_write\(\)/,/^}/" "$3")"
+        eval "$(awk "/^_bench_plan_clear\(\)/,/^}/" "$3")"
+        _bench_plan_write zeta.gguf
+        printf "plan=[%s]\n" "$(cat "$BENCH_RESUME_PLAN")"
+        _bench_plan_clear
+        [[ -e "$BENCH_RESUME_PLAN" ]] && printf "plan-kept\n" || printf "plan-cleared\n"
+    ' _ "$BENCH_RESUME_PLAN" "$BENCH_RESUME_REGISTRY" "$REPO_ROOT/bin/bench-rows.sh"
+    [ "$status" -eq 0 ] || { echo "free-lock helpers rc=$status: $output"; return 1; }
+    [[ "$output" == *"plan=[zeta.gguf]"* && "$output" == *"plan-cleared"* ]] \
+        || { echo "free-lock write/clear broken: $output"; return 1; }
+}
