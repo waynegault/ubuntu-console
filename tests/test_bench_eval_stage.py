@@ -325,6 +325,13 @@ def test_model_list_states_the_active_directory_from_the_store(tmp_path: Path) -
     assert store.as_posix() not in below
     assert "fixture.gguf" not in below
     assert "PATH" not in lines[header_idx]
+    # NOTES sits beside MODEL and CONTRACT is its own column; the legend
+    # explains EVAL in plain words, not "multi-axis eval cell".
+    assert lines[header_idx].index("MODEL") < lines[header_idx].index("NOTES") < lines[header_idx].index("ENGINE")
+    assert "CONTRACT" in lines[header_idx]
+    assert "capability, not speed" in res.stdout
+    assert "multi-axis" not in res.stdout
+    assert "that check has never been run" in res.stdout
     # The machine-readable modes keep their own shape: --json carries the registry's own
     # relative "file" and no store path.
     res_json = _run(_source() + f'LLM_REGISTRY="{registry}"\nLLAMA_MODEL_DIR="{store}"\n' + "__model_list --json\n")
@@ -366,10 +373,27 @@ def test_model_list_eval_cell_formats_multi_axis_summary(tmp_path: Path) -> None
         + 'printf "M4=[%s]\\n" "$(__model_list_eval_cell missing.gguf)"\n'
     )
     assert res.returncode == 0, res.stderr
-    assert "M1=[77% 10/13]" in res.stdout
-    assert "M2=[69% 9/13 1inv 1abs · c5/6]" in res.stdout
-    assert "M3=[c5/6]" in res.stdout
+    assert "M1=[ 77% 10/13]" in res.stdout
+    assert "M2=[ 69%  9/13 (1 inv, 1 abs) · contract 5/6]" in res.stdout
+    assert "M3=[contract 5/6]" in res.stdout
     assert "M4=[-]" in res.stdout
+    # NOTES: traits stated by name/arch only; '-' when nothing is stated.
+    res_notes = _run(
+        _source()
+        + 'printf "N1=[%s]\\n" "$(__model_list_notes "Nemotron-120B-A12B" "x.gguf" nemotron_h_moe)"\n'
+        + 'printf "N2=[%s]\\n" "$(__model_list_notes "Qwen3 Coder Next" "x.gguf" qwen3next)"\n'
+        + 'printf "N3=[%s]\\n" "$(__model_list_notes "Muse-Glimmer-30B" "x.gguf" muse-glimmer)"\n'
+        + 'printf "N4=[%s]\\n" "$(__model_list_notes "Qwen-Image-2.1-Turbo" "x.gguf" qwen_image)"\n'
+        + 'printf "N5=[%s]\\n" "$(__model_list_notes "Vicuna 7B v1.5" "x.gguf" llama)"\n'
+        + 'printf "N6=[%s]\\n" "$(__model_list_notes "Qwen4-35B-A3B-abliterated" "x.gguf" qwen4exp)"\n'
+    )
+    assert res_notes.returncode == 0, res_notes.stderr
+    assert "N1=[MoE]" in res_notes.stdout
+    assert "N2=[coding]" in res_notes.stdout
+    assert "N3=[vision]" in res_notes.stdout
+    assert "N4=[image creator]" in res_notes.stdout
+    assert "N5=[-]" in res_notes.stdout
+    assert "N6=[abliterated, MoE]" in res_notes.stdout
 
 
 def test_model_info_formats_eval_axes_cleanly_and_independently(tmp_path: Path) -> None:

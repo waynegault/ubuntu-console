@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 244
+# Module Version: 245
+#   v245 (2026-12-26): `model list` EVAL/CONTRACT/NOTES layout. The one
+#     cryptic EVAL cell ("69% 9/13 1inv 1abs · c5/6", right-aligned so the
+#     % wandered row to row) splits into EVAL (" 69%  9/13 (1 inv, 1 abs)" —
+#     % and correct/total padded so they scan down the column) and its own
+#     CONTRACT column (passed/total); the legend explains both in plain
+#     words with a worked example instead of "multi-axis eval cell". A NOTES
+#     column beside MODEL names traits the row itself states (vision,
+#     coding, image creator, abliterated, MoE, instruct...) derived only
+#     from name/file/architecture — '-' when nothing is stated, never an
+#     invented capability. Display only; no serving/autotune change.
 #   v244 (2026-12-23): the verdict display knows thermal-limited
 #     (autotune v281) instead of reading it as unrated/untuned.
 #   v243 (2026-12-23): mem guard (RTX Spark shortlist item 1, the
@@ -3484,9 +3494,11 @@ function __model_list_eval_accuracy() {
 }
 
 # ---------------------------------------------------------------------------
-# __model_list_eval_cell <registry-file> — compact multi-axis capability cell
-# for `model list` (`<pct>% <ok>/<cases>[ <inv>inv][ <abs>abs] · c<pass>/<n>`),
-# or `-` when neither outcomes nor contract artefacts exist.
+# __model_list_eval_cell <registry-file> — capability cell for `model list`:
+# ` <pct>% <ok>/<cases>[(<inv> inv[, <abs> abs])][ · contract <pass>/<n>]`
+# (% and correct/total padded to fixed widths so they align down the column;
+# __model_list splits the contract part into its own column), or `-` when
+# neither outcomes nor contract artefacts exist.
 # @returns 0 always.
 # ---------------------------------------------------------------------------
 function __model_list_eval_cell() {
@@ -3509,17 +3521,31 @@ function __model_list_eval_cell() {
             if [[ "$_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
             then
                 local _pct
-                _pct=$(awk -v a="$_acc" 'BEGIN{printf "%d%%", a*100+0.5}')
+                _pct=$(awk -v a="$_acc" 'BEGIN{printf "%3d%%", a*100+0.5}')
                 if [[ "$_ok" =~ ^[0-9]+$ && "$_cases" =~ ^[0-9]+$ ]]
                 then
-                    _out_s="${_pct} ${_ok}/${_cases}"
+                    printf -v _out_s '%s %5s' "$_pct" "${_ok}/${_cases}"
                 else
                     _out_s="$_pct"
                 fi
-                [[ "$_inv" =~ ^[0-9]+$ ]] && (( _inv > 0 )) && _out_s+=" ${_inv}inv"
-                # echo/repetition sub-coded invalids (diagnostic; total unchanged)
-                [[ "${_inv_sub:-}" =~ ^[0-9]+$ ]] && (( _inv_sub > 0 )) && _out_s+="(${_inv_sub}echo)"
-                [[ "$_abs" =~ ^[0-9]+$ ]] && (( _abs > 0 )) && _out_s+=" ${_abs}abs"
+                # inv/abs are the exceptions, so they sit in parentheses after
+                # the score and only when above zero; echo/repetition is a
+                # sub-code of invalid (diagnostic; the invalid total stands).
+                local -a _flags=()
+                if [[ "$_inv" =~ ^[0-9]+$ ]] && (( _inv > 0 ))
+                then
+                    if [[ "${_inv_sub:-}" =~ ^[0-9]+$ ]] && (( _inv_sub > 0 ))
+                    then _flags+=("${_inv} inv incl. ${_inv_sub} echo")
+                    else _flags+=("${_inv} inv")
+                    fi
+                fi
+                [[ "$_abs" =~ ^[0-9]+$ ]] && (( _abs > 0 )) && _flags+=("${_abs} abs")
+                if (( ${#_flags[@]} > 0 ))
+                then
+                    local _flag_str
+                    printf -v _flag_str '%s, ' "${_flags[@]}"
+                    _out_s+=" (${_flag_str%, })"
+                fi
             fi
         fi
     fi
@@ -3540,7 +3566,7 @@ function __model_list_eval_cell() {
             IFS=$'\t' read -r _cp _cn <<< "$_con_row"
             if [[ "$_cp" =~ ^[0-9]+$ && "$_cn" =~ ^[0-9]+$ ]] && (( _cn > 0 ))
             then
-                _con_s="c${_cp}/${_cn}"
+                _con_s="contract ${_cp}/${_cn}"
             fi
         fi
     fi
@@ -3556,6 +3582,74 @@ function __model_list_eval_cell() {
     else
         printf '%s\n' "-"
     fi
+}
+
+
+# ---------------------------------------------------------------------------
+# __model_list_notes <name> <file> <arch> — traits the row itself states,
+# for the NOTES column beside MODEL: vision, image creator, coding,
+# embedding, reranker, abliterated, MoE, instruct, reasoning.  Derived ONLY
+# from the registry name/file/architecture (the vision arch list mirrors the
+# launcher's vision-like check); '-' when nothing is stated.  Absence of a
+# note is not a claim the model lacks the trait — nothing is invented.
+# @returns 0 always.
+# ---------------------------------------------------------------------------
+function __model_list_notes() {
+    local _hay="${1,,} ${2,,}" _arch="${3,,}"
+    local -a _notes=()
+    case "$_hay" in
+        *qwen-image*|*stable-diffusion*|*sdxl*|*flux*|*text-to-image*|*image-gen*)
+            _notes+=("image creator") ;;
+        *) ;;
+    esac
+    case "$_arch" in
+        qwen2vl|qwen2_vl|qwen25vl|qwen2.5vl|qwen3vl|qwen3_vl|qwen3vlmoe|inkling2|inkling2_loop|\
+        muse-glimmer|muse.glimmer|llava*|bakllava|minicpmv*|gemma3*|mllama*|pixtral*|idefics*|\
+        internvl*|glm4v*|molmo*|ovis*|smolvlm*)
+            _notes+=("vision") ;;
+        *)
+            case "$_hay" in
+                *-vl-*|*-vl.*|*_vl*|*vision*|*llava*|*minicpmv*) _notes+=("vision") ;;
+                *) ;;
+            esac ;;
+    esac
+    case "$_hay" in
+        *coder*|*coding*|*-code-*|*code-*) _notes+=("coding") ;;
+        *) ;;
+    esac
+    case "$_hay" in
+        *embed*) _notes+=("embedding") ;;
+        *) ;;
+    esac
+    case "$_hay" in
+        *rerank*) _notes+=("reranker") ;;
+        *) ;;
+    esac
+    case "$_hay" in
+        *abliterated*|*uncensored*) _notes+=("abliterated") ;;
+        *) ;;
+    esac
+    # MoE: the arch says so, or the name carries the total/active pair
+    # (35B-A3B = 35B total, 3B active — the mixture-of-experts naming).
+    if [[ "$_arch" == *moe* || "$_hay" =~ [0-9]b-a[0-9]+b ]]
+    then _notes+=("MoE")
+    fi
+    case "$_hay" in
+        *instruct*) _notes+=("instruct") ;;
+        *) ;;
+    esac
+    case "$_hay" in
+        *thinking*|*reasoning*) _notes+=("reasoning") ;;
+        *) ;;
+    esac
+    if (( ${#_notes[@]} == 0 ))
+    then
+        printf '%s\n' "-"
+        return 0
+    fi
+    local _joined
+    printf -v _joined '%s, ' "${_notes[@]:0:3}"
+    printf '%s\n' "${_joined%, }"
 }
 
 # ---------------------------------------------------------------------------
@@ -3667,13 +3761,15 @@ function __model_list() {
     # stays in --json, --plain and `model info N`.
     local -a _r_mark=() _r_num=() _r_name=() _r_size=() _r_tps=() _r_verd=()
     local -a _r_ctx=() _r_gguf=() _r_tuned=() _r_off=() _r_quant=() _r_eval=() _r_color=() _r_engine=()
-    local _w_name=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3 _w_quant=5 _w_eval=4 _w_engine=6
+    local -a _r_contract=() _r_notes=()
+    local _w_name=5 _w_notes=5 _w_size=4 _w_tps=5 _w_verd=7 _w_ctx=3 _w_gguf=4 _w_tuned=5 _w_off=3
+    local _w_quant=5 _w_eval=4 _w_contract=8 _w_engine=6
 
     # Fields this view reads, then the ones it binds for position only (underscored, so
     # SC2034 stays quiet and a reader can see which columns this table does not show).
     # `file` is read, not skipped: it is the store-relative name the header's path resolves.
-    local num name file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
-    while IFS='|' read -r num name file size quant_cache _arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
+    local num name file size quant_cache arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
+    while IFS='|' read -r num name file size quant_cache arch gpu_layers gguf_ctx ctx _threads _batch _ubatch _parallel _fit_target_mb _backend _mmap_mode _flash_attn tps autotuned is_default in_vram _prefill_tps _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill _spec_type _spec_draft_model _spec_draft_n_max _spec_draft_ngl _spec_draft_device _spec_accept_len _workload _ttft_ms _bench_ctx _bench_max_chunks _bench_avg_prompt_tokens _repeat_penalty _repeat_last_n _meas_load _meas_n _meas_spread meas_drift _meas_state _ctx_policy
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         local marker="  "
@@ -3740,16 +3836,33 @@ function __model_list() {
         then
             _quant_disp="${quant_cache%%/*} · ${quant_cache#*/}"
         fi
-        # EVAL is a compact multi-axis capability cell (outcomes accuracy + ok/cases
-        # + inv/abs flags, and contract pass ratio), '-' when never evaluated —
-        # a missing rating must not read as a zero.
-        local _eval_disp
-        _eval_disp=$(__model_list_eval_cell "$file")
-        [[ -n "$_eval_disp" ]] || _eval_disp="-"
+        # EVAL is capability, not speed: % correct on held-out questions, then
+        # correct/total, with inv/abs exceptions in parentheses.  CONTRACT
+        # (instruction-following probes passed/total) is its own column so
+        # both fractions align down the table instead of trailing a cell of
+        # varying length.  '-' in either = that check was never run; a
+        # missing rating must not read as a zero.
+        local _eval_full _eval_disp _contract_disp
+        _eval_full=$(__model_list_eval_cell "$file")
+        case "$_eval_full" in
+            *" · contract "*)
+                _eval_disp="${_eval_full%% · contract *}"
+                _contract_disp="${_eval_full##* · contract }" ;;
+            "contract "*)
+                _eval_disp="-"
+                _contract_disp="${_eval_full#contract }" ;;
+            *)
+                _eval_disp="${_eval_full:--}"
+                _contract_disp="-" ;;
+        esac
+        local _notes_disp
+        _notes_disp=$(__model_list_notes "$name" "$file" "$arch")
+        [[ -n "$_notes_disp" ]] || _notes_disp="-"
         _r_mark+=("$marker"); _r_num+=("$num"); _r_name+=("$name")
         _r_size+=("$size"); _r_tps+=("$_tps_disp"); _r_verd+=("$_verdict_disp")
         _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
         _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp"); _r_eval+=("$_eval_disp")
+        _r_contract+=("$_contract_disp"); _r_notes+=("$_notes_disp")
         local _engine_disp="llama"
         __model_is_basalt_row "$_backend" "$file" && _engine_disp="basalt"
         _r_engine+=("$_engine_disp")
@@ -3764,15 +3877,18 @@ function __model_list() {
         (( ${#_offload_disp} > _w_off )) && _w_off=${#_offload_disp}
         (( ${#_quant_disp} > _w_quant )) && _w_quant=${#_quant_disp}
         (( ${#_eval_disp} > _w_eval )) && _w_eval=${#_eval_disp}
+        (( ${#_contract_disp} > _w_contract )) && _w_contract=${#_contract_disp}
+        (( ${#_notes_disp} > _w_notes )) && _w_notes=${#_notes_disp}
         (( ${#_engine_disp} > _w_engine )) && _w_engine=${#_engine_disp}
     done < "$LLM_REGISTRY"
 
     local _col_spec _list_rule _rule_w _line
-    _col_spec="%s%2s  %-${_w_name}s  %-${_w_engine}s  %${_w_size}s  %${_w_tps}s"
-    _col_spec+="  %-${_w_verd}s  %${_w_eval}s  %${_w_ctx}s  %${_w_gguf}s"
+    _col_spec="%s%2s  %-${_w_name}s  %-${_w_notes}s  %-${_w_engine}s  %${_w_size}s  %${_w_tps}s"
+    _col_spec+="  %-${_w_verd}s  %-${_w_eval}s  %${_w_contract}s  %${_w_ctx}s  %${_w_gguf}s"
     _col_spec+="  %-${_w_tuned}s  %${_w_off}s  %-${_w_quant}s"
-    _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_engine + 2 + _w_size + 2 + _w_tps + 2 + _w_verd \
-        + 2 + _w_eval + 2 + _w_ctx + 2 + _w_gguf + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
+    _rule_w=$(( 2 + 2 + 2 + _w_name + 2 + _w_notes + 2 + _w_engine + 2 + _w_size + 2 + _w_tps \
+        + 2 + _w_verd + 2 + _w_eval + 2 + _w_contract + 2 + _w_ctx + 2 + _w_gguf \
+        + 2 + _w_tuned + 2 + _w_off + 2 + _w_quant ))
     printf -v _list_rule '%*s' "$_rule_w" ''
     _list_rule="${_list_rule// /${BOX_SL}}"
 
@@ -3782,15 +3898,16 @@ function __model_list() {
     # be the one case this header cannot show.
     printf '\n%s  %s%s\n' "$C_Dim" "$LLAMA_MODEL_DIR" "$C_Reset"
     printf '%s' "$C_Dim"
-    printf -v _line "$_col_spec" "  " "#" "MODEL" "ENGINE" "SIZE" "TOK/S" \
-        "VERDICT" "EVAL" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
+    printf -v _line "$_col_spec" "  " "#" "MODEL" "NOTES" "ENGINE" "SIZE" "TOK/S" \
+        "VERDICT" "EVAL" "CONTRACT" "CTX" "GGUF" "TUNED" "GPU" "QUANT"
     printf '%s%s\n' "${_line%"${_line##*[! ]}"}" "$C_Reset"
     printf '%s%s%s\n' "$C_Dim" "$_list_rule" "$C_Reset"
     local _i _line
     for _i in "${!_r_num[@]}"
     do
-        printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" "${_r_engine[$_i]}" \
-            "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_eval[$_i]}" "${_r_ctx[$_i]}" \
+        printf -v _line "$_col_spec" "${_r_mark[$_i]}" "${_r_num[$_i]}" "${_r_name[$_i]}" "${_r_notes[$_i]}" \
+            "${_r_engine[$_i]}" "${_r_size[$_i]}" "${_r_tps[$_i]}" "${_r_verd[$_i]}" "${_r_eval[$_i]}" \
+            "${_r_contract[$_i]}" "${_r_ctx[$_i]}" \
             "${_r_gguf[$_i]}" "${_r_tuned[$_i]}" "${_r_off[$_i]}" "${_r_quant[$_i]}"
         printf '%s%s%s\n' "${_r_color[$_i]}" "${_line%"${_line##*[! ]}"}" "$C_Reset"
     done
@@ -3801,9 +3918,16 @@ function __model_list() {
         "VERDICT  whether that speed can be trusted: certified = it repeats on a quiet box;"
         "         indicative = a check failed, so treat it as a best effort (the failed check"
         "         is named, e.g. \"drift 59.2%\"); untuned = autotune has never run."
-        "EVAL     multi-axis eval cell: held-out accuracy ok/cases (with inv/abs flags"
-        "         when >0) and contract ratio c pass/probes; '-' = never evaluated."
-        "         'model info N' breaks out perf; 'model report' is the fleet view."
+        "NOTES    traits the row itself states (vision, coding, image creator, MoE ="
+        "         mixture-of-experts, abliterated, instruct), read from its name and"
+        "         architecture only; '-' = nothing stated, not proof it cannot."
+        "EVAL     capability, not speed: % correct on held-out questions, then"
+        "         correct/total. E.g. \" 69%  9/13 (1 inv, 1 abs)\" = 9 of 13 right,"
+        "         1 invalid/unusable answer, 1 abstention; inv/abs shown only if > 0."
+        "CONTRACT instruction-following probes passed/total, e.g. \"5/6\"."
+        "         '-' in EVAL or CONTRACT = that check has never been run on the row."
+        "         'model info N' = one model in detail, incl. perf;"
+        "         'model report' = all rows compared side by side."
         "CTX      the context window this row runs at; for a tuned row, the window autotune certified."
         "GGUF     the most context this file supports, estimated from its own metadata."
         "TUNED    yes = autotune has run for this row; no = never autotuned."
