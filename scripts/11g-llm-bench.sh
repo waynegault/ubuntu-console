@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 27
+# Module Version: 28
+#   v26 (2026-12-26): the eval note var is `_eval_notes`, not `_notes`.  Sharing a name with
+#     the global `b_notes` ARRAY made ShellCheck read the family as an array
+#     (SC2178/SC2128/SC2179) and at runtime made `${_notes:+$_notes; }` count only the
+#     array, so the "perf verdict: clamped/thermal-limited" lead-in vanished from the eval
+#     TSV's notes column — measured in eval_20261226_011054.tsv and reddening the suite case
+#     "shellcheck: companion scripts".
 #   v27 (2026-12-23): honest clock verdicts, quality and perf separate.
 #     The 60% floor is NOT lowered.  Below it, pre-registered criteria
 #     decide: sustained SW thermal 0x20 (>=50% of loaded samples) with a
@@ -1512,7 +1518,7 @@ function __bench_unclamp() {
 # phase is named in the TSV notes column and never aborts the sweep.
 # The phases are separate functions (each well under the §18.3 100-line bar) and
 # share this frame's locals through dynamic scope — _eval_root, _run_dir, _safe,
-# _log, _py, _base, _url, _req_timeout, _served, _notes and the b_* row arrays —
+# _log, _py, _base, _url, _req_timeout, _served, _eval_notes and the b_* row arrays —
 # the same convention the other __bench_* helpers above use.
 function __bench_eval_row() {
     local _i="$1"
@@ -1536,14 +1542,19 @@ function __bench_eval_row() {
     local _url="$_base/v1/chat/completions"
     local _req_timeout="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
     [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
-    local _notes=""
+    # `_eval_notes` must not share a name with the global `b_notes` ARRAY: ShellCheck reads the
+    # family as one variable (SC2178/SC2128/SC2179) and at runtime `${_eval_notes:+$_eval_notes; }`
+    # then counts only the array — the "perf verdict" lead-in vanished from the eval TSV
+    # (" (profile skipped…", measured 2026-12-26 in eval_20261226_011054.tsv).  Distinct
+    # name, plain string, shared with the phase helpers through dynamic scope as before.
+    local _eval_notes=""
     # v184: __bench_run_single_model sets LLM_BENCH_SKIP_PERF when its own read
     # of the still-running clock sampler saw a clamp — name the skip in the TSV
     # so an absent perf profile is explained rather than looking like a failure.
     [[ "${LLM_BENCH_SKIP_PERF:-0}" == "1" ]] &&
-        _notes="${_notes:+$_notes; }perf verdict: clamped/thermal-limited"
-        _notes+=" (profile skipped, not comparable to unclamped);"
-        _notes+=" quality verdict: outcomes/contract judged separately"
+        _eval_notes="${_eval_notes:+$_eval_notes; }perf verdict: clamped/thermal-limited"
+        _eval_notes+=" (profile skipped, not comparable to unclamped);"
+        _eval_notes+=" quality verdict: outcomes/contract judged separately"
 
     # The id the served endpoint reports is the identity the outcomes artefact
     # records, and the one llm_selection_report.py joins on (basename-normalised
@@ -1559,9 +1570,9 @@ function __bench_eval_row() {
     _served=$(jq -r '.data[0].id // empty' <<< "$_models" 2>>"$_log") || _served=""
     if [[ -z "$_served" ]]
     then
-        _notes="${_notes:+$_notes; }eval skipped: /v1/models unanswered"
-        _notes+=" (served identity unverified)"
-        __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+        _eval_notes="${_eval_notes:+$_eval_notes; }eval skipped: /v1/models unanswered"
+        _eval_notes+=" (served identity unverified)"
+        __tac_info "Bench" "[eval #${_num}: ${_eval_notes}]" "$C_Warning"
         return 0
     fi
 
@@ -1576,8 +1587,9 @@ function __bench_eval_row() {
     if [[ "$_served_base" == *.gguf && "$_served_base" != "$_file_base" \
         && "$_served" != *"$_file_base"* ]]
     then
-        _notes="${_notes:+$_notes; }served-model mismatch ('${_served}' vs '${_file##*/}') — eval skipped"
-        __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+        _eval_notes="${_eval_notes:+$_eval_notes; }served-model mismatch"
+        _eval_notes+=" ('${_served}' vs '${_file##*/}') — eval skipped"
+        __tac_info "Bench" "[eval #${_num}: ${_eval_notes}]" "$C_Warning"
         return 0
     fi
 
@@ -1586,7 +1598,7 @@ function __bench_eval_row() {
     __bench_eval_contract "$_i"
     __bench_eval_summary
 
-    (( ${#_notes} > 0 )) && __tac_info "Bench" "[eval #${_num}: ${_notes}]" "$C_Warning"
+    (( ${#_eval_notes} > 0 )) && __tac_info "Bench" "[eval #${_num}: ${_eval_notes}]" "$C_Warning"
     return 0
 }
 
@@ -1631,7 +1643,7 @@ function __bench_eval_perf() {
         # swallow-ok: the per-run copy is the artefact of record; latest/ is a convenience
         cp "$_perf_json" "$_eval_root/latest/${_safe}.perf.json" 2>/dev/null || true
     else
-        _notes="${_notes:+$_notes; }perf failed (rc=${_perf_rc})"
+        _eval_notes="${_eval_notes:+$_eval_notes; }perf failed (rc=${_perf_rc})"
     fi
     return 0
 }
@@ -1664,7 +1676,7 @@ function __bench_eval_outcomes() {
         # swallow-ok: the outcomes/ copy feeds llm_selection_report.py; the per-run artefact is already saved
         cp "$_out_json" "${LLM_STATE_DIR}/outcomes/${_safe}.json" 2>/dev/null || true
     else
-        _notes="${_notes:+$_notes; }outcomes failed (rc=${_out_rc}); latest/ not updated"
+        _eval_notes="${_eval_notes:+$_eval_notes; }outcomes failed (rc=${_out_rc}); latest/ not updated"
     fi
     return 0
 }
@@ -1723,12 +1735,12 @@ function __bench_eval_contract() {
             (( _checker_rc <= 1 )) || _con_bad=1
             _con_files+=("$_checker_out")
         else
-            _notes="${_notes:+$_notes; }contract-${_work}: no responses"
+            _eval_notes="${_eval_notes:+$_eval_notes; }contract-${_work}: no responses"
         fi
     done
     if (( ${#_con_files[@]} == 0 ))
     then
-        _notes="${_notes:+$_notes; }contract produced no verdicts"
+        _eval_notes="${_eval_notes:+$_eval_notes; }contract produced no verdicts"
         return 0
     fi
     local _con_json="$_run_dir/${_safe}.contract.json" _merge_rc=0
@@ -1758,8 +1770,8 @@ PYEOF
         # swallow-ok: latest/ is a convenience copy; the per-run artefact is the record
         cp "$_con_json" "$_eval_root/latest/${_safe}.contract.json" 2>/dev/null || true
     else
-        _notes="${_notes:+$_notes; }contract partial"
-        _notes+=" (${#_con_files[@]}/2 workloads, merge rc=${_merge_rc}); latest/ not updated"
+        _eval_notes="${_eval_notes:+$_eval_notes; }contract partial"
+        _eval_notes+=" (${#_con_files[@]}/2 workloads, merge rc=${_merge_rc}); latest/ not updated"
     fi
     return 0
 }
@@ -1809,7 +1821,7 @@ PYEOF
 )
     [[ -n "$_eval_fields" ]] || _eval_fields=$'\t\t\t\t\t\t\t\t'
     local _eval_line
-    printf -v _eval_line '%s\t%s\t%s\t%s\t%s' "$_num" "$_name" "$_file" "$_eval_fields" "$_notes"
+    printf -v _eval_line '%s\t%s\t%s\t%s\t%s' "$_num" "$_name" "$_file" "$_eval_fields" "$_eval_notes"
     # swallow-ok: the TSV is the run's summary; a failed append loses a line, not the artefacts
     printf '%s\n' "$_eval_line" >> "$_bench_eval_tsv" 2>/dev/null || true
     return 0
