@@ -1,5 +1,10 @@
 #!/usr/bin/env bats
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-26): the model-scan case pins __LLAMA_DRIVE_MOUNTED, which 01-constants
+#     computes ONCE at source time — with the load-time store present it stayed 1, the
+#     "store does not exist" guard was skipped and the scan refused on a missing lock dir
+#     (rc 3 against an asserted 1).  Falsified: forcing 1 on the v6 case reds it at the
+#     same line, and the pinned case passes under both.
 #   v6 (2026-12-25): the two llm-guard cases stub __llm_basalt_lane_loaded and __test_port.
 #     __require_llm accepts a loaded Basalt pack, LLM_PORT, OR the production service lane,
 #     so pinning LLM_PORT alone let a live 18091 answer and both cases reddened on the box
@@ -1999,9 +2004,19 @@ EOF
     # (env execs a binary; a child bash does not inherit the function).  So the case pins the
     # three variables in THIS shell and restores them afterwards.
     local _saved_model_dir="${LLAMA_MODEL_DIR-}" _saved_registry="${LLM_REGISTRY-}" _saved_home="${HOME-}"
+    # __LLAMA_DRIVE_MOUNTED is computed ONCE, when 01-constants.sh is sourced, from the store
+    # that existed then — so pinning LLAMA_MODEL_DIR afterwards cannot change it.  Where the
+    # load-time store existed the flag stays 1, the "store does not exist" guard is skipped,
+    # and the scan proceeds to write the registry and refuses on a missing lock directory:
+    # rc 3 instead of the 1 this case asserts (measured nightly 2026-12-26 on d76a53a3 at
+    # tests/tactical-console.bats:2006, "models.conf.lock: No such file or directory").  Pin
+    # the flag itself, which is what the case is about: no model directory to scan.
+    local _saved_mounted="${__LLAMA_DRIVE_MOUNTED-}"
     export LLAMA_MODEL_DIR="$_nomodels" LLM_REGISTRY="$_nomodels/models.conf" HOME="$BATS_TEST_TMPDIR/fake-home"
+    __LLAMA_DRIVE_MOUNTED=0
     run model scan
     export LLAMA_MODEL_DIR="$_saved_model_dir" LLM_REGISTRY="$_saved_registry" HOME="$_saved_home"
+    __LLAMA_DRIVE_MOUNTED="${_saved_mounted:-0}"
     # Expected to fail with exit 1 when no models found
     [[ "$status" -eq 1 ]]
 }
