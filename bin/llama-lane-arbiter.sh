@@ -57,7 +57,11 @@
 #   llama-lane-arbiter.sh scope <unit>          print in-scope / out-of-scope
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-27): the /proc readers wrap their redirection in a group.  `cmd < file
+#     2>/dev/null` never suppressed an INPUT-redirect failure, so each vanished pid wrote
+#     an error into the journal (llama-lane-retry.service, one line per pid) while the
+#     swallow marker claimed empty was the answer.  Now it is.
 #   v2 (2026-12-22): --help/-h prints usage, exit 0 (was EX_USAGE 64).
 
 set -uo pipefail
@@ -86,15 +90,22 @@ _usage() {
     exit 64
 }
 
+# The three readers below wrap the redirection in a GROUP: `cmd < /proc/$1/x 2>/dev/null`
+# does NOT suppress the shell's own "No such file or directory" for an INPUT redirect, so
+# every pid that exited between the scan and the read wrote an error into the journal while
+# the marker claimed otherwise (measured 2026-12-27: llama-lane-retry.service logged one line
+# per vanished pid, e.g. "arbiter.sh: line 91: /proc/3962353/cmdline: No such file or
+# directory").  `{ cmd < file; } 2>/dev/null || return 0` silences it and keeps the documented
+# answer — empty — as a success.
 # _proc_cmdline — a pid's argv with NULs shown as spaces, so a match is readable in a report.
 # swallow-ok: a pid that exited between the scan and this read has no cmdline; empty is the answer, not an error
-_proc_cmdline() { tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null; }
+_proc_cmdline() { { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null || return 0; }
 # _proc_comm — a pid's short command name (the name ps and the cgroup would agree on).
 # swallow-ok: a vanished pid has no comm; the caller renders an unknown name rather than failing
-_proc_comm() { cat "/proc/$1/comm" 2>/dev/null; }
+_proc_comm() { { cat "/proc/$1/comm"; } 2>/dev/null || return 0; }
 # _proc_ppid — a pid's parent id, read from /proc/PID/status (no `ps` dependency).
 # swallow-ok: a vanished pid has no status; the chain simply ends at the last live hop
-_proc_ppid() { sed -n 's/^PPid:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null; }
+_proc_ppid() { { sed -n 's/^PPid:[[:space:]]*//p' "/proc/$1/status"; } 2>/dev/null || return 0; }
 
 # _chain <pid> — "pid(comm)<-pid(comm)<-..." up to six hops. The parent chain is what
 # turns a bare `systemctl` into the shell or agent that ran it.
