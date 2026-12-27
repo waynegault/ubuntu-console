@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 32
+# Module Version: 33
+#   v33 (2026-12-27): fix swallow-ok marker quality (4 orphan, 1 short) in bench helpers.
 #   v32 (2026-12-27): give outcomes/contract probes a 1024-token default
 #     (LLM_BENCH_OUTCOMES_MAX_TOKENS / LLM_BENCH_CONTRACT_MAX_TOKENS) so
 #     reasoning models are not starved into empty content at 256, and promote
@@ -979,7 +980,6 @@ function __model_bench() {
         if (( _bench_watchdog_was_active ))
         then
             # swallow-ok: best-effort watchdog restore during cleanup; timer absence is non-fatal
-            # swallow-ok: restoring watchdog timer during bench cleanup
         systemctl --user start "$bench_watchdog_timer" 2>/dev/null || true
             _bench_watchdog_was_active=0
         fi
@@ -1128,7 +1128,7 @@ function __model_bench() {
         return "$__bench_signal_rc"   # signalled during the gate wait: stop, do not enter clean-room
     fi
 
-    # swallow-ok: the probe's failure IS the answer: an inactive timer has nothing to stop
+    # The probe's failure IS the answer: an inactive timer has nothing to stop.
     __bench_watchdog_hold _bench_watchdog_was_active "$bench_watchdog_timer"
 
     # Hold the CUDA suspend marker under this parent bench PID for the whole sweep so
@@ -1552,11 +1552,10 @@ function __bench_row_attempt() {
         export __BENCH_EVAL_RUN_ID="${bench_run_id:-}"
         export __BENCH_EVAL_LOG_DIR="${bench_log_dir:-}"
         export __BENCH_EVAL_TSV="${_bench_eval_tsv:-}"
-        # swallow-ok: exporting function definitions into the runner shell; a
-        # failure leaves the eval stage off for the row, not the bench broken
+        # Exporting function definitions into the runner shell; a failure leaves the eval stage off.
         declare -fx __bench_eval_row __bench_eval_perf __bench_eval_outcomes \
             __bench_eval_contract __bench_eval_summary __bench_clock_level \
-            2>/dev/null || true  # swallow-ok: best-effort export
+            2>/dev/null || true  # swallow-ok: best-effort eval function export
         # The eval phases self-bound, but the row runner must outlive all of
         # them: budget = model timeout + perf + outcomes + contract probes.
         local _evor="${LLM_BENCH_OUTCOMES_REPEAT:-1}"
@@ -2125,7 +2124,7 @@ PYEOF
         printf "\n\n%s── [%s/%s] %s (%s) ──%s\n" "$C_Highlight" "$_prog_num" "$_prog_total" "${b_name[$i]}" "${b_size[$i]}" "$C_Reset"
 
         # Full VRAM cleanup BEFORE checking VRAM state
-        # swallow-ok: the VRAM clear is best-effort; the free-VRAM reading taken immediately after is what the run reports
+        # The VRAM clear is best-effort; the free-VRAM reading taken immediately after is what the run reports.
         __bench_clear_vram
 
         local _bench_safe_overrides=0

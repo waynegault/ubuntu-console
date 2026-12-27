@@ -44,7 +44,8 @@
 # and never touches a production unit.  See --selftest-* options at the foot of the file.
 #
 # AI INSTRUCTION: Increment Module Version on any change.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-27): remove orphan swallow-ok prefix above _unit_state scope branch.
 #   v6 (2026-12-10): recover unit-less Runner.Listener processes left frozen in state T
 #     (SIGSTOP) after a killed clean-room sweep, deferring whenever bin/heavy-job reports BUSY.
 #   v5 (2026-12-09): the USER scope recognises this box's hand-installed unit names too,
@@ -143,7 +144,7 @@ _enabled_runner_units() {
 # _unit_state <scope> <unit> — the word systemd answers for that unit in its own scope.
 _unit_state() {
     local scope="$1" unit="$2"
-    # swallow-ok: is-active exits 3 for inactive; its WORD is the answer, not the code
+    # is-active exits 3 for inactive; its WORD is the answer, not the code.
     if [[ "$scope" == system ]]; then
         # swallow-ok: is-active exits 3 for inactive; the WORD on stdout is the answer
         "$SYSTEMCTL" is-active "$unit" 2>/dev/null || true

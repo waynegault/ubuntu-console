@@ -97,7 +97,8 @@
 # this file.  Nothing about the schedule or the command has to move.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-27): expand short swallow-ok reason on log trim check to >=25 chars.
 #   v15 (2026-11-25): retire the commentcap and proofcap arms.  Both patchers are
 #   deleted, so the two -x tests could only ever report "nothing to do" and the arms
 #   were dead weight that read as working.  The read-path tolerance commentcap added
@@ -405,7 +406,8 @@ mkdir -p "$LOG_DIR"
 # Bound the log so an unattended loop cannot grow it without limit.  An unreadable
 # or absent log must not abort the guard, so the size test reads 0 lines and simply
 # skips the trim.
-if [ -f "$LOG" ] && [ "$(wc -l <"$LOG" 2>/dev/null || echo 0)" -gt 500 ]; then  # swallow-ok: no log yet on first run
+# swallow-ok: absent log reads 0 lines on first run and skips trimming
+if [ -f "$LOG" ] && [ "$(wc -l <"$LOG" 2>/dev/null || echo 0)" -gt 500 ]; then
   tail -n 200 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
 fi
 

@@ -316,11 +316,13 @@
 # unchanged by the change-set.  Hand-edited, not --update.
 # 2026-12-27: 10.4 48 -> 47 TIGHTENED by hand to the tree's measured
 # count (a baseline above the tree is a raised floor).
+# 2026-12-27 (v2): 8.1.8 280 -> 278 TIGHTENED by hand after moving two
+# long inline `# swallow-ok:` comments above their lines in bin/_tac-bin-lib.sh.
 4.2.4	26
 4.2.6	8
 4.3.6	31
 6.7	105
-8.1.8	280
+8.1.8	278
 9.5	123
 9.7	117
 10.4	47

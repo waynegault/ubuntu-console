@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 51
+# Module Version: 52
+#   v52 (2026-12-27): remove orphan swallow-ok prefix above guarded path resolution.
 #   v51 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v50 (2026-12-20): chunk-plan deferred rows (AUTOTUNE_DEFERRED_ROWS from
 #     bin/autotune-rows.sh) join the footer's remaining/resume-plan list,
@@ -793,8 +794,8 @@ __rab_footer() {
         # row bookkeeping still runs (the extraction contract in tests/unit/12).
         _resume_root="${_BATCH_ROOT:-}"
         if [[ -z "$_resume_root" ]]; then
-            # swallow-ok: a failed resolve leaves the printed path wrong, never the run; the
-            # caller is a human who can read the log's own name
+            # A failed resolve leaves the printed path wrong, never the run; the
+            # caller is a human who can read the log's own name.
             _resume_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || _resume_root=""
         fi
         echo "    bash ${_resume_root:-.}/bin/autotune-rows.sh ${REMAINING[*]}"

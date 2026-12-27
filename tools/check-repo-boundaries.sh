@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-27): add blank line after header so v2 changelog prose is not treated as a marker.
 #   v2 (2026-12-22): the ripgrep probe swallow is classified at its site (`# swallow-ok:`).
+
 set -euo pipefail
 
 # Guardrail: ubuntu-console should not contain investigator implementation code.

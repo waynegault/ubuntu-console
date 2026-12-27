@@ -9,7 +9,8 @@
 # SC2015 and SC1091 were listed but fire nowhere in this file and have been dropped.
 # --- Module: 09e-oc-health ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 39
+# Module Version: 40
+#   v40 (2026-12-27): remove stale orphan swallow-ok marker above systemctl show.
 #   v39 (2026-12-13): classify all 25 swallow sites and flatten multiline cache-refresh
 #     continuations into explicit conditional branches.
 #   v37 (2026-11-11): one canonical version line; the historical entries below
@@ -377,8 +378,7 @@ function __oc_timer_arming() {
         _total=$(( _total + 1 ))
         local _n
         _n=$(basename "$_u")
-        # swallow-ok: is-enabled exits non-zero for disabled/static/not-found; the
-        # failure IS the answer, and _state carries the classification either way.
+        # Historical note: is-enabled exits non-zero for disabled/static/not-found;
         # `show -p ... --value` rather than is-enabled/is-active: it exits 0 and writes
         # nothing to stderr for a unit systemd has never heard of, so this reads the state
         # with NO swallow at all. is-enabled would need `2>/dev/null || true` (two counted

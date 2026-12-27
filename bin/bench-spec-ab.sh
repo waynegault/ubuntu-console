@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-27): remove orphan swallow-ok prefix above ExecStart sed extraction.
 #   v14 (2026-12-26): each arm launch charges the CUDA cycle ledger
 #     (audit batch B).  The arms spawn the lane argv directly, never
 #     through 11e's __model_use_launch_server, so two CUDA contexts
@@ -160,7 +161,7 @@ _lane_argv() {
         _text="$(systemctl --user cat "$UNIT")" || return 1
     fi
     # The LAST ExecStart= wins: drop-ins apply in name order, so the tail is effective.
-    # swallow-ok: an absent ExecStart prints empty, and the caller refuses on empty
+    # An absent ExecStart prints empty, and the caller refuses on empty.
     _text="$(sed -n 's/^ExecStart=//p' <<< "$_text" | tail -1)"
     _text="${_text//%h/$HOME}"
     printf '%s' "$_text"

@@ -6,7 +6,8 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-27): remove 2 orphan swallow-ok prefixes above non-swallow statements.
 #   v12 (2026-12-26): an invalid TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S
 #     falls back to 240, not the pre-v11 90, and the failure message
 #     prints the validated bound actually waited — v11 raised the
@@ -400,7 +401,7 @@ _tac_cleanroom_enter() {
     fi
 
     if [[ "${AUTOTUNE_CLEAN_ROOM:-1}" == "1" ]]; then
-        # swallow-ok: an unsettled card is reported here AND stamped on the rows below, not hidden
+        # An unsettled card is reported here AND stamped on the rows below, not hidden.
         if ! _tac_cleanroom_drain_card; then
             _tac_cleanroom_note_unsettled_drain
         fi
@@ -676,7 +677,7 @@ _tac_measurement_window_enter() {
         _tac_cleanroom_msg "$_baseline_out"
     fi
     if (( _baseline_rc != 0 )); then
-        # swallow-ok: reason= is diagnostic detail only; refusal stands without it
+        # reason= is diagnostic detail only; refusal stands without it.
         _baseline_reason=$(sed -n 's/^reason=//p' <<< "$_baseline_out" | head -1)
         if (( _baseline_rc == 2 )); then
             _tac_cleanroom_warn \

@@ -2,7 +2,8 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 30
+# Module Version: 31
+#   v31 (2026-12-27): expand two short swallow-ok reasons on error-log appends to >=25 chars.
 #   v30 (2026-12-22): classified 7 silent swallows.
 #   v29 (2026-12-20): llama-cli/llama-server aliases are single-quoted over the
 #   persisted _llama_alias_tree, expanding at use — the two SC2139 suppressions
@@ -285,7 +286,7 @@ then
     # swallow-ok: an unreadable sync script yields empty hash, which the ${_sync_hash:-unknown} fallback and the mismatch check below handle
     _sync_hash=$(sha256sum "$OC_WORKSPACE/oc-llm-sync.sh" 2>/dev/null | cut -d' ' -f1)
     echo "$(date +"%Y-%m-%d %H:%M:%S") [SOURCE] oc-llm-sync.sh" \
-        "SHA256=${_sync_hash:-unknown}" >> "$ErrorLogPath" 2>/dev/null # swallow-ok: error log best-effort
+        "SHA256=${_sync_hash:-unknown}" >> "$ErrorLogPath" 2>/dev/null # swallow-ok: error log append is best-effort
     if [[ -f "$OC_ROOT/oc-llm-sync.sha256" ]]
     then
         _trusted_hash=$(< "$OC_ROOT/oc-llm-sync.sha256")
@@ -308,7 +309,7 @@ then
                     "${C_Warning}[Tactical Profile]${C_Reset}" \
                     "oc-llm-sync.sh failed to load (rc=$_sync_src_rc) — continuing"
                 echo "$(date +"%Y-%m-%d %H:%M:%S") [SOURCE-FAILED] oc-llm-sync.sh rc=$_sync_src_rc" \
-                    >> "$ErrorLogPath" 2>/dev/null # swallow-ok: error log best-effort
+                    >> "$ErrorLogPath" 2>/dev/null # swallow-ok: error log append is best-effort
             fi
         fi
     else

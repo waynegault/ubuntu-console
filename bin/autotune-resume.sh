@@ -61,7 +61,8 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 42
+# Module Version: 43
+#   v43 (2026-12-27): collapse 2-line swallow-ok marker onto single line above pgrep -cf.
 #   v42 (2026-12-26): --ensure-armed on a busy instance lock is rc 0:
 #     the holder IS the campaign moving, so the keeper unit must not
 #     read failed for expected state (audit batch A).  Run/--plan keep
@@ -794,8 +795,7 @@ ci_local_workers() {
         printf '%s\n' "${_n:-0}"
         return 0
     fi
-    # swallow-ok: `pgrep -c` exits 1 when nothing matches, and "nothing matches" IS
-    # the clean answer this row reports
+    # swallow-ok: pgrep -cf exits 1 when nothing matches, which is the clean 0 answer
     _n=$(pgrep -cf '[R]unner.Worker') || _n=0
     printf '%s\n' "${_n:-0}"
 }

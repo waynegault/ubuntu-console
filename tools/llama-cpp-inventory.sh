@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-27): expand 2 short swallow-ok reasons on link/version probes to >=25 chars.
 #   v5 (2026-10-28): the update is ARCHITECTURE-AWARE.  It used to download
 #   `llama-b<tag>-bin-ubuntu-x64.zip` unconditionally, which installs a binary an
 #   arm64 machine cannot execute.  The asset is now read from the release's own
@@ -223,13 +224,15 @@ _update() {
         local current_path=""
         # A broken or unresolved current link must not prevent the explicit updater from
         # replacing it.
-        current_path="$(_resolve "$link" 2>/dev/null || true)" # swallow-ok: unresolvable link
+        # swallow-ok: broken or unresolvable link reads empty so updater can replace it
+        current_path="$(_resolve "$link" 2>/dev/null || true)"
         if [[ "$current_path" =~ /b([0-9]+)/ ]]; then
             current_tag="${BASH_REMATCH[1]}"
         elif [[ -x "$link" ]]; then
             local current_version=""
             # The legacy binary may be unreadable; then there is no current version to compare.
-            current_version="$("$link" --version 2>/dev/null || true)" # swallow-ok: unreadable binary
+            # swallow-ok: unreadable legacy binary leaves version empty for comparison
+            current_version="$("$link" --version 2>/dev/null || true)"
             if [[ "$current_version" =~ \(build[[:space:]]+([0-9]+)\) ]]; then
                 current_tag="${BASH_REMATCH[1]}"
             fi

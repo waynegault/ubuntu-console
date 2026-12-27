@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-27): remove 2 orphan swallow-ok prefixes above guarded mktemp and stop calls.
 #   v25 (2026-12-26): each CUDA arm spawn charges the CUDA cycle
 #     ledger (__probe_charge_cycle) — the probe spawns a fresh
 #     llama-server per arm exactly as bench-spec-ab does, but its
@@ -386,8 +387,8 @@ OUT_DIR="$OPT_OUT"
 [[ "$OUT_DIR" == /* ]] || OUT_DIR="$REPO/$OUT_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RESULT_JSON="$OUT_DIR/result-$STAMP.json"
-# swallow-ok: mktemp's own failure prints its reason and returns non-zero; the call below
-# is guarded by the WORKDIR emptiness test, so nothing is lost silently
+# mktemp's own failure prints its reason and returns non-zero; the call below
+# is guarded by the WORKDIR emptiness test, so nothing is lost silently.
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/cache-ram-probe.XXXXXX")"
 [[ -d "$WORKDIR" ]] || { warn 'FATAL: no workdir'; exit 1; }
 
@@ -964,7 +965,7 @@ trap '__probe_exit_cleanup' EXIT
 # a killed run left its child server holding the lane port (measured 2026-10-22).
 trap 'exit 130' INT   # 130 = 128+SIGINT, so the EXIT cleanup above still runs
 trap 'exit 143' TERM  # 143 = 128+SIGTERM — `timeout` sends exactly this
-# swallow-ok: a lane already down is the state this seeks; the free-VRAM check below
+# A lane already down is the state this seeks; the free-VRAM check below
 # is the check that the card was actually released.
 systemctl --user stop "$LANE" >/dev/null 2>&1
 # THE SHARED GATE (v4).  This wait was hand-rolled here — a free-VRAM threshold polled

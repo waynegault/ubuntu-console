@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 81
+# Module Version: 82
+#   v82 (2026-12-27): fix swallow-ok marker quality (8 orphan, 4 short) so all
+#     markers sit directly on or above their swallow with >=25-char reasons.
 #   v81 (2026-12-10): two defects from the 02:26 purge run, both measured on this box.
 #   (1) A GATEWAY HANDOVER WAS FILED AS AN AGENT REFUSAL.  A clean-room run flipped
 #   `agents.defaults.model.primary` at 02:29:26 (`/tmp/llm-harness-snap.nxIAiR`, recorded in the
@@ -1247,12 +1249,12 @@ function __oc_purge_memory_backfill_origin_rows() {
     local _db="${1:?__oc_purge_memory_backfill_origin_rows needs a store path}"
     local _has=""
     [[ -f "$_db" ]] || { printf -- '-1\n'; return 0; }
-    # swallow-ok: an unreadable schema answers -1 on the next line, never zero
+    # Note: an unreadable schema answers -1 on the fallback branch, never zero.
     _has=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
         "select count(*) from sqlite_master where type='table' and name='memory_entry_origins';") \
         || { printf -- '-1\n'; return 0; }
     [[ "$_has" == "1" ]] || { printf '0\n'; return 0; }
-    # swallow-ok: an unreadable count answers -1 on the next line, never zero
+    # Note: an unreadable count answers -1 on the fallback branch, never zero.
     timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
         "select count(*) from memory_entry_origins where entry_key like 'memory:session-backfill:%';" \
         || printf -- '-1\n'
@@ -3248,7 +3250,7 @@ function __oc_purge_delete_sessions() {
                 # unreadable counts a failure.  A result refusing for any OTHER reason, or a
                 # non-zero exit, still takes the refusal arm below, so a real partial failure is
                 # not laundered by this.
-                # swallow-ok: two integers from a helper of this same file; an empty read is 0 0
+                # Two integers from a helper of this same file; an empty read is 0 0.
                 read -r _gone _unread <<< "$(__oc_purge_absent_counts "$_out")"
                 _deleted=$(( _deleted + _okdel + _gone ))
                 _dfail=$(( _dfail + _unread ))
@@ -3352,9 +3354,9 @@ function __oc_purge_store_still_holds() {
     _db=$(__oc_purge_agent_store "$_key")
     # 2 = the store could not be read; never reported as either answer
     [[ -n "$_db" && -f "$_db" ]] || return 2
-    # swallow-ok: an unreadable store is code 2 below, never "gone" or "still stored"
-    _n=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
-        "select count(*) from session_windows where session_key='$_key';" 2>/dev/null)  # swallow-ok: rc below
+    local _sql="select count(*) from session_windows where session_key='$_key';"
+    # swallow-ok: an unreadable store returns code 2 below, never gone or still stored
+    _n=$(timeout -k 10 30 sqlite3 "file:$_db?mode=ro" "$_sql" 2>/dev/null)
     # 2 = the read failed (the assignment carries sqlite3's status)
     [[ $? -eq 0 ]] || return 2
     # 2 = the store answered with something that is not a count
@@ -3397,8 +3399,7 @@ function __oc_purge_store_left_keys() {
     do
         [[ -f "$_db" ]] || continue
         # swallow-ok: an unreadable store contributes no keys; the census refuses such a run
-        timeout -k 10 30 sqlite3 "file:$_db?mode=ro" \
-            "select distinct session_key from session_windows;" 2>/dev/null  # swallow-ok: unreadable -> no keys
+        timeout -k 10 30 sqlite3 "file:$_db?mode=ro" "select distinct session_key from session_windows;" 2>/dev/null
     done | sed '/^[[:space:]]*$/d' | sort -u | while IFS= read -r _key
     do
         case "$(__oc_purge_classify_key "$_key")" in
@@ -3786,13 +3787,13 @@ function __oc_purge_ci_in_flight() {
     # swallow-ok: an unreadable run list answers empty below, never a fabricated holder
     _raw=$(timeout -k 10 30 gh run list --limit 10 --json databaseId,headSha,event,status 2>/dev/null) \
         || return 0
-    # swallow-ok: an unparseable body answers empty below, never a fabricated holder
+    # Note: an unparseable body answers empty below, never a fabricated holder.
     # A BODY WITHOUT `event`/`status` IS A HOLDER, NOT A CLEAN WORKER (v75): the older stubs and
     # a truncated read both lack the fields, and "unknown" must not read as "completed".
     printf '%s' "$_raw" \
         | jq -r '.[]? | select((.event // "push") == "push" and (.status // "queued") != "completed")
                  | "\(.databaseId) \(.headSha[0:12])"' \
-            2>/dev/null | head -n 1  # swallow-ok: as above
+            2>/dev/null | head -n 1  # swallow-ok: unparseable JSON yields empty, never a holder
 }
 
 # __oc_purge_wacli_store — resolve the wacli store directory the CLI actually uses.
@@ -3887,7 +3888,7 @@ function __oc_purge_wacli_clear() {
     fi
     [[ "$_days" =~ ^[0-9]+$ ]] && (( _days > 0 )) || _days=1
     _out=$(timeout -k 10 300 "$_bin" --store "${_db%/*}" store cleanup \
-        --days "$_days" --confirm --json 2>&1) || _prc=$?  # swallow-ok: the rc IS the verdict below
+        --days "$_days" --confirm --json 2>&1) || _prc=$?  # the rc IS the verdict below
     if (( _prc == 124 ))
     then
         printf 'BUDGET EXHAUSTED at 300s - NOT a refusal'
@@ -4722,9 +4723,10 @@ function oc-purge() {
                 main|cronjob) continue ;;
                 *) : ;;   # every other class is exactly what this loop is asking about
             esac
-            # swallow-ok: a describe that fails is read as "not visible", the conservative arm
-            _desc=$(timeout -k 10 30 openclaw gateway call sessions.describe \
-                --params "$(jq -cn --arg k "$_lk" '{key:$k}')" --json 2>/dev/null)  # swallow-ok: read as not visible
+            local _params
+            _params=$(jq -cn --arg k "$_lk" '{key:$k}')
+            # swallow-ok: a describe that fails is read as not visible, the conservative arm
+            _desc=$(timeout -k 10 30 openclaw gateway call sessions.describe --params "$_params" --json 2>/dev/null)
             if printf '%s' "$_desc" | jq -e '.session != null' >/dev/null 2>&1
             then
                 _survivors=$(( _survivors + 1 ))

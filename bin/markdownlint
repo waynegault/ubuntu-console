@@ -220,8 +220,7 @@ then
         # An -x file can still be an interpreter that cannot start: measured 2026-10-22,
         # brew's node here dies with "libsimdjson.so.33: cannot open shared object file",
         # so probing beats trusting the mode bit.
-        # swallow-ok: a candidate that cannot start is not an interpreter — the probe's
-        # own message explains the skip, and the loop falls through to the next one.
+        # swallow-ok: candidate that cannot start is skipped; probe message explains the skip
         "$_candidate" --version >/dev/null 2>&1 || continue
         NODE="$_candidate"
         break

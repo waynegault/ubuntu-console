@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-27): fix swallow-ok marker quality (1 short, 1 orphan) in clock/warm probes.
 #   v11 (2026-11-14): v10 left a second `# Module Version:` line above the v9 changelog entry.
 #     This file's own v9 note says there is ONE canonical line and the rest is changelog, so the
 #     v9 line is now an indented entry like every other historical one.  No code change.
@@ -267,9 +268,10 @@ _gpu_clock_mhz() {
     local _line="" _raw=""
     # The pipeline's status is captured rather than forced to 0 with an appended `exit 0`: a
     # missing nvidia-smi must read as UNKNOWN, and that is decided below on _raw, not here.
-    _raw="$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" nvidia-smi \
-        --query-gpu=clocks.sm,clocks.max.sm \
-        --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')" || _raw=""  # swallow-ok: clock UNKNOWN
+    local -a _smi_args=("--query-gpu=clocks.sm,clocks.max.sm" "--format=csv,noheader,nounits")
+    # swallow-ok: unreadable nvidia-smi clock leaves _raw empty (clock UNKNOWN)
+    _raw="$(timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" nvidia-smi "${_smi_args[@]}" 2>/dev/null)" || _raw=""
+    _raw="$(printf '%s\n' "$_raw" | head -1 | tr -d ' ')"
     _line="$_raw"
     [[ "$_line" =~ ^([0-9]+),([0-9]+)$ ]] || return 0
     printf '%s %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
@@ -287,7 +289,7 @@ _warm_clock() {
     local _bound="${1:-90}" _floor="${LLM_SLOTS_PROBE_CLOCK_MIN_PCT:-60}"
     local _waited=0 _clk _sm _max _i _served=0
     for _i in 1 2 3; do
-        # swallow-ok: a lane that is down cannot be warmed, and _served below decides that
+        # A lane that is down cannot be warmed, and _served below decides that.
         if curl -fsS --max-time 30 "http://127.0.0.1:${PORT}/v1/chat/completions" \
             -H 'Content-Type: application/json' \
             -d '{"messages":[{"role":"user","content":"warm"}],"max_tokens":32,"temperature":0}' \

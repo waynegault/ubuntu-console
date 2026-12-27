@@ -6,7 +6,8 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-27): collapse 2-line swallow-ok marker onto single line above queue probe.
 #   v25 (2026-12-23): the [w] wait is BOUNDED SHORT by default (600s, was
 #     3600s) and heartbeats.  Measured 2026-12-23: bench waited the full
 #     3600s, refused rc=7 having measured nothing, was relaunched by hand,
@@ -1096,8 +1097,7 @@ _tac_ci_gate() {
     local _gh="${TAC_GH_BIN:-gh}" _backlog="" _qcount=0
     if command -v "$_gh" >/dev/null 2>&1
     then
-        # swallow-ok: gh unauthenticated or offline leaves the queue unknown (0), which only
-        # withholds the [w] default and the [c] refusal — never the base refusal
+        # swallow-ok: gh offline leaves queue unknown (0), withholding [w]/[c] but never base refusal
         _backlog="$(_tac_ci_queue_behind "$_gh")" || _backlog=""
     fi
     if [[ -n "$_backlog" ]]

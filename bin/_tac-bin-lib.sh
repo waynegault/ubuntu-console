@@ -16,7 +16,8 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 72
+# Module Version: 73
+#   v73 (2026-12-27): fix swallow-ok marker quality (3 orphan, 4 short) in suspend helpers.
 #   v72 (2026-12-26): suspend release/clear_own refuse by name when
 #     the marker mutex cannot be taken or the rm does not land — the
 #     unlocked check+rm fallback could delete a new owner's marker,
@@ -775,7 +776,8 @@ _tac_suspend_pid() {
 # _tac_suspend_field <file> <n> — nth field of the marker's first line.
 _tac_suspend_field() {
     [[ -f "$1" ]] || return 0
-    awk -v n="$2" 'NR==1 {print $n}' "$1" 2>/dev/null   # swallow-ok: absent field reads empty
+    # swallow-ok: absent suspend field reads empty for caller handling
+    awk -v n="$2" 'NR==1 {print $n}' "$1" 2>/dev/null
 }
 
 # _tac_proc_start <pid> — /proc start-time (field 22), the pid-reuse witness.
@@ -827,14 +829,15 @@ _tac_suspend_owner_is_ancestor() {
 _tac_suspend_journal() {
     local _ev="$1" _f="$2" _log _cmd _dir
     _log="${TAC_SUSPEND_JOURNAL:-/home/wayne/logs/llama-suspend-holds.log}"
-    # swallow-ok: an unreadable cmdline yields empty, which the line records as unknown
+    # An unreadable cmdline yields empty, which the line records as unknown.
     # Collapse NUL AND newline: an argv element can contain a newline (a shell -c script
     # does), and one event then becomes several physical lines, so the log stops being
     # one-record-per-line and a reader cannot pair acquire against release. Measured
     # 2026-11-12: a bench acquire whose -c script was multi-line wrote the whole script
     # into the journal as raw lines.
-    _cmd=$(tr '\0\n' '  ' < "/proc/$$/cmdline" 2>/dev/null)   # swallow-ok: an unreadable cmdline is recorded as unknown; the audit line must not fail the hold
-    # swallow-ok: journalling is best-effort by definition; the caller's rc is the result
+    # swallow-ok: an unreadable cmdline is recorded as unknown; the audit line must not fail the hold
+    _cmd=$(tr '\0\n' '  ' < "/proc/$$/cmdline" 2>/dev/null)
+    # Journalling is best-effort by definition; the caller's rc is the result.
     _cmd="${_cmd:0:200}"   # a full -c script is not an audit line; the head identifies the caller
     # The log's directory may not exist yet (measured 2026-12-07: no /home/wayne/logs at
     # all), and a failed append redirection is a failed command — under errexit that took
@@ -892,11 +895,11 @@ _tac_suspend_stale_owner() {
     _purpose="$(_tac_suspend_field "$_f" 3)"
     if [[ -z "$_purpose" ]]; then
         # swallow-ok: unreadable comm reads empty and the marker stays HELD
-        _comm="$(cat "/proc/$_pid/comm" 2>/dev/null)"   # swallow-ok: conservative
+        _comm="$(cat "/proc/$_pid/comm" 2>/dev/null)"
         _stale_s="${TAC_SUSPEND_SHELL_STALE_S:-3600}"
         [[ "$_stale_s" =~ ^[0-9]+$ ]] || _stale_s=3600
         # swallow-ok: unstat-able marker ages 0 and stays HELD (conservative)
-        _age=$(( $(date +%s) - $(stat -c %Y "$_f" 2>/dev/null || date +%s) ))   # swallow-ok: conservative
+        _age=$(( $(date +%s) - $(stat -c %Y "$_f" 2>/dev/null || date +%s) ))
         case "$_comm" in
             # no *) arm: any other comm is a live owner, held by default
             bash|sh|zsh|fish|-bash|-zsh)
@@ -968,9 +971,9 @@ _tac_suspend_held_locked() {
         return 1
     fi
     local _state
+    # Conservative: a holder we cannot classify is not evidence of a free lane.
     # swallow-ok: an unreadable stat yields empty, which the test below treats as HELD
-    # (conservative: a holder we cannot classify is not evidence of a free lane).
-    _state=$(awk '{print $3}' "/proc/$_pid/stat" 2>/dev/null)   # swallow-ok: an unreadable stat yields empty, which the test below treats as HELD (conservative)
+    _state=$(awk '{print $3}' "/proc/$_pid/stat" 2>/dev/null)
     if [[ "$_state" == "Z" || "$_state" == "X" ]]
     then
         # v31: same reasoning as the gone-owner branch above — an unreaped dead
@@ -1044,7 +1047,7 @@ _tac_suspend_acquire_locked() {
     # swallow-ok: unreadable cmdline records unknown; the hold is the result
     _cmd=$(tr '\0\n' '  ' < "/proc/$$/cmdline" 2>/dev/null)
     if ! printf '%s %s %s %s\n' "$$" "$(_tac_proc_start "$$")" \
-        "$_purpose" "${_cmd:0:160}" > "$_tmp" 2>/dev/null # swallow-ok: if ! tests it, rc 2
+        "$_purpose" "${_cmd:0:160}" > "$_tmp" 2>/dev/null # swallow-ok: if ! tests write failure and returns rc 2
     then
         rm -f "$_tmp" 2>/dev/null   # swallow-ok: best-effort drop of the temp; rc 2 reports the outcome
         return 2   # 2 = the marker could not be written; the caller refuses to start

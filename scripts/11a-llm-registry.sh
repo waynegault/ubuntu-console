@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 34
+# Module Version: 35
+#   v35 (2026-12-27): fix orphan and short swallow-ok markers on serving identity lookup.
 #   v34 (2026-12-26): __renumber_registry_locked checks its final mv
 #     and keeps stdout for the remaining count alone (audit batch B).
 #     The mv was unchecked, so a failed replace still remapped, synced
@@ -636,9 +637,8 @@ function __llm_loaded_file() {
     # swallow-ok: declare probe; absent helper means no identity witness
     if declare -F __llm_serving_identity >/dev/null 2>&1; then
         local _expected="${_active:-identity-probe}"
-        # swallow-ok: identity rc is match/mismatch/unknown; the printed
-        # identity is the witness either way, mapped against the registry
-        _identity=$(__llm_serving_identity "$_port" "$_expected" 2>/dev/null) || true # swallow-ok: see above
+        # swallow-ok: identity rc is match/mismatch/unknown; printed identity is mapped against registry
+        _identity=$(__llm_serving_identity "$_port" "$_expected" 2>/dev/null) || true
         _mapped=$(__llm_registry_file_for_identity "$_identity")
     fi
     if [[ -n "$_mapped" ]]; then

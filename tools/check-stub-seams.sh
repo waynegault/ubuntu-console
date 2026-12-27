@@ -27,7 +27,8 @@
 #   (default) <repo>    report, exit 1 on any finding
 #   --list   <repo>     the full census table, exit 0 (for reading, not gating)
 #
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-27): remove orphan swallow-ok prefix above read_in_tests() definition.
 #   v3 (2026-12-22): set -e joins set -uo pipefail.  Audit: every grep probe is a
 #     function's last command reached only through `&&` lists or process
 #     substitutions, where -e cannot fire; verdict exits are explicit.
@@ -78,7 +79,7 @@ is_exported() {
 # that reported FIVE false findings (STUB_BODY, STUB_CALLS, STUB_CODE, STUB_ROOT, STUB_STATE),
 # each of which a stub heredoc reads as a plain `$VAR` — a gate that cries wolf on correct
 # code is worse than no gate.
-# swallow-ok: grep exit 1 IS the answer ("not read"); the two forms are both tried
+# grep exit 1 IS the answer ("not read"); the two forms are both tried.
 read_in_tests() {
     # swallow-ok: grep exit 1 IS the answer ("the $VAR form is absent")
     if grep -rqF "\$$1" "$REPO"/tests --include='*.bats' 2>/dev/null; then

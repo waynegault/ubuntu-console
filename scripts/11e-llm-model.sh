@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 250
+# Module Version: 251
+#   v251 (2026-12-27): fix swallow-ok marker quality (18 see, 2 orphan, 21 short)
+#     so every marker carries a self-contained >=25-char reason directly on or above its site.
 #   v250 (2026-12-27): image lane finalised. The ComfyUI sweep's
 #     certified result (latest.json) now shows in list/info/report
 #     (TUNED=yes, TOK/S=<s>/img, VERDICT=image <config>) instead of
@@ -1416,7 +1418,7 @@ function __model_in_flight() {
     (( _guard > 0 )) || return 1
     local _mt=0 _now
     # swallow-ok: an unreadable mtime reads 0, which is never recent, so the file is judged on merit
-    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0) # swallow-ok: see note above
+    _mt=$(stat -c %Y "$1" 2>/dev/null || echo 0)
     [[ "$_mt" =~ ^[0-9]+$ ]] || return 1
     _now=$(date +%s)
     (( _now - _mt < _guard ))
@@ -1772,7 +1774,7 @@ function __model_basalt_validate() {
     then
         local _actual=""
         # swallow-ok: an unreadable pack yields no hash, which the mismatch arm below refuses by name
-        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1) # swallow-ok: see note above
+        _actual=$(sha256sum -- "$LLAMA_MODEL_DIR/$_rel" 2>/dev/null | cut -d' ' -f1)
         if [[ "$_actual" != "$_recorded" ]]
         then
             local _msg="[Basalt pack hash mismatch for $_rel: recorded $_recorded,"
@@ -1808,7 +1810,7 @@ function __model_basalt_lane_pid() {
     read -r _pid < "$_pf" || _pid=""
     [[ "$_pid" =~ ^[0-9]+$ ]] || return 0
     # swallow-ok: a dead pid has no cmdline, which is the not-running answer
-    kill -0 "$_pid" 2>/dev/null || return 0 # swallow-ok: see note above
+    kill -0 "$_pid" 2>/dev/null || return 0
     if [[ -r "/proc/$_pid/cmdline" ]]
     then
         _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline")
@@ -1821,7 +1823,7 @@ function __model_basalt_lane_pid() {
 function __model_basalt_health_ok() {
     local _h=""
     # swallow-ok: connection refused while the engine loads is the not-yet answer
-    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
     # Basalt serialises /health with json.dumps defaults: '"loaded": true'
     # (space after the colon).  The compact form never occurs; match either,
     # and never while it still reports loading.
@@ -1834,7 +1836,7 @@ function __model_basalt_health_ok() {
 function __model_basalt_health_ctx() {
     local _h=""
     # swallow-ok: unreachable health reads empty, i.e. serving ctx unknown
-    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null) # swallow-ok: see note above
+    _h=$(curl -s --max-time 2 "http://127.0.0.1:${BASALT_PORT:-18095}/health" 2>/dev/null)
     if [[ "$_h" =~ \"max_context\"[[:space:]]*:[[:space:]]*([0-9]+) ]]
     then
         printf '%s\n' "${BASH_REMATCH[1]}"
@@ -1913,10 +1915,10 @@ function __model_basalt_stop_lane() {
         # waiting on the lock must die with it — signalling one pid orphaned
         # exactly that wrapper on the ASUS (2026-12-18).
         # swallow-ok: a lane/group that already exited is the state sought
-        if ! kill -TERM -- "-$_pid" 2>/dev/null # swallow-ok: see note above
+        if ! kill -TERM -- "-$_pid" 2>/dev/null
         then
             # swallow-ok: single-pid fallback for a leader that is not a group
-            kill -TERM "$_pid" 2>/dev/null || true # swallow-ok: see note above
+            kill -TERM "$_pid" 2>/dev/null || true
         fi
         local _bound="${BASALT_STOP_TIMEOUT_S:-120}"
         _i=0
@@ -1924,19 +1926,19 @@ function __model_basalt_stop_lane() {
         while (( _i < _bound ))
         do
             # swallow-ok: rc 1 from this probe means the lane is gone, which ends the wait
-            kill -0 "$_pid" 2>/dev/null || break # swallow-ok: see note above
+            kill -0 "$_pid" 2>/dev/null || break
             sleep 1
             ((++_i))
         done
         # swallow-ok: this probe decides only whether a SIGKILL is needed
-        if kill -0 "$_pid" 2>/dev/null # swallow-ok: see note above
+        if kill -0 "$_pid" 2>/dev/null
         then
             __tac_info "Basalt" "[lane pid $_pid outlived SIGTERM — sending SIGKILL]" "$C_Warning"
             # swallow-ok: an already-dead lane/group is the desired end state
-            if ! kill -KILL -- "-$_pid" 2>/dev/null # swallow-ok: see note above
+            if ! kill -KILL -- "-$_pid" 2>/dev/null
             then
                 # swallow-ok: single-pid fallback for a leader that is not a group
-                kill -KILL "$_pid" 2>/dev/null || true # swallow-ok: see note above
+                kill -KILL "$_pid" 2>/dev/null || true
             fi
         fi
     fi
@@ -2036,11 +2038,10 @@ function __model_basalt_lock_preflight() {
     fi
     [[ -x "$_hj" ]] || return 0
     local _status="" _serve_status=""
-    # swallow-ok: an unreadable status is not proof of BUSY; the lane's own
-    # bounded lock wait is the backstop
-    _status="$("$_hj" --status 2>/dev/null || true)" # swallow-ok: see note above
+    # swallow-ok: unreadable status is not proof of BUSY; bounded lock wait is the backstop
+    _status="$("$_hj" --status 2>/dev/null || true)"
     # swallow-ok: same advisory read for the serve lock
-    _serve_status="$("$_hj" --class serve --status 2>/dev/null || true)" # swallow-ok: see note above
+    _serve_status="$("$_hj" --class serve --status 2>/dev/null || true)"
     # Serving is not measurement: a batch holder (CI pytest, test suite)
     # saturates CPU but takes no measurement, so it must not starve
     # model use.  Refuse only a measure holder or another serve already
@@ -2168,7 +2169,7 @@ function __model_basalt_health_percent() {
 function __model_use_basalt() {
     local _recorded=""
     # swallow-ok: an absent hash column reads empty, i.e. no recorded hash to verify
-    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above
+    _recorded=$(__llm_registry_field "$file" pack_sha256 2>/dev/null || true)
     __model_basalt_validate "$file" "$_recorded" || return 1
     local _ctx="${ctx:-32768}"
     [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
@@ -2227,7 +2228,7 @@ function __model_use_basalt() {
         ((++_pw))
     done
     # swallow-ok: a missing pid file reads empty and the wait below ends on it
-    read -r _pid < "$(__model_basalt_lane_pid_file)" 2>/dev/null || _pid="" # swallow-ok: see note above
+    read -r _pid < "$(__model_basalt_lane_pid_file)" 2>/dev/null || _pid=""
     # No $! fallback: the launch subshell is gone by design, so the pid
     # file is the only name the lane has. Empty ends the wait below.
     [[ "$_pid" =~ ^[0-9]+$ ]] || _pid=""
@@ -2246,7 +2247,7 @@ function __model_use_basalt() {
                 return 1
             fi
             # swallow-ok: best-effort registry sync: the health answer above is the witness
-            __llm_registry_sync_state >/dev/null 2>&1 || true # swallow-ok: see note above
+            __llm_registry_sync_state >/dev/null 2>&1 || true
             local _ok="[#${num} ${name} is the active model —"
             _ok+=" http://127.0.0.1:${BASALT_PORT:-18095}/v1 (model stop restores the lane)]"
             __tac_info "Basalt" "$_ok" "$C_Success"
@@ -2294,7 +2295,7 @@ function __model_basalt_row_is() {
 function __model_basalt_row_kv() {
     local _qc=""
     # swallow-ok: absent row reads empty and defaults below
-    _qc=$(__llm_registry_field "$1" quant_cache 2>/dev/null || true) # swallow-ok: see note above
+    _qc=$(__llm_registry_field "$1" quant_cache 2>/dev/null || true)
     local _kv="${_qc#*/}"; _kv="${_kv%%/*}"
     case "$_kv" in int8|fp16|nvfp4|k8v4) printf '%s\n' "$_kv" ;; *) printf 'int8\n' ;; esac
 }
@@ -2314,7 +2315,7 @@ function __model_basalt_autotune() {
     __model_is_basalt_row "$_backend" "$_file" || return 1
     local _recorded=""
     # swallow-ok: absent hash reads empty, i.e. nothing to verify
-    _recorded=$(__llm_registry_field "$_file" pack_sha256 2>/dev/null || true) # swallow-ok: see note above
+    _recorded=$(__llm_registry_field "$_file" pack_sha256 2>/dev/null || true)
     __model_basalt_validate "$_file" "$_recorded" || return 1
     __model_basalt_lock_preflight || return 1
     __model_basalt_stop_lane || return 1
@@ -2500,7 +2501,7 @@ function __model_basalt_eval_outcomes() {
     _run_dir="$_state/evals/$(date +%Y%m%d_%H%M%S)-basalt-${_num}"
     # swallow-ok: mkdir failure is named by the status below
     if [[ ! -f "$_tool" ]] || ! mkdir -p "$_run_dir" \
-        "$_state/evals/latest" "$_state/outcomes" 2>/dev/null  # swallow-ok: named by status below
+        "$_state/evals/latest" "$_state/outcomes" 2>/dev/null  # swallow-ok: failure named by status below
     then
         _status="failed"
         _reason="outcome tool or artefact dir unavailable ($_tool)"
@@ -6291,7 +6292,7 @@ function __model_use_launch_server() {
     # silently re-pointed every consumer (status, burn timeout, spec block size, dashboard,
     # the gateway) at a DIFFERENT model, and the scan's own archive pass could then move
     # the model that was actually serving.
-    # swallow-ok: the compound's status is what the if tests, so a marker that cannot be written is not ignored
+    # The compound's status is what the if tests, so a marker that cannot be written is not ignored.
     if ! __model_use_record_active "$file"
     then
         __tac_info "Warning" "[Could not save state]" "$C_Warning"
@@ -6532,7 +6533,7 @@ function __model_use_already_active() {
     # reloaded, or refused on another shell's serve marker).
     # swallow-ok: absent pointer/unhealthy reads as not already-active
     if [[ -f "${ACTIVE_LLM_FILE:-}" ]] && [[ "$(cat "$ACTIVE_LLM_FILE" 2>/dev/null)" == "$file" ]] \
-        && __test_port "$LLM_PORT" && __llm_is_healthy 2>/dev/null # swallow-ok: unhealthy = not active
+        && __test_port "$LLM_PORT" && __llm_is_healthy 2>/dev/null # swallow-ok: unhealthy means not already active
     then
         # Healthy is not enough: the pointer can name this file while a
         # different model actually serves the port.  Only a POSITIVE
@@ -6547,9 +6548,11 @@ function __model_use_already_active() {
                 "$C_Warning"
         else
             local _serving_ctx=""
+            local _props_raw=""
             # swallow-ok: unreachable /props leaves serving ctx unknown; no-op stands
-            _serving_ctx=$(curl -s --max-time 5 "http://127.0.0.1:$LLM_PORT/props" 2>/dev/null \
-                | jq -r '.default_generation_settings.n_ctx // empty' || true) # swallow-ok: unknown ctx
+            _props_raw=$(curl -s --max-time 5 "http://127.0.0.1:$LLM_PORT/props" 2>/dev/null)
+            # swallow-ok: non-JSON /props leaves serving ctx unknown; no-op stands
+            _serving_ctx=$(printf '%s' "$_props_raw" | jq -r '.default_generation_settings.n_ctx // empty' || true)
             if [[ ! "$_serving_ctx" =~ ^[0-9]+$ ]] || (( _serving_ctx == ctx ))
             then
                 __tac_info "Model" \

@@ -19,7 +19,8 @@
 # With no <sha> the tip of origin/main is used.  Exit: 0 the run concluded success; 1 the run
 # concluded anything else; 2 no run appeared within the timeout (a NOT-RUN, never a pass).
 #
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-27): remove 2 duplicate orphan swallow-ok comments above _arts assignment.
 #   v2 (2026-12-12): stderr through one `warn` helper and every non-0/1 exit explained, so the
 #     tool adds no §18.3 row of its own.
 #   v1 (2026-12-12): first cut, from the three watching failures above.
@@ -103,8 +104,6 @@ gh run view "$RUN" --json jobs --jq '.jobs[]|"  \(.name): \(.conclusion // .stat
 
 # The TAP tally comes from the UPLOADED artifact.  The live file under _work/_temp is deleted
 # when the job ends, and reading it mid-run is how a 1,415/0 snapshot got reported as green.
-# swallow-ok: no matching artifact IS the answer — a run with none simply skips the tally
-# swallow-ok: no matching artifact IS the answer — a run with none simply skips the tally
 _arts="repos/{owner}/{repo}/actions/runs/$RUN/artifacts"
 # swallow-ok: no matching artifact IS the answer — a run with none simply skips the tally
 art="$(gh api "$_arts" --jq '.artifacts[].name' 2>/dev/null | grep -m1 '^unit-tests-' || true)"

@@ -13,7 +13,8 @@
 #   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-27): remove orphan swallow-ok prefix above glob-reading while loop.
 #   v14 (2026-12-19): class-aware re-entrancy — pass through only inside a
 #     measure/batch session; inside serve it re-execs through
 #     `heavy-job --class batch` and takes the main lock it does not hold.
@@ -138,7 +139,7 @@ _load_suite_budgets() {
         [[ -n "$path" && "$path" != \#* ]] || continue
         [[ "$percase" =~ ^[0-9]+$ && "$filebudget" =~ ^[0-9]+$ ]] || continue
         if [[ "$path" == *'*'* ]]; then
-            # swallow-ok: a glob row that matches nothing contributes no budget; the
+            # A glob row that matches nothing contributes no budget; the
             # table's coverage is checked by the bridge, not here.
             while IFS= read -r f; do
                 [[ -n "$f" ]] || continue

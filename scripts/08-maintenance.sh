@@ -2,7 +2,9 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 88
+# Module Version: 89
+#   v89 (2026-12-27): fix swallow-ok marker quality (4 orphan, 4 short) so all
+#     markers carry self-contained >=25-char reasons on or directly above their site.
 #   v88 (2026-12-26): cl counts the thumbnail/trash steps only
 #     when their rm succeeds — deep_count incremented outside the
 #     rc branch, so a refused rm still counted as a cleaned
@@ -620,9 +622,12 @@ function __up_npm_cargo() {
                 # this host, so defer the step while the Gateway is up (openclaw and
                 # @openclaw/* are additionally never named below; `openclaw update`
                 # manages them inside that window).
-                local npm_rc=0
-                if command -v systemctl >/dev/null 2>&1 \
-                    && systemctl --user is-active -q openclaw-gateway.service 2>/dev/null  # swallow-ok: rc answers
+                local npm_rc=0 _gw_active=0
+                if command -v systemctl >/dev/null 2>&1; then
+                    # swallow-ok: systemctl exit code directly answers whether gateway is active
+                    systemctl --user is-active -q openclaw-gateway.service 2>/dev/null && _gw_active=1
+                fi
+                if (( _gw_active ))
                 then
                     update_output=""
                     npm_deferred=1
@@ -1840,9 +1845,9 @@ function __tac_fix_loopback() {
             "  A dummy of that name removes the rules that forward host<->WSL 127.0.0.1" \
             "  (microsoft/WSL#41102, #40343), so 127.0.0.2 on lo is not the whole repair." \
             "  Remove it and re-run: sudo ip link del loopback0" >&2
-        # swallow-ok: a durable COPY of an alarm that already reached stderr, and the destination defaults to /dev/null — failing to also write it cannot hide it
+        # Durable copy of an alarm that already reached stderr; destination defaults to /dev/null.
         echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] dummy loopback0 owns the name" \
-            >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already on stderr
+            >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already reached stderr
         return 1
     fi
 
@@ -1867,13 +1872,13 @@ function __tac_fix_loopback() {
     fi
     # swallow-ok: the verification below judges this write and reports its failure on stderr, to the log, and as rc 1
     sudo ip addr add 127.0.0.2/8 dev lo 2>/dev/null
-    # swallow-ok: the verification the write above is judged by
+    # Verification the write above is judged by.
     if ! __tac_lo_has_127_0_0_2
     then
         printf '%s\n' "[loopback] 127.0.0.2 unavailable — OpenClaw node-to-node traffic may fail" >&2
-        # swallow-ok: a durable COPY of an alarm that already reached stderr, and the destination defaults to /dev/null — failing to also write it cannot hide it
+        # Durable copy of an alarm that already reached stderr; destination defaults to /dev/null.
         echo "$(date +"%Y-%m-%d %H:%M:%S") [LOOPBACK-FAILED] could not add 127.0.0.2 to lo" \
-            >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already on stderr
+            >> "${ErrorLogPath:-/dev/null}" 2>/dev/null  # swallow-ok: alarm already reached stderr
         return 1
     fi
     return 0
@@ -2028,7 +2033,7 @@ function __find_broken_links() {
         -not -path '*/.cache/*' \
         -not -path '*/.openclaw/*' \
         -not -path '*/__pycache__/*' \
-        2>/dev/null  # swallow-ok: caller checks this rc
+        2>/dev/null  # swallow-ok: caller checks find exit status
 }
 
 # ---------------------------------------------------------------------------
@@ -2065,7 +2070,6 @@ function __cl_report_local() {
         # claimable when the walk itself succeeded.
         __tac_line "Broken symlinks in ~" "[CHECK FAILED - find could not walk ~]" "$C_Warning"
     else
-        # swallow-ok: grep -c exits 1 when the count is zero, which is a COUNT here, not a failure
         # swallow-ok: grep -c exits 1 when the count is zero, which is a COUNT here, not a failure
         broken_links=$(printf '%s\n' "$_broken_out" | grep -c . || true)
         if (( broken_links > 0 ))

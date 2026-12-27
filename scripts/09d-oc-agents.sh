@@ -121,7 +121,8 @@
 #   [SUPERSEDED 2026-10-10 -- see v54: the ollama half of this paragraph no longer applies.
 #   ollama is retired; its config env-ref row and its auth_map tuple are both gone. The
 #   deepseek half still holds.]
-# Module Version: 74
+# Module Version: 75
+#   v75 (2026-12-27): remove redundant see-note-above and orphan swallow-ok markers.
 #   v74 (2026-12-22): classified 83 silent swallows
 #   v73 (2026-12-08): a `config.patch` the Gateway PERSISTED but could not hot-apply is no
 #     longer reported as a failed write. Measured 15:00 GMT on this box: `oc refresh-keys`
@@ -538,7 +539,7 @@ function oc-agent-use() {
     if [[ -f "$stats_cache" ]]; then
         # stats cache is already TSV — copy directly for fastest reads
         # swallow-ok: the copy is best-effort; an unreadable cache falls to the zeroed-stats path below
-        cat "$stats_cache" > "$tmp_stats" 2>/dev/null || true # swallow-ok: see note above
+        cat "$stats_cache" > "$tmp_stats" 2>/dev/null || true
     else
         # kick off background recompute from the authoritative session cache file
         if [[ -f "$session_cache" && -s "$session_cache" ]]; then
@@ -2159,9 +2160,9 @@ function __oc_inject_manager_env() {
     local _failed=()
     if [[ "$_hash" != "$_prev_hash" || "$_now_set" != "$_prev_set" ]]; then
         for _name in "$@"; do
-            # swallow-ok: a refresh also runs where there is no user bus (the agent/CI
+            # A refresh also runs where there is no user bus (the agent/CI
             # shell case) — a failure is counted below, keeps the markers unwritten and
-            # is reported, rather than being swallowed here
+            # is reported, rather than being swallowed here.
             # swallow-ok: a failed set-environment is counted into _failed and reported; no user bus is the normal agent-shell case
             systemctl --user set-environment "$_name=${!_name:-}" 2>/dev/null || _failed+=("$_name")
         done

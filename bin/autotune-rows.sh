@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 63
+# Module Version: 64
+#   v64 (2026-12-27): fix swallow-ok marker quality (2 orphan, 2 short) in restart/ledger helpers.
 #   v63 (2026-12-27): replace non-ASCII glyphs on executable chunk-plan
 #     echo line with plain ASCII so tools/lint.sh reports zero warnings.
 #   v62 (2026-12-26): image-creator rows (backend=comfyui, arch
@@ -311,9 +312,10 @@ fi
 # timer (and its failed service) stays loaded, and systemd-run then refuses
 # "already loaded or has a fragment file" (measured 2026-12-22 18:26 GMT).
 _clear_restart_arm_unit() {
-    systemctl --user stop autotune-restart-arm.timer 2>/dev/null || true # swallow-ok: absent is normal
+    # swallow-ok: absent restart-arm timer is normal before arming
+    systemctl --user stop autotune-restart-arm.timer 2>/dev/null || true
     systemctl --user reset-failed autotune-restart-arm.timer \
-        autotune-restart-arm.service 2>/dev/null || true # swallow-ok: nothing failed is fine
+        autotune-restart-arm.service 2>/dev/null || true # swallow-ok: nothing failed on unit is normal
 }
 
 if [[ "${1:-}" == "--deferred-restart-arm" ]]; then
@@ -627,7 +629,7 @@ _boot_id="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-12
 # from the one the batch it launches halts on — and no test could seed one.
 _ledger_file="${CUDA_CYCLE_FILE:-/dev/shm/autotune-cuda-cycles-${_boot_id:-unknown}}"
 _ledger_now=0
-# swallow-ok: an absent ledger means zero cycles, its true value before the first run
+# An absent ledger means zero cycles, its true value before the first run.
 if [[ -r "$_ledger_file" ]]; then
     _ledger_now=$(< "$_ledger_file")
 fi
@@ -884,7 +886,7 @@ _heartbeat() {
     while :; do
         sleep 60
         _now=$(date +%s)
-        # swallow-ok: no row in flight yet is an empty pid, which the message simply omits
+        # No row in flight yet is an empty pid, which the message simply omits.
         _pid=$(pgrep -f 'scripts/autotune-model\.sh' | head -1)
         # swallow-ok: an absent ledger before the first probe reads as 0, its true value
         _ledger=$(cat /dev/shm/autotune-cuda-cycles-* 2>/dev/null || echo 0)

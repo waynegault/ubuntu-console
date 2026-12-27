@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 285
+# Module Version: 286
+#   v286 (2026-12-27): fix swallow-ok marker quality (3 orphan, 1 short) in probe helpers.
 #   v285 (2026-12-27): replace non-ASCII glyphs on executable echo lines
 #     (bullet, em-dash, approx) with plain ASCII so tools/lint.sh reports
 #     zero non-ASCII warnings.
@@ -2344,7 +2345,7 @@ __autotune_file_capabilities() {
     local _probe="$_SELF_DIR/gguf_metadata_add.py"
     if [[ ! -f "$_probe" ]]
     then
-        # swallow-ok: without the probe neither header feature is claimed; sidecar MTP still stands.
+        # Without the probe neither header feature is claimed; sidecar MTP still stands.
         return 0
     fi
     if [[ "${LLM_AUTOTUNE_MTP:-1}" != "0" ]] && (( HAS_MTP == 0 )) \
@@ -3183,7 +3184,7 @@ __autotune_launch_signature() {
 # launch that wrote it ran in a $(...) subshell.
 __autotune_last_ready_s() {
     local n=0
-    # swallow-ok: an absent file is the first launch of the row — 0 is its true reading
+    # An absent file is the first launch of the row -- 0 is its true reading.
     [[ -r "${_AT_LAST_READY_FILE:-}" ]] && n=$(< "$_AT_LAST_READY_FILE")
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
     printf '%s\n' "$n"
@@ -3586,7 +3587,7 @@ __autotune_warm_card() {
         _sample_f="/tmp/at-warm-clocks-$$"; : > "$_sample_f"
         __autotune_warm_sampler "$_smi" "$_sample_f" &
         _sampler=$!
-        # swallow-ok: a failed warm-up request is retried once or aborted as unreachable below
+        # A failed warm-up request is retried once or aborted as unreachable below.
         curl -fsS --max-time 20 "$_endpoint" -H 'Content-Type: application/json' \
             -d "$_payload" >/dev/null 2>&1 || _curl_rc=$?
         if [[ -n "${_sampler:-}" ]]; then
@@ -6612,10 +6613,9 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
         done
         _surr_next=""
         if declare -F __autotune_surrogate_next_combo >/dev/null 2>&1; then
-            if ! _surr_next="$(__autotune_surrogate_next_combo \
-                "$_surr_space" "$_surr_measured" "$_surr_seen" 2>/dev/null)"; then # swallow-ok: fail-soft
-                _surr_next=""
-            fi
+            _sa=("$_surr_space" "$_surr_measured" "$_surr_seen")
+            # swallow-ok: surrogate lookup is advisory and fails soft to empty
+            _surr_next="$(__autotune_surrogate_next_combo "${_sa[@]}" 2>/dev/null)" || _surr_next=""
         fi
         if [[ -z "$_surr_next" || -n "${SEEN[$_surr_next]:-}" ]]; then
             echo "  surrogate: no new combo suggested — keeping beam order"

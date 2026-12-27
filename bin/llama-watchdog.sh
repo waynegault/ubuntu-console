@@ -148,7 +148,8 @@
 # not by this script; this script recovers process death / start-limit states.
 # AI: Do not add streaming, partial-offload, or auto-download logic to this script.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 37
+# Module Version: 38
+#   v38 (2026-12-27): remove 2 orphan swallow-ok prefixes in power-draw and lane_present helpers.
 #   v37 (2026-12-22): --help/-h prints usage, exit 0, before the lock
 #     and any supervision (it used to run a watchdog tick).
 #   v36 (2026-12-16): the production port comes from the box profile, and a profile that declares
@@ -830,7 +831,7 @@ provably_idle() {
     (( GPU_BUSY_PROBE_ERROR == 0 )) || return 1
     # 3. The card must be drawing near-nothing.  No reading at all means we cannot prove
     #    idleness, so an unreadable figure fails CLOSED (the same direction as the probe).
-    # swallow-ok: an unreadable power figure is DELIBERATELY indistinguishable from a missing
+    # An unreadable power figure is DELIBERATELY indistinguishable from a missing
     # one — the regex below rejects both and the helper fails CLOSED.
     # swallow-ok: nvidia-smi's own stderr for a wedged driver adds nothing the regex does not
     w=$(nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits 2>/dev/null | head -1)
@@ -1156,7 +1157,7 @@ recover() {
 # two apart — a "down" lane and a "does not exist" lane look identical there.
 lane_present() {
     local load
-    # swallow-ok: an absent unit or a systemctl hiccup leaves `load` empty, and the
+    # An absent unit or a systemctl hiccup leaves `load` empty, and the
     # -n test below then answers "no", which is the safe direction: a lane we cannot
     # prove is installed is skipped rather than restarted. The error text adds nothing.
     # No swallow needed: this is a READ, and the caller only asks "is it not-found".

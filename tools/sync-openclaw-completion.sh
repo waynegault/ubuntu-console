@@ -21,7 +21,8 @@
 # Usage: tools/sync-openclaw-completion.sh
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-27): remove orphan swallow-ok prefix on guarded mv -f statement.
 #   v4 (2026-10-11, Wayne's decision): ONE capture, TWO writes.  The tool wrote only
 #   the repo fallback, while scripts/13-init.sh PREFERS the CLI's own copy in
 #   ~/.openclaw/completions — which the CLI rewrites only on update, so it lagged
@@ -131,7 +132,7 @@ HEADER
         return 0
     fi
     chmod 644 "$_tmp"
-    if ! mv -f "$_tmp" "$_dst"   # swallow-ok: the `if !` tests the failure, reports it and clears the temp
+    if ! mv -f "$_tmp" "$_dst"   # the `if !` tests the failure, reports it and clears the temp
     then
         rm -f "$_tmp"
         warn "could not replace $_dst"

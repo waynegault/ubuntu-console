@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 20
+# Module Version: 21
+#   v21 (2026-12-27): fix swallow-ok marker quality (1 see/orphan/short, 1 short) in basalt lane helpers.
 #   v20 (2026-12-26): the clock sampler captures the canonical 7-column
 #     shape (sm,max,temp,throttle,power,util.memory,utilization.gpu).
 #     With sm/max/temp alone, clocks.py judged the idle gaps BETWEEN
@@ -98,7 +99,7 @@ __basalt_port_pids() {
     then
         # swallow-ok: ss without process permission prints no pid= fields
         _pids=$(ss -ltnpH "sport = :$PORT" 2>/dev/null \
-            | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p') # swallow-ok: see note above
+            | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p')
     fi
     # swallow-ok: pgrep rc 1 means no serve.server names this port
     _pids="$_pids $(pgrep -f "serve\.server.*--port $PORT( |$)" 2>/dev/null || true)"
@@ -491,7 +492,7 @@ __basalt_sample_clocks() {
             _q+=",utilization.memory,utilization.gpu"
             nvidia-smi --query-gpu="$_q" \
                 --format=csv,noheader,nounits \
-                2>/dev/null | tr -d ' ' >> "$_csv" # swallow-ok: missing row
+                2>/dev/null | tr -d ' ' >> "$_csv" # swallow-ok: missing nvidia-smi row is skipped
             sleep 1
         done
     ) >/dev/null 2>&1 &

@@ -200,7 +200,8 @@
 #          on the EXECUTING artefact, never on a word like "grpo" or "unsloth": the
 #          false-BUSY regressions recorded below are exactly that mistake, and a false
 #          BUSY stops a serving lane.)
-# Module Version: 34
+# Module Version: 35
+#   v35 (2026-12-27): expand 4 short swallow-ok reasons to self-contained >=25-char markers.
 #   v34 (2026-12-22): the remaining swallow sites are classified — every 2>/dev/null
 #     and || true in this probe now carries a `# swallow-ok:` reason (check-contracts
 #     swallows).  No behaviour change.
@@ -668,9 +669,8 @@ _sanctioned_exes() {
     for _a in "$_cuda" \
               "${LLAMA_XE_SERVER_BIN:-$HOME/llama.cpp/build-opencl/bin/llama-server}"
     do
-        # An absent build (the Xe tree is not on every host) must yield an empty
-        # entry, not abort the probe.
-        readlink -f "$_a" 2>/dev/null || true  # swallow-ok: absent build -> empty
+        # swallow-ok: absent build tree yields an empty entry rather than aborting
+        readlink -f "$_a" 2>/dev/null || true
     done
 }
 
@@ -753,7 +753,7 @@ _reports_no_device_memory() {
     local _pid="$1" _query
     # The failed read is turned into a foreign-app verdict by the parser below.
     _query=$(nvidia-smi --query-compute-apps=pid,used_gpu_memory \
-        --format=csv,noheader,nounits 2>/dev/null)  # swallow-ok: parser answers 1 below
+        --format=csv,noheader,nounits 2>/dev/null)  # swallow-ok: failed read yields foreign verdict below
     # The pid must be PRESENT and every line parseable; a table that does not name this
     # pid is not a reading about it.
     awk -F',' -v p="$_pid" '
@@ -803,7 +803,8 @@ sanctioned_residents_only() {
     RESIDENCY_EMPTY=0
     # stderr is dropped because a driver fault is answered by the explicit
     # "|| return 1" (not-busy-only), never by reading the error text as a pid.
-    smi_out=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)  # swallow-ok: see above
+    # swallow-ok: driver fault is handled by empty check and /proc fallback below
+    smi_out=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
     if [[ -z "$smi_out" ]]; then
         # On a SHARED-MEMORY host the empty table is the NORMAL reading while our own
         # lanes hold the card (AGENTS.md §1), so ask /proc instead of concluding "no
@@ -833,7 +834,8 @@ sanctioned_residents_only() {
         seen=1
         # A resident that exits mid-probe leaves an unreadable exe; empty is "not
         # proven ours", which this caller treats as foreign (fail-closed).
-        exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)  # swallow-ok: race -> foreign
+        # swallow-ok: exited resident yields empty exe and fails closed as foreign
+        exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
         _is_non_gpu_resident "$pid" && continue
         _is_sanctioned_exe "$exe" || return 1
     done <<< "${smi_out:-}"

@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11c-llm-server ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 24
+# Module Version: 25
+#   v25 (2026-12-27): collapse jq identity probes onto single lines directly under their swallow-ok markers.
 #   v24 (2026-12-22): classified 12 silent swallows.
 #   v23 (2026-12-20): __llm_serving_identity — health now has an identity
 #     witness: /props model_path (then /v1/models id) must name the expected
@@ -167,8 +168,7 @@ function __llm_serving_identity() {
     if [[ -n "$_props" ]]
     then
         # swallow-ok: a non-JSON /props body yields no identity, i.e. unknown
-        _identity=$(jq -r '(.model_path // .model) | strings' \
-            <<< "$_props" 2>/dev/null) || _identity=""  # swallow-ok: non-JSON reads unknown
+        _identity=$(jq -r '(.model_path // .model) | strings' <<< "$_props" 2>/dev/null) || _identity=""
     fi
     if [[ -n "$_identity" ]]
     then
@@ -194,8 +194,7 @@ function __llm_serving_identity() {
     if [[ -n "$_models" ]]
     then
         # swallow-ok: a non-JSON /v1/models body yields no identity, i.e. unknown
-        _identity=$(jq -r '(.data[0].id) | strings' \
-            <<< "$_models" 2>/dev/null) || _identity=""  # swallow-ok: non-JSON reads unknown
+        _identity=$(jq -r '(.data[0].id) | strings' <<< "$_models" 2>/dev/null) || _identity=""
     fi
     [[ -n "$_identity" ]] || return 2  # 2 = identity unknown
     printf '%s\n' "$_identity"

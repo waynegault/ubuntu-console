@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 74
+# Module Version: 75
+#   v75 (2026-12-27): remove orphan swallow-ok prefix above while loop in GPU process scan.
 #   v74 (2026-12-20): __spec_launch_flags takes the row's spec_draft_sampling
 #     (col 53) as a sixth positional / LLM_SPEC_DRAFT_SAMPLING and emits
 #     --spec-draft-sampling probabilistic for a model-based draft only.
@@ -556,7 +557,7 @@ function __gpu_stale_context_verdict() {
 function __gpu_python_cuda_pids() {
     local _proc="${LLM_GPU_PROC_ROOT:-/proc}" _pid _d _comm _fd _target
     local -a _listed=()
-    # swallow-ok: missing nvidia-smi leaves _listed empty, selecting the /proc fallback
+    # Missing nvidia-smi leaves _listed empty, selecting the /proc fallback.
     while read -r _pid
     do
         [[ "$_pid" =~ ^[0-9]+$ ]] && _listed+=("$_pid")
