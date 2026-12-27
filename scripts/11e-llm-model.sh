@@ -1,7 +1,19 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 249
+# Module Version: 250
+#   v250 (2026-12-27): image lane finalised. The ComfyUI sweep's
+#     certified result (latest.json) now shows in list/info/report
+#     (TUNED=yes, TOK/S=<s>/img, VERDICT=image <config>) instead of
+#     TUNED=-/EVAL=- forever; `model use N` on a comfyui row checks/
+#     starts ComfyUI and prints its URL (never a llama launch, never
+#     displacing Basalt/harrier, active/default unchanged) and
+#     `model default N` refuses an image row. Scan/list also name
+#     non-registry model files instead of hiding them: embedding
+#     GGUFs (harrier) and unsupported proprietary .weights
+#     (Neutrino-2, no aarch64 runtime) get a named notice, still
+#     no registry row (Wayne 2026-11-05: no embedding rows), so row
+#     counts and every row consumer are unchanged.
 #   v249 (2026-12-26): image creators are not llama rows. Qwen-Image
 #     scanned in as row 4 (arch qwen_image), llama autotune failed it
 #     with 'tensor name too long' and recorded strike 1 for being a
@@ -1458,6 +1470,235 @@ function __model_image_row_is() {
     __model_is_image_creator "$_name" "$_file" "$_arch"
 }
 
+
+# __model_engine_disp <backend> <name> <file> <arch> — the ENGINE word
+# every surface prints: basalt pack, comfyui image creator, else llama.
+function __model_engine_disp() {
+    if __model_is_basalt_row "${1:-}" "${3:-}"
+    then
+        printf '%s\n' "basalt"
+    elif [[ "${1:-}" == "comfyui" ]] || __model_is_image_creator "${2:-}" "${3:-}" "${4:-}"
+    then
+        printf '%s\n' "comfyui"
+    else
+        printf '%s\n' "llama"
+    fi
+}
+
+# __model_image_autotune_latest — where bin/image-autotune.py records
+# its last sweep (state dir, beside the eval artefacts). The
+# 2026-12-26 sweep landed in ~/.llm because the lane ignored
+# LLM_STATE_DIR (live state is ~/models/.llm), so that legacy path
+# is read as a fallback until a sweep writes the canonical one.
+function __model_image_autotune_latest() {
+    if [[ -n "${IMAGE_AUTOTUNE_LATEST:-}" ]]
+    then
+        printf '%s\n' "$IMAGE_AUTOTUNE_LATEST"
+        return 0
+    fi
+    local _canonical="${LLM_STATE_DIR:-$HOME/.llm}/image-autotune/latest.json"
+    if [[ -f "$_canonical" || ! -f "$HOME/.llm/image-autotune/latest.json" ]]
+    then
+        printf '%s\n' "$_canonical"
+    else
+        printf '%s\n' "$HOME/.llm/image-autotune/latest.json"
+    fi
+}
+
+# __model_image_autotune_summary <name> <file> — TSV
+# "certified<TAB>s/image<TAB>verdict<TAB>stamp" from the image lane's
+# latest report when it names THIS row (by name or unet basename);
+# empty when no sweep has run or the report is another model's.
+# The registry row itself stays autotuned=no/tps=0: those columns are
+# llama tok/s facts and an s/image figure written into them would be
+# read as tok/s by every consumer. The sweep artefact is the record.
+function __model_image_autotune_summary() {
+    local _latest
+    _latest="$(__model_image_autotune_latest)"
+    [[ -f "$_latest" ]] || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    jq -r --arg name "$1" --arg unet "${2##*/}" '
+        select(.name == $name or .unet == $unet)
+        | (.certified // "") as $cert
+        | ([.rows[]? | select(.label == $cert) | .seconds | numbers]) as $secs
+        | [ $cert,
+            (if (.certified_s_per_image | type) == "number"
+             then (.certified_s_per_image | tostring)
+             elif ($secs | length) > 0
+             then ((($secs | add) / ($secs | length) * 10 | round) / 10 | tostring)
+             else "" end),
+            (.verdict // ""), (.stamp // "") ] | @tsv' \
+        "$_latest" 2>/dev/null || true # swallow-ok: unreadable image report reads as no sweep yet
+}
+
+# __model_comfyui_url / __model_comfyui_healthy — the image lane's
+# endpoint (COMFYUI_URL overrides, as in bin/image-autotune.py).
+function __model_comfyui_url() {
+    printf '%s\n' "${COMFYUI_URL:-http://127.0.0.1:8188}"
+}
+
+# __model_comfyui_healthy — true when ComfyUI answers either
+# system_stats spelling (the UI's and the /api one image-autotune uses).
+function __model_comfyui_healthy() {
+    local _url
+    _url="$(__model_comfyui_url)"
+    curl -fsS -m "${COMFYUI_HEALTH_TIMEOUT_S:-3}" \
+        "$_url/system_stats" >/dev/null 2>&1 && return 0
+    curl -fsS -m "${COMFYUI_HEALTH_TIMEOUT_S:-3}" \
+        "$_url/api/system_stats" >/dev/null 2>&1
+}
+
+# __model_use_comfyui — `model use N` on an image-creator row. There
+# is no llama lane to start and no active/default pointer to move:
+# check ComfyUI, start it when it is the local install and not
+# answering (COMFYUI_AUTOSTART=0 opts out), print the URL. Resident
+# lanes (Basalt, harrier embedding) are never displaced.
+# Uses dynamic scope from __model_use: num, name, file.
+function __model_use_comfyui() {
+    local _url _summary _cert="" _secs="" _verdict="" _stamp="" _tuned_note=""
+    _url="$(__model_comfyui_url)"
+    _summary="$(__model_image_autotune_summary "$name" "$file")"
+    if [[ -n "$_summary" ]]
+    then
+        IFS=$'\t' read -r _cert _secs _verdict _stamp <<< "$_summary"
+        if [[ -n "$_cert" ]]
+        then
+            _tuned_note=", certified ${_cert}"
+            [[ -n "$_secs" ]] && _tuned_note+=" at ${_secs}s/image"
+        fi
+    fi
+    if __model_comfyui_healthy
+    then
+        local _msg="[#${num} ${name} is an image creator — ComfyUI already"
+        _msg+=" answering at ${_url}${_tuned_note}; no llama lane started,"
+        _msg+=" active/default unchanged]"
+        __tac_info "ComfyUI" "$_msg" "$C_Success"
+        return 0
+    fi
+    local _dir="${COMFYUI_DIR:-$HOME/github-wsl/ComfyUI}"
+    local _start="cd ${_dir} && .venv/bin/python main.py --listen 127.0.0.1 --port 8188"
+    case "$_url" in
+        http://127.0.0.1:*|http://localhost:*) ;;
+        *)
+            local _msg="[ComfyUI not answering at ${_url} and it is not a"
+            _msg+=" local endpoint to start; start it there, then open ${_url}]"
+            __tac_info "Error" "$_msg" "$C_Error"
+            return 1
+            ;;
+    esac
+    if [[ "${COMFYUI_AUTOSTART:-1}" == "0" \
+        || ! -x "$_dir/.venv/bin/python" || ! -f "$_dir/main.py" ]]
+    then
+        local _msg="[ComfyUI not answering at ${_url} — start it: ${_start} ;"
+        _msg+=" then 'model use ${num}' again. Active/default unchanged]"
+        __tac_info "Error" "$_msg" "$C_Error"
+        return 1
+    fi
+    local _port="${_url##*:}"
+    _port="${_port%%/*}"
+    [[ "$_port" =~ ^[0-9]+$ ]] || _port=8188
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    mkdir -p "$_state" || return 1
+    local _log="$_state/comfyui-model-use.log"
+    __tac_info "ComfyUI" \
+        "[starting ComfyUI for #${num} ${name} at ${_url}${_tuned_note} — log: ${_log}]" \
+        "$C_Highlight"
+    # Detached like the Basalt lane: a subshell owns the job so no
+    # job-control lines leak into model use output.
+    ( cd "$_dir" && setsid .venv/bin/python main.py \
+        --listen 127.0.0.1 --port "$_port" >> "$_log" 2>&1 </dev/null & )
+    local _bound="${COMFYUI_START_TIMEOUT_S:-60}" _waited=0
+    [[ "$_bound" =~ ^[0-9]+$ ]] || _bound=60
+    while (( _waited <= _bound ))
+    do
+        if __model_comfyui_healthy
+        then
+            local _msg="[#${num} ${name} ready in ComfyUI at ${_url}"
+            _msg+="${_tuned_note}; no llama lane started, active/default unchanged]"
+            __tac_info "ComfyUI" "$_msg" "$C_Success"
+            return 0
+        fi
+        (( _waited >= _bound )) && break
+        sleep 1
+        ((++_waited))
+    done
+    __tac_info "Error" \
+        "[ComfyUI did not answer at ${_url} within ${_bound}s — see ${_log}; start it manually: ${_start}]" \
+        "$C_Error"
+    return 1
+}
+
+# __model_nonregistry_notices — model files in the store that have NO
+# registry row BY DESIGN, named instead of silently invisible:
+# embedding GGUFs (Wayne 2026-11-05: no embedding rows; the lane
+# declares its own model — harrier on :18080) and unsupported
+# proprietary .weights (Neutrino-2: Fermion runtime, no aarch64
+# build). Human surfaces only (list footer); --json/--plain keep
+# their registry-only shape and row counts never move. Only GGUFs
+# the registry does not name are embedding-checked, and only over
+# the scan's 300 MB floor, so the check stays one file on this box.
+function __model_nonregistry_notices() {
+    local _store="${LLAMA_MODEL_DIR:-}"
+    [[ -n "$_store" && -d "$_store" ]] || return 0
+    local _registered=""
+    if [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]]
+    then
+        _registered="$(awk -F'|' '$1 ~ /^[0-9]+$/ {print $3}' "$LLM_REGISTRY")"
+    fi
+    local -a _lines=()
+    local _path _rel _bytes
+    while IFS= read -r _path
+    do
+        [[ -f "$_path" ]] || continue
+        _rel="${_path#"$_store"/}"
+        if [[ "$_rel" == *.weights ]]
+        then
+            if [[ "${_rel,,}" == *neutrino* ]]
+            then
+                local _line="unsupported: ${_rel} — proprietary Neutrino/Fermion"
+                _line+=" .weights, no aarch64 runtime; not in registry"
+                _lines+=("$_line")
+            else
+                _lines+=("unsupported: ${_rel} — proprietary .weights format, no llama/ComfyUI lane; not in registry")
+            fi
+            continue
+        fi
+        [[ $'\n'"$_registered"$'\n' == *$'\n'"$_rel"$'\n'* ]] && continue
+        if [[ "${_rel##*/}" =~ -([0-9]{5})-of-[0-9]{5}\.gguf$ \
+            && "${BASH_REMATCH[1]}" != "00001" ]]
+        then
+            continue
+        fi
+        __model_is_projector "${_rel##*/}" && continue
+        __model_is_draft_head "${_rel##*/}" "" && continue
+        [[ "$_rel" == */* && -e "$_store/${_rel##*/}" ]] && continue
+        _bytes="$(stat --format=%s "$_path" \
+            2>/dev/null || echo 0)" # swallow-ok: unstattable reads 0, unnoticed
+        [[ "$_bytes" =~ ^[0-9]+$ ]] && (( _bytes >= 300000000 )) || continue
+        if __model_is_embedding "$_path" ""
+        then
+            _lines+=("embedding: ${_rel} — not a chat row; its lane declares it separately, not in registry")
+        fi
+    done < <(find -L "$_store" \
+        \( -name '.cache' -o -name 'blobs' -o -name 'backups' -o -name 'xet' \
+           -o -name '.locks' -o -name 'models--*' \) -prune \
+        -o -type f \( -name '*.gguf' -o -name '*.weights' \) -print \
+        2>/dev/null | sort) # swallow-ok: unreadable store entries are simply not noticed
+    local _i
+    for _i in "${!_lines[@]}"
+    do
+        if (( _i < 10 ))
+        then
+            printf '  %s\n' "${_lines[$_i]}"
+        fi
+    done
+    if (( ${#_lines[@]} > 10 ))
+    then
+        printf '  ... and %d more non-registry model file(s)\n' \
+            "$(( ${#_lines[@]} - 10 ))"
+    fi
+}
+
 # __model_image_autotune <row> — the ComfyUI sweep lane for image rows.
 function __model_image_autotune() {
     local _lane
@@ -2638,6 +2879,7 @@ function __model_scan_locked() {
     # three models that were actually found.  Warnings (an in-flight file, a split model
     # missing a shard) still print per file — those name an action, not a category.
     local _skip_floor=0 _skip_projector=0 _skip_draft=0 _skip_embedding=0
+    local -a _embedding_names=()
     __tac_info "Reading" "files from $LLAMA_MODEL_DIR..." "$C_Dim"
     # Reunite a split family BEFORE pairing.  __model_split_shards_missing looks for a
     # shard in the file's OWN directory (llama.cpp resolves the rest beside the -m path),
@@ -2739,6 +2981,7 @@ function __model_scan_locked() {
         if __model_is_embedding "$gguf" "$march"
         then
             ((++_skip_embedding))
+            _embedding_names+=("$rel")
             continue
         fi
 
@@ -3038,6 +3281,38 @@ function __model_scan_locked() {
         (( _skip_embedding > 0 )) && _skip_msg+="${_skip_embedding} embedding${_skip_s}, "
         __tac_info "Skipped" "${_skip_total} non-model files — ${_skip_msg%, }" "$C_Dim"
     fi
+    # Named, not just counted: an embedding model and a proprietary
+    # .weights pack in the store are models Wayne put there, and a
+    # bare count reads as "scan cannot see them". Still no row for
+    # either (embedding by Wayne's 2026-11-05 ruling; .weights has
+    # no lane here — Neutrino-2's Fermion runtime has no aarch64
+    # build), so registry counts/consumers are unchanged.
+    local _emb_name
+    for _emb_name in "${_embedding_names[@]}"
+    do
+        __tac_info "Embedding" \
+            "[${_emb_name} — not a chat row; its lane declares it separately, not in registry]" \
+            "$C_Dim"
+    done
+    local _weights_path _weights_rel
+    while IFS= read -r _weights_path
+    do
+        [[ -f "$_weights_path" ]] || continue
+        _weights_rel="${_weights_path#"$LLAMA_MODEL_DIR"/}"
+        if [[ "${_weights_rel,,}" == *neutrino* ]]
+        then
+            __tac_info "Unsupported" \
+                "[${_weights_rel} — proprietary Neutrino/Fermion .weights, no aarch64 runtime; not in registry]" \
+                "$C_Warning"
+        else
+            __tac_info "Unsupported" \
+                "[${_weights_rel} — proprietary .weights format, no llama/ComfyUI lane; not in registry]" \
+                "$C_Warning"
+        fi
+    done < <(find -L "$LLAMA_MODEL_DIR" \
+        \( -name '.cache' -o -name 'blobs' -o -name 'backups' -o -name 'xet' \
+           -o -name '.locks' -o -name 'models--*' \) -prune \
+        -o -type f -name '*.weights' -print 2>/dev/null | sort) # swallow-ok: unreadable store entries are not named
 
     if (( num == 0 ))
     then
@@ -3220,6 +3495,9 @@ function __model_scan_locked() {
     # out of the store is not offered again.
     __model_scan_duplicates
 
+    # The scan summary already named embedding/unsupported files;
+    # the closing list must not repeat them in its footer.
+    local _model_list_suppress_notices=1
     __model_list
 }
 
@@ -3809,14 +4087,29 @@ function __model_list() {
             [[ "$_eval_acc" =~ ^[0-9]+([.][0-9]+)?$ ]] || _eval_acc="null"
             local is_active="false"
             local is_default_json="false"
+            local _engine_json _img_json="null"
+            _engine_json="$(__model_engine_disp "$backend" "$name" "$file" "$arch")"
+            if [[ "$_engine_json" == "comfyui" ]]
+            then
+                local _img_summary _img_cert _img_secs _img_verdict _img_stamp
+                _img_summary="$(__model_image_autotune_summary "$name" "$file")"
+                if [[ -n "$_img_summary" ]]
+                then
+                    IFS=$'\t' read -r _img_cert _img_secs _img_verdict _img_stamp <<< "$_img_summary"
+                    [[ "$_img_secs" =~ ^[0-9]+([.][0-9]+)?$ ]] || _img_secs="null"
+                    printf -v _img_json '{"certified":"%s","s_per_image":%s,"verdict":"%s","stamp":"%s"}' \
+                        "$(__llm_json_escape "$_img_cert")" "$_img_secs" \
+                        "$(__llm_json_escape "$_img_verdict")" "$(__llm_json_escape "$_img_stamp")"
+                fi
+            fi
             [[ "${in_vram:-no}" == "yes" ]] && is_active="true"
             [[ "${is_default:-no}" == "yes" ]] && is_default_json="true"
             (( first )) || printf ',\n'
             printf '    {"num":%s,"name":"%s","file":"%s","size":"%s","quant_cache":"%s","arch":"%s",\
-"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","engine":"%s","pack_sha256":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s}' \
+"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","engine":"%s","pack_sha256":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s,"image_autotune":%s}' \
                 "$num" "$(__llm_json_escape "$name")" "$(__llm_json_escape "$file")" "$size" "$(__llm_json_escape "$quant_cache")" \
                 "$(__llm_json_escape "$arch")" "$gpu_layers" "$(__llm_json_escape "${gguf_ctx:--}")" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
-                "$(__llm_json_escape "$backend")" "$(__model_is_basalt_row "$backend" "$file" && printf basalt || printf llama)" "$(__llm_json_escape "${pack_sha256:-}")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")" "$_eval_acc"
+                "$(__llm_json_escape "$backend")" "$_engine_json" "$(__llm_json_escape "${pack_sha256:-}")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")" "$_eval_acc" "$_img_json"
             first=0
         done < "$LLM_REGISTRY"
         printf '\n  ],\n'
@@ -3843,7 +4136,7 @@ function __model_list() {
             [[ "${in_vram:-no}" == "yes" ]] && status="active"
             [[ "${is_default:-no}" == "yes" ]] && status="default"
             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}" "$(__model_is_basalt_row "$backend" "$file" && printf basalt || printf llama)"
+                "$num" "$name" "$file" "$size" "$quant_cache" "$arch" "$gpu_layers" "${gguf_ctx:--}" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" "$backend" "${mmap_mode:-auto}" "${flash_attn:-on}" "${tps:--}" "${autotuned:-no}" "$status" "${meas_state:--}" "${meas_drift:--}" "$(__model_engine_disp "$backend" "$name" "$file" "$arch")"
         done < "$LLM_REGISTRY"
         return 0
     fi
@@ -3918,6 +4211,23 @@ function __model_list() {
         then
             _verdict_disp="image"
             _tuned_disp="-"
+            # A certified ComfyUI sweep IS this row's autotune: show it
+            # (TUNED=yes, s/image in the speed column, certified config
+            # in the verdict) instead of TUNED=- forever. The registry
+            # tps/autotuned columns stay llama facts; see the summary
+            # helper. No sweep yet keeps image/- exactly as before.
+            local _img_summary _img_cert _img_secs _img_verdict _img_stamp
+            _img_summary="$(__model_image_autotune_summary "$name" "$file")"
+            if [[ -n "$_img_summary" ]]
+            then
+                IFS=$'\t' read -r _img_cert _img_secs _img_verdict _img_stamp <<< "$_img_summary"
+                if [[ -n "$_img_cert" ]]
+                then
+                    _tuned_disp="yes"
+                    [[ -n "$_img_secs" ]] && _tps_disp="${_img_secs}s/img"
+                    _verdict_disp="image ${_img_cert}"
+                fi
+            fi
         fi
         # 999 is the registry's "every layer" sentinel (LLAMA_GPU_LAYERS=999); a reader
         # cannot act on the number, and a partial offload is the fact worth seeing.
@@ -3964,13 +4274,8 @@ function __model_list() {
         _r_ctx+=("$_ctx_disp"); _r_gguf+=("$_gguf_disp"); _r_tuned+=("$_tuned_disp")
         _r_off+=("$_offload_disp"); _r_quant+=("$_quant_disp"); _r_eval+=("$_eval_disp")
         _r_contract+=("$_contract_disp"); _r_notes+=("$_notes_disp")
-        local _engine_disp="llama"
-        __model_is_basalt_row "$_backend" "$file" && _engine_disp="basalt"
-        if __model_is_image_creator "$name" "$file" "$arch" \
-            || [[ "${_backend:-}" == "comfyui" ]]
-        then
-            _engine_disp="comfyui"
-        fi
+        local _engine_disp
+        _engine_disp="$(__model_engine_disp "$_backend" "$name" "$file" "$arch")"
         _r_engine+=("$_engine_disp")
         _r_color+=("$color")
         (( ${#name} > _w_name )) && _w_name=${#name}
@@ -4021,6 +4326,7 @@ function __model_list() {
     printf '\n'
     local -a _leg=(
         "TOK/S    decode speed from the last autotune; '-' means it has not been measured yet."
+        "         An image creator shows s/img (seconds per image) here instead."
         "VERDICT  whether that speed can be trusted: certified = it repeats on a quiet box;"
         "         indicative = a check failed, so treat it as a best effort (the failed check"
         "         is named, e.g. \"drift 59.2%\"); untuned = autotune has never run."
@@ -4041,8 +4347,11 @@ function __model_list() {
         "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
         "ENGINE   llama = a GGUF served by llama.cpp; basalt = a .basalt pack served"
         "         through bin/basalt-lane.sh (Spark/aarch64 only; KV autotune);"
-        "         comfyui = an image creator (VERDICT=image, TUNED=-): not a llama"
-        "         row, never llama-autotuned; 'model autotune N' sweeps it in ComfyUI."
+        "         comfyui = an image creator: not a llama row, never llama-"
+        "         autotuned; 'model autotune N' sweeps it in ComfyUI and a"
+        "         certified config shows as VERDICT=image <config>, TUNED=yes,"
+        "         TOK/S=<s>/img (TUNED=- before any sweep). 'model use N'"
+        "         checks/starts ComfyUI and prints its URL."
         ""
         "> loaded now"
         "*  default"
@@ -4078,6 +4387,20 @@ function __model_list() {
     printf '%s%sG free%s' "$d_color" "$d_avail_h" "$C_Reset"
     printf '%s of %sG (%s%% used)%s\n' "$C_Dim" "$d_total_h" "$d_pct_n" "$C_Reset"
 
+    # Non-registry model files, named (embedding/unsupported): the
+    # scan that ends in this list suppresses the footer because it
+    # already named them in its own summary (dynamic-scope flag).
+    if [[ -z "${_model_list_suppress_notices:-}" ]]
+    then
+        local _notices
+        _notices="$(__model_nonregistry_notices)"
+        if [[ -n "$_notices" ]]
+        then
+            printf '\n%s  Not in registry (no row, by design):\n%s%s\n' \
+                "$C_Dim" "$_notices" "$C_Reset"
+        fi
+    fi
+
     printf '\n%s  model use N  |  model stop  ' "$C_Dim"
     printf '|  model info N  |  model default N  '
     printf '|  model scan  |  model eval  |  model bench  |  model report  |  model autotune N%s\n' "$C_Reset"
@@ -4102,6 +4425,7 @@ function __model_report() {
         --evals "${_state}/evals/latest" \
         --outcomes "${_state}/outcomes" \
         --registry "$LLM_REGISTRY" \
+        --image-autotune "${_state}/image-autotune/latest.json" \
         "$@"
 }
 
@@ -4155,6 +4479,17 @@ function __model_default() {
     IFS='|' read -r _n name file _rest <<< "$entry"
     local _def_backend=""
     _def_backend=$(awk -F'|' '{print $15}' <<< "$entry")
+    local _def_arch=""
+    _def_arch=$(awk -F'|' '{print $6}' <<< "$entry")
+    if [[ "$_def_backend" == "comfyui" ]] \
+        || __model_is_image_creator "$name" "$file" "$_def_arch"
+    then
+        local _def_msg="[#$target $name is an image creator (ComfyUI) — it"
+        _def_msg+=" cannot be the default chat model; default unchanged."
+        _def_msg+=" Use 'model use $target' to open ComfyUI]"
+        __tac_info "Error" "$_def_msg" "$C_Error"
+        return 1
+    fi
     if __model_is_basalt_row "$_def_backend" "$file"
     then
         local _def_sha=""
@@ -6273,6 +6608,15 @@ function __model_use() {
         __model_use_basalt
         return $?
     fi
+    # An image creator has no llama lane: check/start ComfyUI and
+    # print its URL instead of attempting a llama launch (which
+    # cannot read its tensors) or displacing a resident lane.
+    if [[ "${row_backend:-}" == "comfyui" ]] \
+        || __model_is_image_creator "${name:-}" "${file:-}" "${arch:-}"
+    then
+        __model_use_comfyui
+        return $?
+    fi
     # VALIDATE BEFORE DISPLACE (2026-12-20 audit): ctx, file, shards, binary
     # and fit are all proven before the Basalt lane or any resident lane is
     # stopped. A refusal here leaves the serving model serving.
@@ -7002,14 +7346,34 @@ function __model_info() {
     __tac_info "parallel" "$parallel" "$C_Text"
     __tac_info "fit_target_mb" "$fit_target_mb" "$C_Text"
     __tac_info "backend" "$backend" "$C_Text"
+    local _info_engine _img_summary="" _img_cert="" _img_secs="" _img_verdict="" _img_stamp=""
+    _info_engine="$(__model_engine_disp "$backend" "$name" "$file" "$arch")"
+    if [[ "$_info_engine" == "comfyui" ]]
+    then
+        _img_summary="$(__model_image_autotune_summary "$name" "$file")"
+        if [[ -n "$_img_summary" ]]
+        then
+            IFS=$'\t' read -r _img_cert _img_secs _img_verdict _img_stamp <<< "$_img_summary"
+        fi
+    fi
     if __model_is_basalt_row "$backend" "$file"
     then
         __tac_info "engine" "basalt (bin/basalt-lane.sh, port ${BASALT_PORT:-18095})" "$C_Text"
         __tac_info "pack_sha256" "${pack_sha256:-not recorded — model scan --hash-basalt records it}" "$C_Text"
+    elif [[ "$_info_engine" == "comfyui" ]]
+    then
+        __tac_info "engine" \
+            "comfyui (image creator; 'model use $num' checks/starts ComfyUI at $(__model_comfyui_url), no llama lane)" \
+            "$C_Text"
     fi
     __tac_info "mmap_mode" "${mmap_mode:-auto}" "$C_Text"
     __tac_info "flash_attn" "${flash_attn:-on}" "$C_Text"
-    __tac_info "tps" "${tps:--}" "$C_Text"
+    if [[ "$_info_engine" == "comfyui" && -n "$_img_secs" ]]
+    then
+        __tac_info "tps" "${_img_secs}s/image (image lane; not tok/s)" "$C_Text"
+    else
+        __tac_info "tps" "${tps:--}" "$C_Text"
+    fi
     # The carve qualifies the tps: the same model certified at 24 GiB and at 32 GiB is two
     # different numbers, so a bare figure without its pool is not comparable to anything.
     [[ -n "${_gpu_carve:-}" ]] && __tac_info "gpu_carve" "${_gpu_carve} MiB" "$C_Text"
@@ -7022,7 +7386,20 @@ function __model_info() {
     [[ -n "${_engram:-}" ]] && __tac_info "engram" "${_engram}" "$C_Text"
     # spec_draft_sampling (53): printed only when the sweep recorded a mode.
     [[ -n "${_spec_sampling:-}" ]] && __tac_info "spec_draft_sampling" "${_spec_sampling}" "$C_Text"
-    __tac_info "autotuned" "${autotuned:-no}" "$C_Text"
+    if [[ "$_info_engine" == "comfyui" && -n "$_img_cert" ]]
+    then
+        __tac_info "autotuned" \
+            "yes (image lane: ${_img_cert} certified${_img_secs:+, ${_img_secs}s/image})" \
+            "$C_Text"
+        __tac_info "image_autotune" \
+            "${_img_verdict} [report $(__model_image_autotune_latest)${_img_stamp:+, stamp ${_img_stamp}}]" \
+            "$C_Text"
+    elif [[ "$_info_engine" == "comfyui" ]]
+    then
+        __tac_info "autotuned" "no (image lane: run 'model autotune $num')" "$C_Text"
+    else
+        __tac_info "autotuned" "${autotuned:-no}" "$C_Text"
+    fi
     __tac_info "is_default" "${is_default:-no}" "$C_Text"
     __tac_info "in_vram" "${in_vram:-no}" "$C_Text"
     # DEF-024: the certification state is part of what this row IS.  An `unacceptable`

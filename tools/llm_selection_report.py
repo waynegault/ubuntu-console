@@ -54,6 +54,8 @@ COL_NUM = 0
 COL_NAME = 1
 COL_FILE = 2
 COL_SIZE = 3
+COL_ARCH = 5
+COL_BACKEND = 14
 COL_TPS = 17
 COL_WORKLOAD = 33
 COL_TTFT = 34
@@ -88,6 +90,38 @@ class RegistryRow:
     ttft_ms: str
     meas_state: str
     file: str = ""
+    arch: str = ""
+    backend: str = ""
+
+    @property
+    def is_image(self) -> bool:
+        """A diffusion image creator (ComfyUI lane), not a llama row."""
+        if self.backend.strip().casefold() == "comfyui":
+            return True
+        if self.arch.strip().casefold() in {
+            "qwen_image",
+            "qwen-image",
+            "flux",
+            "sdxl",
+            "stable-diffusion",
+            "sd3",
+            "z_image",
+        }:
+            return True
+        hay = f"{self.name} {self.file}".casefold()
+        return any(
+            hint in hay
+            for hint in (
+                "qwen-image",
+                "stable-diffusion",
+                "sdxl",
+                "flux",
+                "text-to-image",
+                "image-gen",
+                "z-image",
+                "hunyuan-image",
+            )
+        )
 
     @property
     def key(self) -> str:
@@ -168,6 +202,8 @@ def parse_registry(path: str) -> list[RegistryRow]:
                     ttft_ms=fields[COL_TTFT].strip() or "-",
                     meas_state=fields[COL_MEAS_STATE].strip() or "-",
                     file=fields[COL_FILE].strip(),
+                    arch=fields[COL_ARCH].strip(),
+                    backend=fields[COL_BACKEND].strip(),
                 )
             )
     return rows
@@ -565,6 +601,53 @@ def agreement(
     }
 
 
+def load_image_autotune(path: str | None) -> dict[str, Any] | None:
+    """The image lane's latest sweep record, or None when absent.
+
+    Absent is printed as absent (the row then reads `image`, no
+    s/image figure invented); a malformed record is likewise None
+    rather than a crash in a report about other models.
+    """
+    if not path:
+        return None
+    if not os.path.exists(path):
+        # Legacy location: the first sweep wrote ~/.llm because the
+        # lane ignored LLM_STATE_DIR (live state is ~/models/.llm).
+        legacy = os.path.expanduser("~/.llm/image-autotune/latest.json")
+        if legacy == path or not os.path.exists(legacy):
+            return None
+        path = legacy
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def image_summary_for(row: RegistryRow, image: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Certified s/image for THIS image row, matched by name/unet."""
+    if not image or not row.is_image:
+        return None
+    if image.get("name") != row.name and image.get("unet") != os.path.basename(row.file):
+        return None
+    certified = image.get("certified") or ""
+    secs = image.get("certified_s_per_image")
+    if not isinstance(secs, (int, float)):
+        measured = [
+            r["seconds"]
+            for r in image.get("rows") or []
+            if isinstance(r, dict) and r.get("label") == certified and isinstance(r.get("seconds"), (int, float))
+        ]
+        secs = round(sum(measured) / len(measured), 1) if measured else None
+    return {
+        "certified": certified,
+        "s_per_image": secs,
+        "verdict": image.get("verdict") or "",
+        "stamp": image.get("stamp") or "",
+    }
+
+
 def render_markdown(
     rows: list[RegistryRow],
     outcomes: dict[str, dict[str, Any]],
@@ -573,6 +656,7 @@ def render_markdown(
     agreement_result: dict[str, Any],
     contracts: dict[str, dict[str, Any]] | None = None,
     perfs: dict[str, dict[str, Any]] | None = None,
+    image_autotune: dict[str, Any] | None = None,
 ) -> str:
     lines: list[str] = []
     lines.append("# Model selection report")
@@ -617,7 +701,20 @@ def render_markdown(
         else:
             quality = "no observation | | | "
         tps = row.tps or "-"
-        line = f"| {row.num} | {row.name} | {row.workload} | {tps} | {row.ttft_ms} | {row.meas_state} | {quality} |"
+        workload = row.workload
+        meas = row.meas_state
+        if row.is_image:
+            # An image creator's speed is s/image from the ComfyUI
+            # sweep, never the registry tps column (0 / tok/s-shaped).
+            summary = image_summary_for(row, image_autotune)
+            workload = "image"
+            if summary and summary["certified"]:
+                meas = f"image {summary['certified']} certified"
+                tps = f"{summary['s_per_image']}s/img" if summary["s_per_image"] is not None else "-"
+            else:
+                meas = "image"
+                tps = "-"
+        line = f"| {row.num} | {row.name} | {workload} | {tps} | {row.ttft_ms} | {meas} | {quality} |"
         if have_contract:
             line += f" {_contract_cell(eval_for(row, contracts or {}))} |"
         if have_perf:
@@ -649,6 +746,13 @@ def render_markdown(
         lines.append(f"- {dimension.source}: **{state}** — {dimension.detail}")
     for note in _coverage_note(rows, outcomes):
         lines.append(f"- {note}")
+    if any(row.is_image for row in rows):
+        lines.append(
+            "- Image creator row(s) run in ComfyUI, not llama.cpp: their "
+            "figure is s/image from the image-autotune sweep (certified "
+            "config named in `meas`), not tok/s, and they are not "
+            "throughput-ranked against chat rows."
+        )
     limits: list[str] = []
     for entry in outcomes.values():
         limits.extend(entry.get("limits") or [])
@@ -691,6 +795,15 @@ def main() -> int:
         default="",
         help="the model number (or artifact name) the recommender chose, for the agreement check",
     )
+    parser.add_argument(
+        "--image-autotune",
+        default=os.path.join(
+            os.environ.get("LLM_STATE_DIR") or os.path.expanduser("~/.llm"),
+            "image-autotune",
+            "latest.json",
+        ),
+        help="image lane sweep record (default: $LLM_STATE_DIR/image-autotune/latest.json)",
+    )
     parser.add_argument("--json", action="store_true", help="emit the report as JSON")
     parser.add_argument("--out", help="also write the markdown report to this path")
     args = parser.parse_args()
@@ -705,7 +818,17 @@ def main() -> int:
     fmt, format_dim = load_format(args.format_path)
     agreement_result = agreement(args.recommended, outcomes, rows)
     dims = [outcomes_dim, format_dim, *eval_dims]
-    markdown = render_markdown(rows, outcomes, fmt, dims, agreement_result, contracts=contracts, perfs=perfs)
+    image_autotune = load_image_autotune(args.image_autotune)
+    markdown = render_markdown(
+        rows,
+        outcomes,
+        fmt,
+        dims,
+        agreement_result,
+        contracts=contracts,
+        perfs=perfs,
+        image_autotune=image_autotune,
+    )
 
     if args.json:
         artefact = {
@@ -725,6 +848,8 @@ def main() -> int:
                     "outcomes": (outcome_for(row, outcomes) or {}).get("by_workload"),
                     "contract": eval_for(row, contracts),
                     "perf": eval_for(row, perfs),
+                    "backend": row.backend,
+                    "image_autotune": image_summary_for(row, image_autotune),
                 }
                 for row in rows
             ],

@@ -22,6 +22,8 @@ import json
 
 from tools.llm_selection_report import (
     OUTCOME_COLUMNS,
+    image_summary_for,
+    load_image_autotune,
     Dimension,
     agreement,
     best_measured,
@@ -432,3 +434,54 @@ def test_load_evals_joins_renamed_artefact_by_recorded_model_id(tmp_path):
     _artefact(eval_dir / "old_dir_alpha.gguf.outcomes.json", "/models/alpha.gguf", [_result("chat", "correct")])
     outcomes, _, _, _ = load_evals(str(eval_dir))
     assert outcome_for(rows[0], outcomes) is not None
+
+
+def test_image_row_reports_s_per_image_not_tok_s(tmp_path, monkeypatch):
+    """A comfyui row joins its ComfyUI sweep: s/img + certified config."""
+    monkeypatch.setenv("HOME", str(tmp_path))  # no legacy record to fall back to
+    reg_path = tmp_path / "models.conf"
+    reg_path.write_text(
+        "\n".join(
+            [
+                "#|name|file|size_gb",
+                "4|qwen-image-2.1-turbo-Q8_0|Qwen-Image/qwen-image-2.1-turbo-Q8_0.gguf|7.2G|"
+                "Q8_0/q8_0/q8_0|qwen_image|999|0|16384|14|1024|256|1|1024|comfyui|auto|on|0|"
+                "no|no|no||||||||||||||chat|||||1.1|256||||||||",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rows = parse_registry(str(reg_path))
+    assert rows[0].is_image and rows[0].backend == "comfyui"
+    latest = tmp_path / "latest.json"
+    latest.write_text(
+        json.dumps(
+            {
+                "name": "qwen-image-2.1-turbo-Q8_0",
+                "unet": "qwen-image-2.1-turbo-Q8_0.gguf",
+                "certified": "steps6",
+                "verdict": "steps6 certified: 12.1s/image vs reference 14.6s",
+                "stamp": "20261226-183220",
+                "rows": [
+                    {"label": "steps6", "seconds": 12.1},
+                    {"label": "steps6", "seconds": 12.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    image = load_image_autotune(str(latest))
+    summary = image_summary_for(rows[0], image)
+    assert summary["certified"] == "steps6"
+    assert summary["s_per_image"] == 12.1
+    md = render_markdown(rows, {}, {}, [], agreement("", {}, rows), image_autotune=image)
+    row_line = next(line for line in md.splitlines() if line.startswith("| 4 |"))
+    assert "12.1s/img" in row_line
+    assert "image steps6 certified" in row_line
+    assert "| image |" in row_line
+    # No sweep record: absent figure, never an invented one.
+    md_bare = render_markdown(rows, {}, {}, [], agreement("", {}, rows))
+    bare_line = next(line for line in md_bare.splitlines() if line.startswith("| 4 |"))
+    assert "s/img" not in bare_line and "| image |" in bare_line
+    assert load_image_autotune(str(tmp_path / "missing.json")) is None

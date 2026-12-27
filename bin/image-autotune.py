@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-27): the record is readable where the console
+#     looks for it. Reports land under $LLM_STATE_DIR/image-
+#     autotune (was always ~/.llm, so a relocated state dir
+#     hid the certified result from list/info/report), latest.
+#     json always refreshes there even with a custom --out-dir,
+#     and the report carries certified/reference s-per-image
+#     summary fields so readers need not re-derive the mean.
 #   v1 (2026-12-26): image autotune lane. A diffusion GGUF (Qwen-Image)
 #     registered as a llama row failed autotune with "tensor name too
 #     long" and earned a strike for being an image model. This lane
@@ -181,6 +188,17 @@ def psnr(a, b):
     return 99.0 if mse == 0 else round(10 * math.log10(255**2 / mse), 1)
 
 
+def mean_seconds(rows, label):
+    """Mean s/image for one config label, or None when unrun."""
+    secs = [r["seconds"] for r in rows if r["label"] == label]
+    return round(sum(secs) / len(secs), 1) if secs else None
+
+
+def state_image_dir():
+    """Where sweeps record: $LLM_STATE_DIR/image-autotune."""
+    return Path(os.environ.get("LLM_STATE_DIR", Path.home() / ".llm")) / "image-autotune"
+
+
 def verdict(rows):
     """Certify fastest config >10% faster than ref, equivalent on all
     prompts (PSNR>=20, edge ratio 0.8-1.25, same resolution)."""
@@ -274,7 +292,7 @@ def main(argv=None):
         return 1
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    out = Path(args.out_dir) if args.out_dir else (Path.home() / ".llm/image-autotune" / stamp)
+    out = Path(args.out_dir) if args.out_dir else (state_image_dir() / stamp)
     out.mkdir(parents=True, exist_ok=True)
     rows, refs = [], {}
     # ComfyUI node-cache: an identical prompt/seed returns in ~1s and
@@ -329,9 +347,23 @@ def main(argv=None):
         sheet.save(out / "contact-sheet.png")
     except Exception as e:
         print(f"  contact sheet skipped: {e}")
-    report = dict(row=args.row, name=name, unet=unet, stamp=stamp, certified=certified, verdict=why, rows=rows)
+    report = dict(
+        row=args.row,
+        name=name,
+        unet=unet,
+        stamp=stamp,
+        certified=certified,
+        certified_s_per_image=mean_seconds(rows, certified) if certified else None,
+        reference_s_per_image=mean_seconds(rows, "steps8"),
+        verdict=why,
+        rows=rows,
+    )
     (out / "report.json").write_text(json.dumps(report, indent=1))
-    latest = out.parent / "latest.json"
+    # latest.json is the console's record (list/info/report read it):
+    # always refresh it in the state dir, even for a custom --out-dir.
+    latest_dir = state_image_dir()
+    latest_dir.mkdir(parents=True, exist_ok=True)
+    latest = latest_dir / "latest.json"
     latest.write_text(json.dumps(report, indent=1))
     print(f"\n{'config':<16} {'s/image':>8} {'psnr':>6} {'edge':>6}")
     for label in [c["label"] for c in plan]:
