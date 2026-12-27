@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 62
+# Module Version: 63
+#   v63 (2026-12-27): replace non-ASCII glyphs on executable chunk-plan
+#     echo line with plain ASCII so tools/lint.sh reports zero warnings.
 #   v62 (2026-12-26): image-creator rows (backend=comfyui, arch
 #     qwen_image/flux/sdxl...) excluded from derived scopes and refused
 #     explicitly — llama autotune failed Qwen-Image row 4 with 'tensor
@@ -701,7 +703,7 @@ else
             "$_row_cycles_est" "${#ROWS[@]}")"
         {
             echo "=== CHUNK PLAN: ${#ROWS[@]} row(s) at ~${_row_cycles_est} cycles/row"
-            echo "    ≈${_est_total} cycles; ${_cycles_left} of ${_cycle_budget} left this boot —"
+            echo "    ~${_est_total} cycles; ${_cycles_left} of ${_cycle_budget} left this boot --"
             echo "    they do not fit one boot (estimated ${_boots} boot(s) for the whole list)."
             echo "    this boot (${#_chunk_rows[@]}): ${_chunk_rows[*]}"
             echo "    deferred to the next boot (${#_deferred_rows[@]}): ${_deferred_rows[*]}"

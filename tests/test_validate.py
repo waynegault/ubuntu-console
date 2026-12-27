@@ -274,7 +274,7 @@ class TestValidateCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "warn.json")
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"nodes": [{"id": "a", "label": "A", "type": "claim"}], "edges": []}, f)
+                json.dump({"nodes": [{"id": "a", "label": "A", "type": "undeclared_test_type"}], "edges": []}, f)
             proc = self._run(path)
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("[warning]", proc.stdout)

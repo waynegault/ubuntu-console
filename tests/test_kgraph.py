@@ -41,7 +41,7 @@ def _emitted_vocabulary_literals(field_names):
         f for f in glob.glob(os.path.join(SCRIPT_DIR, "kgraph", "*.py")) if os.path.basename(f) != "constants.py"
     )
     assert emit_files, "no kgraph emit-site modules found — the glob is wrong"
-    emitted = {}
+    emitted: dict[str, list[str]] = {}
     for path in emit_files:
         with open(path, encoding="utf-8") as fh:
             tree = ast.parse(fh.read(), filename=path)

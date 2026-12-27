@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 284
+# Module Version: 285
+#   v285 (2026-12-27): replace non-ASCII glyphs on executable echo lines
+#     (bullet, em-dash, approx) with plain ASCII so tools/lint.sh reports
+#     zero non-ASCII warnings.
 #   v284 (2026-12-26): _bump_cuda_cycle refuses by name when the
 #     shared ledger writer is unloaded, instead of a truncating
 #     unlocked printf over the ledger — a reader mid-write saw an
@@ -6742,7 +6745,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $MODEL_MB -ge $BAND_MIN_MB ]]; 
     # SHARED-MEMORY HOSTS GET NO LADDER (2026-11-03).  The ladder exists for a discrete
     if [[ "${TAC_HOST_PROFILE_SHARED_MEMORY:-0}" == "1" ]]
     then
-        echo "  • Layer offload: Keeping full offload (unified memory detected)"
+        echo "  - Layer offload: Keeping full offload (unified memory detected)"
     else
         _nl_ok=0
         if [[ "${_n_layers:-}" =~ ^[0-9]+$ ]] && [[ "$BENCH_NGL" =~ ^[0-9]+$ ]] \
@@ -6796,7 +6799,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $MODEL_MB -ge $BAND_MIN_MB ]]; 
             # operator which: measured 2026-11-14, the sweep said "Skipped (requires
             # retrieval validation test)" while the gate's answer carries the card id
             # (KVCACHE-QUANT-VALIDATE-001) and any future cause it learns to name.
-            echo "  • KV Cache ($_kk/$_kv): Skipped — $_kv_status"
+            echo "  - KV Cache ($_kk/$_kv): Skipped -- $_kv_status"
             continue
         fi
         KV_PAIRS+=("$_pair")
@@ -9153,7 +9156,7 @@ PY
             _ceil=$(awk -v mb="$MODEL_MB" -v bw="$MEM_BW_GB_S" 'BEGIN{printf "%.1f", bw*1000/mb}')
             _stream=$(awk -v mb="$MODEL_MB" -v tps="$BEST_TPS" 'BEGIN{printf "%.0f", mb*tps/1000}')
             echo "    hardware ceiling: ${MODEL_MB} MiB streamed per token at ~${MEM_BW_GB_S} GB/s" \
-                 "≈ ${_ceil} tps; this row measured ${_stream} GB/s of it"
+                 "~ ${_ceil} tps; this row measured ${_stream} GB/s of it"
             echo "    (a dense model cannot beat bandwidth/size — the lever is a smaller quant,"
             echo "     not another flag; LLM_MEM_BW_GB_S overrides the bus figure)"
         fi

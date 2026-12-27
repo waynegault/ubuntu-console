@@ -473,6 +473,7 @@ def test_image_row_reports_s_per_image_not_tok_s(tmp_path, monkeypatch):
     )
     image = load_image_autotune(str(latest))
     summary = image_summary_for(rows[0], image)
+    assert summary is not None
     assert summary["certified"] == "steps6"
     assert summary["s_per_image"] == 12.1
     md = render_markdown(rows, {}, {}, [], agreement("", {}, rows), image_autotune=image)
