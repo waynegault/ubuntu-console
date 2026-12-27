@@ -146,7 +146,24 @@ STOPWORDS = frozenset(_concept_config.get("stopwords", []))
 # Bump VOCABULARY_VERSION whenever a member is added or removed, and write it
 # into the graph DB at build time, so a graph built under an older label set is
 # identifiable rather than merely wrong.
-VOCABULARY_VERSION = "1"
+#
+# v1 -> v2 (2026-12-27): the four AST relation labels below (documents,
+# registers, runs_script, inherits) were emitted from ast_extractor.py as string
+# literals and matched by name in analysis.py/community.py/diff_report.py, but
+# were never declared — so the declaration was not a truthful description of the
+# store. Measured against the live store /home/wayne/.openclaw/kgraph.sqlite
+# (69,734 edges, mtime 2026-12-27T02:21:32Z) by the graph-integrity weekly of
+# 2026-12-27: documents 2,060, registers 1,382, runs_script 344, inherits 11 —
+# 3,797 edges, 5.4% of the store, outside EDGE_LABELS v1.  Nothing was rejected
+# (validate.py reports this as a WARNING by design), but a consumer trusting
+# EDGE_LABELS silently missed those edges.  The literals are now named constants
+# at both ends, which is the actual fix: the emitter vocabulary can no longer
+# outgrow the declaration without an import that a reader can see.
+#
+# The same re-check found the NODE-type half of the same defect inside a
+# minute: "docstring" (2,060x, ast_extractor.py) was emitted and consumed by
+# name but absent from AST_NODE_TYPES.  Both members are declared here.
+VOCABULARY_VERSION = "2"
 
 # Lineage stamp (GRAPHRAG-ARCH-007).  Written into the graph DB at build time
 # alongside every node/edge's ``sources`` list, so a graph whose elements predate
@@ -179,13 +196,34 @@ AST_EDGE_DEFINES = "defines"
 AST_EDGE_CALLS = "calls"
 AST_EDGE_IMPORTS = "imports"
 AST_EDGE_RESOLVES_TO = "resolves_to"
-AST_NODE_TYPES = frozenset({"function", "class", "call", "module", "variable"})
+# Emitted by ast_extractor.py and matched by name in analysis.py, community.py
+# and diff_report.py.  Declared here from v2 (see the VOCABULARY_VERSION note):
+# they were literals at both ends, so the set could not tell a reader that these
+# relations existed at all.
+AST_EDGE_DOCUMENTS = "documents"
+AST_EDGE_REGISTERS = "registers"
+AST_EDGE_RUNS_SCRIPT = "runs_script"
+AST_EDGE_INHERITS = "inherits"
+#
+# The node type emitted by _add_docstring_edge(), declared from v2 for the same
+# reason as the four edge labels above and found by the same re-check: the live
+# store carried 2,060 docstring nodes that AST_NODE_TYPES v1 did not list, so
+# validate.py reported every one as an undeclared type and no projection or
+# confidence rule could match them.  The literal at the emitter and the two
+# comparisons in analysis.py are now this name, so the node vocabulary cannot
+# outgrow the declaration without an import a reader can see.
+AST_NODE_DOCSTRING = "docstring"
+AST_NODE_TYPES = frozenset({"function", "class", "call", "module", "variable", AST_NODE_DOCSTRING})
 AST_EDGE_LABELS = frozenset(
     {
         AST_EDGE_DEFINES,
         AST_EDGE_CALLS,
         AST_EDGE_IMPORTS,
         AST_EDGE_RESOLVES_TO,
+        AST_EDGE_DOCUMENTS,
+        AST_EDGE_REGISTERS,
+        AST_EDGE_RUNS_SCRIPT,
+        AST_EDGE_INHERITS,
     }
 )
 

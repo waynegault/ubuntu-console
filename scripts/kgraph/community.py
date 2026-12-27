@@ -31,7 +31,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from .constants import COMMUNITY_DIGEST_VERSION
+from .constants import COMMUNITY_DIGEST_VERSION, AST_EDGE_DEFINES, AST_EDGE_REGISTERS
 from .models import CommunityBoundaryEdge, CommunityRecord, Graph, as_graph
 
 logger = logging.getLogger(__name__)
@@ -168,9 +168,9 @@ def _build_symbol_nx_graph(
     # Registration and containment are real ties between a file and its symbols.
     if not files_only:
         for e in graph.edges:
-            if e.label == "registers" and e.source in allowed and e.target in allowed:
+            if e.label == AST_EDGE_REGISTERS and e.source in allowed and e.target in allowed:
                 G.add_edge(e.source, e.target, weight=1.0, distance=1.0)
-            elif e.label == "defines" and e.source in allowed and e.target in allowed:
+            elif e.label == AST_EDGE_DEFINES and e.source in allowed and e.target in allowed:
                 G.add_edge(e.source, e.target, weight=1.0, distance=1.0)
     return G
 

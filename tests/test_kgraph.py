@@ -2024,6 +2024,66 @@ class VocabularyValidationTests(unittest.TestCase):
             edge = GraphEdge(source="a", target="b", label=label)
             self.assertEqual(_determine_confidence(edge), ConfidenceLevel.EXTRACTED, label)
 
+    def test_ast_relation_labels_are_declared(self):
+        """The four AST relation labels measured 2026-12-27 are in the declaration.
+
+        Catches: ast_extractor.py emitting a relation as a string literal that no
+        declaration carries.  Measured against the live store on 2026-12-27:
+        documents 2,060, registers 1,382, runs_script 344, inherits 11 — 3,797 of
+        69,734 edges (5.4%) outside EDGE_LABELS v1, with the project's own
+        _check_vocabulary reporting exactly these as warnings.
+        """
+        import kgraph.constants as constants
+
+        for label in ("documents", "registers", "runs_script", "inherits"):
+            self.assertIn(label, constants.AST_EDGE_LABELS, label)
+            self.assertIn(label, constants.EDGE_LABELS, label)
+        self.assertGreaterEqual(int(constants.VOCABULARY_VERSION), 2)
+
+    def test_every_emitted_label_literal_is_declared(self):
+        """Every `"label": "X"` literal in ast_extractor.py is a declared label.
+
+        This is the structural guard rather than an instance fix: the drift that
+        produced 3,797 undeclared edges was a literal at the emit site, so the
+        emit sites are what a test has to read.  A label added as a constant is
+        already covered by the membership assertions above; this catches the one
+        written inline instead.
+        """
+        import re
+
+        import kgraph.constants as constants
+
+        extractor = os.path.join(SCRIPT_DIR, "kgraph", "ast_extractor.py")
+        with open(extractor, encoding="utf-8") as fh:
+            source = fh.read()
+        emitted = set(re.findall(r'"label":\s*"([^"]+)"', source))
+        self.assertTrue(emitted, "no emit-site literals found — the regex or the file moved")
+        undeclared = emitted - constants.EDGE_LABELS
+        self.assertEqual(undeclared, set(), f"emitted but undeclared: {sorted(undeclared)}")
+
+    def test_every_emitted_node_type_literal_is_declared(self):
+        """Every `"type": "X"` literal in ast_extractor.py is a declared node type.
+
+        The node-type half of the same 2026-12-27 defect: "docstring" was emitted
+        from _add_docstring_edge() and matched by name in analysis.py, but was
+        absent from AST_NODE_TYPES v1 — the live store carried 2,060 such nodes
+        that no projection or confidence rule could match, and _check_vocabulary
+        reported them as undeclared.  Fixed by declaration plus a named constant;
+        this is the guard, because the declaration alone leaves the emit site free
+        to drift again.
+        """
+        import re
+
+        import kgraph.constants as constants
+
+        extractor = os.path.join(SCRIPT_DIR, "kgraph", "ast_extractor.py")
+        with open(extractor, encoding="utf-8") as fh:
+            source = fh.read()
+        emitted = set(re.findall(r'"type":\s*"([^"]+)"', source))
+        self.assertTrue(emitted, "no node-type literals found — the regex or the file moved")
+        undeclared = emitted - constants.NODE_TYPES
+        self.assertEqual(undeclared, set(), f"emitted but undeclared: {sorted(undeclared)}")
+
     def test_unknown_label_does_not_reject_the_payload(self):
         """A warning, not an error: the MCP pre-flight contract is unchanged."""
         from kgraph.validate import validate_graph_payload

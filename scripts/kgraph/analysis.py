@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .constants import AST_EDGE_REGISTERS, AST_EDGE_RUNS_SCRIPT, AST_NODE_DOCSTRING
 from .models import Graph
 
 # Node types that describe a DOCUMENT or a CONCEPT rather than a callable symbol.
@@ -384,7 +385,7 @@ def test_coverage(graph: Graph) -> CoverageReport:
         # A reached file that RUNS a script executes that script's module level.
         for edge in graph.edges:
             if (
-                edge.label == "runs_script"
+                edge.label == AST_EDGE_RUNS_SCRIPT
                 and edge.source in reachable_files
                 and edge.target in nodes
                 and nodes[edge.target].type == "file"
@@ -404,7 +405,7 @@ def test_coverage(graph: Graph) -> CoverageReport:
                 changed = True
         for edge in graph.edges:
             if (
-                edge.label == "registers"
+                edge.label == AST_EDGE_REGISTERS
                 and edge.source in reachable_files
                 and edge.target in functions
                 and edge.target not in covered
@@ -455,8 +456,8 @@ def format_report(report: DeadcodeReport, *, show_all: bool = False, limit: int 
     # A docstring is a node too: 803 of 812 isolated symbols were documentation in the
     # 2026-11-28 measurement, so one headline number read as 812 dead symbols.  Keep
     # the two populations apart; the actionable figure is the callable one.
-    documentation = [s for s in defined_only if s.node_type == "docstring"]
-    callables = [s for s in defined_only if s.node_type != "docstring"]
+    documentation = [s for s in defined_only if s.node_type == AST_NODE_DOCSTRING]
+    callables = [s for s in defined_only if s.node_type != AST_NODE_DOCSTRING]
     lines.append(
         f"ISOLATED SYMBOLS  ({len(unwired)} with no edge, {len(callables)} callable symbols "
         f"defined but never referenced, {len(documentation)} documentation-only)"

@@ -18,6 +18,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .constants import (
+    AST_EDGE_DOCUMENTS,
+    AST_EDGE_INHERITS,
+    AST_EDGE_REGISTERS,
+    AST_EDGE_RUNS_SCRIPT,
+    AST_NODE_DOCSTRING,
+)
 from .models import ConfidenceLevel, Graph, GraphBuilder, slugify, source_key
 
 logger = logging.getLogger(__name__)
@@ -756,12 +763,12 @@ def _add_docstring_edge(
     sentence, line = found
     if not sentence:
         return
-    doc_id = _symbol_id("docstring", "python", f"{rel_path}:{line}:{sentence[:40]}")
+    doc_id = _symbol_id(AST_NODE_DOCSTRING, "python", f"{rel_path}:{line}:{sentence[:40]}")
     builder.add_node(
         {
             "id": doc_id,
             "label": sentence,
-            "type": "docstring",
+            "type": AST_NODE_DOCSTRING,
             "language": "python",
             "source": "ast",
             "file": rel_path,
@@ -773,7 +780,7 @@ def _add_docstring_edge(
         {
             "source": doc_id,
             "target": owner_nid,
-            "label": "documents",
+            "label": AST_EDGE_DOCUMENTS,
             "confidence": ConfidenceLevel.EXTRACTED,
             "sources": [file_source],
         }
@@ -870,7 +877,7 @@ def _extract_python_defs(
                     {
                         "source": file_id,
                         "target": nid,
-                        "label": "registers",
+                        "label": AST_EDGE_REGISTERS,
                         "confidence": ConfidenceLevel.EXTRACTED,
                         # The decorator's name is deliberately NOT in metadata: that
                         # model is extra="forbid" and rejected it.  The edge itself is
@@ -930,7 +937,7 @@ def _extract_python_defs(
                 {
                     "source": class_id,
                     "target": base_id,
-                    "label": "inherits",
+                    "label": AST_EDGE_INHERITS,
                     "confidence": ConfidenceLevel.EXTRACTED,
                     "sources": [file_source],
                 }
@@ -1305,7 +1312,7 @@ def _extract_script_runs(
                 {
                     "source": file_id,
                     "target": scripts[target_rel],
-                    "label": "runs_script",
+                    "label": AST_EDGE_RUNS_SCRIPT,
                     "confidence": ConfidenceLevel.EXTRACTED,
                     "sources": [file_source],
                 }
@@ -2022,7 +2029,7 @@ def _link_string_registrations(builder: GraphBuilder, pending: list[tuple[str, s
                 {
                     "source": file_id,
                     "target": target_id,
-                    "label": "registers",
+                    "label": AST_EDGE_REGISTERS,
                     "confidence": ConfidenceLevel.INFERRED,
                     "sources": [file_source],
                 }
@@ -2110,7 +2117,7 @@ def _link_typed_methods(builder: GraphBuilder, hints: list[tuple[str, str, str, 
             classes.setdefault(node.label, []).append(node)
     inherits: dict[str, set[str]] = {}
     for edge in builder.build().edges:
-        if edge.label == "inherits":
+        if edge.label == AST_EDGE_INHERITS:
             inherits.setdefault(edge.source, set()).add(edge.target)
 
     def member_ids(class_id: str, method: str, visited: set[str]) -> list[str]:

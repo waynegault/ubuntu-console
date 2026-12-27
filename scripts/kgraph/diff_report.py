@@ -27,9 +27,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .constants import AST_EDGE_CALLS, AST_EDGE_REGISTERS
+
 # A `registers` edge is a USE (a decorator or dispatch-by-name reaches the function), so
 # losing one matters exactly as much as losing a call.
-_USE_LABELS = ("calls", "registers")
+_USE_LABELS = (AST_EDGE_CALLS, AST_EDGE_REGISTERS)
 
 
 def _load(path: Path) -> tuple[set[tuple[str, str, str]], dict[str, str]]:
