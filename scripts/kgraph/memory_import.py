@@ -34,6 +34,14 @@ from .constants import (
     AGENT_ROLES,
     CONCEPT_ALIASES,
     LOW_VALUE_CONCEPTS,
+    MEMORY_EDGE_CLAIMS,
+    MEMORY_EDGE_CONTAINS_CHUNK,
+    MEMORY_EDGE_MENTIONS,
+    MEMORY_NODE_BELIEF,
+    MEMORY_NODE_CLAIM,
+    MEMORY_NODE_ENTITY,
+    MEMORY_NODE_OPEN_LOOP,
+    MEMORY_NODE_SYNTHESIS,
     SCAFFOLDING_LABELS,
     WRAPPER_TERMS,
     fold_text,
@@ -923,7 +931,7 @@ class _MemoryStoreIngest:
                 {
                     "from": f"file:{path}",
                     "to": f"chunk:{chunk_key}",
-                    "label": "contains chunk",
+                    "label": MEMORY_EDGE_CONTAINS_CHUNK,
                 }
             )
 
@@ -2063,7 +2071,7 @@ def _import_registry_entities(cur: sqlite3.Cursor, sink: _RegistrySink, registry
             {
                 "id": nid,
                 "label": display,
-                "type": "entity",
+                "type": MEMORY_NODE_ENTITY,
                 "origin": "memory_db",
                 "registry": registry,
                 "row_scope": None,
@@ -2115,7 +2123,7 @@ def _import_registry_mentions(
                 {
                     "id": ent_id,
                     "label": display,
-                    "type": "entity",
+                    "type": MEMORY_NODE_ENTITY,
                     "origin": "memory_db",
                     "registry": registry,
                     "row_scope": d.get("scope"),
@@ -2141,7 +2149,7 @@ def _import_registry_mentions(
             {
                 "from": src,
                 "to": ent_id,
-                "label": "mentions",
+                "label": MEMORY_EDGE_MENTIONS,
                 "origin": "memory_db",
                 # The memory (or native chunk) whose text mentioned the entity.
                 "sources": [mention_source],
@@ -2225,7 +2233,7 @@ def _import_registry_syntheses(cur: sqlite3.Cursor, sink: _RegistrySink, registr
             {
                 "id": f"synthesis:{d['synthesis_id']}",
                 "label": f"{kind} · {subject}"[:72],
-                "type": "synthesis",
+                "type": MEMORY_NODE_SYNTHESIS,
                 "origin": "memory_db",
                 "registry": registry,
                 "kind": kind,
@@ -2258,7 +2266,7 @@ def _import_registry_claims(cur: sqlite3.Cursor, sink: _RegistrySink, registry: 
             {
                 "id": claim_id,
                 "label": label,
-                "type": "claim",
+                "type": MEMORY_NODE_CLAIM,
                 "origin": "memory_db",
                 # The claim was consolidated out of that memory, so the memory is
                 # the document that asserts it.
@@ -2278,7 +2286,7 @@ def _import_registry_claims(cur: sqlite3.Cursor, sink: _RegistrySink, registry: 
                 {
                     "from": memory_id,
                     "to": claim_id,
-                    "label": "claims",
+                    "label": MEMORY_EDGE_CLAIMS,
                     "confidence": "EXTRACTED",
                     "sources": [source_key("memory", mem_id)],
                 }
@@ -2301,7 +2309,7 @@ def _import_registry_beliefs(cur: sqlite3.Cursor, sink: _RegistrySink, registry:
             {
                 "id": f"belief:{d['belief_id']}",
                 "label": _preview_text(d.get("content")),
-                "type": "belief",
+                "type": MEMORY_NODE_BELIEF,
                 "origin": "memory_db",
                 # The belief row names the memory it came from; carry it as
                 # lineage when it is present, and nothing when it is NULL.
@@ -2326,7 +2334,7 @@ def _import_registry_open_loops(cur: sqlite3.Cursor, sink: _RegistrySink, regist
             {
                 "id": f"open_loop:{d['loop_id']}",
                 "label": _preview_text(d.get("title")),
-                "type": "open_loop",
+                "type": MEMORY_NODE_OPEN_LOOP,
                 "origin": "memory_db",
                 "registry": registry,
                 "kind": _text(d.get("kind")),

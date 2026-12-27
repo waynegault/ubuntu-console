@@ -20,6 +20,43 @@ def load_kgraph_module():
     return kgraph
 
 
+def _emitted_vocabulary_literals(field_names):
+    """Constant string literals emitted for `label`/`type` across every emitter.
+
+    DERIVED, NOT NAMED: the v2 guard opened ast_extractor.py by name, so when
+    memory_import.py emitted "claims"/"mentions"/"contains chunk" and the five
+    registry node types, every guard stayed green.  A named list fails
+    silently when a module is added; this glob fails loudly.  constants.py is
+    excluded because it IS the declaration, not an emit site.
+
+    AST rather than regex: the v2 regex only matched `"label": "X"`, so
+    `label="X"` and `{"label": name}` were invisible to it.  A non-constant
+    value (a variable, a call) is skipped, not flagged — only a literal can
+    break the declaration silently.
+    """
+    import ast
+    import glob
+
+    emit_files = sorted(
+        f for f in glob.glob(os.path.join(SCRIPT_DIR, "kgraph", "*.py")) if os.path.basename(f) != "constants.py"
+    )
+    assert emit_files, "no kgraph emit-site modules found — the glob is wrong"
+    emitted = {}
+    for path in emit_files:
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=path)
+        for node in ast.walk(tree):
+            pairs = []
+            if isinstance(node, ast.Dict):
+                pairs = [(k.value, v) for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)]
+            elif isinstance(node, ast.Call):
+                pairs = [(kw.arg, kw.value) for kw in node.keywords if kw.arg]
+            for key, value in pairs:
+                if key in field_names and isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    emitted.setdefault(value.value, []).append(path)
+    return emit_files, emitted
+
+
 class KGraphTests(unittest.TestCase):
     def test_generate_html_contains_cytoscape_markup(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2041,48 +2078,38 @@ class VocabularyValidationTests(unittest.TestCase):
         self.assertGreaterEqual(int(constants.VOCABULARY_VERSION), 2)
 
     def test_every_emitted_label_literal_is_declared(self):
-        """Every `"label": "X"` literal in ast_extractor.py is a declared label.
+        """Every constant edge-label literal in any kgraph emitter is declared.
 
         This is the structural guard rather than an instance fix: the drift that
         produced 3,797 undeclared edges was a literal at the emit site, so the
         emit sites are what a test has to read.  A label added as a constant is
         already covered by the membership assertions above; this catches the one
-        written inline instead.
+        written inline instead — in any emitter module, not one file.
         """
-        import re
-
         import kgraph.constants as constants
 
-        extractor = os.path.join(SCRIPT_DIR, "kgraph", "ast_extractor.py")
-        with open(extractor, encoding="utf-8") as fh:
-            source = fh.read()
-        emitted = set(re.findall(r'"label":\s*"([^"]+)"', source))
-        self.assertTrue(emitted, "no emit-site literals found — the regex or the file moved")
-        undeclared = emitted - constants.EDGE_LABELS
-        self.assertEqual(undeclared, set(), f"emitted but undeclared: {sorted(undeclared)}")
+        emit_files, emitted = _emitted_vocabulary_literals({"label"})
+        self.assertTrue(emitted, "no emit-site literals found — the AST walk or the glob is wrong")
+        undeclared = sorted(set(emitted) - constants.EDGE_LABELS)
+        self.assertEqual(undeclared, [], f"emitted but undeclared: {undeclared}")
 
     def test_every_emitted_node_type_literal_is_declared(self):
-        """Every `"type": "X"` literal in ast_extractor.py is a declared node type.
+        """Every constant node-type literal in any kgraph emitter is declared.
 
         The node-type half of the same 2026-12-27 defect: "docstring" was emitted
         from _add_docstring_edge() and matched by name in analysis.py, but was
         absent from AST_NODE_TYPES v1 — the live store carried 2,060 such nodes
         that no projection or confidence rule could match, and _check_vocabulary
-        reported them as undeclared.  Fixed by declaration plus a named constant;
-        this is the guard, because the declaration alone leaves the emit site free
-        to drift again.
+        reported them as undeclared.  v3 widened the guard to every emitter
+        because memory_import.py's five registry node types were emitted as
+        literals the file-scoped guard could not see.
         """
-        import re
-
         import kgraph.constants as constants
 
-        extractor = os.path.join(SCRIPT_DIR, "kgraph", "ast_extractor.py")
-        with open(extractor, encoding="utf-8") as fh:
-            source = fh.read()
-        emitted = set(re.findall(r'"type":\s*"([^"]+)"', source))
-        self.assertTrue(emitted, "no node-type literals found — the regex or the file moved")
-        undeclared = emitted - constants.NODE_TYPES
-        self.assertEqual(undeclared, set(), f"emitted but undeclared: {sorted(undeclared)}")
+        emit_files, emitted = _emitted_vocabulary_literals({"type"})
+        self.assertTrue(emitted, "no node-type literals found — the AST walk or the glob is wrong")
+        undeclared = sorted(set(emitted) - constants.NODE_TYPES)
+        self.assertEqual(undeclared, [], f"emitted but undeclared: {undeclared}")
 
     def test_unknown_label_does_not_reject_the_payload(self):
         """A warning, not an error: the MCP pre-flight contract is unchanged."""

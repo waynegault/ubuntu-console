@@ -20,6 +20,7 @@ from .constants import (
     AST_NODE_TYPES,
     CANONICAL_RELATION_LABELS,
     CURATED_EDGE_LABELS,
+    MEMORY_EDGE_CONTAINS_CHUNK,
     is_summary_edge_label,
 )
 from .life_index import load_life_index
@@ -789,7 +790,7 @@ def project_graph(graph: Graph | dict, mode: str = "overview", semantic_threshol
             return None
         for edge in edges:
             src, dst = _edge_endpoints(edge)
-            if str(edge.get("label", "")) == "contains chunk" and dst == node_id and node_type(src) == "file":
+            if str(edge.get("label", "")) == MEMORY_EDGE_CONTAINS_CHUNK and dst == node_id and node_type(src) == "file":
                 return src
         return None
 
@@ -864,7 +865,7 @@ def project_graph(graph: Graph | dict, mode: str = "overview", semantic_threshol
                     _dedupe_append(out_edges, seen_edges, src, dst, label)
                     continue
         else:  # overview
-            if src in out_nodes and dst in out_nodes and label != "contains chunk":
+            if src in out_nodes and dst in out_nodes and label != MEMORY_EDGE_CONTAINS_CHUNK:
                 if label in AST_EDGE_LABELS:
                     _dedupe_append(out_edges, seen_edges, src, dst, label)
                     continue

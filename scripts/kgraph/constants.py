@@ -163,7 +163,20 @@ STOPWORDS = frozenset(_concept_config.get("stopwords", []))
 # The same re-check found the NODE-type half of the same defect inside a
 # minute: "docstring" (2,060x, ast_extractor.py) was emitted and consumed by
 # name but absent from AST_NODE_TYPES.  Both members are declared here.
-VOCABULARY_VERSION = "2"
+#
+# v2 -> v3 (2026-12-27): the guard added in v2 opened ast_extractor.py by name, so
+# a second emitter module was invisible to it.  memory_import.py is live
+# (server.py imports load_from_memory_db) and emitted 8 members that EDGE_LABELS
+# and NODE_TYPES did not declare: labels "claims", "contains chunk", "mentions"
+# and node types "belief", "claim", "entity", "open_loop", "synthesis".  Measured
+# 2026-12-27 against /home/wayne/.openclaw/kgraph.sqlite (21,270 nodes, 69,756
+# edges): 0 rows for all eight, so this was latent, not live drift — but one
+# literal added there would have reproduced the 3,797-edge finding with all five
+# guards green.  The eight are declared here as named constants and the emit
+# sites use them; the guards now derive the emit-site file set from
+# scripts/kgraph/*.py (minus this module) and read it with an AST walk, so
+# "label=..." and {"label": name} are visible too.
+VOCABULARY_VERSION = "3"
 
 # Lineage stamp (GRAPHRAG-ARCH-007).  Written into the graph DB at build time
 # alongside every node/edge's ``sources`` list, so a graph whose elements predate
@@ -256,6 +269,29 @@ CANONICAL_RELATION_LABELS = frozenset(
 # and the node type "summary" (memory_import.py:698) — which is exactly the drift
 # this declaration exists to make visible: validate.py now reports an undeclared
 # label instead of letting it pass unnoticed.
+# Emitted by memory_import.py from the memory registry.  Inline literals until v3;
+# see the VOCABULARY_VERSION note for the measurement and why they are declared
+# rather than removed.  Named constants so the emitter and the declaration cannot
+# drift apart without an import a reader can see (same shape as AST_EDGE_* above).
+MEMORY_EDGE_CLAIMS = "claims"
+MEMORY_EDGE_MENTIONS = "mentions"
+MEMORY_EDGE_CONTAINS_CHUNK = "contains chunk"
+MEMORY_NODE_ENTITY = "entity"
+MEMORY_NODE_CLAIM = "claim"
+MEMORY_NODE_BELIEF = "belief"
+MEMORY_NODE_OPEN_LOOP = "open_loop"
+MEMORY_NODE_SYNTHESIS = "synthesis"
+MEMORY_EDGE_LABELS = frozenset({MEMORY_EDGE_CLAIMS, MEMORY_EDGE_MENTIONS, MEMORY_EDGE_CONTAINS_CHUNK})
+MEMORY_NODE_TYPES = frozenset(
+    {
+        MEMORY_NODE_ENTITY,
+        MEMORY_NODE_CLAIM,
+        MEMORY_NODE_BELIEF,
+        MEMORY_NODE_OPEN_LOOP,
+        MEMORY_NODE_SYNTHESIS,
+    }
+)
+
 SEMANTIC_SUMMARY_LABEL = "semantic summary"
 SEMANTIC_RELATED_LABEL = "semantic related"
 RELATED_CONCEPT_LABEL = "related concept"
@@ -285,6 +321,7 @@ NODE_TYPES = (
         }
     )
     | AST_NODE_TYPES
+    | MEMORY_NODE_TYPES
 )
 
 # Labels that are families rather than fixed strings, e.g. "summarizes <topic>".
@@ -295,14 +332,17 @@ EDGE_LABEL_PREFIXES = ("summarizes ",)
 # Everything an edge label may be: the curated set, the AST set, and the
 # semantic/derived labels the emitters and confidence rules match by name.
 EDGE_LABELS = frozenset(
-    CURATED_EDGE_LABELS
-    | AST_EDGE_LABELS
-    | {
-        SEMANTIC_SUMMARY_LABEL,
-        SEMANTIC_RELATED_LABEL,
-        RELATED_CONCEPT_LABEL,
-        MENTIONS_ACTOR_LABEL,
-    }
+    (
+        CURATED_EDGE_LABELS
+        | AST_EDGE_LABELS
+        | MEMORY_EDGE_LABELS
+        | {
+            SEMANTIC_SUMMARY_LABEL,
+            SEMANTIC_RELATED_LABEL,
+            RELATED_CONCEPT_LABEL,
+            MENTIONS_ACTOR_LABEL,
+        }
+    )
 )
 
 
