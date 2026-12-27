@@ -16,6 +16,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("image_autotune", ROOT / "bin" / "image-autotune.py")
+# spec_from_file_location returns ModuleSpec | None and its loader is optional, so the
+# narrowing is stated rather than suppressed: a fixture that cannot load its subject is
+# a broken test, and it must say so loudly instead of failing on an AttributeError.
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"cannot load the image-autotune module from {ROOT / 'bin' / 'image-autotune.py'}")
 lane = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lane)
 
