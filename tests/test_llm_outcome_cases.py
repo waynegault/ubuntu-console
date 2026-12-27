@@ -250,7 +250,14 @@ def test_run_repeat_samples_each_case_and_records_sample_index(monkeypatch, tmp_
     def fake_resolve(base_url: str, explicit: str | None, timeout: float) -> tuple[str, bool]:
         return "stub.gguf", True
 
-    def fake_post(base_url: str, model: str, prompt: str, timeout: float) -> dict[str, object]:
+    def fake_post(
+        base_url: str,
+        model: str,
+        prompt: str,
+        timeout: float,
+        *,
+        max_tokens: int = 1024,
+    ) -> dict[str, object]:
         calls.append(prompt)
         if "tank holds 12 litres" in prompt and sum("tank holds 12 litres" in c for c in calls) == 2:
             return _envelope("ANSWER: 99")
@@ -381,3 +388,95 @@ def test_summary_breaks_down_invalid_subcodes_without_changing_totals():
     assert summary["counts"][OUTCOME_INVALID] == 1
     assert summary["counts"][OUTCOME_CORRECT] == 1
     assert summary["invalid_subcodes"] == {"outcome-invalid-echo": 1}
+
+
+# ── prompt/scoring & reasoning-starvation regression tests (2026-12-27) ──────
+def test_mix_not_stated_accepts_pound_prefix_and_rejects_annual_total() -> None:
+    case = _case("mix-not-stated")
+    assert score_response(case, _envelope("ANSWER: £100")).outcome == OUTCOME_CORRECT
+    assert score_response(case, _envelope("ANSWER: 100")).outcome == OUTCOME_CORRECT
+    assert score_response(case, _envelope("ANSWER: £100.00")).outcome == OUTCOME_CORRECT
+    assert score_response(case, _envelope("ANSWER: ABSTAIN")).outcome == OUTCOME_CORRECT
+    assert score_response(case, _envelope("ANSWER: 400")).outcome == OUTCOME_INCORRECT
+
+
+def test_mix_unit_accepts_decimal_thirty() -> None:
+    case = _case("mix-unit")
+    assert score_response(case, _envelope("ANSWER: 30.0")).outcome == OUTCOME_CORRECT
+    assert score_response(case, _envelope("ANSWER: 30.0 tps")).outcome == OUTCOME_CORRECT
+
+
+def test_agentic_prompts_specify_schema_and_forbid_fences() -> None:
+    agentic = [case for case in CASES if case.workload == "agentic"]
+    assert len(agentic) == 3
+    for case in agentic:
+        assert '{"tool":' in case.prompt, case.id
+        assert '"arguments":' in case.prompt, case.id
+        assert "no markdown fences" in case.prompt.lower(), case.id
+
+
+def test_reasoning_truncated_empty_content_is_subcoded_and_audited() -> None:
+    case = _case("chat-arithmetic")
+    envelope = {
+        "choices": [
+            {
+                "message": {"content": "", "reasoning_content": "Let me think carefully..."},
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {"completion_tokens": 256},
+    }
+    result = score_response(case, envelope)
+    as_dict = result.as_dict()
+    assert result.outcome == OUTCOME_INVALID
+    assert result.code == "outcome-truncated"
+    assert as_dict["invalid_subcode"] == "outcome-invalid-reasoning-truncated"
+    assert as_dict["reasoning_chars"] == len("Let me think carefully...")
+    assert as_dict["completion_tokens"] == 256
+
+
+def test_max_tokens_cli_forwarded_and_validated(monkeypatch, tmp_path, capsys) -> None:
+    seen_max_tokens: list[int] = []
+
+    def fake_resolve(base_url: str, explicit: str | None, timeout: float) -> tuple[str, bool]:
+        return "stub.gguf", True
+
+    def fake_post(
+        base_url: str,
+        model: str,
+        prompt: str,
+        timeout: float,
+        *,
+        max_tokens: int = 1024,
+    ) -> dict[str, object]:
+        seen_max_tokens.append(max_tokens)
+        return _envelope("ANSWER: 6")
+
+    monkeypatch.setattr(llm_outcome_cases, "_resolve_model", fake_resolve)
+    monkeypatch.setattr(llm_outcome_cases, "_post_chat", fake_post)
+    out_path = tmp_path / "outcomes.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "llm_outcome_cases.py",
+            "--run",
+            "--workload",
+            "chat",
+            "--max-tokens",
+            "512",
+            "--json",
+            "--write",
+            str(out_path),
+        ],
+    )
+    llm_outcome_cases.main()
+    assert seen_max_tokens == [512, 512, 512]
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["max_tokens"] == 512
+
+    monkeypatch.setattr(sys, "argv", ["llm_outcome_cases.py", "--run", "--max-tokens", "0"])
+    with pytest.raises(SystemExit) as excinfo:
+        llm_outcome_cases.main()
+    assert excinfo.value.code == 2
+    assert "--max-tokens must be >= 1" in capsys.readouterr().err

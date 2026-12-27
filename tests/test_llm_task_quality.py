@@ -43,6 +43,13 @@ def test_legal_contract_requires_one_of_the_prompt_verdict_labels():
     assert validate_response("legal", _response("The claim is not supported.")) is not None
 
 
+@pytest.mark.parametrize("label", ["Validated", "Contradicted", "Unverified", "validated"])
+def test_legal_contract_accepts_mixed_case_verdict_labels(label: str) -> None:
+    verdict = check_response("legal", _response(f"Assessment: {label}"))
+    assert verdict.ok
+    assert verdict.code == CODE_OK
+
+
 def test_agentic_contract_accepts_declared_tools_and_arguments():
     assert validate_response("agentic", _response(json.dumps(_CALLS))) is None
 

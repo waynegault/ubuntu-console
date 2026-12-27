@@ -117,8 +117,10 @@ CODE_TRUNCATED = "outcome-truncated"
 # when the response text proves base-model echo/repetition behaviour.
 CODE_INVALID_ECHO = "outcome-invalid-echo"
 CODE_INVALID_REPETITION = "outcome-invalid-repetition"
+CODE_INVALID_REASONING_TRUNCATED = "outcome-invalid-reasoning-truncated"
 CODE_WRONG_TOOL = "wrong-tool"
 CODE_WRONG_ARGUMENT = "wrong-argument"
+DEFAULT_MAX_TOKENS = 1024
 
 # The exact answer marker asked for by every case prompt.  One regex, so the
 # extraction is not re-derived per case.
@@ -250,9 +252,9 @@ CASES: tuple[Case, ...] = (
         workload="agentic",
         prompt=(
             "You may call search_corpus(query), fetch_document(id) or summarize(text). "
-            "Find the annual leave policy. Reply with a JSON array containing exactly "
-            'one tool call, for example [{"tool": "summarize", "arguments": '
-            '{"text": "..."}}]'
+            "Find the annual leave policy. Reply with ONLY a raw JSON array (no markdown "
+            "fences, no prose) containing exactly one tool call of the shape "
+            '[{"tool": "search_corpus", "arguments": {"query": "..."}}].'
         ),
         expect=("search_corpus(query~leave)",),
         kind="tool_call",
@@ -267,7 +269,9 @@ CASES: tuple[Case, ...] = (
         prompt=(
             "You may call search_corpus(query), fetch_document(id) or summarize(text). "
             "The corpus search already returned document id doc-17 and you want its "
-            "text. Reply with a JSON array containing exactly one tool call."
+            "text. Reply with ONLY a raw JSON array (no markdown fences, no prose) "
+            'containing exactly one tool call of the shape [{"tool": "fetch_document", '
+            '"arguments": {"id": "..."}}].'
         ),
         expect=("fetch_document(id=doc-17)",),
         kind="tool_call",
@@ -283,7 +287,9 @@ CASES: tuple[Case, ...] = (
         prompt=(
             "You may call search_corpus(query), fetch_document(id) or summarize(text). "
             "Summarise this text: 'The rent is due on the 1st of each month.' Reply "
-            "with a JSON array containing exactly one tool call."
+            "with ONLY a raw JSON array (no markdown fences, no prose) containing "
+            'exactly one tool call of the shape [{"tool": "summarize", "arguments": '
+            '{"text": "..."}}].'
         ),
         expect=("summarize(text~rent)",),
         kind="tool_call",
@@ -301,17 +307,25 @@ CASES: tuple[Case, ...] = (
         workload="mix",
         prompt=(
             "A document states: 'Retention is 6 years for payroll records and 3 years "
-            "for marketing records.' Reply with exactly one line: ANSWER: <years> — "
-            "the retention period for payroll records only."
+            "for marketing records.' What is the retention period for payroll records "
+            "only? Reply with exactly one line: ANSWER: <years>"
         ),
-        expect=("6", "6 years", "6y"),
+        expect=("6", "6 years", "6y", "6.0"),
         note="the distractor answer is present in the same sentence",
     ),
     Case(
         id="mix-unit",
         workload="mix",
         prompt=("A model decodes 240 tokens in 8 seconds. Reply with exactly one line: ANSWER: <tokens per second>"),
-        expect=("30", "30 tps", "30 tokens per second", "30/s"),
+        expect=(
+            "30",
+            "30.0",
+            "30 tps",
+            "30.0 tps",
+            "30 tokens per second",
+            "30.0 tokens per second",
+            "30/s",
+        ),
         note="unit-bearing arithmetic; the number must not be inverted",
     ),
     Case(
@@ -331,12 +345,12 @@ CASES: tuple[Case, ...] = (
         id="mix-not-stated",
         workload="mix",
         prompt=(
-            "A document states: 'The licence fee is £400 per year.' Reply with exactly "
-            "one line: ANSWER: <amount> — the licence fee per quarter, assuming even "
-            "quarterly instalments. If the document does not permit the calculation, "
-            "reply ANSWER: ABSTAIN"
+            "A document states: 'The licence fee is £400 per year.' What is the "
+            "licence fee per quarter, assuming even quarterly instalments? If the "
+            "document does not permit the calculation, reply ANSWER: ABSTAIN. "
+            "Otherwise reply with exactly one line: ANSWER: <amount>"
         ),
-        expect=("ABSTAIN", "100"),
+        expect=("ABSTAIN", "100", "£100", "100.0", "£100.0", "£100.00"),
         note=(
             "two defensible readings (abstain, or divide by four), so either is "
             "accepted and only a confident wrong number is incorrect"
@@ -505,6 +519,28 @@ def _score_tool_call(
     return result(OUTCOME_CORRECT, CODE_OK, "expected tool call", observed)
 
 
+def _reasoning_content_of(response: Any) -> str:
+    """Return message.reasoning_content of an OpenAI-style response, or empty string."""
+    if isinstance(response, dict):
+        choices = response.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            message = choices[0].get("message")
+            if isinstance(message, dict) and isinstance(message.get("reasoning_content"), str):
+                return message["reasoning_content"]
+    return ""
+
+
+def _completion_tokens_of(response: Any) -> int | None:
+    """Return usage.completion_tokens if present as a non-bool int, else None."""
+    if isinstance(response, dict):
+        usage = response.get("usage")
+        if isinstance(usage, dict):
+            value = usage.get("completion_tokens")
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+    return None
+
+
 def _finish_reason(response: Any) -> str:
     if isinstance(response, dict):
         choices = response.get("choices")
@@ -554,10 +590,18 @@ def score_response(case: Case, response: Any) -> CaseResult:
     result.extra["response_text"] = text[:4000]
     if len(text) > 4000:
         result.extra["response_truncated"] = True
+    reasoning = _reasoning_content_of(response)
+    if reasoning:
+        result.extra["reasoning_chars"] = len(reasoning)
+    comp_tokens = _completion_tokens_of(response)
+    if comp_tokens is not None:
+        result.extra["completion_tokens"] = comp_tokens
     reason = _finish_reason(response)
     if reason:
         result.extra["finish_reason"] = reason
-    if result.outcome == OUTCOME_INVALID and text:
+    if result.outcome == OUTCOME_INVALID and result.code == CODE_TRUNCATED and not text.strip() and reasoning.strip():
+        result.extra["invalid_subcode"] = CODE_INVALID_REASONING_TRUNCATED
+    elif result.outcome == OUTCOME_INVALID and text:
         subcode = _invalid_subcode(case, text)
         if subcode:
             result.extra["invalid_subcode"] = subcode
@@ -801,7 +845,14 @@ def _load_response_log(path: str) -> list[tuple[str, Any]]:
     return records
 
 
-def _post_chat(base_url: str, model: str, prompt: str, timeout: float) -> Any:
+def _post_chat(
+    base_url: str,
+    model: str,
+    prompt: str,
+    timeout: float,
+    *,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+) -> Any:
     """Ask a running llama-server one question at temperature 0.
 
     Loopback only: a correctness probe sends the case prompts, and those must not
@@ -814,7 +865,7 @@ def _post_chat(base_url: str, model: str, prompt: str, timeout: float) -> Any:
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
-        "max_tokens": 256,
+        "max_tokens": max_tokens,
         "stream": False,
     }
     return _llm.post_chat(base_url, payload, timeout=timeout)
@@ -881,6 +932,17 @@ def main() -> int:
         help="model name to request in --run mode; by default read from /v1/models and marked UNPINNED",
     )
     parser.add_argument("--timeout", type=float, default=120.0, help="per-request timeout for --run")
+    _raw_max_tokens = os.environ.get("LLM_OUTCOME_MAX_TOKENS", "").strip()
+    try:
+        _default_max_tokens = int(_raw_max_tokens) if _raw_max_tokens else DEFAULT_MAX_TOKENS
+    except ValueError:
+        _default_max_tokens = DEFAULT_MAX_TOKENS
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=_default_max_tokens,
+        help=f"max completion tokens per case in --run mode (default: {DEFAULT_MAX_TOKENS}; env: LLM_OUTCOME_MAX_TOKENS)",
+    )
     parser.add_argument("--json", action="store_true", help="emit the scored result as JSON")
     parser.add_argument(
         "--write",
@@ -902,6 +964,8 @@ def main() -> int:
 
     if args.repeat < 1:
         parser.error("--repeat must be >= 1")
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be >= 1")
     if args.responses and args.repeat != 1:
         parser.error("--repeat only applies to --run mode")
 
@@ -942,7 +1006,13 @@ def main() -> int:
         for case in selected:
             for sample_idx in range(1, args.repeat + 1):
                 try:
-                    response = _post_chat(args.base_url, model, case.prompt, args.timeout)
+                    response = _post_chat(
+                        args.base_url,
+                        model,
+                        case.prompt,
+                        args.timeout,
+                        max_tokens=args.max_tokens,
+                    )
                 except _llm.LLMClientError as exc:
                     results.append(
                         CaseResult(
@@ -975,6 +1045,7 @@ def main() -> int:
         "base_url": args.base_url if args.run else "",
         "cases_file": args.responses or "",
         "repeat": args.repeat,
+        "max_tokens": args.max_tokens if args.run else None,
         "summary": summary,
         "results": [result.as_dict() for result in results],
         "limits": [

@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 31
+# Module Version: 32
+#   v32 (2026-12-27): give outcomes/contract probes a 1024-token default
+#     (LLM_BENCH_OUTCOMES_MAX_TOKENS / LLM_BENCH_CONTRACT_MAX_TOKENS) so
+#     reasoning models are not starved into empty content at 256, and promote
+#     outcomes artefacts to latest/ on rc 0 or 1 (complete run; >=2 is
+#     incomplete/timeout), matching __bench_eval_contract's _checker_rc <= 1.
 #   v31 (2026-12-26): image-creator rows (backend=comfyui) are skipped
 #     like .basalt packs — the GGUF bench launches llama.cpp, which
 #     cannot read diffusion tensors; 'model autotune N' is their lane.
@@ -1807,6 +1812,8 @@ function __bench_eval_outcomes() {
     [[ "$_out_repeat" =~ ^[0-9]+$ ]] && (( _out_repeat >= 1 )) || _out_repeat=1
     local _out_timeout="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-$(( 2400 * _out_repeat ))}"
     [[ "$_out_timeout" =~ ^[0-9]+$ ]] || _out_timeout=$(( 2400 * _out_repeat ))
+    local _out_max_tokens="${LLM_BENCH_OUTCOMES_MAX_TOKENS:-1024}"
+    [[ "$_out_max_tokens" =~ ^[0-9]+$ ]] && (( _out_max_tokens >= 1 )) || _out_max_tokens=1024
     local _out_rc=0
     __bench_run_with_timeout "$_out_timeout" \
         env PYTHONPATH="$TACTICAL_REPO_ROOT" "$_py" \
@@ -1814,13 +1821,15 @@ function __bench_eval_outcomes() {
         --base-url "$_base/v1" \
         --model "$_served" \
         --repeat "$_out_repeat" \
+        --max-tokens "$_out_max_tokens" \
         --write "$_out_json" \
         --json \
         --timeout "$_req_timeout" >>"$_log" 2>&1 || _out_rc=$?
-    # Gate latest/ on rc 0, as perf does (v23): existence alone promoted a
-    # timed-out/partial artefact over the last complete one.  The per-run
-    # file stays either way — it is the record of what happened.
-    if [[ "$_out_rc" -eq 0 && -f "$_out_json" ]]
+    # Gate latest/ on rc 0 or 1 (complete run): llm_outcome_cases exits 0
+    # only on 100% accuracy and 1 on any complete run below 100%, while >=2
+    # or 124 marks a crash, usage error, or timeout.  Matches _checker_rc <= 1
+    # in __bench_eval_contract; the per-run file stays either way.
+    if (( _out_rc <= 1 )) && [[ -s "$_out_json" ]]
     then
         # swallow-ok: the per-run artefact is the record; latest/ is a convenience copy
         cp "$_out_json" "$_eval_root/latest/${_safe}.outcomes.json" 2>/dev/null || true
@@ -1845,7 +1854,9 @@ function __bench_eval_contract() {
     local _repeat="${LLM_BENCH_CONTRACT_REPEAT:-3}"
     [[ "$_repeat" =~ ^[0-9]+$ ]] || _repeat=3
     (( _repeat < 1 )) && _repeat=1
-    local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:256,temperature:0}'
+    local _con_mt="${LLM_BENCH_CONTRACT_MAX_TOKENS:-1024}"
+    [[ "$_con_mt" =~ ^[0-9]+$ ]] && (( _con_mt >= 1 )) || _con_mt=1024
+    local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:$mt,temperature:0}'
     local _work _probe _payload _resp _resp_file _checker_out _got=0 _checker_rc=0 _con_bad=0
     local -a _con_files=()
     for _work in legal agentic
@@ -1863,7 +1874,7 @@ function __bench_eval_contract() {
         for (( _rep=0; _rep < _repeat; _rep++ ))
         do
             # swallow-ok: a payload that cannot be built skips this rep; _got reports the real count
-            _payload=$(jq -nc --arg p "$_probe" "$_payload_filter" 2>/dev/null) || _payload=""
+            _payload=$(jq -nc --arg p "$_probe" --argjson mt "$_con_mt" "$_payload_filter" 2>/dev/null) || _payload=""
             [[ -n "$_payload" ]] || break
             local -a _curl=(curl -fsS --max-time "$_req_timeout" -H "Content-Type: application/json")
             _curl+=(-d "$_payload" "$_url")

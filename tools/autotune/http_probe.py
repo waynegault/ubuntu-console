@@ -352,6 +352,7 @@ def task_quality_probe(
     prompt: str,
     *,
     timeout_s: float,
+    max_tokens: int = 1024,
 ) -> tuple[bool, bool, str]:
     """Run one deterministic task-quality completion probe and validate against *workload*.
 
@@ -359,7 +360,7 @@ def task_quality_probe(
     """
     payload = {
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 256,
+        "max_tokens": max_tokens,
         "temperature": 0,
     }
     try:

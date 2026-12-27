@@ -498,3 +498,94 @@ def test_model_info_surfaces_flaky_cases_count(tmp_path: Path) -> None:
     res = _run(script)
     assert res.returncode == 0, res.stderr
     assert "eval_accuracy=75% (3 ok · 1 wrong · 0 abstain · 0 invalid / 4 · 2 flaky)" in res.stdout
+
+
+def test_bench_eval_outcomes_promotes_on_rc_0_or_1_and_refuses_incomplete(tmp_path: Path) -> None:
+    """__bench_eval_outcomes forwards --max-tokens and promotes rc 0/1 (complete runs), never rc 2/124."""
+    bench_src = REPO_ROOT / "scripts" / "11g-llm-bench.sh"
+    for fake_rc, expect_promoted in ((0, True), (1, True), (2, False), (124, False)):
+        case_dir = tmp_path / f"rc_{fake_rc}"
+        run_dir = case_dir / "run"
+        eval_root = case_dir / "evals"
+        state_dir = case_dir / "state"
+        (eval_root / "latest").mkdir(parents=True)
+        (state_dir / "outcomes").mkdir(parents=True)
+        run_dir.mkdir(parents=True)
+        log_file = case_dir / "bench.log"
+        argv_log = case_dir / "argv.log"
+        script = f"""
+eval "$(awk '/^function __bench_eval_outcomes\\(\\)/,/^}}/{{print}}' '{bench_src}')"
+TACTICAL_REPO_ROOT='{REPO_ROOT}'
+LLM_STATE_DIR='{state_dir}'
+_eval_root='{eval_root}'
+_run_dir='{run_dir}'
+_safe='model.gguf'
+_base='http://127.0.0.1:18081'
+_served='model.gguf'
+_req_timeout=30
+_py='python3'
+_log='{log_file}'
+_eval_notes=''
+__bench_run_with_timeout() {{
+    shift
+    printf '%s\\n' "$*" > '{argv_log}'
+    printf '{{"summary": {{"accuracy": 0.5}}}}\\n' > "$_run_dir/$_safe.outcomes.json"
+    return {fake_rc}
+}}
+LLM_BENCH_OUTCOMES_MAX_TOKENS=768 __bench_eval_outcomes 0
+printf 'NOTES=[%s]\\n' "$_eval_notes"
+"""
+        res = _run(script)
+        assert res.returncode == 0, res.stderr
+        assert "--max-tokens 768" in argv_log.read_text(encoding="utf-8")
+        latest_copy = eval_root / "latest" / "model.gguf.outcomes.json"
+        outcomes_copy = state_dir / "outcomes" / "model.gguf.json"
+        assert latest_copy.exists() is expect_promoted, (fake_rc, res.stdout)
+        assert outcomes_copy.exists() is expect_promoted, (fake_rc, res.stdout)
+        if not expect_promoted:
+            assert f"outcomes failed (rc={fake_rc}); latest/ not updated" in res.stdout
+
+
+def test_bench_eval_contract_uses_configurable_max_tokens(tmp_path: Path) -> None:
+    """__bench_eval_contract sends max_tokens 1024 by default and honours LLM_BENCH_CONTRACT_MAX_TOKENS."""
+    bench_src = REPO_ROOT / "scripts" / "11g-llm-bench.sh"
+    for env_val, expected_mt in (("", "1024"), ("512", "512")):
+        case_dir = tmp_path / f"mt_{expected_mt}"
+        run_dir = case_dir / "run"
+        eval_root = case_dir / "evals"
+        (eval_root / "latest").mkdir(parents=True)
+        run_dir.mkdir(parents=True)
+        log_file = case_dir / "bench.log"
+        payloads = case_dir / "payloads.jsonl"
+        env_prefix = f"LLM_BENCH_CONTRACT_MAX_TOKENS={env_val} " if env_val else ""
+        script = f"""
+source '{REPO_ROOT}/scripts/prompt-sets.sh'
+eval "$(awk '/^function __bench_eval_contract\\(\\)/,/^}}/{{print}}' '{bench_src}')"
+TACTICAL_REPO_ROOT='{REPO_ROOT}'
+_eval_root='{eval_root}'
+_run_dir='{run_dir}'
+_safe='model.gguf'
+_url='http://127.0.0.1:18081/v1/chat/completions'
+_served='model.gguf'
+_req_timeout=30
+_py='{REPO_ROOT}/.venv/bin/python3'
+_log='{log_file}'
+_eval_notes=''
+curl() {{
+    local prev=''
+    for arg in "$@"; do
+        if [[ "$prev" == "-d" ]]; then
+            printf '%s\\n' "$arg" >> '{payloads}'
+        fi
+        prev="$arg"
+    done
+    printf '{{"choices":[{{"message":{{"content":"VALIDATED"}}}}]}}\\n'
+}}
+LLM_BENCH_CONTRACT_REPEAT=1 {env_prefix}__bench_eval_contract 0
+"""
+        res = _run(script)
+        assert res.returncode == 0, res.stderr
+        lines = [ln for ln in payloads.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(lines) == 2
+        for line in lines:
+            assert f'"max_tokens":{expected_mt}' in line, line

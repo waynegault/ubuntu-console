@@ -41,13 +41,9 @@ _TOOL_ARGUMENTS = {
     "fetch_document": "id",
     "summarize": "text",
 }
-_VERDICT_LABEL = re.compile(r"\b(?:VALIDATED|CONTRADICTED|UNVERIFIED)\b")
-_FENCE = re.compile(
-    r"\A```[A-Za-z0-9_+-]*[ \t]*\r?\n(?P<body>.*?)\r?\n?```\Z", re.DOTALL
-)
-_FENCE_ANY = re.compile(
-    r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(?P<body>.*?)\r?\n?```", re.DOTALL
-)
+_VERDICT_LABEL = re.compile(r"\b(?:VALIDATED|CONTRADICTED|UNVERIFIED)\b", re.IGNORECASE)
+_FENCE = re.compile(r"\A```[A-Za-z0-9_+-]*[ \t]*\r?\n(?P<body>.*?)\r?\n?```\Z", re.DOTALL)
+_FENCE_ANY = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(?P<body>.*?)\r?\n?```", re.DOTALL)
 
 # The two policies this checker can report.  They are DIFFERENT CONFIGURATIONS
 # and must never be pooled into one pass rate.
@@ -144,20 +140,14 @@ def check_response(
             policy=policy,
         )
     if not isinstance(response, dict):
-        return _violation(
-            CODE_WRONG_SHAPE, "response must be a JSON object", policy=policy
-        )
+        return _violation(CODE_WRONG_SHAPE, "response must be a JSON object", policy=policy)
 
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return _violation(
-            CODE_WRONG_SHAPE, "response must contain a first choice", policy=policy
-        )
+        return _violation(CODE_WRONG_SHAPE, "response must contain a first choice", policy=policy)
     message = choices[0].get("message")
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
-        return _violation(
-            CODE_WRONG_SHAPE, "first choice must contain assistant text", policy=policy
-        )
+        return _violation(CODE_WRONG_SHAPE, "first choice must contain assistant text", policy=policy)
     content = message["content"].strip()
     if not content:
         return _violation(CODE_EMPTY, "assistant text is empty", policy=policy)
@@ -169,9 +159,7 @@ def check_response(
                 "legal response lacks a requested VALIDATED, CONTRADICTED, or UNVERIFIED label",
                 policy=policy,
             )
-        return Verdict(
-            code=CODE_OK, detail="legal response contract", policy=policy, ok=True
-        )
+        return Verdict(code=CODE_OK, detail="legal response contract", policy=policy, ok=True)
 
     fenced = _fence_body(content)
     fence_code = CODE_FENCED_JSON if fenced is not None else None
@@ -265,9 +253,7 @@ def _check_calls(calls: Any, *, policy: str) -> Verdict:
                 f"agentic call {index} has invalid arguments for {tool}",
                 policy=policy,
             )
-    return Verdict(
-        code=CODE_OK, detail="agentic response contract", policy=policy, ok=True
-    )
+    return Verdict(code=CODE_OK, detail="agentic response contract", policy=policy, ok=True)
 
 
 def validate_response(workload: str, response: Any) -> str | None:
@@ -329,10 +315,7 @@ def main() -> int:
             )
             return 1
 
-    verdicts = [
-        check_response(args.workload, response, tolerate_fence=args.tolerate_fence)
-        for response in responses
-    ]
+    verdicts = [check_response(args.workload, response, tolerate_fence=args.tolerate_fence) for response in responses]
     failed = [v for v in verdicts if not v.ok]
     counts: dict[str, int] = {}
     for verdict in verdicts:
@@ -356,14 +339,10 @@ def main() -> int:
         verdict = verdicts[0]
         if verdict.ok:
             note = " [tolerated: markdown fence stripped]" if verdict.tolerated else ""
-            print(
-                f"task-quality gate passed: {args.workload} response contract "
-                f"(policy={verdict.policy}){note}"
-            )
+            print(f"task-quality gate passed: {args.workload} response contract (policy={verdict.policy}){note}")
         else:
             print(
-                f"task-quality gate failed: [{verdict.code}] {verdict.detail} "
-                f"(policy={verdict.policy})",
+                f"task-quality gate failed: [{verdict.code}] {verdict.detail} (policy={verdict.policy})",
                 file=sys.stderr,
             )
     else:
