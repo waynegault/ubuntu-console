@@ -332,6 +332,14 @@ _run_cleanup() {
     local defs; defs="$(_cleanup_defs)"
     run bash -c '
         source "$1"
+        # ESTABLISH the pre-state instead of inheriting it: 01-constants.sh EXPORTS
+        # LLAMA_BATCH_SIZE/LLAMA_UBATCH_SIZE/LLAMA_PARALLEL_SLOTS as empty defaults
+        # (scripts/01-constants.sh:985-987), so "unset stays unset" and "set-but-empty is
+        # unexported" were never true on a shell that sourced the modules — the snapshot
+        # faithfully recorded -x and set, and the case reddened on its own premise
+        # (measured 2026-12-27).
+        unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE LLM_AUTOTUNE_SKIP_LOCK \
+              LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS __BENCH_MODE LLM_AUTOTUNE_RESTORE_PREV
         export LLAMA_GPU_LAYERS=999          # exported
         TAC_CTX_SIZE="8192 ctx"              # set, unexported, with a space
         LLAMA_BATCH_SIZE=""                  # set but empty, unexported
