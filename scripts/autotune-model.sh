@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 289
+# Module Version: 290
+#   v290 (2026-12-28): two more Dell doors from the same night. Row 12's P1
+#     trend wait re-measured into a floor verdict and refused, because the
+#     thermal explanation was only judged on the pre-wait window; the P1
+#     window's own sustained SW-thermal share (S0 absence proven) now
+#     explains trend/floor before and after the lift wait, as v239/v240
+#     already did for the recorded share. Row 5 (ngl 24, CPU-bound) saved
+#     indicative solely on p2 load 6.70/12: the row's own 6 decode threads
+#     are half the machine, so the p2 contention re-sample now subtracts
+#     the row's own threads (raw load above the core count still refuses
+#     unadjusted). Floor and load bound unchanged.
 #   v289 (2026-12-28): Dell row 12 VOIDed on a thermal clamp the P1 window
 #     could not explain: P1 clock capture held one sample (a hung nvidia-smi
 #     call ate the sampler window), so _THERMAL_EXPLAINS stayed unset while
@@ -4126,6 +4136,40 @@ __autotune_p2_thermal_share() {
     printf '%s\n' "$_share"
 }
 
+# __autotune_foreign_load <load> <cores> <own_threads> — load minus the
+# row's own decode threads, for the p2 contention re-sample. A partial-
+# offload row's own threads are half this box, so raw load stamps it
+# indicative for measuring itself (Dell row 5, 2026-12-28: 6.70/12).
+# Raw load above the core count is saturation and prints unadjusted.
+__autotune_foreign_load() {
+    awk -v l="${1:-}" -v c="${2:-0}" -v t="${3:-0}" 'BEGIN {
+        if (l !~ /^[0-9]+(\.[0-9]+)?$/) { print l; exit }
+        if (c + 0 > 0 && l + 0 > c + 0) { printf "%.2f\n", l; exit }
+        f = l - t; if (f < 0) f = 0; printf "%.2f\n", f
+    }'
+}
+
+# __autotune_p1_thermal_door <window label> — if the P1 raw window's own
+# sustained SW-thermal share explains the clamp (S0 absence proven), stamp
+# thermal-limited and return 0; otherwise return 1 and change nothing.
+__autotune_p1_thermal_door() {
+    [[ "${_THERMAL_EXPLAINS:-0}" == "1" ]] && return 0
+    local _share=""
+    _share=$(__autotune_p2_thermal_share "/tmp/at-clock-raw-p1-$$")
+    [[ -n "$_share" ]] || return 1
+    _THERMAL_EXPLAINS=1
+    _THERMAL_PCT="$(printf '%s' "$_share" | sed -n 's/.*(\([0-9][0-9]*\)%).*/\1/p')"
+    _THERMAL_TAG="  [thermal-limited ${_THERMAL_PCT}%]"
+    [[ "${_meas_state:-}" == "certified" ]] && _meas_state="thermal-limited"
+    echo "  SW Thermal Slowdown held for ${_share} of the ${1:-P1} window" \
+         "with no S0 entries in 6 h - thermal-limited WITH THAT SHARE" \
+         "ATTACHED (not certified-unclamped, not VOID)"
+    local _reason="thermal-limited: SW Thermal Slowdown for"
+    _reason+=" ${_share} of ${1:-P1} window, no S0 entries in 6h"
+    _append_verdict_reason "$_reason"
+    return 0
+}
+
 # __autotune_clock_low_pct <raw sample file> — the LOW END of the window as a percentage of max
 # clock (10th percentile of the sampled SM percentages), or empty when the file is unusable.
 #
@@ -4235,9 +4279,13 @@ __autotune_eval_p1_clock() {
     # fails — so judging a p1-alone row on it makes the gate depend on the evidence it exists to
     # replace (v219).
     _P1_CLK_VERDICT="$_p1_verdict"
+    if [[ "$_p1_verdict" == "floor" || "$_p1_verdict" == "trend" ]]; then
+        # swallow-ok: no thermal share simply leaves the verdict to the arm below
+        __autotune_p1_thermal_door "P1" || true
+    fi
     case "$_p1_verdict" in
         floor|trend)
-            if [[ "$_p1_verdict" == "floor" && "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
+            if [[ "${_THERMAL_EXPLAINS:-0}" == "1" ]]; then
                 # THE SAME FACT ARRIVES THROUGH A SECOND DOOR (v239).  v238 certified a recorded
                 # thermal share and this arm voided the very same window — measured 2026-12-16
                 # 14:49, "SW Thermal Slowdown held for 98/100 samples (98%) — certified WITH
@@ -4304,6 +4352,11 @@ __autotune_eval_p1_clock() {
                     _p1_verdict="$_CLOCK_VERDICT"
                     _P1_CLK_VERDICT="$_p1_verdict"
                 fi
+            fi
+            if [[ "$_p1_verdict" == "floor" || "$_p1_verdict" == "trend" ]] \
+                && __autotune_p1_thermal_door "re-measured P1"; then
+                _p1_verdict="ok"
+                _P1_CLK_VERDICT="ok"
             fi
             if [[ "$_p1_verdict" == "trend" ]]; then
                 _meas_state="indicative"
@@ -8998,8 +9051,10 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
         _p2_load=$(cut -d' ' -f1 "${TAC_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null || echo "?")
         # swallow-ok: pgrep exit 1 means no runners, which is the quiet reading
         _p2_ci=$(pgrep -fc '[R]unner\.Worker' 2>/dev/null) || _p2_ci=0
+        _p2_load_foreign=$(__autotune_foreign_load "$_p2_load" "$_row_cores" \
+            "${TUNE_THREADS:-0}")
         _reason_before="${__AUTOTUNE_VERDICT_REASON:-}"
-        __autotune_measurement_verdict "$_p2_load" "$_row_cores" \
+        __autotune_measurement_verdict "$_p2_load_foreign" "$_row_cores" \
             "${ALLOW_CONTENDED:-0}" "${TAC_CONTENDED:-0}" \
             "${START_PSI_PCT:-}" "$_p2_ci" >/dev/null
         _p2_verdict="$__AUTOTUNE_VERDICT"

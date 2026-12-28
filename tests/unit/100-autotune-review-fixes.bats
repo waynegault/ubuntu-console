@@ -586,6 +586,8 @@ EOF
     offender=$(awk '
         /_THERMAL_EXPLAINS=1/            { inside = 1; next }
         inside && /_P1_THROTTLE_SW:-0/   { inside = 0 }
+        inside && /(elif |case )/        { inside = 0 }
+        inside && /^}/                   { inside = 0 }
         inside && /_meas_state="indicative"/ { print "OFFENDER"; exit }
     ' "$src")
     [ -z "$offender" ] \

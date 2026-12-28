@@ -25,3 +25,12 @@
 #       EXPIRED and the deletion condition its own text names is now met — CI run 46933808201 on
 #       f05aec20 succeeded 2026-12-02T17:34Z — so that entry is deleted, not renewed.
 # Delete this entry once a Nightly run on the carrying push is green.
+
+# 2026-12-28 — carrying the fix for the CI red on cf1d1694 (run 52209409627):
+# Behavioral BATS ARM64 failed one test (100-autotune-review-fixes #18)
+# because the v289 P2 thermal door set _THERMAL_EXPLAINS=1 in a second
+# place and the test scan ran past its arm into an unrelated indicative
+# stamp. The carrying commit bounds that scan at arm/function ends and
+# adds the P1 thermal door. Delete this entry once a CI run on the
+# carrying push is green.
+workflow=CI | owner=wayne | card=CI-RED-20261228 | expiry=2026-12-30 | cf1d1694 Behavioral BATS scan bound; fix in carrying commit

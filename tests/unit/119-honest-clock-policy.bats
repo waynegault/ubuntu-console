@@ -208,6 +208,25 @@ _clock_note() {
     grep -q "Id=507;" "$REPO_ROOT/scripts/autotune-model.sh"
 }
 
+@test "policy: p2 contention load excludes the row own decode threads" {
+    # Captured Dell row 5, 2026-12-28: ngl 24, threads 6, p2 load 6.70/12
+    # stamped indicative for measuring itself. Foreign load is 0.70;
+    # saturation above the core count stays unadjusted.
+    local _defs="$BATS_TEST_TMPDIR/foreign-load.sh"
+    awk '/^__autotune_foreign_load\(\) \{/,/^}/' \
+        "$REPO_ROOT/scripts/autotune-model.sh" > "$_defs"
+    [ -s "$_defs" ]
+    run bash -c 'source "$1"; __autotune_foreign_load 6.70 12 6' _ "$_defs"
+    [ "$output" = "0.70" ]
+    run bash -c 'source "$1"; __autotune_foreign_load 13.50 12 6' _ "$_defs"
+    [ "$output" = "13.50" ]
+    run bash -c 'source "$1"; __autotune_foreign_load 2.28 12 6' _ "$_defs"
+    [ "$output" = "0.00" ]
+    grep -q '__autotune_foreign_load "$_p2_load"' \
+        "$REPO_ROOT/scripts/autotune-model.sh"
+    grep -q 'at-clock-raw-p1' "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
 # ── Audit batch B: clock-lock teardown, bench env restore, gpu-clock-lock ──
 # Stubs use the captured shapes: nvidia-smi max-clock query answers a bare
 # "3003"; the helper answers its exact locked/cleared lines.  Only rc and
