@@ -167,3 +167,62 @@ _dflash_branch() {
     # the OOM test must be the FIRST branch, or a cudaMalloc failure reads as load_fail
     [ "$oom_line" -lt "$load_line" ]
 }
+
+# _dflash_probe <store> <file> <stype> <sdmodel> — run only the capability
+# probe's discovery half against a fixture store.  _SELF_DIR points at an
+# empty dir so the gguf-metadata probe is absent and the function returns
+# right after dflash discovery, before any header probing.
+_dflash_probe() {
+    local store="$1" file="$2" stype="$3" sdmodel="$4"
+    local harness="$BATS_TEST_TMPDIR/capabilities.sh"
+    {
+        awk '/^__autotune_dflash_candidates\(\)/,/^}/' "$SCRIPT"
+        awk '/^__autotune_file_capabilities\(\)/,/^}/' "$SCRIPT"
+    } > "$harness"
+    grep -q '__autotune_file_capabilities' "$harness"
+    bash -c '
+        source "$1"
+        LLAMA_MODEL_DIR="$2"; file="$3"; _stype="$4"; _sdmodel="$5"
+        _SELF_DIR="$6"; MODEL_PATH="$2/$3"
+        unset LLM_AUTOTUNE_DFLASH_DRAFT_MODEL LLM_AUTOTUNE_MTP_DRAFT_MODEL
+        __autotune_file_capabilities
+        printf "HAS_DFLASH=%s TYPE=%s PATH=%s HAS_MTP=%s\n" \
+            "$HAS_DFLASH" "$DFLASH_SPEC_TYPE" "$DFLASH_DRAFT_PATH" "$HAS_MTP"
+    ' _ "$harness" "$store" "$file" "$stype" "$sdmodel" "$BATS_TEST_TMPDIR"
+}
+
+@test "dflash discovery finds the Glimmer Aggressive draft (quant stem != draft stem)" {
+    # Real filenames captured 2026-12-28 from ~/models/active: weights carry
+    # the quant suffix (-Q8_K_P), the shipped draft does not (-Q8_0), so the
+    # exact-stem prefix glob matched nothing, Phase 5a never offered
+    # draft-dflash2, and the autotune save cleared the wired spec fields.
+    local store="$BATS_TEST_TMPDIR/store"
+    local dir="Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive"
+    mkdir -p "$store/$dir"
+    : > "$store/$dir/$dir-Q8_K_P.gguf"
+    : > "$store/$dir/dflash-$dir-Q8_0.gguf"
+    # Declared row (registry spec_type/spec_draft_model): exact draft, and
+    # the declared dflash file must NOT leak into the MTP arm.
+    run _dflash_probe "$store" "$dir/$dir-Q8_K_P.gguf" draft-dflash2 \
+        "$dir/dflash-$dir-Q8_0.gguf"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"HAS_DFLASH=1 TYPE=draft-dflash2"* ]]
+    [[ "$output" == *"PATH=$store/$dir/dflash-$dir-Q8_0.gguf"* ]]
+    [[ "$output" == *"HAS_MTP=0"* ]]
+    # Undeclared row: the quant-stripped prefix glob still finds it.
+    run _dflash_probe "$store" "$dir/$dir-Q8_K_P.gguf" "" ""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"HAS_DFLASH=1 TYPE=draft-dflash2"* ]]
+    [[ "$output" == *"PATH=$store/$dir/dflash-$dir-Q8_0.gguf"* ]]
+}
+
+@test "dflash discovery still finds an exact-stem draft (Glimmer INT4)" {
+    local store="$BATS_TEST_TMPDIR/store"
+    mkdir -p "$store/muse-glimmer-1.5-30b"
+    : > "$store/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    : > "$store/muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    run _dflash_probe "$store" \
+        "muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" "" ""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"HAS_DFLASH=1 TYPE=draft-dflash2"* ]]
+}

@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 287
+# Module Version: 288
+#   v288 (2026-12-28): dflash discovery finds the Glimmer Aggressive draft.
+#     The prefix glob used the full quant stem (...-Aggressive-Q6_K_P), but
+#     the shipped draft is dflash-...-Aggressive-Q8_0.gguf, so HAS_DFLASH
+#     stayed 0, Phase 5a never offered draft-dflash2, and the save cleared
+#     the wired spec fields (rows 2/3 certified-slow, dflash restored by
+#     hand).  Candidates now: env, the row's DECLARED draft when spec_type
+#     is draft-dflash*, exact-stem prefix, quant-stripped-stem prefix, then
+#     -LiLiCorr.  The declared draft also stops leaking into the MTP arm:
+#     _sdmodel is only an MTP candidate when spec_type is draft-mtp.
 #   v287 (2026-12-28): expand 6 single-line for loops in beam search (§18.3 4.2.6).
 #   v286 (2026-12-27): fix swallow-ok marker quality (3 orphan, 1 short) in probe helpers.
 #   v285 (2026-12-27): replace non-ASCII glyphs on executable echo lines
@@ -2269,13 +2278,62 @@ MODEL_MB=$(( MODEL_BYTES / 1048576 ))
 # (2) MoE.  The same probe answers whether expert tensors exist, which keeps the ceiling
 #     arithmetic off rows whose bandwidth is their ACTIVE experts, and is the gate a
 #     later expert-placement probe will use.
+# __autotune_dflash_candidates — fill _DF_CANDS with this row's dflash
+# draft candidates in priority order (see the candidate-order comment
+# inside).  Extracted from __autotune_file_capabilities so that function
+# stays under the 100-line ratchet (10.4) after the quant-strip arm.
+__autotune_dflash_candidates() {
+    # Candidate order: env override, the row's DECLARED draft (spec_type
+    # draft-dflash* + spec_draft_model — Wayne's declared-per-row rule, and
+    # the only candidate that names the file exactly), prefix
+    # dflash-<stem>*.gguf beside the weights, the same prefix with the
+    # weights' quant suffix stripped, then the -LiLiCorr suffix.
+    # Name-matched only.  The quant strip is load-bearing: Glimmer
+    # Aggressive weights are ...-Aggressive-Q6_K_P.gguf / -Q8_K_P.gguf but
+    # the shipped draft is dflash-...-Aggressive-Q8_0.gguf, so the
+    # exact-stem glob matched nothing, HAS_DFLASH stayed 0, Phase 5a never
+    # offered draft-dflash2 and the save cleared the wired spec fields
+    # (rows 2/3, 2026-12-27; dflash had to be restored by hand).
+    _DF_CANDS=()
+    [[ -n "${LLM_AUTOTUNE_DFLASH_DRAFT_MODEL:-}" ]] && _DF_CANDS+=("$LLM_AUTOTUNE_DFLASH_DRAFT_MODEL")
+    if [[ "${_stype:-}" == draft-dflash* && -n "${_sdmodel:-}" ]]
+    then
+        _DF_CANDS+=("$_sdmodel")
+    fi
+    if [[ "$file" == *.gguf && -n "${LLAMA_MODEL_DIR:-}" ]]; then
+        local _df_dir="${file%/*}"; [[ "$_df_dir" == "$file" ]] && _df_dir="."
+        local _df_stem="${file##*/}"; _df_stem="${_df_stem%.gguf}"
+        local _df_glob
+        for _df_glob in "$LLAMA_MODEL_DIR/$_df_dir/dflash-$_df_stem"*.gguf; do
+            [[ -f "$_df_glob" ]] && _DF_CANDS+=("${_df_glob#"$LLAMA_MODEL_DIR"/}")
+        done
+        if [[ "$_df_stem" =~ ^(.+)-Q[0-9][A-Za-z0-9_]*$ ]]
+        then
+            local _df_base="${BASH_REMATCH[1]}"
+            for _df_glob in "$LLAMA_MODEL_DIR/$_df_dir/dflash-$_df_base"*.gguf; do
+                [[ -f "$_df_glob" ]] && _DF_CANDS+=("${_df_glob#"$LLAMA_MODEL_DIR"/}")
+            done
+        fi
+        _DF_CANDS+=("${file%.gguf}-LiLiCorr.gguf")
+    fi
+}
+
+# __autotune_file_capabilities — probe MTP/dflash/MoE/engram for this row.
 __autotune_file_capabilities() {
     HAS_MTP=0
     HAS_MOE=0
     MTP_DRAFT_FILE=""
     MTP_DRAFT_PATH=""
     MTP_DRAFT_NGL=""
-    local _cand="${LLM_AUTOTUNE_MTP_DRAFT_MODEL:-${_sdmodel:-}}"
+    # _sdmodel is the row's declared draft for WHATEVER spec_type the row
+    # carries: a draft-dflash2 row's dflash file is not an MTP draft, and
+    # feeding it to the MTP arm offered draft-mtp with the wrong file while
+    # dflash itself went undiscovered (rows 2/3, 2026-12-27).
+    local _cand="${LLM_AUTOTUNE_MTP_DRAFT_MODEL:-}"
+    if [[ -z "$_cand" && "${_stype:-}" == "draft-mtp" ]]
+    then
+        _cand="${_sdmodel:-}"
+    fi
     if [[ -z "$_cand" && -n "${LLAMA_MODEL_DIR:-}" && -f "$LLAMA_MODEL_DIR/mtp-${file}" ]]; then
         _cand="mtp-${file}"
     fi
@@ -2308,20 +2366,8 @@ __autotune_file_capabilities() {
     HAS_DFLASH=0
     DFLASH_DRAFT_PATH=""
     DFLASH_SPEC_TYPE="draft-dflash"
-    # Candidate order: env override, prefix dflash-<stem>*.gguf beside the
-    # weights (Glimmer ships dflash-Muse-... beside Muse-...; the suffix-only
-    # probe never offered it), then the -LiLiCorr suffix. Name-matched only.
-    local -a _df_cands=()
-    [[ -n "${LLM_AUTOTUNE_DFLASH_DRAFT_MODEL:-}" ]] && _df_cands+=("$LLM_AUTOTUNE_DFLASH_DRAFT_MODEL")
-    if [[ "$file" == *.gguf && -n "${LLAMA_MODEL_DIR:-}" ]]; then
-        local _df_dir="${file%/*}"; [[ "$_df_dir" == "$file" ]] && _df_dir="."
-        local _df_stem="${file##*/}"; _df_stem="${_df_stem%.gguf}"
-        local _df_glob
-        for _df_glob in "$LLAMA_MODEL_DIR/$_df_dir/dflash-$_df_stem"*.gguf; do
-            [[ -f "$_df_glob" ]] && _df_cands+=("${_df_glob#"$LLAMA_MODEL_DIR"/}")
-        done
-        _df_cands+=("${file%.gguf}-LiLiCorr.gguf")
-    fi
+    __autotune_dflash_candidates
+    local -a _df_cands=("${_DF_CANDS[@]}")
     local _df_cand _df_path=""
     for _df_cand in "${_df_cands[@]}"; do
         if [[ "$_df_cand" == /* ]]; then
