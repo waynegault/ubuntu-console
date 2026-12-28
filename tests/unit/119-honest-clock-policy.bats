@@ -153,6 +153,8 @@ _clock_note() {
     grep -q 'certified|indicative|thermal-limited|unacceptable' \
         "$REPO_ROOT/scripts/11e-llm-model.sh"
     grep -q 'thermal-limited' "$REPO_ROOT/tools/autotune/telemetry.py"
+    grep -q '"thermal-limited"' "$REPO_ROOT/tools/autotune/cli.py"
+    grep -q '"thermal-limited"' "$REPO_ROOT/tools/autotune_record.py"
     # The floor itself did not move.
     grep -q 'LLM_BENCH_CLOCK_FLOOR_PCT:-60' "$REPO_ROOT/scripts/11g-llm-bench.sh"
 }

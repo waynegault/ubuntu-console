@@ -119,7 +119,7 @@ class RegistryUpdate(BaseModel):
     meas_n: str = ""
     meas_spread_pct: str = ""
     meas_drift_pct: str = ""
-    meas_state: Literal["", "certified", "indicative"] = ""
+    meas_state: Literal["", "certified", "indicative", "thermal-limited"] = ""
     ctx_policy: str = ""
     llama_build: str = ""
     gpu_carve: str = ""

@@ -281,7 +281,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ha.add_argument("--p2-tps", default="")
     p_ha.add_argument("--drift-pct", default="")
     p_ha.add_argument("--thermal-pct", default="", help="SW Thermal Slowdown share, percent (v238)")
-    p_ha.add_argument("--meas-state", required=True, choices=["certified", "indicative"])
+    p_ha.add_argument("--meas-state", required=True, choices=["certified", "indicative", "thermal-limited"])
     p_ha.add_argument("--workload", default="")
 
     p_ef = sub.add_parser("engram-fits", help="Check whether Engram off-arm fits pool")
