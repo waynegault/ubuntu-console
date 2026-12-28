@@ -20,9 +20,15 @@
 #   host_arch="$(tac_host_arch)"
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-28): the file is mode 100755.  `docs/dell-handoff.md:11` runs it
+#     as the "are you on the Dell?" gate (`hostname && uname -m && tools/arch.sh`),
+#     and tracked 100644 it answered "Permission denied" on the very box that gate
+#     is written for (measured on XPS15-9520).  No code change: the script still
+#     only defines functions and refuses an unsupported host with exit 2, so
+#     running it is a valid no-output check and sourcing it is unaffected.
 #   v1 (2026-10-28): first cut — the host architecture in one place, so the
-#   installers stop assuming x86_64.
+#     installers stop assuming x86_64.
 # ==============================================================================
 
 # tac_host_arch — print `x86_64` or `aarch64`.
