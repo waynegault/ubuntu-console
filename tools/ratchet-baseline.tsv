@@ -333,10 +333,13 @@
 # locals to snake_case across 7 scripts (the sole remaining 1 is `errCount` in
 # scripts/08-maintenance.sh, which tests/unit/32-report-rows-safety.bats:334
 # greps for verbatim).
+# 2026-12-28 (v5): 6.7 105 -> 23 TIGHTENED by hand after converting all 82
+# single-bracket `[ ... ]` tests in bash scripts to `[[ ... ]]` across 10 files
+# (the remaining 23 are all in the byte-identical POSIX `#!/bin/sh` nas/butler/ mirror).
 4.2.4	1
 4.2.6	1
 4.3.6	1
-6.7	105
+6.7	23
 8.1.8	278
 9.5	17
 9.7	1

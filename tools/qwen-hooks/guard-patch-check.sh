@@ -20,7 +20,7 @@ set -u
 
 SCRIPT="$HOME/.local/bin/qwen-guard-patch.sh"
 
-if [ ! -x "$SCRIPT" ]; then
+if [[ ! -x "$SCRIPT" ]]; then
     echo "guard-patch-check: $SCRIPT is missing or not executable — the guard patch cannot be verified."
     exit 0
 fi

@@ -296,11 +296,11 @@ show_status() {
     lock_state "$lock" || return 5
     if [[ "$LOCK_STATE" == "free" ]]; then
         printf 'heavy-job: free'
-        [ -n "$LOCK_HOLDER" ] && printf ' (last holder: %s)' "$LOCK_HOLDER"
+        [[ -n "$LOCK_HOLDER" ]] && printf ' (last holder: %s)' "$LOCK_HOLDER"
         printf '\n'
     else
         printf 'heavy-job: BUSY'
-        [ -n "$LOCK_HOLDER" ] && printf ' — %s' "$(holder_note "$LOCK_HOLDER")"
+        [[ -n "$LOCK_HOLDER" ]] && printf ' — %s' "$(holder_note "$LOCK_HOLDER")"
         printf '\n'
     fi
 }
@@ -310,7 +310,7 @@ if (( STATUS )); then
     exit $?
 fi
 
-if [ "$#" -eq 0 ]; then
+if [[ "$#" -eq 0 ]]; then
     warn 'heavy-job: no command given'
     usage >&2
     exit 2  # 2 = usage error
@@ -347,14 +347,14 @@ esac
 # queued on main already holds serve, and serve --status must name it, not
 # the previous holder.
 DEADLINE=""
-[ -n "$TIMEOUT" ] && DEADLINE=$(( $(date +%s) + TIMEOUT ))
+[[ -n "$TIMEOUT" ]] && DEADLINE=$(( $(date +%s) + TIMEOUT ))
 LOCK_FDS=()
 # Acquire an exclusive flock for a lock class with optional bounded wait.
 take_lock() {
     local fd lock="$1" holder remaining acquired=0
     exec {fd}>>"$lock"
     LOCK_FDS+=("$fd")  # append: > would truncate the live holder record before flock
-    if [ -n "$TIMEOUT" ]; then
+    if [[ -n "$TIMEOUT" ]]; then
         remaining=$(( DEADLINE - $(date +%s) ))
         # --timeout 0 is llm-build's default: try once, do not queue.  An
         # expired deadline must still make that one non-blocking attempt —

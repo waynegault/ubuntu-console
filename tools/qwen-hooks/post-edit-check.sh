@@ -23,8 +23,8 @@ input="$(cat)"
 
 # swallow-ok: an unparseable PostToolUse payload leaves the path empty and this advisory hook exits 0 — it never blocks an edit
 file="$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty' 2>/dev/null)"
-[ -n "$file" ] || exit 0
-[ -f "$file" ] || exit 0
+[[ -n "$file" ]] || exit 0
+[[ -f "$file" ]] || exit 0
 
 # Content this edit ADDED: write_file carries .content, edit carries .new_string.
 # swallow-ok: same advisory hook input; a parse failure contributes no content to scan and never blocks
@@ -97,7 +97,7 @@ findings=""
 # ruff first, else whatever is on PATH.  Kept in one place so the lint and format
 # checks cannot drift on which ruff they run.
 resolve_ruff() {
-  if [ -n "${QWEN_PROJECT_DIR:-}" ] && [ -x "$QWEN_PROJECT_DIR/.venv/bin/ruff" ]; then
+  if [[ -n "${QWEN_PROJECT_DIR:-}" && -x "$QWEN_PROJECT_DIR/.venv/bin/ruff" ]]; then
     printf '%s' "$QWEN_PROJECT_DIR/.venv/bin/ruff"
   elif command -v ruff >/dev/null 2>&1; then
     command -v ruff
@@ -110,12 +110,12 @@ check_python() {
   local f="$1" ruff="" py="" out="" cmd=""
   ruff="$(resolve_ruff)"
 
-  if [ -n "$ruff" ]; then
+  if [[ -n "$ruff" ]]; then
     cmd="$ruff check --output-format=concise --quiet -- $f"
     out="$("$ruff" check --output-format=concise --quiet -- "$f" 2>&1 | head -n 40)"
   else
     py="python3"
-    if [ -n "${QWEN_PROJECT_DIR:-}" ] && [ -x "$QWEN_PROJECT_DIR/.venv/bin/python3" ]; then
+    if [[ -n "${QWEN_PROJECT_DIR:-}" && -x "$QWEN_PROJECT_DIR/.venv/bin/python3" ]]; then
       py="$QWEN_PROJECT_DIR/.venv/bin/python3"
     fi
     command -v "$py" >/dev/null 2>&1 || return 0
@@ -128,7 +128,7 @@ except SyntaxError as exc:
 ' "$f" 2>&1 | head -n 40)"
   fi
 
-  [ -n "$out" ] || return 0
+  [[ -n "$out" ]] || return 0
   printf 'ruff/syntax (%s):\n' "$cmd"
   while IFS= read -r line; do
     printf '    %s  [%s]\n' "$line" "$(tag_for "$(line_of "$line")")"
@@ -213,7 +213,7 @@ WRITE_RE='(localStorage\.setItem|sessionStorage\.setItem|indexedDB|writeFileSync
 # Flag functions that emit success output without a verified state write.
 check_success_without_write() {
   local f="$1" add="$2"
-  [ -n "$add" ] || return 0
+  [[ -n "$add" ]] || return 0
   printf '%s' "$add" | grep -qE -- "$EMIT_RE" || return 0
   printf '%s' "$add" | grep -qE -- "$SUCCESS_RE" || return 0
   grep -qE -- "$WRITE_RE" "$f" && return 0
@@ -256,7 +256,7 @@ case "$file" in
   *) : ;;
 esac
 
-[ -n "$findings" ] || exit 0
+[[ -n "$findings" ]] || exit 0
 
 jq -n --arg file "$file" --arg out "$findings" '{
   decision: "allow",

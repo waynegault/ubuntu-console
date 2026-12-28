@@ -47,7 +47,8 @@
 #       is ~102 s under load, so 3 is the normal outcome on a busy box)
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-28): convert 12 single-bracket [ ... ] tests to [[ ... ]] (§18.3 6.7).
 #   v6 (2026-12-28): document 7 helper functions directly above definitions (§18.3 9.5).
 #   v3 (2026-09-30): honour the safe-stop refusal (a DO NOT STOP used to be downgraded to a
 #   warning, so doctor ran against a LIVE Gateway and failed with a misleading contention
@@ -106,12 +107,12 @@ clear_hold() {
 # Start the OpenClaw gateway user unit.
 start_gateway() {
   systemctl --user reset-failed "$UNIT"
-  if [ "$(state_of)" != active ]; then
+  if [[ "$(state_of)" != active ]]; then
     systemctl --user start "$UNIT"
   fi
   local i
   for ((i = 0; i < 60; i++)); do
-    [ "$(state_of)" = active ] && break
+    [[ "$(state_of)" == active ]] && break
     sleep 5
   done
   log "gateway: state=$(state_of)"
@@ -126,7 +127,7 @@ arm_hold() {
 
 # Stop the OpenClaw gateway user unit safely.
 stop_gateway() {
-  if [ -x "$PY" ] && [ -f "$SAFE_STOP" ]; then
+  if [[ -x "$PY" && -f "$SAFE_STOP" ]]; then
     log "stopping via the canonical wrapper (verified stop)"
     "$PY" "$SAFE_STOP" --yes --force
     return $?
@@ -140,12 +141,12 @@ stop_gateway() {
 KEEP=""
 # Keep the hold marker refreshed in the background during the fix window.
 start_hold_keeper() {
-  ( while [ -e "$HOLD" ]; do touch "$HOLD"; sleep 60; done ) & KEEP=$!
+  ( while [[ -e "$HOLD" ]]; do touch "$HOLD"; sleep 60; done ) & KEEP=$!
 }
 # Stop the background hold-keeper process if running.
-stop_hold_keeper() { [ -n "$KEEP" ] && kill "$KEEP"; }
+stop_hold_keeper() { [[ -n "$KEEP" ]] && kill "$KEEP"; }
 
-if [ "${RESTORE:-0}" = "1" ]; then
+if [[ "${RESTORE:-0}" == "1" ]]; then
   log "=== RESTORE: clearing the hold and starting $UNIT"
   clear_hold
   start_gateway
@@ -157,7 +158,7 @@ fi
 restore() {
   stop_hold_keeper
   restore_done=1
-  if [ "${STOP_ONLY:-0}" = "1" ]; then
+  if [[ "${STOP_ONLY:-0}" == "1" ]]; then
     log "STOP_ONLY: leaving the Gateway DOWN and the hold ARMED."
     log "  run doctor --fix by hand now, then finish with:  RESTORE=1 $0"
     log "  (the hold is a dead-man switch: once it is older than ${HOLD_MAX_AGE_S}s the guard"
@@ -171,14 +172,14 @@ restore() {
 }
 
 # --- preflight: prove the CLI runs BEFORE anything is stopped -----------------
-if [ ! -x "$OPENCLAW" ]; then log "FATAL preflight: $OPENCLAW not executable — nothing stopped"; exit 1; fi
+if [[ ! -x "$OPENCLAW" ]]; then log "FATAL preflight: $OPENCLAW not executable — nothing stopped"; exit 1; fi
 if ! "$OPENCLAW" --version; then log "FATAL preflight: --version failed — nothing stopped"; exit 1; fi
 log "=== window start | version=$("$OPENCLAW" --version)"
 
 arm_hold
 start_hold_keeper
 restore_done=0
-trap 'if [ "$restore_done" = "0" ]; then restore; fi' EXIT
+trap 'if [[ "$restore_done" == "0" ]]; then restore; fi' EXIT
 
 # The stop is a GATE, not a warning. safe-stop-gateway.py refuses a red pre-flight with exit 2
 # and deliberately has no override for it; exit 1 is its "warned, and --force was not given"
@@ -207,7 +208,7 @@ fi
 log "processes still holding the state (must be empty for doctor to enter maintenance):"
 pgrep -af 'dist/index.js gateway'
 
-if [ "${STOP_ONLY:-0}" = "1" ]; then
+if [[ "${STOP_ONLY:-0}" == "1" ]]; then
   restore
   exit 0
 fi
@@ -219,7 +220,7 @@ fi
 # shell already has it.
 
 repair_rc="skipped (RUN_UPDATE_REPAIR=1 to include it)"
-if [ "${RUN_UPDATE_REPAIR:-0}" = "1" ]; then
+if [[ "${RUN_UPDATE_REPAIR:-0}" == "1" ]]; then
   log "=== update repair (opt-in; FIRST, while the Gateway is down)"
   "$OPENCLAW" update repair
   repair_rc=$?
@@ -227,7 +228,7 @@ if [ "${RUN_UPDATE_REPAIR:-0}" = "1" ]; then
 fi
 
 doctor_flags=()
-[ "${DOCTOR_FIX_YES:-0}" = "1" ] && doctor_flags+=(--yes)
+[[ "${DOCTOR_FIX_YES:-0}" == "1" ]] && doctor_flags+=(--yes)
 DOCTOR_LOG="$OPENCLAW_HOME/logs/doctor-fix-window-$(date +%Y%m%d-%H%M%S).log"
 log "=== doctor --fix ${doctor_flags[*]:-}  (note: it restarts the Gateway itself at the end)"
 log "    full output: $DOCTOR_LOG"

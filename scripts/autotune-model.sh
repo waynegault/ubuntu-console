@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 292
+# Module Version: 293
+#   v293 (2026-12-28): convert 3 single-bracket [ -z ... ] tests to [[ -z ... ]] (§18.3 6.7).
 #   v292 (2026-12-28): document unknown-arg exit 2 code (§18.3 9.7).
 #   v291 (2026-12-28): document 10 autotune helper functions directly above definitions (§18.3 9.5).
 #   v290 (2026-12-28): two more Dell doors from the same night. Row 12's P1
@@ -5699,7 +5700,7 @@ bench_once_multi() {
         tps=$(printf '%s\n' "${vals[@]}" | LC_ALL=C sort -n | awk '{a[NR]=$1} END { if (NR%2) print a[(NR+1)/2]; else printf "%.2f\n", (a[NR/2]+a[NR/2+1])/2 }')
     fi
     # swallow-ok: bc rounding error keeps raw tps string cleanly
-    tps=$(echo "scale=2; $tps / 1" | bc -l 2>/dev/null || echo "$tps"); [ -z "$tps" ] && tps=0
+    tps=$(echo "scale=2; $tps / 1" | bc -l 2>/dev/null || echo "$tps"); [[ -z "$tps" ]] && tps=0
     # Expose how many samples the figure really rests on (v85): the save used to stamp a
     printf '%s\n' "${#vals[@]}" > "/tmp/at-samples-$$"
     read -r _spread_full _spread < <(__autotune_sample_spread "${vals[@]}")
@@ -5776,7 +5777,7 @@ bench_ctx() {
             echo ""; return 1
         fi
         # swallow-ok: bc error yields 0 which is rejected as OOM cleanly below
-        tps=$(echo "$tps" | bc 2>/dev/null || echo "0"); [ -z "$tps" ] && tps=0
+        tps=$(echo "$tps" | bc 2>/dev/null || echo "0"); [[ -z "$tps" ]] && tps=0
         # swallow-ok: bc evaluation error rejects unparseable tps conservatively as OOM
         if [[ $(echo "$tps <= 0" | bc 2>/dev/null || echo "1") == 1 ]]; then
             echo "DEBUG: bc-evaluated tps=[$tps] for ctx=$c — classified as OOM" >&2
@@ -7677,7 +7678,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
             # samples=1 (not 3): the block sweep is a *selection*, not a recorded
             _sb_t=$(bench_ctx "$BEST_CTX" "$_sb_b" "$_sb_u" 1 "$EFFECTIVE_MMAP" "$WIN_NGL" "filled" "$WIN_KVK" "$WIN_KVV") || _sb_t=""
             # swallow-ok: bc error resets invalid _sb_t to 0 for spec sweep evaluation
-            _sb_t=$(echo "$_sb_t" | bc 2>/dev/null || echo "0"); [ -z "$_sb_t" ] && _sb_t=0
+            _sb_t=$(echo "$_sb_t" | bc 2>/dev/null || echo "0"); [[ -z "$_sb_t" ]] && _sb_t=0
             _sb_al="0"; _sb_ar="0"
             # swallow-ok: metrics file may not exist on a failed launch; al/ar stay 0
             IFS='|' read -r _sb_d _sb_p _sb_f _sb_al _sb_ar _sb_bl < "/tmp/at-metrics-$$" 2>/dev/null || true

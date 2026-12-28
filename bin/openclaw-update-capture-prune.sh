@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 9
+# Module Version: 10
+#   v10 (2026-12-28): convert 41 single-bracket [ ... ] tests to [[ ... ]] (§18.3 6.7).
 #   v9 (2026-12-28): document 5 helper functions directly above definitions (§18.3 9.5).
 #   v8 (2026-12-28): add explicit *) default arm to tag parser case (§18.3 4.2.4).
 #   v7 (2026-12-21): name what the Trash-reclaim branch destroyed. It counted the removal and
@@ -85,7 +86,7 @@ TRASH_FILES="$HOME/.local/share/Trash/files"
 TRASH_INFO="$HOME/.local/share/Trash/info"
 
 DRY=0
-[ "${1:-}" = "--dry-run" ] && DRY=1
+[[ "${1:-}" == "--dry-run" ]] && DRY=1
 
 export PATH="$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
 
@@ -108,11 +109,11 @@ stage_age_seconds() {  # $1 = dir; echoes age in seconds; negative = suspicious
   local d="$1" now birth mtime ts
   now=$(date +%s)
   # swallow-ok: a stat failure maps to 0 — the documented "no birth time" value; the %Y fallback is the next line
-  birth=$(stat -c %W "$d" 2>/dev/null || echo 0); [ -n "$birth" ] || birth=0
+  birth=$(stat -c %W "$d" 2>/dev/null || echo 0); [[ -n "$birth" ]] || birth=0
   # swallow-ok: guards the arithmetic from a non-numeric %W on a filesystem without birth time; the else is the mtime fallback
-  if [ "$birth" -gt 0 ] 2>/dev/null; then ts=$birth; else
+  if [[ "$birth" -gt 0 ]] 2>/dev/null; then ts=$birth; else
     # swallow-ok: as above — a %Y failure maps to 0, and a vanished dir then fails at the staging step, which reports it
-    mtime=$(stat -c %Y "$d" 2>/dev/null || echo 0); [ -n "$mtime" ] || mtime=0; ts=$mtime
+    mtime=$(stat -c %Y "$d" 2>/dev/null || echo 0); [[ -n "$mtime" ]] || mtime=0; ts=$mtime
   fi
   echo $(( now - ts ))
 }
@@ -126,16 +127,16 @@ stage_sweep() {
   local -a tmp_matches=( "$STAGE_TMP_DIR"/.openclaw.update-stage-* )
   matches+=( "${tmp_matches[@]}" )
   shopt -u nullglob
-  [ "${#matches[@]}" -gt 0 ] || return 0
+  [[ "${#matches[@]}" -gt 0 ]] || return 0
   for d in "${matches[@]}"; do
-    [ -d "$d" ] || continue
+    [[ -d "$d" ]] || continue
     base="$(basename "$d")"
     age="$(stage_age_seconds "$d")"
     # swallow-ok: the clock-step guard; age is always an integer and the negative case is logged on the next line
-    if [ "$age" -lt 0 ] 2>/dev/null; then
+    if [[ "$age" -lt 0 ]] 2>/dev/null; then
       _cap_log "WARN   $base  age=${age}s (negative — clock step?); keeping, not deleting"; continue; fi
-    if [ "$age" -gt $(( STAGING_D * 86400 )) ]; then
-      if [ "$DRY" -eq 1 ]; then
+    if [[ "$age" -gt $(( STAGING_D * 86400 )) ]]; then
+      if [[ "$DRY" -eq 1 ]]; then
         _cap_log "DRY    would trash $base  (stale update staging, age $(( age/86400 ))d)"
       # swallow-ok: handled — the else branch logs "ERROR failed to trash … — keeping"; the redirect hides only trash's message
       elif trash "$d" 2>/dev/null; then
@@ -152,11 +153,11 @@ stage_sweep() {
 
 stage_sweep
 
-[ -d "$STORE" ] || { _cap_log "store absent: $STORE — nothing to do"; exit 0; }
+[[ -d "$STORE" ]] || { _cap_log "store absent: $STORE — nothing to do"; exit 0; }
 
 # ── authoritative status (FAIL-SAFE: no status ⇒ no prune) ───────────────────
 tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
-if [ -n "$STATUS_JSON_FILE" ] && [ -r "$STATUS_JSON_FILE" ]; then
+if [[ -n "$STATUS_JSON_FILE" && -r "$STATUS_JSON_FILE" ]]; then
   cp "$STATUS_JSON_FILE" "$tmp"
 else
   # An unreadable status is FAIL-SAFE by design: the node parse below then yields no
@@ -171,7 +172,7 @@ declare -A STATUS_OF=()
 while IFS=$'\t' read -r tag a b _c; do
   case "$tag" in
     LASTID=*) LAST_ID="${tag#LASTID=}" ;;
-    SET)      [ -n "${a:-}" ] && STATUS_OF["$a"]="${b:-?}" ;;
+    SET)      [[ -n "${a:-}" ]] && STATUS_OF["$a"]="${b:-?}" ;;
     *) : ;;
   esac
 done < <(node -e '
@@ -185,7 +186,7 @@ done < <(node -e '
   }
 ' "$tmp")
 
-if [ -z "$LAST_ID" ]; then
+if [[ -z "$LAST_ID" ]]; then
   _cap_log "WARN   cannot resolve current lastRun from 'openclaw update status --json' — refusing to prune (an active set may be unsealed); nothing changed"
   exit 0
 fi
@@ -195,11 +196,11 @@ age_seconds() {  # $1 = dir; echoes age in seconds; negative = suspicious
   local d="$1" now birth mtime ts
   now=$(date +%s)
   # swallow-ok: a stat failure maps to 0 — the documented "no birth time" value; the %Y fallback is the next line
-  birth=$(stat -c %W "$d" 2>/dev/null || echo 0); [ -n "$birth" ] || birth=0
+  birth=$(stat -c %W "$d" 2>/dev/null || echo 0); [[ -n "$birth" ]] || birth=0
   # swallow-ok: guards the arithmetic from a non-numeric %W on a filesystem without birth time; the else is the mtime fallback
-  if [ "$birth" -gt 0 ] 2>/dev/null; then ts=$birth; else
+  if [[ "$birth" -gt 0 ]] 2>/dev/null; then ts=$birth; else
     # swallow-ok: as above — a %Y failure maps to 0, and a vanished dir then fails at the staging step, which reports it
-    mtime=$(stat -c %Y "$d" 2>/dev/null || echo 0); [ -n "$mtime" ] || mtime=0; ts=$mtime
+    mtime=$(stat -c %Y "$d" 2>/dev/null || echo 0); [[ -n "$mtime" ]] || mtime=0; ts=$mtime
   fi
   echo $(( now - ts ))
 }
@@ -212,43 +213,43 @@ shopt -s nullglob
 for d in "$STORE"/*/; do
   name="$(basename "$d")"
   case "$name" in .*) continue ;; esac
-  [ -d "$d" ] || continue
+  [[ -d "$d" ]] || continue
   age="$(age_seconds "$d")"
-  sealed=0; [ -f "$d/manifest.json" ] && sealed=1
+  sealed=0; [[ -f "$d/manifest.json" ]] && sealed=1
   names+=("$name"); ages+=("$age"); seals+=("$sealed")
   # swallow-ok: age is always an integer; a negative age is excluded from newest-set tracking by design
-  if [ "$age" -ge 0 ] 2>/dev/null; then
+  if [[ "$age" -ge 0 ]] 2>/dev/null; then
     ts=$(( $(date +%s) - age ))
-    [ "$ts" -gt "$newest_any_ts" ] && { newest_any_ts=$ts; newest_any="$name"; }
-    if [ "$sealed" -eq 1 ] && [ "$ts" -gt "$newest_sealed_ts" ]; then
+    [[ "$ts" -gt "$newest_any_ts" ]] && { newest_any_ts=$ts; newest_any="$name"; }
+    if [[ "$sealed" -eq 1 && "$ts" -gt "$newest_sealed_ts" ]]; then
       newest_sealed_ts=$ts; newest_sealed="$name"
     fi
   fi
 done
 shopt -u nullglob
 
-[ "${#names[@]}" -eq 0 ] && { _cap_log "store empty: $STORE — nothing to do"; exit 0; }
+[[ "${#names[@]}" -eq 0 ]] && { _cap_log "store empty: $STORE — nothing to do"; exit 0; }
 
 # ── pass 2: decide ───────────────────────────────────────────────────────────
 targets=(); reasons=()
 for i in "${!names[@]}"; do
   name="${names[$i]}"; age="${ages[$i]}"; sealed="${seals[$i]}"
   st="${STATUS_OF[$name]:-}"
-  if [ "$name" = "$LAST_ID" ]; then quiet "keep   $name  (lastRun)"; continue; fi
+  if [[ "$name" == "$LAST_ID" ]]; then quiet "keep   $name  (lastRun)"; continue; fi
   # swallow-ok: the clock-step guard; age is always an integer and the negative case is logged on the next line
-  if [ "$age" -lt 0 ] 2>/dev/null; then
+  if [[ "$age" -lt 0 ]] 2>/dev/null; then
     _cap_log "WARN   $name  age=${age}s (negative — clock step?); keeping, not deleting"; continue; fi
-  if [ "$name" = "$newest_any" ]; then quiet "keep   $name  (newest set)"; continue; fi
-  if [ "$sealed" -eq 1 ] && [ "$name" = "$newest_sealed" ]; then
+  if [[ "$name" == "$newest_any" ]]; then quiet "keep   $name  (newest set)"; continue; fi
+  if [[ "$sealed" -eq 1 && "$name" == "$newest_sealed" ]]; then
     quiet "keep   $name  (newest sealed)"; continue; fi
-  if [ "$sealed" -eq 0 ]; then
-    if [ "$age" -gt $(( MIN_UNSEALED_H * 3600 )) ]; then
+  if [[ "$sealed" -eq 0 ]]; then
+    if [[ "$age" -gt $(( MIN_UNSEALED_H * 3600 )) ]]; then
       targets+=("$name"); reasons+=("unsealed/incomplete, age $(( age/3600 ))h > ${MIN_UNSEALED_H}h${st:+, status=$st}")
     else
       quiet "keep   $name  (unsealed but age $(( age/3600 ))h <= ${MIN_UNSEALED_H}h)"
     fi
   else
-    if [ "$age" -gt $(( SEALED_RETENTION_D * 86400 )) ]; then
+    if [[ "$age" -gt $(( SEALED_RETENTION_D * 86400 )) ]]; then
       targets+=("$name"); reasons+=("sealed, age $(( age/86400 ))d > ${SEALED_RETENTION_D}d")
     else
       quiet "keep   $name  (sealed, age $(( age/86400 ))d <= ${SEALED_RETENTION_D}d)"
@@ -262,25 +263,25 @@ if ! store_kb=$(du -sk "$STORE" | cut -f1) || [[ -z "$store_kb" ]]; then
   _cap_log "WARN   could not measure ${STORE} — size-cap backstop skipped for this run"; store_kb=0
 fi
 cap_kb=$(( CAP_GB * 1024 * 1024 ))
-if [ "$store_kb" -gt "$cap_kb" ]; then
+if [[ "$store_kb" -gt "$cap_kb" ]]; then
   _cap_log "WARN   store ${store_kb}KB exceeds cap ${cap_kb}KB — considering oldest retireable sets"
   for i in "${!names[@]}"; do
     name="${names[$i]}"
-    [ "$name" = "$LAST_ID" ] && continue
-    [ "$name" = "$newest_any" ] && continue
-    [ "$name" = "$newest_sealed" ] && continue
+    [[ "$name" == "$LAST_ID" ]] && continue
+    [[ "$name" == "$newest_any" ]] && continue
+    [[ "$name" == "$newest_sealed" ]] && continue
     case " ${targets[*]} " in *" $name "*) continue ;; esac
     targets+=("$name"); reasons+=("size-cap backstop")
   done
 fi
 
 # ── act: stage to Trash ──────────────────────────────────────────────────────
-if [ "${#targets[@]}" -eq 0 ]; then
+if [[ "${#targets[@]}" -eq 0 ]]; then
   _cap_log "no-op: ${#names[@]} set(s) present, all within retention"
 else
   for i in "${!targets[@]}"; do
     name="${targets[$i]}"; why="${reasons[$i]}"
-    if [ "$DRY" -eq 1 ]; then
+    if [[ "$DRY" -eq 1 ]]; then
       _cap_log "DRY    would trash $name  ($why)"
     # swallow-ok: handled — the else branch logs "ERROR failed to trash … — keeping"; the redirect hides only trash's message
     elif trash "$STORE/$name" 2>/dev/null; then
@@ -290,24 +291,24 @@ else
     fi
   done
   # swallow-ok: this size is only text for the summary line; a failed du leaves the field blank and changes no action
-  [ "$DRY" -eq 0 ] && _cap_log "staged ${#targets[@]} set(s) to Trash; store $(du -sh "$STORE" 2>/dev/null | cut -f1)"
+  [[ "$DRY" -eq 0 ]] && _cap_log "staged ${#targets[@]} set(s) to Trash; store $(du -sh "$STORE" 2>/dev/null | cut -f1)"
 fi
 
 # ── stage B: reclaim Trash entries this store created, past STAGING_D ─────────
-[ "$DRY" -eq 1 ] && exit 0
+[[ "$DRY" -eq 1 ]] && exit 0
 reclaimed=0
 shopt -s nullglob
 for info in "$TRASH_INFO"/*.trashinfo; do
   p="$(sed -n 's/^Path=//p' "$info" | head -1)"
   case "$p" in "$STORE"/*) ;; *) continue ;; esac
   dd="$(sed -n 's/^DeletionDate=//p' "$info" | head -1)"
-  [ -n "$dd" ] || continue
+  [[ -n "$dd" ]] || continue
   # A malformed DeletionDate used to skip the entry silently; say so.
   if ! dts="$(date -d "$dd" +%s)"; then
     _cap_log "WARN   unparseable DeletionDate '$dd' in $(basename "$info") — not reclaiming it"; continue
   fi
-  [ "$dts" -gt 0 ] || continue
-  [ $(( $(date +%s) - dts )) -gt $(( STAGING_D * 86400 )) ] || continue
+  [[ "$dts" -gt 0 ]] || continue
+  [[ $(( $(date +%s) - dts )) -gt $(( STAGING_D * 86400 )) ]] || continue
   base="$(basename "$info" .trashinfo)"
   if rm -rf -- "${TRASH_FILES:?}/${base:?}" "$info"; then
     # Name what was destroyed. Until 2026-12-17 this branch counted only, so the permanent
@@ -321,7 +322,7 @@ for info in "$TRASH_INFO"/*.trashinfo; do
   fi
 done
 shopt -u nullglob
-[ "$reclaimed" -gt 0 ] && _cap_log "reclaimed $reclaimed staged Trash entr(y/ies) older than ${STAGING_D}d"
+[[ "$reclaimed" -gt 0 ]] && _cap_log "reclaimed $reclaimed staged Trash entr(y/ies) older than ${STAGING_D}d"
 
 exit 0
 

@@ -200,7 +200,8 @@
 #          on the EXECUTING artefact, never on a word like "grpo" or "unsloth": the
 #          false-BUSY regressions recorded below are exactly that mistake, and a false
 #          BUSY stops a serving lane.)
-# Module Version: 37
+# Module Version: 38
+#   v38 (2026-12-28): convert 3 single-bracket [ ... ] tests to [[ ... ]] (§18.3 6.7).
 #   v37 (2026-12-28): document 7 GPU-busy probe functions directly above definitions (§18.3 9.5).
 #   v36 (2026-12-28): add explicit *) default arms to 3 case blocks (§18.3 4.2.4).
 #   v35 (2026-12-27): expand 4 short swallow-ok reasons to self-contained >=25-char markers.
@@ -1154,7 +1155,7 @@ _any_executing_process() {
 # Check whether a live bench/measure lock file currently holds the card.
 lock_busy() {
     ARMS_RUN+=("bench-lock")
-    if [ -f "$BENCH_LOCK" ]; then
+    if [[ -f "$BENCH_LOCK" ]]; then
         REASONS+=("lock:$BENCH_LOCK")
         ARM="bench-lock"
         return 0
@@ -1276,7 +1277,7 @@ emit() {
     if (( ${#ARMS_RUN[@]} > 0 )); then
         _checked=$(printf '"%s",' "${ARMS_RUN[@]}" | sed 's/,$//')
     fi
-    if [ "${JSON_OUT:-0}" = "1" ]; then
+    if [[ "${JSON_OUT:-0}" == "1" ]]; then
         printf '{"busy":%s,"reasons":[%s],"arm":"%s","checked":[%s]}\n' \
             "$state" "$reasons" "${ARM:-none}" "$_checked"
     fi
@@ -1290,7 +1291,7 @@ case "${1:-}" in
         JSON_OUT=1
         WAIT_SECS="${2:-300}"
         waited=0
-        while [ "$waited" -lt "$WAIT_SECS" ]; do
+        while [[ "$waited" -lt "$WAIT_SECS" ]]; do
             REASONS=()
             if ! busy; then emit false; exit 0; fi
             sleep 5

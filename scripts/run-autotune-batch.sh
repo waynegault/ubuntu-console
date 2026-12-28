@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 53
+# Module Version: 54
+#   v54 (2026-12-28): convert 2 single-bracket [ ... ] tests to [[ ... ]] (§18.3 6.7).
 #   v53 (2026-12-28): document cuda_cycles() and __rab_footer() (§18.3 9.5).
 #   v52 (2026-12-27): remove orphan swallow-ok prefix above guarded path resolution.
 #   v51 (2026-12-21): restore executable bit stripped by snapshot push.
@@ -242,7 +243,7 @@ source "$_SELF_DIR/../bin/_tac-bin-lib.sh"
 # after it).  Numbers are still accepted from the caller — autotune-model.sh resolves
 # them once and then works from the file name throughout.
 _scope_explicit=0
-if [ $# -eq 0 ]; then
+if [[ $# -eq 0 ]]; then
     # "slow" is TERMINAL (a row measured below the floor at every ctx) and the
     # tombstone retires a row by name — the same two rules autotune-rows.sh applies.
     # Without them this default re-selected the archived 70B and the 88 GiB artefact.
@@ -439,7 +440,7 @@ drain_vram() {
         fi
     done
     waited=0
-    while [ "$waited" -lt 10 ]; do
+    while [[ "$waited" -lt 10 ]]; do
         # swallow-ok: ss stderr is noise; port 8081 absence exits the wait loop
         if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq '(^|:)8081$'; then
             break
