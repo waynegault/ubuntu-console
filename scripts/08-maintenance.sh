@@ -2,7 +2,8 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 90
+# Module Version: 91
+#   v91 (2026-12-28): rename mixedCase locals wslIp/extIp -> wsl_ip/ext_ip (§18.3 4.3.6).
 #   v90 (2026-12-28): document 5 maintenance/cleanup functions directly above definitions (§18.3 9.5).
 #   v89 (2026-12-27): fix swallow-ok marker quality (4 orphan, 4 short) so all
 #     markers carry self-contained >=25-char reasons on or directly above their site.
@@ -365,20 +366,20 @@ function docs-sync() {
 # Renamed from ip() to avoid shadowing /usr/bin/ip (used by WSL loopback fix).
 # ---------------------------------------------------------------------------
 function get-ip() {
-    local wslIp
-    wslIp=$(hostname -I | awk '{print $1}')
-    [[ -z "$wslIp" ]] && wslIp="UNKNOWN"
-    __tac_info "WSL Ubuntu IP" "[$wslIp]" "$C_Success"
+    local wsl_ip
+    wsl_ip=$(hostname -I | awk '{print $1}')
+    [[ -z "$wsl_ip" ]] && wsl_ip="UNKNOWN"
+    __tac_info "WSL Ubuntu IP" "[$wsl_ip]" "$C_Success"
 
-    local extIp
-    extIp=$(curl -s --connect-timeout 2 https://api.ipify.org)
-    [[ -z "$extIp" ]] && extIp="TIMEOUT / UNAVAILABLE"
+    local ext_ip
+    ext_ip=$(curl -s --connect-timeout 2 https://api.ipify.org)
+    [[ -z "$ext_ip" ]] && ext_ip="TIMEOUT / UNAVAILABLE"
     local wan_color=$C_Warning
-    if [[ $extIp == TIMEOUT* ]]
+    if [[ $ext_ip == TIMEOUT* ]]
     then
         wan_color=$C_Error
     fi
-    __tac_info "External WAN IP" "[$extIp]" "$wan_color"
+    __tac_info "External WAN IP" "[$ext_ip]" "$wan_color"
 }
 
 # ---------------------------------------------------------------------------

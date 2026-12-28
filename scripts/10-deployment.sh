@@ -2,7 +2,8 @@
 # ─── Module: 10-deployment ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-28): rename mixedCase local modCount -> mod_count (§18.3 4.3.6).
 #   v12 (2026-12-23): mkproj checks git init's rc and reads back .git before
 #     claiming [SUCCESS]; a failed init returns 1 naming the scaffold-without-
 #     repository state instead of silencing the failure (P1 fix 5).
@@ -323,9 +324,9 @@ function commit_deploy() {
 
     __tac_header "VERSION CONTROL" "open"
 
-    local modCount
-    modCount=$(git status --porcelain | wc -l)
-    __tac_line "Staging $modCount file(s)..." "[WORKING]" "$C_Dim"
+    local mod_count
+    mod_count=$(git status --porcelain | wc -l)
+    __tac_line "Staging $mod_count file(s)..." "[WORKING]" "$C_Dim"
     git add .
 
     # SECURITY: Scan the FULL staged diff for secrets before committing —

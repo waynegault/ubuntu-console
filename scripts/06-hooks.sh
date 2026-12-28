@@ -2,7 +2,8 @@
 # ─── Module: 06-hooks ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-28): rename mixedCase local lastExit -> last_exit (§18.3 4.3.6).
 #   v17 (2026-12-22): classified 4 silent swallows.
 #   v16 (2026-12-08): the (.venv) badge also reports a TREE that ships one.  The badge used
 #   to require $VIRTUAL_ENV, which only VS Code's python-envs extension set — and both of its
@@ -163,7 +164,7 @@ function __tac_project_venv_label() {
 
 # custom_prompt_command — PROMPT_COMMAND handler: updates PS1, history, error badge.
 function custom_prompt_command() {
-    local lastExit=$?
+    local last_exit=$?
     # Did a command actually run since the last prompt? Two signals, because
     # neither is enough alone:
     #   * the DEBUG trap at the end of this module sets the guard for a simple
@@ -192,11 +193,11 @@ function custom_prompt_command() {
 
     # An empty Enter runs no command — clear the badge so ✗ doesn't persist
     # across empty prompts. Any command that ran keeps its real status.
-    (( _cmd_ran )) || lastExit=0
+    (( _cmd_ran )) || last_exit=0
 
     local ps1_user="\[${C_Highlight}\]\u\[${C_Reset}\]"
     local exit_badge=" \[${C_Error}\]${CROSS_MARK}\[${C_Reset}\] "
-    (( lastExit == 0 )) && exit_badge=" \[${C_Success}\]${CHECK_MARK}\[${C_Reset}\] "
+    (( last_exit == 0 )) && exit_badge=" \[${C_Success}\]${CHECK_MARK}\[${C_Reset}\] "
     local ps1_path="\[${C_Info}\]\w\[${C_Reset}\]"
     local ps1_venv="" _venv_label=""
     # An ACTIVE venv wins, and its name is taken without a fork ($(basename …) would fork

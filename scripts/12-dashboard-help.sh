@@ -2,7 +2,8 @@
 # ─── Module: 12-dashboard-help ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 41
+# Module Version: 42
+#   v42 (2026-12-28): rename 11 mixedCase locals to snake_case (§18.3 4.3.6).
 #   v41 (2026-12-22): classified 13 silent swallows.
 #   v40 (2026-12-12): the help lists llama-box, which places this box's llama.cpp setup into its
 #     checkout from tools/llama-box/ - the checkout is a pure upstream mirror this box cannot push.
@@ -429,16 +430,16 @@ function __dashboard_oc_active_agents() {
                     formatted="$l"
                     [[ "$formatted" != *: ]] && formatted="${formatted}:"
                 fi
-                local cleanFormatted
-                __strip_ansi "$formatted" cleanFormatted
-                local valPad=$(( val_width - ${#cleanFormatted} ))
-                (( valPad < 0 )) && valPad=0
-                local vPadStr=""; (( valPad > 0 )) && printf -v vPadStr '%*s' "$valPad" ""
-                local labelPad=""; printf -v labelPad '%*s' 12 ""
+                local clean_formatted
+                __strip_ansi "$formatted" clean_formatted
+                local val_pad=$(( val_width - ${#clean_formatted} ))
+                (( val_pad < 0 )) && val_pad=0
+                local v_pad_str=""; (( val_pad > 0 )) && printf -v v_pad_str '%*s' "$val_pad" ""
+                local label_pad=""; printf -v label_pad '%*s' 12 ""
                 printf '%s' "${C_BoxBg}║${C_Reset}"
-                printf "  ${C_Dim}%s${C_Reset}" "$labelPad"
+                printf "  ${C_Dim}%s${C_Reset}" "$label_pad"
                 # Reserve the same 4-character separator width as __fRow (" :: ")
-                printf "    %s%s${C_BoxBg}║${C_Reset}\n" "$formatted" "$vPadStr"
+                printf "    %s%s${C_BoxBg}║${C_Reset}\n" "$formatted" "$v_pad_str"
             fi
         done <<< "$agent_use_out"
         if (( first == 1 )); then
@@ -526,21 +527,21 @@ function __dashboard_cloaking() {
 # __dashboard_git — the TARGET REPO / SEC STATUS rows.
 function __dashboard_git() {
     local line="$1"
-    local gitStat
+    local git_stat
     _telemetry __get_git
-    gitStat=$_telemetry_out
-    if [[ -n "$gitStat" ]]
+    git_stat=$_telemetry_out
+    if [[ -n "$git_stat" ]]
     then
         printf '%s\n' "${C_BoxBg}╠${line}╣${C_Reset}"
-        local gBranch gSec
-        IFS='|' read -r gBranch gSec <<< "$gitStat"
-        __fRow "TARGET REPO" "$gBranch" "$C_Warning"
+        local g_branch g_sec
+        IFS='|' read -r g_branch g_sec <<< "$git_stat"
+        __fRow "TARGET REPO" "$g_branch" "$C_Warning"
         local sec_color=$C_Success
-        if [[ "$gSec" == "BREACHED" ]]
+        if [[ "$g_sec" == "BREACHED" ]]
         then
             sec_color=$C_Error
         fi
-        __fRow "SEC STATUS" "$gSec" "$sec_color"
+        __fRow "SEC STATUS" "$g_sec" "$sec_color"
     fi
 }
 
@@ -556,14 +557,14 @@ function __dashboard_footer() {
         cmds_toggle="so"
     fi
     local cmds="up | ${cmds_toggle} | serve <n> | halt | chat: | commit | g | h | pwsh"
-    local totalPad=$(( UIWidth - 2 - ${#cmds} ))
-    local leftPad=$(( totalPad / 2 ))
-    local rightPad=$(( totalPad - leftPad ))
+    local total_pad=$(( UIWidth - 2 - ${#cmds} ))
+    local left_pad=$(( total_pad / 2 ))
+    local right_pad=$(( total_pad - left_pad ))
 
-    local lCmdPad=""; (( leftPad  > 0 )) && printf -v lCmdPad '%*s' "$leftPad"  ""
-    local rCmdPad=""; (( rightPad > 0 )) && printf -v rCmdPad '%*s' "$rightPad" ""
+    local l_cmd_pad=""; (( left_pad  > 0 )) && printf -v l_cmd_pad '%*s' "$left_pad"  ""
+    local r_cmd_pad=""; (( right_pad > 0 )) && printf -v r_cmd_pad '%*s' "$right_pad" ""
 
-    printf "${C_BoxBg}║%s${C_Dim}%s${C_Reset}%s${C_BoxBg}║${C_Reset}\n" "$lCmdPad" "$cmds" "$rCmdPad"
+    printf "${C_BoxBg}║%s${C_Dim}%s${C_Reset}%s${C_BoxBg}║${C_Reset}\n" "$l_cmd_pad" "$cmds" "$r_cmd_pad"
 
     printf '%s\n' "${C_BoxBg}╚${line}╝${C_Reset}"
 }

@@ -329,9 +329,13 @@
 # 2026-12-28 (v3): 9.7 117 -> 1 TIGHTENED by hand after documenting all 116
 # real non-0/1 exit/return codes across 38 shell files (the sole remaining 1
 # is the literal usage heredoc prose in scripts/check-ctx-profile.sh:79).
+# 2026-12-28 (v4): 4.3.6 31 -> 1 TIGHTENED by hand after renaming 30 mixedCase
+# locals to snake_case across 7 scripts (the sole remaining 1 is `errCount` in
+# scripts/08-maintenance.sh, which tests/unit/32-report-rows-safety.bats:334
+# greps for verbatim).
 4.2.4	1
 4.2.6	1
-4.3.6	31
+4.3.6	1
 6.7	105
 8.1.8	278
 9.5	17

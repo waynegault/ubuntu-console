@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 09f-oc-misc ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 20
+# Module Version: 21
+#   v21 (2026-12-28): rename mixedCase local zipPath -> zip_path (§18.3 4.3.6).
 #   v20 (2026-12-28): document oc-kgraph() directly above definition (§18.3 9.5).
 #   v19 (2026-12-26): oc-restore REFUSES the registry restore when the
 #     11a lock helper is not loaded, exactly as the 11b writers refuse
@@ -384,7 +385,7 @@ function oc-backup() {
     local stamp
     stamp=$(date +"%Y%m%d_%H%M%S")
     mkdir -p "$OC_BACKUPS"
-    local zipPath="$OC_BACKUPS/snapshot_$stamp.zip"
+    local zip_path="$OC_BACKUPS/snapshot_$stamp.zip"
 
     __tac_info "Compressing Configuration & Agents..." "[WORKING]" "$C_Dim"
 
@@ -416,7 +417,7 @@ function oc-backup() {
 
         if (( ${#targets[@]} > 0 ))
         then
-            zip -r -q "$zipPath" "${targets[@]}"
+            zip -r -q "$zip_path" "${targets[@]}"
         fi
     )
 
@@ -429,35 +430,35 @@ function oc-backup() {
         _reg_stage="$(mktemp -d)" || return 1
         mkdir -p "$_reg_stage/.llm"
         cp "$LLM_REGISTRY" "$_reg_stage/.llm/models.conf"
-        (cd "$_reg_stage" && zip -q "$zipPath" ".llm/models.conf")
+        (cd "$_reg_stage" && zip -q "$zip_path" ".llm/models.conf")
         rm -rf "$_reg_stage"
     fi
 
-    if [[ -f "$zipPath" ]]
+    if [[ -f "$zip_path" ]]
     then
         local sz
         # swallow-ok: an unreadable size reports as 0KB rather than aborting the backup report
-        sz=$(stat -c%s "$zipPath" 2>/dev/null || echo "0")
+        sz=$(stat -c%s "$zip_path" 2>/dev/null || echo "0")
         local human_sz=$(( sz / 1024 ))
 
         # Verify backup integrity
         __tac_info "Verifying backup..." "[CHECKSUM]" "$C_Dim"
-        if unzip -tq "$zipPath" >/dev/null 2>&1
+        if unzip -tq "$zip_path" >/dev/null 2>&1
         then
             __tac_info "Backup Integrity" "[VERIFIED — ${human_sz}KB]" "$C_Success"
         else
             __tac_info "Backup Integrity" "[CORRUPTED — DELETE AND RETRY]" "$C_Error"
-            rm -f "$zipPath"
+            rm -f "$zip_path"
             return 1
         fi
 
         # Test restore structure (dry-run listing)
-        if unzip -l "$zipPath" | grep -q "workspace/"
+        if unzip -l "$zip_path" | grep -q "workspace/"
         then
             __tac_info "Restore Test" "[STRUCTURE VALID]" "$C_Success"
         fi
 
-        printf '%s\n' "  ${C_Dim}Path: $zipPath${C_Reset}"
+        printf '%s\n' "  ${C_Dim}Path: $zip_path${C_Reset}"
 
         # Prune old snapshots — keep the 10 most recent
         local -a all_snaps=()

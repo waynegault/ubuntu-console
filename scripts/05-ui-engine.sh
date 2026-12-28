@@ -2,7 +2,8 @@
 # ─── Module: 05-ui-engine ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 9
+# Module Version: 10
+#   v10 (2026-12-28): rename 12 mixedCase locals to snake_case (§18.3 4.3.6).
 #   v9 (2026-12-22): classified 2 silent swallows.
 # ==============================================================================
 # 5. UI HELPER ENGINE
@@ -318,11 +319,11 @@ function __tac_divider() {
 # ---------------------------------------------------------------------------
 function __tac_info() {
     local label="$1" status="$2" color="${3:-$C_Text}"
-    local cleanLabel; __strip_ansi "$label" cleanLabel
-    local cleanStatus; __strip_ansi "$status" cleanStatus
-    local padLen=$(( UIWidth - ${#cleanLabel} - ${#cleanStatus} ))
-    (( padLen < 1 )) && padLen=1
-    local pad; printf -v pad '%*s' "$padLen" ""
+    local clean_label; __strip_ansi "$label" clean_label
+    local clean_status; __strip_ansi "$status" clean_status
+    local pad_len=$(( UIWidth - ${#clean_label} - ${#clean_status} ))
+    (( pad_len < 1 )) && pad_len=1
+    local pad; printf -v pad '%*s' "$pad_len" ""
     printf "${C_Dim}%b${C_Reset}%s${color}%b${C_Reset}\n" "$label" "$pad" "$status"
 }
 
@@ -335,27 +336,27 @@ function __tac_info() {
 function __tac_line() {
     local action="$1" status="$2" color="${3:-$C_Text}"
     local inner_text=$(( UIWidth - 4 ))  # borders + 1-space padding each side
-    local cleanAction; __strip_ansi "$action" cleanAction
-    local cleanStatus; __strip_ansi "$status" cleanStatus
+    local clean_action; __strip_ansi "$action" clean_action
+    local clean_status; __strip_ansi "$status" clean_status
 
-    local contentLen=$(( ${#cleanAction} + ${#cleanStatus} ))
+    local content_len=$(( ${#clean_action} + ${#clean_status} ))
 
     # Truncate action text if content exceeds available space
-    if (( contentLen > inner_text ))
+    if (( content_len > inner_text ))
     then
-        local max_action=$(( inner_text - ${#cleanStatus} - 3 ))
+        local max_action=$(( inner_text - ${#clean_status} - 3 ))
         if (( max_action > 0 ))
         then
             action="${action:0:$((max_action))}..."
-            cleanAction="${cleanAction:0:$((max_action))}..."
-            contentLen=$(( ${#cleanAction} + ${#cleanStatus} ))
+            clean_action="${clean_action:0:$((max_action))}..."
+            content_len=$(( ${#clean_action} + ${#clean_status} ))
         fi
     fi
 
-    local padLength=$(( inner_text - contentLen ))
-    (( padLength < 1 )) && padLength=1
+    local pad_length=$(( inner_text - content_len ))
+    (( pad_length < 1 )) && pad_length=1
 
-    local padding; printf -v padding '%*s' "$padLength" ""
+    local padding; printf -v padding '%*s' "$pad_length" ""
     printf "%s" "${C_BoxBg}${BOX_V}${C_Reset} "
     printf "%b" "$action"
     printf "%s" "$padding"
@@ -377,36 +378,36 @@ function __fRow() {
     local color="${3:-$C_Text}"
     local val_width=$(( UIWidth - 20 ))  # 2 indent + 12 label + 4 sep + 2 borders
     # Strip ANSI codes to measure visible length
-    local cleanVal; __strip_ansi "$val" cleanVal
+    local clean_val; __strip_ansi "$val" clean_val
     # Primary truncation: cap at val_width visible chars
-    if (( ${#cleanVal} > val_width ))
+    if (( ${#clean_val} > val_width ))
     then
-        cleanVal="${cleanVal:0:$((val_width - 3))}..."
-        val="$cleanVal"
+        clean_val="${clean_val:0:$((val_width - 3))}..."
+        val="$clean_val"
     fi
-    local labelPad=$(( 12 - ${#label} ))
-    local valPad=$(( val_width - ${#cleanVal} ))
+    local label_pad=$(( 12 - ${#label} ))
+    local val_pad=$(( val_width - ${#clean_val} ))
     # Belt-and-suspenders guard — should never trigger after primary truncation.
     # Kept as a defensive safety net: if __strip_ansi miscounts (e.g., partial
     # escape sequences), this prevents printf from overflowing the box border.
-    if (( valPad < 0 ))
+    if (( val_pad < 0 ))
     then
-        val="${val:0:$((${#val} + valPad - 3))}..."
-        cleanVal="${cleanVal:0:$((${#cleanVal} + valPad))}..."
-        valPad=0
+        val="${val:0:$((${#val} + val_pad - 3))}..."
+        clean_val="${clean_val:0:$((${#clean_val} + val_pad))}..."
+        val_pad=0
     fi
 
-    local lPadStr=""; (( labelPad > 0 )) && printf -v lPadStr '%*s' "$labelPad" ""
-    local vPadStr=""; (( valPad  > 0 )) && printf -v vPadStr '%*s' "$valPad"  ""
+    local l_pad_str=""; (( label_pad > 0 )) && printf -v l_pad_str '%*s' "$label_pad" ""
+    local v_pad_str=""; (( val_pad  > 0 )) && printf -v v_pad_str '%*s' "$val_pad"  ""
 
     printf '%s' "${C_BoxBg}${BOX_V}${C_Reset}"
-    printf "  ${C_Dim}%s%s :: ${C_Reset}" "$label" "$lPadStr"
+    printf "  ${C_Dim}%s%s :: ${C_Reset}" "$label" "$l_pad_str"
     if [[ -n "$color" ]]; then
         printf "%s%s%s" "$color" "$val" "$C_Reset"
     else
         printf "%s" "$val"
     fi
-    printf "%s${C_BoxBg}${BOX_V}${C_Reset}\n" "$vPadStr"
+    printf "%s${C_BoxBg}${BOX_V}${C_Reset}\n" "$v_pad_str"
 }
 
 # ---------------------------------------------------------------------------

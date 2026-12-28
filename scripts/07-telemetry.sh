@@ -2,7 +2,8 @@
 # ─── Module: 07-telemetry ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-12-28): rename mixedCase locals ocVersion/sessionCount to snake_case (§18.3 4.3.6).
 #   v19 (2026-12-22): classified 21 silent swallows.
 #   v18 (2026-10-31): __llm_lane_since drops the trailing zone token before `date -d`.
 #   systemd's ActiveEnterTimestamp is ALREADY local time, and the abbreviation is
@@ -391,14 +392,14 @@ function __get_oc_version() {
         cat "$cache"; return
     fi
     { ( trap 'rm -f "$cache_tmp"' EXIT; \
-      local ocVersion="UNKNOWN"
+      local oc_version="UNKNOWN"
       if [[ "$__TAC_OPENCLAW_OK" == "1" ]]
       then
           # swallow-ok: a failed `openclaw --version` yields empty, which stays as the UNKNOWN default set above
-          ocVersion=$(openclaw --version 2>/dev/null | awk '{print $2}' | tr -d '\r\n')
-          [[ -n "$ocVersion" ]] && ocVersion="v${ocVersion#v}"
+          oc_version=$(openclaw --version 2>/dev/null | awk '{print $2}' | tr -d '\r\n')
+          [[ -n "$oc_version" ]] && oc_version="v${oc_version#v}"
       fi
-      echo "$ocVersion" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
+      echo "$oc_version" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
     # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
     ) &>/dev/null & } 2>/dev/null
     __tac_track_bg_job "$!"
@@ -429,14 +430,14 @@ function __get_oc_metrics() {
     if ! __cache_fresh "$cache" 60
     then
         { ( trap 'rm -f "$cache_tmp"' EXIT; \
-          local sessionCount=0
+          local session_count=0
           if [[ "$__TAC_OPENCLAW_OK" == "1" ]]
           then
-              # swallow-ok: a failed or non-JSON `openclaw sessions` yields empty on both reads; ${sessionCount:-0} below renders the documented 0
-              sessionCount=$(openclaw sessions --all-agents --json 2>/dev/null | jq -r '.count // 0' 2>/dev/null)
-              sessionCount=${sessionCount:-0}
+              # swallow-ok: a failed or non-JSON `openclaw sessions` yields empty on both reads; ${session_count:-0} below renders the documented 0
+              session_count=$(openclaw sessions --all-agents --json 2>/dev/null | jq -r '.count // 0' 2>/dev/null)
+              session_count=${session_count:-0}
           fi
-          echo "$sessionCount" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
+          echo "$session_count" > "$cache_tmp" && { mv "$cache_tmp" "$cache" || rm -f "$cache_tmp"; }
         # swallow-ok: the trailing redirect only silences bash's async-spawn job notice; the inner &>/dev/null already discards the refresh output
         ) &>/dev/null & } 2>/dev/null
         __tac_track_bg_job "$!"
