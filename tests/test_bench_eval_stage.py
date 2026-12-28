@@ -547,9 +547,14 @@ printf 'NOTES=[%s]\\n' "$_eval_notes"
 
 
 def test_bench_eval_contract_uses_configurable_max_tokens(tmp_path: Path) -> None:
-    """__bench_eval_contract sends max_tokens 1024 by default and honours LLM_BENCH_CONTRACT_MAX_TOKENS."""
+    """__bench_eval_contract sends max_tokens 4096 by default and honours LLM_BENCH_CONTRACT_MAX_TOKENS.
+
+    The default moved 1024 -> 4096 on 2026-12-28: the legal/agentic probes are long
+    enough that a thinking model spent the whole 1024 inside its reasoning and
+    answered `content: ""`, which read as a contract failure in `model list`.
+    """
     bench_src = REPO_ROOT / "scripts" / "11g-llm-bench.sh"
-    for env_val, expected_mt in (("", "1024"), ("512", "512")):
+    for env_val, expected_mt in (("", "4096"), ("512", "512")):
         case_dir = tmp_path / f"mt_{expected_mt}"
         run_dir = case_dir / "run"
         eval_root = case_dir / "evals"
@@ -589,3 +594,38 @@ LLM_BENCH_CONTRACT_REPEAT=1 {env_prefix}__bench_eval_contract 0
         assert len(lines) == 2
         for line in lines:
             assert f'"max_tokens":{expected_mt}' in line, line
+
+
+def test_model_list_cells_name_the_code_that_dominates_them(tmp_path: Path) -> None:
+    """Catches three different invalids reading as the same bare "13 inv" (2026-12-28).
+
+    Qwen4-9B had 10 `outcome-no-answer-marker` + 3 `raw-syntax`, Zubr Mini had 10
+    `outcome-truncated`, and Qwen2.5-1.5B-MoE echoed and looped — all shown as
+    "0% 0/13 (13 inv)".  Likewise five rows read CONTRACT `0/6` with every probe
+    `empty`/`truncated`, which is a budget finding about the harness, not six
+    contract failures by the model.  Wrong outcome detected: a bare count hides an
+    instrument failure behind what reads as a model verdict.
+    """
+    latest = tmp_path / "state" / "evals" / "latest"
+    latest.mkdir(parents=True)
+    (latest / "m5.gguf.outcomes.json").write_text(
+        '{"model": "m5.gguf", "summary": {"accuracy": 0.0, "cases": 13, '
+        '"counts": {"correct": 0, "incorrect": 0, "abstain": 0, "invalid": 13}, '
+        '"code_counts": {"outcome-no-answer-marker": 10, "raw-syntax": 3}}}\n',
+        encoding="utf-8",
+    )
+    (latest / "m6.gguf.contract.json").write_text(
+        '{"model": "m6.gguf", "policy": "strict", '
+        '"legal": {"passed": 0, "probes": 3, "counts": {"truncated": 3}}, '
+        '"agentic": {"passed": 0, "probes": 3, "counts": {"truncated": 3}}}\n',
+        encoding="utf-8",
+    )
+    res = _run(
+        _source()
+        + f'LLM_STATE_DIR="{tmp_path}/state"\n'
+        + 'printf "M5=[%s]\\n" "$(__model_list_eval_cell m5.gguf)"\n'
+        + 'printf "M6=[%s]\\n" "$(__model_list_eval_cell m6.gguf)"\n'
+    )
+    assert res.returncode == 0, res.stderr
+    assert "M5=[  0%  0/13 (13 inv: 10 no-answer-marker)]" in res.stdout, res.stdout
+    assert "M6=[contract 0/6 (6 trunc)]" in res.stdout, res.stdout

@@ -56,6 +56,13 @@ CODE_OK = "ok"
 CODE_UNSUPPORTED_WORKLOAD = "unsupported-workload"
 CODE_WRONG_SHAPE = "wrong-shape"
 CODE_EMPTY = "empty"
+# A probe that stopped at max_tokens while the model was still thinking.  It is
+# NOT `empty`: the model produced text and never reached an answer, and the fix
+# is a larger budget, not a better model.  Measured 2026-12-28 — five of nineteen
+# rows on this box scored `0/6` purely as `empty`, every one of them a thinking
+# model whose `content` was "" with the reasoning in `reasoning_content` and
+# `finish_reason` "length".
+CODE_TRUNCATED = "truncated"
 CODE_FENCED_JSON = "fenced-json"
 CODE_FENCED_JSON_PROSE = "fenced-json-prose"
 CODE_RAW_SYNTAX = "raw-syntax"
@@ -67,6 +74,7 @@ CODES = (
     CODE_UNSUPPORTED_WORKLOAD,
     CODE_WRONG_SHAPE,
     CODE_EMPTY,
+    CODE_TRUNCATED,
     CODE_FENCED_JSON,
     CODE_FENCED_JSON_PROSE,
     CODE_RAW_SYNTAX,
@@ -146,11 +154,32 @@ def check_response(
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return _violation(CODE_WRONG_SHAPE, "response must contain a first choice", policy=policy)
     message = choices[0].get("message")
-    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+    if not isinstance(message, dict):
         return _violation(CODE_WRONG_SHAPE, "first choice must contain assistant text", policy=policy)
-    content = message["content"].strip()
+    raw_content = message.get("content")
+    if raw_content is not None and not isinstance(raw_content, str):
+        return _violation(CODE_WRONG_SHAPE, "first choice must contain assistant text", policy=policy)
+    content = (raw_content or "").strip()
     if not content:
-        return _violation(CODE_EMPTY, "assistant text is empty", policy=policy)
+        # A thinking model returns `content: ""` and puts its trace in a separate
+        # `reasoning_content` field.  `content` alone therefore reads a perfectly
+        # working model as "the assistant said nothing": measured 2026-12-28, the
+        # legal and agentic probes of five rows (Voltron, Margaux, MiniCPM5-15B,
+        # OPIRS-Child, Spark-X2.5-4B) came back 3/3 `finish_reason="length"` with
+        # a non-empty `reasoning_content`, and all six probes were coded `empty`.
+        raw_reasoning = message.get("reasoning_content")
+        reasoning = raw_reasoning.strip() if isinstance(raw_reasoning, str) else ""
+        if choices[0].get("finish_reason") == "length" and reasoning:
+            return _violation(
+                CODE_TRUNCATED,
+                "no assistant text: the token budget ended inside reasoning_content",
+                policy=policy,
+            )
+        if not reasoning:
+            return _violation(CODE_EMPTY, "assistant text is empty", policy=policy)
+        # The trace finished inside the budget; judge what it produced rather than
+        # discarding the only text the model emitted.
+        content = reasoning
 
     if workload == "legal":
         if not _VERDICT_LABEL.search(content):

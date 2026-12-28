@@ -19,6 +19,7 @@ from tools.llm_task_quality import (
     CODE_FENCED_JSON_PROSE,
     CODE_OK,
     CODE_RAW_SYNTAX,
+    CODE_TRUNCATED,
     CODE_UNSUPPORTED_TOOL,
     CODE_WRONG_SHAPE,
     POLICY_FENCE_TOLERATED,
@@ -149,3 +150,43 @@ def test_fence_and_prose_codes_are_distinct_so_they_never_pool():
     assert (
         check_response("agentic", _response(surrounding)).code != check_response("agentic", _response(with_prose)).code
     )
+
+
+def _reasoning_response(reasoning: str, finish_reason: str) -> dict[str, object]:
+    """A thinking model's envelope: empty content, the text in reasoning_content."""
+    return {
+        "choices": [
+            {
+                "finish_reason": finish_reason,
+                "message": {"content": "", "reasoning_content": reasoning},
+            }
+        ]
+    }
+
+
+def test_a_budget_spent_inside_reasoning_is_truncated_not_empty():
+    """Catches the 2026-12-28 reading that scored a working model 0/6.
+
+    Five of nineteen rows in `model list` read CONTRACT 0/6 with all six probes
+    coded `empty`; the raw responses were `content: ""`, a non-empty
+    `reasoning_content` and `finish_reason: "length"`.  `empty` says the model
+    said nothing, which is false, and hides that the fix is a larger max_tokens.
+    Wrong outcome detected: the truncated probe pooled with genuinely silent ones.
+    """
+    verdict = check_response("legal", _reasoning_response("We need to weigh…", "length"))
+    assert verdict.code == CODE_TRUNCATED
+    assert verdict.code != CODE_EMPTY
+    assert not verdict.ok
+
+
+def test_a_finished_reasoning_trace_is_judged_not_discarded():
+    """The other half: text that exists must be scored, not called empty.
+
+    A `reasoning_content` trace that ended inside the budget is the only text the
+    model emitted, so the legal label check reads it.  Wrong outcome detected: a
+    compliant answer discarded because it arrived in the field the checker used
+    to ignore.
+    """
+    verdict = check_response("legal", _reasoning_response("Assessment: VALIDATED", "stop"))
+    assert verdict.ok
+    assert verdict.code == CODE_OK

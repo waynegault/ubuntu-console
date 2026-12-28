@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 35
+# Module Version: 36
+#   v36 (2026-12-28): the contract probe budget goes 1024 -> 4096 tokens
+#     (LLM_BENCH_CONTRACT_MAX_TOKENS).  Measured the same day: five of nineteen
+#     rows in `model list` read CONTRACT 0/6 with every probe coded `empty`,
+#     and the raw responses showed `content: ""`, a non-empty
+#     `reasoning_content` and `finish_reason: "length"` on all six — the 1024
+#     cap ended every one of them mid-thought, so the column was reporting the
+#     budget, not the model.  The checker meanwhile now reads
+#     `reasoning_content` and codes a spent budget `truncated` (see
+#     tools/llm_task_quality.py), so a future starved probe names itself.
 #   v35 (2026-12-28): document __bench_restore_traps() and 3 tps_num() awk helpers (§18.3 9.5).
 #   v34 (2026-12-28): add explicit *) default arms to 3 case blocks (§18.3 4.2.4).
 #   v33 (2026-12-27): fix swallow-ok marker quality (4 orphan, 1 short) in bench helpers.
@@ -1857,8 +1866,14 @@ function __bench_eval_contract() {
     local _repeat="${LLM_BENCH_CONTRACT_REPEAT:-3}"
     [[ "$_repeat" =~ ^[0-9]+$ ]] || _repeat=3
     (( _repeat < 1 )) && _repeat=1
-    local _con_mt="${LLM_BENCH_CONTRACT_MAX_TOKENS:-1024}"
-    [[ "$_con_mt" =~ ^[0-9]+$ ]] && (( _con_mt >= 1 )) || _con_mt=1024
+    # 4096, not 1024: the legal/agentic probes are long enough that a thinking model
+    # spends the whole 1024-token budget inside its reasoning and returns
+    # `content: ""` with `finish_reason: "length"` — measured 2026-12-28, five of
+    # nineteen rows scored contract 0/6 purely that way.  The checker now codes that
+    # `truncated` rather than `empty`, and this budget lets the trace end and an
+    # answer still be emitted.
+    local _con_mt="${LLM_BENCH_CONTRACT_MAX_TOKENS:-4096}"
+    [[ "$_con_mt" =~ ^[0-9]+$ ]] && (( _con_mt >= 1 )) || _con_mt=4096
     local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:$mt,temperature:0}'
     local _work _probe _payload _resp _resp_file _checker_out _got=0 _checker_rc=0 _con_bad=0
     local -a _con_files=()

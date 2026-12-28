@@ -1,7 +1,16 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 252
+# Module Version: 253
+#   v253 (2026-12-28): the EVAL and CONTRACT cells name the code that dominates them.
+#     Measured the same day: `model list` showed "0% 0/13 (13 inv)" for three rows whose
+#     thirteen invalids were three different defects — Qwen4-9B answered in prose with no
+#     ANSWER marker (10 no-answer-marker + 3 raw-syntax), Zubr Mini was cut off at the
+#     1024-token budget (10 outcome-truncated), Qwen2.5-1.5B-MoE echoed and looped (4 echo
+#     + 4 repetition + 2 wrong). CONTRACT showed "0/6" for five rows whose six probes were
+#     all `empty` because `content` was "" with the text in `reasoning_content`; the cell
+#     now reads "0/6 (6 trunc)" once the checker codes that, and the legend explains both.
+#   v252
 #   v252 (2026-12-28): document __model_scan() and model() directly above definitions (§18.3 9.5).
 #   v251 (2026-12-27): fix swallow-ok marker quality (18 see, 2 orphan, 21 short)
 #     so every marker carries a self-contained >=25-char reason directly on or above its site.
@@ -3878,6 +3887,33 @@ function __model_list_eval_accuracy() {
 # neither outcomes nor contract artefacts exist.
 # @returns 0 always.
 # ---------------------------------------------------------------------------
+# __model_list_code_short <code> — the display name for a dominant verdict code.
+# The codes are the checkers' own words; shorten only the ones that would push the
+# cell past the table's width, and keep the mapping in ONE place so the EVAL and
+# CONTRACT cells cannot drift apart.  Empty for `ok`/unknown: a passing code is
+# not named beside a ratio that already says it.
+function __model_list_code_short() {
+    local _c="${1:-}" _s
+    case "$_c" in
+        "" | ok) printf '%s\n' ""; return 0 ;;
+        outcome-invalid-*) _s="${_c#outcome-invalid-}" ;;
+        outcome-*) _s="${_c#outcome-}" ;;
+        *) _s="$_c" ;;
+    esac
+    case "$_s" in
+        reasoning-truncated) _s="reasoning-trunc" ;;
+        truncated) _s="trunc" ;;
+        wrong-shape) _s="shape" ;;
+        raw-syntax) _s="syntax" ;;
+        fenced-json) _s="fenced" ;;
+        fenced-json-prose) _s="fenced-prose" ;;
+        *) : ;;
+    esac
+    printf '%s\n' "$_s"
+}
+
+# __model_list_eval_cell <file> — the EVAL and CONTRACT cell text for one row,
+# from its outcomes/contract artefacts; '-' for a check that never ran.
 function __model_list_eval_cell() {
     local _file="${1:-}" _out_p="" _con_p="" _out_s="" _con_s=""
     _out_p=$(__model_eval_artefact_path "$_file" outcomes)
@@ -3885,16 +3921,27 @@ function __model_list_eval_cell() {
     if [[ -n "$_out_p" && -f "$_out_p" ]]
     then
         local _out_filter _out_row
+        # The dominant non-answer code travels with the count: three different
+        # defects (answered in prose with no marker, cut off at the token budget,
+        # echoed the prompt) all read "13 inv" without it, and only one of them is
+        # about the model's ability.  `ok`, `wrong-answer` and `abstain-lexical`
+        # are excluded because they are scored as their own outcomes, not invalid.
         _out_filter='[(.summary.accuracy // "-"), (.summary.counts.correct // "-"), '
         _out_filter+='(.summary.counts.abstain // 0), (.summary.counts.invalid // 0), '
         _out_filter+='(.summary.cases // "-"), '
-        _out_filter+='((.summary.invalid_subcodes // {}) | to_entries | map(.value) | add // 0)] | @tsv'
+        _out_filter+='((.summary.invalid_subcodes // {}) | to_entries | map(.value) | add // 0), '
+        _out_filter+='((.summary.code_counts // {}) | to_entries '
+        _out_filter+='| map(select(.key != "ok" and .key != "wrong-answer" and .key != "abstain-lexical")) '
+        _out_filter+='| sort_by(-.value) | (.[0] // {}) | .key // ""), '
+        _out_filter+='((.summary.code_counts // {}) | to_entries '
+        _out_filter+='| map(select(.key != "ok" and .key != "wrong-answer" and .key != "abstain-lexical")) '
+        _out_filter+='| sort_by(-.value) | (.[0] // {}) | .value // 0)] | @tsv'
         # swallow-ok: an unreadable outcomes artefact omits outcome rating in model list
         _out_row=$(jq -r "$_out_filter" "$_out_p" 2>/dev/null) || _out_row=""
         if [[ -n "$_out_row" ]]
         then
-            local _acc _ok _abs _inv _cases _inv_sub
-            IFS=$'\t' read -r _acc _ok _abs _inv _cases _inv_sub <<< "$_out_row"
+            local _acc _ok _abs _inv _cases _inv_sub _dom_code _dom_n
+            IFS=$'\t' read -r _acc _ok _abs _inv _cases _inv_sub _dom_code _dom_n <<< "$_out_row"
             if [[ "$_acc" =~ ^[0-9]+([.][0-9]+)?$ ]]
             then
                 local _pct
@@ -3911,8 +3958,14 @@ function __model_list_eval_cell() {
                 local -a _flags=()
                 if [[ "$_inv" =~ ^[0-9]+$ ]] && (( _inv > 0 ))
                 then
-                    if [[ "${_inv_sub:-}" =~ ^[0-9]+$ ]] && (( _inv_sub > 0 ))
-                    then _flags+=("${_inv} inv incl. ${_inv_sub} echo")
+                    # Name the dominant non-answer code beside the count: "13 inv"
+                    # alone reads as thirteen failures of ability, while "13 inv:
+                    # 10 no-marker" says the answers arrived in prose the case set
+                    # does not accept (measured 2026-12-28 on Qwen4-9B).
+                    local _dom_short
+                    _dom_short=$(__model_list_code_short "${_dom_code:-}")
+                    if [[ -n "$_dom_short" && "$_dom_n" =~ ^[0-9]+$ ]] && (( _dom_n > 0 ))
+                    then _flags+=("${_inv} inv: ${_dom_n} ${_dom_short}")
                     else _flags+=("${_inv} inv")
                     fi
                 fi
@@ -3933,17 +3986,32 @@ function __model_list_eval_cell() {
         _con_filter+=' and (.value | type == "object")'
         _con_filter+=' and (.value.passed | type == "number")'
         _con_filter+=' and (.value.probes | type == "number")) | .value]'
-        _con_filter+=' | if length > 0 then [([.[].passed] | add), ([.[].probes] | add)] | @tsv'
+        # The dominant code across both workloads travels with the ratio.  Six
+        # probes all coded `truncated` is a budget finding about the harness, not
+        # six contract failures by the model, and "0/6" cannot tell them apart.
+        _con_filter+=' | if length > 0 then . as $w'
+        _con_filter+=' | ([$w[].counts // {} | to_entries[]] | group_by(.key)'
+        _con_filter+=' | map({k: .[0].key, n: (map(.value) | add)}) | sort_by(-.n)) as $codes'
+        _con_filter+=' | [([$w[].passed] | add), ([$w[].probes] | add),'
+        _con_filter+=' ($codes[0].k // ""), ($codes[0].n // 0)] | @tsv'
         _con_filter+=' else empty end'
         # swallow-ok: an unreadable contract artefact omits contract ratio in model list
         _con_row=$(jq -r "$_con_filter" "$_con_p" 2>/dev/null) || _con_row=""
         if [[ -n "$_con_row" ]]
         then
-            local _cp _cn
-            IFS=$'\t' read -r _cp _cn <<< "$_con_row"
+            local _cp _cn _ccode _cn2
+            IFS=$'\t' read -r _cp _cn _ccode _cn2 <<< "$_con_row"
             if [[ "$_cp" =~ ^[0-9]+$ && "$_cn" =~ ^[0-9]+$ ]] && (( _cn > 0 ))
             then
                 _con_s="contract ${_cp}/${_cn}"
+                local _con_short
+                _con_short=$(__model_list_code_short "${_ccode:-}")
+                # Only when EVERY probe carries that one code: a uniform column is
+                # one finding about the harness or the model, while a mix is
+                # already summarised by the ratio itself.
+                if [[ -n "$_con_short" && "$_cn2" =~ ^[0-9]+$ ]] && (( _cn2 == _cn ))
+                then _con_s+=" (${_cn} ${_con_short})"
+                fi
             fi
         fi
     fi
@@ -4339,7 +4407,14 @@ function __model_list() {
         "EVAL     capability, not speed: % correct on held-out questions, then"
         "         correct/total. E.g. \" 69%  9/13 (1 inv, 1 abs)\" = 9 of 13 right,"
         "         1 invalid/unusable answer, 1 abstention; inv/abs shown only if > 0."
-        "CONTRACT instruction-following probes passed/total, e.g. \"5/6\"."
+        "         When invalid answers dominate, the commonest code is named, e.g."
+        "         \"0/13 (13 inv: 10 no-answer-marker)\" = it answered in prose the"
+        "         case set does not accept, not that it answered wrongly; \"truncated\""
+        "         = the token budget ran out first."
+        "CONTRACT instruction-following probes passed/total, e.g. \"5/6\". A code in"
+        "         parentheses means EVERY probe carried it, e.g. \"0/6 (6 trunc)\" —"
+        "         six probes cut off at max_tokens is a budget finding, not six"
+        "         contract failures by the model."
         "         '-' in EVAL or CONTRACT = that check has never been run on the row."
         "         'model info N' = one model in detail, incl. perf;"
         "         'model report' = all rows compared side by side."
