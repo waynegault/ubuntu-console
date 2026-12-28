@@ -3,6 +3,13 @@
 # Run from the repo root: ./install.sh
 # Idempotent: safe to re-run.
 # AI INSTRUCTION: Increment version on significant changes.
+# v1.35 (2026-12-28, drop-ins honour install-profile): a systemd/*.conf may
+#   carry `# install-profile: <id>` beside its `# install-dropin:` lines and
+#   is then installed only on that box — the same ownership rule units have
+#   had since v1.12.  First user: llama-lane-retry-basalt-primary.conf, which
+#   points the ASUS retry timer at the Basalt boot lane and would point the
+#   Dell's timer at a unit that does not exist there.  Unmarked .conf files
+#   stay `any`, exactly as before.
 # v1.34 (2026-12-26, keeper units installed, timer not enabled): the
 #   autotune-resume-keeper service+timer are linked explicitly and by
 #   name, and the installer deliberately does NOT enable the timer —
@@ -165,7 +172,7 @@
 #   systemd/* linking loop (it ran before it, so on a FIRST install the target
 #   units did not exist yet and every alias was skipped), and a skipped alias now
 #   names its missing target on stderr instead of passing silently.
-VERSION="1.34"
+VERSION="1.35"
 # The pre-commit RUNNER, not a hook: .pre-commit-config.yaml pins the hook repos (ruff
 # v0.15.20, pre-commit-hooks v5.0.0) and this pins the binary that executes them.
 # precommit_install below puts it in the repo venv; the version matters because a
@@ -940,6 +947,14 @@ for f in "$REPO"/systemd/*.conf
 do
     [[ -f "$f" ]] || continue
     _src="${f##*/}"
+    # A drop-in may belong to ONE box (v1.35): `# install-profile: <id>` beside
+    # its destinations, read by the same helper units use.  Unmarked is `any`.
+    _dropin_profile="$(tac_host_unit_profile "$f")"
+    if [[ "$_dropin_profile" != "any" && "$_dropin_profile" != "$HOST_PROFILE" ]]
+    then
+        echo "  skipped systemd/$_src (belongs to profile: $_dropin_profile)"
+        continue
+    fi
     _declared=0
     while read -r _target _name _extra
     do
@@ -1009,7 +1024,7 @@ do
     IFS='|' read -r _unit _name _src <<< "$_row"
     dropin "systemd/$_src" "$HOME/.config/systemd/user/$_unit.d/$_name"
 done
-unset _row _unit _name _src
+unset _row _unit _name _src _dropin_profile
 
 # Legacy UNIT names, as RELATIVE alias symlinks — deliberately not systemd's
 # [Install] Alias=.  Because the unit files are themselves symlinks into this repo,

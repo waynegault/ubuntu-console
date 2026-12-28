@@ -44,8 +44,9 @@ setup() {
 # installer would fall back to DETECTION, and detection only finds a profile whose
 # facts match. On the arm64 CI runner (arch=aarch64 cuda=0 render=1) nothing matches
 # and install.sh correctly refuses — which made the three cases below assert the
-# runner's hardware rather than the drop-in logic. Every drop-in is `any`-owned, so a
-# pinned profile exercises the same code; the other installer cases in
+# runner's hardware rather than the drop-in logic. All but one drop-in are `any`-owned, so a
+# pinned profile exercises the same code (the one profile-owned drop-in,
+# llama-lane-retry-basalt-primary.conf, is asserted separately below); the other installer cases in
 # 74-host-profiles.bats pin theirs the same way.
 run_installer() {
     run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="intel-xe-cuda" \
@@ -245,4 +246,25 @@ STUB
         || { echo "the not-enabled decision is not stated: $output"; return 1; }
     ! grep -q 'enable.*autotune-resume-keeper' "$_log" \
         || { echo "installer enabled the keeper: $(grep keeper "$_log")"; return 1; }
+}
+
+@test "drop-in install: an install-profile drop-in lands only on its own box" {
+    # llama-lane-retry-basalt-primary.conf points the retry timer at the ASUS
+    # Basalt boot lane.  On the Dell (intel-xe-cuda, run_installer's pin) that
+    # unit does not exist, so installing it there would break the Dell's retry;
+    # on the ASUS it must land.  Both directions are asserted: a gate that
+    # skipped everywhere would pass the first half alone.
+    run_installer
+    [ "$status" -eq 0 ]
+    [ ! -e "$FAKE_HOME/.config/systemd/user/llama-lane-retry.service.d/10-primary-lane.conf" ]
+    [[ "$output" == *"skipped systemd/llama-lane-retry-basalt-primary.conf (belongs to profile: asus-n1n-rtx-spark)"* ]]
+
+    run env HOME="$FAKE_HOME" PATH="$STUB_DIR:$PATH" LLM_HOST_PROFILE="asus-n1n-rtx-spark" \
+        bash "$REPO_ROOT/install.sh"
+    [ "$status" -eq 0 ]
+    [ -f "$FAKE_HOME/.config/systemd/user/llama-lane-retry.service.d/10-primary-lane.conf" ]
+    cmp -s "$REPO_ROOT/systemd/llama-lane-retry-basalt-primary.conf" \
+        "$FAKE_HOME/.config/systemd/user/llama-lane-retry.service.d/10-primary-lane.conf"
+    # And the Basalt boot lane unit itself is linked on its own box.
+    [ -L "$FAKE_HOME/.config/systemd/user/llama-basalt-abliterated-chat.service" ]
 }
