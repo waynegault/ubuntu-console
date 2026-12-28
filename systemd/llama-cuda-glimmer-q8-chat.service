@@ -1,0 +1,84 @@
+[Unit]
+# install-profile: asus-n1n-rtx-spark
+# CARD: CUDA0 (RTX Spark N1X, Blackwell sm_121a)   MODEL: Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive (Q8_K_P)   FUNCTION: serving
+# Port 8081: named by models.providers.glimmer-aggressive-q8 in ~/.openclaw/openclaw.json
+# (registry row 3, vision, contextWindow 262144).
+#
+# WHY THIS UNIT EXISTS (2026-12-28): the glimmer provider pointed at
+# 127.0.0.1:8081 where NOTHING was supervised. The lane had only ever run from
+# an ad-hoc `tac-exec model use 3` window — session scope, ppid 1, no
+# supervisor — which is how the card ended up held by an orphan holder script
+# with no restart arm. This unit makes the restore path a supervised start
+# instead of an ad-hoc one.
+#
+# NOT THE BOOT LANE: installed but deliberately NOT enabled, because it cannot
+# co-reside with llama-basalt-abliterated-chat.service — Q8_K_P weights plus
+# KV measured ~23.3 GiB of the 24 GiB dedicated carve at a 262144 window, so
+# both 30B lanes together do not fit the card. Basalt stays the boot lane.
+# To serve Glimmer instead: stop the basalt unit, start this one, then repoint
+# agents.defaults.model.primary to
+# glimmer-aggressive-q8/Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive-Q8_K_P
+# in openclaw.json (the two must move together, exactly as the basalt unit's
+# contextWindow note requires).
+Description=llama.cpp server — CUDA tier, Muse-Glimmer-1.5-30B (Q8_K_P), chat (port 8081)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=6
+
+[Service]
+# CARD DECLARATION (AUTOTUNE-CARD-ATTR-003): the card this lane runs on, asserted
+# by its launcher against the build it execs. A unit name is not evidence of a card.
+Environment=LLAMA_GPU=cuda
+# ARBITER SCOPE: bin/llama-lane-arbiter.sh holds the units this variable names
+# while a measurement suspend marker is live. Quoted because the value is a
+# space-separated list and unquoted systemd would keep only the first
+# assignment. The mutually-exclusive pair with the boot lane is declared here.
+Environment="LLAMA_LANE_ARBITER_SCOPE=llama-cuda-glimmer-q8-chat.service llama-basalt-abliterated-chat.service"
+# The launcher shim defaults to build/bin (the retired Intel build); this box's
+# CUDA 13.4.3 build lives at build-cuda, so Environment names it for the shim.
+Environment=LLAMA_CUDA_SERVER_BIN=%h/llama.cpp/build-cuda/bin/llama-server
+# Registry row 3 of ~/models/active/models.conf:
+#   3|Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive|...Q8_K_P.gguf|32.9G|
+#   Q8_K/q8_0/q8_0|muse-glimmer|999|1048576|589824|10|2048|512|1|256|native|auto|on|...
+#
+# SERVED vs CERTIFIED — every difference declared here. tests/test_lane_certification.py
+# fails on an undeclared difference.
+#
+# (1) ctx: the row certifies 589824; served --ctx-size 262144 to match
+#   models.providers.glimmer-aggressive-q8.models[0].contextWindow (262144),
+#   the same window the fleet's default lane serves. 589824 would need roughly
+#   double the q8_0 KV and does not fit beside the weights on this carve.
+# (2) draft: the row pairs a dflash draft model (draft-dflash2); omitted here —
+#   a draft is a decode-speed optimization, not a serving requirement, and the
+#   ad-hoc tenant this unit replaces named none either. The pairing remains
+#   available in the registry row if throughput work needs it.
+# (3) template: the row says "native"; no --jinja is passed, so the engine uses
+#   the GGUF's own chat template. The fleet's other CUDA chat lane forces
+#   --jinja; this one defers to the model card, declared because it is a
+#   choice, not an absence.
+#
+# --alias IS LOAD-BEARING (same reason as the basalt unit): the provider names
+# the model "Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive-Q8_K_P";
+# without --alias the engine reports the pack's own name and every
+# /v1/chat/completions 404s on the model id while /health still reads fine.
+#
+# --mmproj: the provider declares input ["text","image"]; the f16 projector is
+# in the model directory and the ad-hoc tenant loaded it.
+#
+# --cache-ram 0 keeps the host-side prompt cache off: WSL2 shares this box's
+# RAM with Windows and the weights are 32.9 GiB.
+# lane-deviation: ctx 262144 — the provider's contextWindow; the row's 589824 needs ~2x the q8_0 KV and does not fit beside 32.9 GiB of Q8_K_P weights on this carve.
+ExecStart=%h/.local/bin/llama-cuda-server -m %h/models/active/Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive/Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive-Q8_K_P.gguf --alias Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive-Q8_K_P --mmproj %h/models/active/Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive/mmproj-Muse-Glimmer-1.5-30B-Uncensored-HauhauCS-Aggressive-f16.gguf --port 8081 --host 127.0.0.1 --ctx-size 262144 --batch-size 2048 --ubatch-size 512 --threads 10 --parallel 1 --kv-unified --cache-ram 0 -ctk q8_0 -ctv q8_0 --flash-attn on --metrics -ngl 999
+# 32.9 GiB of weights are copied host->VRAM at load; the ad-hoc tenant took
+# minutes, so the cold-start ceiling matches the other CUDA lanes.
+Restart=always
+RestartSec=5
+TimeoutStartSec=900
+# MemoryHigh above the transient load so a normal start is not punished;
+# MemoryMax as the kill line. Weights 32.9 GiB + q8_0 KV at 262144.
+MemoryHigh=48G
+MemoryMax=56G
+
+[Install]
+WantedBy=default.target

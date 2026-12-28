@@ -1,0 +1,101 @@
+[Unit]
+# install-profile: asus-n1n-rtx-spark
+# CARD: CUDA0 (RTX Spark N1X, Blackwell sm_121a)   MODEL: Qwen4-35B-A3B-Abliterated (NVFP4, Basalt engine)   FUNCTION: serving
+# Port 18095: named by models.providers.basalt-abliterated in ~/.openclaw/openclaw.json.
+# Until 2026-12-27 NO unit existed for it: the lane was started only on demand by
+# bin/basalt-lane.sh (--serve / --hold N / model use 13), so every boot left the
+# provider's port closed and local Tilly's primary model failed with ECONNREFUSED
+# before failing over to cheaperinference-deepseek-flash.  This unit is that boot
+# lane.  It lived untracked in ~/.config/systemd/user/ until 2026-12-28, when it
+# moved here so install.sh links it like every other lane and a reinstall cannot
+# silently lose local Tilly's resident model.
+#
+# WHY NOT ExecStart=bin/basalt-lane.sh --serve.  That script is a WINDOW, not a
+# service: it takes the serve lock, stands the production lane down, starts a
+# standby keeper, and RESTORES the previous lane from its EXIT trap.  Under
+# Restart=always that restore is wrong every time, and the keeper is a second
+# supervisor for a server systemd already supervises.  So this unit runs the
+# engine directly, exactly as the GGUF lane unit runs llama-server directly, and
+# the invocation mirrors basalt-lane.sh's own serve line rather than inventing
+# flags.
+#
+# WINDOW (merged from the untracked 10-window.conf drop-in, 2026-12-28).
+# --max-context 262144, not the registry row's 32768: measured 2026-12-28, the
+# fleet's own prompt estimated 33,220 tokens, so 32768 overflowed every turn and
+# the PAID fallback served while this lane sat idle; Wayne then directed 262144
+# (a ~190k-token document must fit one window; int8 KV was 0.4 GiB at 32768, so
+# ~3.2 GiB here).  models.providers.basalt-abliterated.models[0].contextWindow
+# in openclaw.json is 262144 and must move with this number.
+# lane-deviation: ctx 262144 — serving window for the fleet prompt/document
+#   above; the registry row keeps its measured 32768 tuning window.
+#
+# GLIMMER RESTORE PATH (SUPERSEDED 2026-12-28: a Glimmer unit now exists —
+# llama-cuda-glimmer-q8-chat.service, installed but NOT enabled).  The
+# glimmer-aggressive-q8 provider in openclaw.json (registry row 3, vision,
+# contextWindow 262144) points at 127.0.0.1:8081, where NOTHING serves at
+# boot: Glimmer cannot co-reside with this lane, so its unit is deliberately
+# not enabled.  To restore it: stop this unit, start llama-cuda-glimmer-q8-chat,
+# then repoint agents.defaults.model.primary to glimmer-aggressive-q8/...
+# in openclaw.json.  Until then the provider is a named, inactive fallback
+# target only — never a boot lane.
+Description=Basalt engine — CUDA tier, Qwen4-35B-A3B-Abliterated, chat (port 18095)
+Documentation=file:%h/github-wsl/ubuntu-console/docs/basalt-lane.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=6
+
+[Service]
+# CARD DECLARATION (AUTOTUNE-CARD-ATTR-003): the card this lane runs on, asserted
+# by its launcher against the build it execs.  A unit name is not evidence of a card.
+Environment=LLAMA_GPU=cuda
+# ARBITER SCOPE: bin/llama-lane-arbiter.sh (wired in by the
+# llama-cuda-lane-arbiter.conf drop-in) holds the units this variable names while
+# a measurement suspend marker is live.  Both CUDA chat lanes are named, quoted
+# because the value is a space-separated list and unquoted systemd would keep
+# only the first assignment — silently narrowing the scope to one lane.
+Environment="LLAMA_LANE_ARBITER_SCOPE=llama-basalt-abliterated-chat.service llama-cuda-qwen4-35b-a3b-chat.service"
+# Registry row 13 of ~/models/active/models.conf:
+#   13|Qwen4-35B-A3B-Abliterated-NVFP4|...Abliterated-NVFP4-Basalt/....basalt|32.0G|
+#   basalt/k8v4/k8v4|basalt|999||32768|...|indicative
+#
+# --alias IS LOAD-BEARING.  models.providers.basalt-abliterated names the model
+# "Qwen4-35B-A3B-Abliterated"; without --alias the engine reports the pack's own
+# name and every /v1/chat/completions 404s on the model id while /health still
+# reads fine.
+#
+# --ple-io ram is REQUIRED on this box, not a preference: the pack lives on
+# /dev/sdd, which reports ROTA=1, and PLE I/O through a rotational-flagged device
+# starves the expert cache (docs/basalt-lane.md).
+#
+# --kv int8 is the serving KV this lane has run since 2026-12-27 (the row's
+# k8v4/k8v4 is its autotune measurement record, not the serving choice).
+# lane-deviation: kv int8 — serving KV as measured healthy at 262144 above.
+#
+# CO-RESIDENCY.  Basalt needs the card ALONE.  This unit does NOT stop the other
+# lane; the arbiter drop-in refuses a start while a measurement holds the card,
+# and the boot pair is mutually exclusive by enablement: this unit is enabled
+# and llama-cuda-qwen4-35b-a3b-chat is not the boot lane (still installed,
+# startable by hand).  llama-lane-retry is pointed here by
+# systemd/llama-lane-retry-basalt-primary.conf, so its timer re-asks until the
+# card is free.
+ExecStart=%h/basalt/current/bin/basalt serve %h/models/active/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt/Qwen4-35B-A3B-Abliterated-NVFP4.basalt --kv int8 --max-context 262144 --ple-io ram --port 18095 --host 127.0.0.1 --alias Qwen4-35B-A3B-Abliterated
+# LOADED MARKER.  `model list` witnesses "loaded now" for a .basalt row from
+# /dev/shm/active_llm plus /health loaded:true; a systemd-started lane never
+# wrote the pointer, so the resident row showed unmarked (and the default row
+# carried the in-VRAM flag).  Write the row's file on start, remove it on stop
+# only while it still names this pack.  `-` prefix: cosmetic, never fail the lane.
+ExecStartPost=-/bin/sh -c 'printf "%%s\n" "Qwen4-35B-A3B-Abliterated-NVFP4-Basalt/Qwen4-35B-A3B-Abliterated-NVFP4.basalt" > /dev/shm/active_llm'
+ExecStopPost=-/bin/sh -c 'test "$(cat /dev/shm/active_llm 2>/dev/null)" = "Qwen4-35B-A3B-Abliterated-NVFP4-Basalt/Qwen4-35B-A3B-Abliterated-NVFP4.basalt" && rm -f /dev/shm/active_llm || true'
+
+# A ~19 GiB NVFP4 load plus expert-cache warm-up is a long cold start.
+Restart=always
+RestartSec=5
+TimeoutStartSec=900
+# Generous ceiling, deliberately: an under-set MemoryMax would kill a healthy
+# load and read as a lane failure rather than a limit.
+MemoryHigh=78G
+MemoryMax=84G
+
+[Install]
+WantedBy=default.target
