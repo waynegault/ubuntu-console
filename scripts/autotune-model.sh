@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 294
+# Module Version: 295
+#   v295 (2026-12-28): the NVML sampler no longer probes under load.
+#     Row 12 rerun with v294: the clock-sample probe was killed at its
+#     15 s timeout in all three filled windows (P1, P2, P2-lift), so
+#     every window fell back to hanging nvidia-smi and the row VOIDed
+#     on an unreadable clock again; the same probe answers in 0.32 s
+#     idle.  The stream now starts before the warm card, is supervised
+#     (no probe), and only an exit-2 stream hands over to the smi loop.
 #   v294 (2026-12-28): the bench clock sampler reads NVML when present.
 #     Measured on the Dell under a sustained decode: every nvidia-smi
 #     form hangs past its timeout and returns nothing (serial and
@@ -3891,24 +3898,34 @@ _bench_clock_sampler() {
     _q+=",power.draw,utilization.memory,utilization.gpu"
     [[ -n "$_out" ]] || return 0
     : > "$_out"
-    # NVML FIRST (v294): under a sustained decode on the Dell nvidia-smi
-    # hangs past every timeout and the window captures ~1 idle sample,
-    # while NVML answers the same fields in ~0.02 s loaded.  Probe once;
-    # on success exec the stream so the bench's kill reaches the sampler
-    # process itself.  TAC_CLOCK_SAMPLER=smi forces the smi loop; an
-    # unavailable NVML (ASUS GB10) falls back to it either way.
+    # NVML FIRST (v294, supervised v295): under a sustained decode on
+    # the Dell nvidia-smi hangs past every timeout and the window
+    # captures ~1 idle sample, while NVML answers the same fields
+    # loaded.  NO PROBE: v294 probed clock-sample inside the filled
+    # window and the probe was killed at 15 s in all three row-12
+    # windows (0.32 s idle), so the stream never started.  The caller
+    # starts this sampler before the warm card; the stream initialises
+    # on an idle card and is supervised here -- an exit-2 stream (NVML
+    # absent, ASUS GB10) hands over to the bounded smi loop, appending
+    # to the same schema.  TAC_CLOCK_SAMPLER=smi forces the smi loop.
     if [[ "${TAC_CLOCK_SAMPLER:-auto}" != "smi" ]]; then
         local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
         _r="${_r:-$PWD}"
         local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
         local _interval="${AUTOTUNE_PLATEAU_INTERVAL_S:-0.5}"
         [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
-        if PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" timeout -k 2 15 "$_p" \
-            -m tools.autotune clock-sample >/dev/null 2>/dev/null; then # swallow-ok: NVML absent falls back to smi
-            exec env PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" \
-                -m tools.autotune clock-sample-stream \
-                --interval "$_interval" >> "$_out" 2>/dev/null # swallow-ok: stream stderr is not sample data
-        fi
+        env PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" \
+            -m tools.autotune clock-sample-stream \
+            --interval "$_interval" >> "$_out" 2>/dev/null & # swallow-ok: stream stderr is not sample data
+        local _stream_pid=$!
+        # The bench kills this sampler shell; take the stream with it.
+        trap 'kill "$_stream_pid" 2>/dev/null; exit 0' TERM INT # swallow-ok: stream may already be gone
+        local _stream_rc=0
+        wait "$_stream_pid" || _stream_rc=$?
+        trap - TERM INT
+        # Exit 2 is NVML-unavailable: fall through to the smi loop.
+        # Any other exit (killed with the bench, clean end) is final.
+        [[ "$_stream_rc" == "2" ]] || return 0
     fi
     while :; do
         # Bound each call: one hung smi ate a whole P1 window on the Dell
@@ -5669,10 +5686,12 @@ bench_once_multi() {
             "$_eff_ngl" "$kv_k" "$kv_v" "$_fit" "${BENCH_PARALLEL:-1}")
         __autotune_live_record "$_live_sig"
     fi
-    _bench_multi_warm_card
-
     local _clk_pid="" _clk_stat=""
     if [[ "${AUTOTUNE_SELFTEST:-0}" != "1" ]] && command -v "${TAC_SMI_BIN:-nvidia-smi}" >/dev/null 2>&1; then
+        # SAMPLER BEFORE THE WARM CARD (v295): the NVML stream must
+        # initialise on an idle card -- started inside the filled
+        # window its probe died at 15 s three windows running.  Idle
+        # head samples are already dropped by the loaded-lines filter.
         # WHAT THE HOST WAS DOING DURING THE WINDOW, captured BEFORE it, so a window the clock
         # term demotes travels with the evidence that explains it (v228, defect (d)).  Every
         # previous clamp verdict made an OPERATOR read the Windows event log after the fact —
@@ -5682,6 +5701,7 @@ bench_once_multi() {
         _bench_clock_sampler "${TAC_SMI_BIN:-nvidia-smi}" "/tmp/at-clock-raw-$$" &
         _clk_pid=$!
     fi
+    _bench_multi_warm_card
     _bench_collect_samples "$samples" "$mode" "$payload_file" "$bench_timeout"
     local -a vals=("${_BC_VALS[@]}")
     local -a _sample_fails=("${_BC_FAILS[@]}")

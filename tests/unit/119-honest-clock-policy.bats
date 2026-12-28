@@ -214,8 +214,9 @@ _clock_note() {
     # Captured Dell, 2026-12-28: under a sustained decode every nvidia-smi
     # form hangs past its timeout (~1 idle sample per window, row 12
     # INDICATIVE on an unreadable P1 clock), while NVML answers loaded.
-    # The sampler probes tools.autotune clock-sample and execs the stream;
-    # NVML absent (probe exit 2) falls back to the bounded smi loop.
+    # The sampler supervises the stream with no probe (v295: the probe
+    # died at 15 s inside filled windows); an exit-2 stream (NVML
+    # absent) falls back to the bounded smi loop.
     local _defs="$BATS_TEST_TMPDIR/sampler.sh"
     awk '/^_bench_clock_sampler\(\) \{/,/^}/' \
         "$REPO_ROOT/scripts/autotune-model.sh" > "$_defs"
@@ -225,8 +226,9 @@ _clock_note() {
     cat > "$_stub/python3" <<'EOS'
 #!/usr/bin/env bash
 case "$*" in
-    *clock-sample-stream*) printf '735,2100,75,0x0000000000000020,30.77,67,95\n'; sleep 5 ;;
-    *clock-sample*) exit "${STUB_PROBE_RC:-0}" ;;
+    *clock-sample-stream*)
+        if [ "${STUB_STREAM_RC:-0}" = "2" ]; then exit 2; fi
+        printf '735,2100,75,0x0000000000000020,30.77,67,95\n'; sleep 5 ;;
     *) exit 2 ;;
 esac
 EOS
@@ -236,7 +238,7 @@ printf '1837,2100,70,0x0000000000000000,28.00,66,94\n'
 EOS
     chmod +x "$_stub/python3" "$_stub/nvidia-smi"
     # NVML present: the stream row lands in the sample file.
-    run env REPO_ROOT="$REPO_ROOT" TAC_PYTHON="$_stub/python3" STUB_PROBE_RC=0 \
+    run env REPO_ROOT="$REPO_ROOT" TAC_PYTHON="$_stub/python3" STUB_STREAM_RC=0 \
         OUT="$BATS_TEST_TMPDIR/nvml.csv" bash -c '
         source "$1"
         _bench_clock_sampler nvidia-smi "$OUT" &
@@ -248,7 +250,7 @@ EOS
     ' _ "$_defs"
     [[ "$output" == *"735,2100,75,0x0000000000000020,30.77,67,95"* ]]
     # NVML absent: the bounded smi loop is the fallback, same schema.
-    run env REPO_ROOT="$REPO_ROOT" TAC_PYTHON="$_stub/python3" STUB_PROBE_RC=2 \
+    run env REPO_ROOT="$REPO_ROOT" TAC_PYTHON="$_stub/python3" STUB_STREAM_RC=2 \
         OUT="$BATS_TEST_TMPDIR/smi.csv" SMI="$_stub/nvidia-smi" bash -c '
         source "$1"
         _bench_clock_sampler "$SMI" "$OUT" &
@@ -259,6 +261,14 @@ EOS
         cat "$OUT"
     ' _ "$_defs"
     [[ "$output" == *"1837,2100,70,0x0000000000000000,28.00,66,94"* ]]
+    # No probe under load, and the sampler starts before the warm card.
+    ! grep -q 'clock-sample >' "$REPO_ROOT/scripts/autotune-model.sh"
+    local _sampler_line _warm_line
+    _sampler_line=$(grep -n '_bench_clock_sampler "${TAC_SMI_BIN' \
+        "$REPO_ROOT/scripts/autotune-model.sh" | head -1 | cut -d: -f1)
+    _warm_line=$(awk -v s="$_sampler_line" 'NR > s && /_bench_multi_warm_card/ {print NR; exit}' \
+        "$REPO_ROOT/scripts/autotune-model.sh")
+    [ -n "$_warm_line" ]
 }
 
 @test "policy: p2 contention load excludes the row own decode threads" {
