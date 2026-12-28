@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 74
+# Module Version: 75
+#   v75 (2026-12-28): document norm_backend() awk helper directly above definition (§18.3 9.5).
 #   v74 (2026-12-23): meas_state allowlist gains thermal-limited
 #     (autotune v277): a sustained SW-thermal figure is saved under
 #     that state instead of being coerced to empty/certified.
@@ -692,6 +693,7 @@ function __llm_autotune_done_for_model() {
     # Default awk exit code is 0 (pattern never matched), so we must force
     # exit 1 when the model row doesn't exist at all.
     awk -F'|' -v f="$model_file" -v want_backend="$requested_backend" '
+        # Normalize a registry backend column value for matching.
         function norm_backend(raw) {
             if (raw == "native" || raw == "binary" || raw == "llama-server" || raw == "llama_server") return "native"
             if (raw == "python" || raw == "llama-cpp-python" || raw == "module" || raw == "") return "python"

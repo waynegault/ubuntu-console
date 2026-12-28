@@ -37,7 +37,8 @@
 #      registry, or a usage error
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-28): document usage() directly above definition (§18.3 9.5).
 #   v5 (2026-12-28): add explicit *) default arm to verdict counter case (§18.3 4.2.4).
 #   v4 (2026-12-22): set -e added to the strict options — every fallible command
 #     on the read path is already guarded (if/||/explicit exit), so an unexpected
@@ -67,6 +68,7 @@ if ! source "$_repo_root/scripts/11b-llm-autotune.sh"; then
     exit 2
 fi
 
+# Print CLI usage summary for check-ctx-profile.sh.
 usage() {
     cat <<'USAGE'
 Usage: check-ctx-profile.sh [--registry PATH] [--reserve N] [--fail-over] [--allow-unmeasured]

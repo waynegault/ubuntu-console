@@ -30,6 +30,7 @@ _declared="${1:-}"
 _bin="${2:-}"
 _lane="${3:-${0##*/}}"
 
+# Emit a diagnostic message from llama-card-assert to stderr.
 _say() {
     printf 'llama-card-assert: %s\n' "$*" >&2
 }

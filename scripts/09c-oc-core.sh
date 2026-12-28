@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 09c-oc-core ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 82
+# Module Version: 83
+#   v83 (2026-12-28): document oc-purge() directly above definition (§18.3 9.5).
 #   v82 (2026-12-27): fix swallow-ok marker quality (8 orphan, 4 short) so all
 #     markers sit directly on or above their swallow with >=25-char reasons.
 #   v81 (2026-12-10): two defects from the 02:26 purge run, both measured on this box.
@@ -3969,6 +3970,7 @@ function __oc_purge_store_census() {
     (( _bad == 0 ))
 }
 
+# Purge stale OpenClaw sessions, wacli stores, and backfill state safely.
 function oc-purge() {
     if [[ "$__TAC_OPENCLAW_OK" != "1" ]]; then
         # DEFECT E (2026-11-25): __TAC_OPENCLAW_OK is probed once at source time and cached in

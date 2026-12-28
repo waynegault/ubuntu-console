@@ -4,7 +4,8 @@
 # normalize-fixture.sh
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-28): document usage() directly above definition (§18.3 9.5).
 # Purpose: Strip dynamic/environment-specific values from golden fixture files
 #          so Bash vs PowerShell outputs can be diffed on semantics only.
 #
@@ -34,6 +35,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FIXTURE_DIR="$REPO_ROOT/tests/fixtures/golden"
 
+# Print CLI usage summary for normalize-fixture.sh.
 usage() {
     cat <<'HELP'
 Usage:

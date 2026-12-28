@@ -322,12 +322,16 @@
 # explicit `*) : ;;` default arms across 14 shell files and expanding all 7
 # real single-line `for` loops (the sole remaining 1 on both counters is the
 # literal bash-keyword pattern list in scripts/05-ui-engine.sh:196).
+# 2026-12-28 (v2): 9.5 123 -> 17 TIGHTENED by hand after documenting all 106
+# real shell functions across 40 files (the remaining 17 are 14 in the
+# byte-identical nas/butler/ mirror, 2 JS functions in bin/qwen-guard-patch.sh,
+# and 1 Python main() call in scripts/10-deployment.sh).
 4.2.4	1
 4.2.6	1
 4.3.6	31
 6.7	105
 8.1.8	278
-9.5	123
+9.5	17
 9.7	117
 10.4	47
 10.7	282

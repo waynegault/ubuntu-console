@@ -10,7 +10,8 @@
 # `bash -n` parse it; it runs under the bash named in the shebang.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-28): document fix_emphasis() and collect_changed() (§18.3 9.5).
 #   v14 (2026-12-01): refuse_heading_loss returns early when the store is not a git work tree.
 #   It called `git -C "$QWEN_DIR" ls-tree` unconditionally, and against a store with no `.git`
 #   git prints `fatal: not a git repository` on stderr — which breaks this hook's silent-on-clean
@@ -204,6 +205,7 @@ cd "$QWEN_DIR" || {
 # pipeline runs in a subshell — a variable set in there would be lost to the caller.
 FIXED_LIST="$STAMP_DIR/.memory-markdownlint.fixed.$$"
 : > "$FIXED_LIST"
+# Normalize markdown emphasis markers in a target file.
 fix_emphasis() {
     printf '%s\n' "$report" | grep -F 'MD049' | cut -d: -f1 | sort -u |
         while IFS= read -r note; do
@@ -534,6 +536,7 @@ collect_all() {
         -not -path '*/.git/*' -not -path '*/node_modules/*'
 }
 
+# Collect the list of changed markdown files in the memory store.
 collect_changed() {
     find memories -type f -name '*.md' -not -name 'MEMORY.md' -newer "$STAMP"
     find projects -type f -name '*.md' -path '*/memory/*' -not -name 'MEMORY.md' \

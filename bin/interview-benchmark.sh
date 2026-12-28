@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-28): document main() directly above definition (§18.3 9.5).
 #   v2 (2026-12-22): the port-probe swallow is classified (`# swallow-ok:`), and the
 #     script runs `set -euo pipefail` — every command that can legitimately fail was
 #     already guarded; an unguarded failure past the guards is a broken response,
@@ -35,6 +36,7 @@ QUESTIONS='You are a research agent named Rook. Answer these 5 questions concise
 
 Answers:'
 
+# Run the interview benchmark suite against the configured LLM endpoint.
 main() {
     local n="${1:-}"
     if [[ ! "$n" =~ ^[0-9]+$ ]]; then

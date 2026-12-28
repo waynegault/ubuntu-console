@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 290
+# Module Version: 291
+#   v291 (2026-12-28): document 10 autotune helper functions directly above definitions (§18.3 9.5).
 #   v290 (2026-12-28): two more Dell doors from the same night. Row 12's P1
 #     trend wait re-measured into a floor verdict and refused, because the
 #     thermal explanation was only judged on the pre-wait window; the P1
@@ -1774,6 +1775,7 @@ __autotune_exit_trap() {
     exit "$_rc"
 }
 
+# Read the current boot CUDA context-cycle count from the ledger.
 _cuda_cycles() {
     local n=0
     # swallow-ok: absent or unreadable cycle ledger defaults to 0 cleanly
@@ -1782,6 +1784,7 @@ _cuda_cycles() {
     printf '%s\n' "$n"
 }
 
+# Read the current boot CUDA stall count from the ledger.
 _cuda_stalls() {
     local n=0
     # swallow-ok: absent or unreadable stall counter defaults to 0 cleanly
@@ -1811,6 +1814,7 @@ _cuda_stall_reset() { : > "$_CUDA_STALL_FILE" 2>/dev/null; }
 # fills the chain again, trips the guard, and the batch stops on that row's exit 3.
 _cuda_stall_reset
 
+# Increment the boot CUDA context-cycle ledger via the shared locked writer.
 _bump_cuda_cycle() {
     # The shared writer (bin/_tac-lib-gpu.sh, sourced below before any
     # launch): flock + tmp-rename.  Bench/eval launches charge through the
@@ -4772,6 +4776,7 @@ _bench_spawn() {
     # Flash-attn can hang or crash model load for some architectures (e.g.
     local flash_attn="on"
     local hw=0
+    # Launch an ephemeral llama-server instance with the current probe arguments.
     _launch_server() {
         local -a fa_args=()
         [[ $flash_attn == "on" ]] && fa_args=(--flash-attn on) || fa_args=(--flash-attn off)
@@ -5452,6 +5457,7 @@ __autotune_live_forget() {
 __autotune_live_stop() { __autotune_live_forget; }
 
 
+# Run a single timed decode/prefill probe against the live ephemeral server.
 bench_once() {
     local c="$1" b="$2" u="$3" mmap_mode="${4:-auto}" override_ngl="${5:-}"
     local mode="${6:-quick}" kv_k="${7:-q8_0}" kv_v="${8:-q8_0}"
@@ -5837,6 +5843,7 @@ _adopt_batch_win() {
 
 # --- AUTOTUNE_SELFTEST: canned bench_ctx for decision-logic regression ---
 if [[ "${AUTOTUNE_SELFTEST:-0}" == "1" ]]; then
+    # Stub bench_ctx for selftest mode.
     bench_ctx() {
         local c="$1" b="$2" u="$3" samples="${4:-1}" mmap_mode="${5:-auto}" override_ngl="${6:-}"
         local mode="${7:-quick}"
@@ -6659,6 +6666,7 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
     echo "  ── Phase 2: beam search at ctx=$(fmt "$BEST_CTX")  (batch/ubatch, empty-cache) ──"
     echo "  ---------------------"
 
+    # Evaluate one batch/ubatch candidate in the beam search space.
     beam_eval() {
         local key="$1"
         [[ -n "${SEEN[$key]:-}" ]] && return
@@ -6677,6 +6685,7 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
         fi
     }
 
+    # Print the top-scoring beam candidates in descending TPS order.
     beam_top() {
         local k t above
         for k in "${!COMBO_TPS[@]}"; do
@@ -6688,6 +6697,7 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
         done | sort -t'|' -k1,1nr -k2,2nr | head -n "$BEAM_WIDTH" | cut -d'|' -f3
     }
 
+    # Enumerate neighbouring batch/ubatch candidates around a beam seed.
     beam_neighbors() {
         local key="$1"
         local _b3 _u3 bi=0 ui=0 _i _nb _nu
@@ -8393,6 +8403,7 @@ ttft_probe() {
     local -a mmap_flag=()
     [[ $mmap_mode == off ]] && mmap_flag=(--load-mode none)
 
+    # Launch an ephemeral llama-server configured for the TTFT probe.
     _launch_ttft_server() {
         local -a fa_args=()
         [[ $flash_attn == "on" ]] && fa_args=(--flash-attn on) || fa_args=(--flash-attn off)

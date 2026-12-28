@@ -2,7 +2,8 @@
 # ─── Module: 13-init ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 31
+# Module Version: 32
+#   v32 (2026-12-28): document __tac_exit_cleanup() directly above definition (§18.3 9.5).
 #   v31 (2026-12-27): expand two short swallow-ok reasons on error-log appends to >=25 chars.
 #   v30 (2026-12-22): classified 7 silent swallows.
 #   v29 (2026-12-20): llama-cli/llama-server aliases are single-quoted over the
@@ -372,6 +373,7 @@ fi
 # already finished — harmless, since kill on a dead PID is a no-op. PIDs are
 # validated as numeric before signalling (matching env.sh's trap).
 __TAC_BG_PIDS=()
+# Terminate tracked background helper PIDs on shell exit.
 __tac_exit_cleanup() {
     local pid
     for pid in "${__TAC_BG_PIDS[@]:-}"

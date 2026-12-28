@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 34
+# Module Version: 35
+#   v35 (2026-12-28): document __bench_restore_traps() and 3 tps_num() awk helpers (§18.3 9.5).
 #   v34 (2026-12-28): add explicit *) default arms to 3 case blocks (§18.3 4.2.4).
 #   v33 (2026-12-27): fix swallow-ok marker quality (4 orphan, 1 short) in bench helpers.
 #   v32 (2026-12-27): give outcomes/contract probes a 1024-token default
@@ -878,6 +879,7 @@ function __model_bench() {
     __bench_prev_term_trap=$(trap -p TERM || true)
     # swallow-ok: the same for EXIT: the restore below takes the `trap -` branch when there was none
     __bench_prev_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    # Restore saved EXIT/INT/TERM traps after a benchmark run completes.
     __bench_restore_traps() {
         if [[ -n "$__bench_prev_int_trap" ]]
         then
@@ -2699,6 +2701,7 @@ function __model_bench_diff() {
     printf "${C_Dim}  %s${C_Reset}\n" "$_diff_rule"
 
     awk -F'\t' '
+        # Extract the leading numeric TPS value from a formatted TSV cell.
         function tps_num(raw, val) {
             val = raw
             gsub(/ tps/, "", val)
@@ -2789,6 +2792,7 @@ function __model_bench_history() {
         local summary
         summary=$(
             awk -F'\t' '
+                # Extract the leading numeric TPS value from a formatted TSV cell.
                 function tps_num(raw, val) {
                     val = raw
                     gsub(/ tps/, "", val)
@@ -2858,6 +2862,7 @@ function __model_bench_trend() {
     local trend_output
     trend_output=$(
         awk -F'\t' '
+            # Extract the leading numeric TPS value from a formatted TSV cell.
             function tps_num(raw, val) {
                 val = raw
                 gsub(/ tps/, "", val)

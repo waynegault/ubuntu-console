@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 22
+# Module Version: 23
+#   v23 (2026-12-28): document __basalt_usage() and __basalt_warn() (§18.3 9.5).
 #   v22 (2026-12-28): add explicit *) default arm to top-level help case (§18.3 4.2.4).
 #   v21 (2026-12-27): fix swallow-ok marker quality (1 see/orphan/short, 1 short) in basalt lane helpers.
 #   v20 (2026-12-26): the clock sampler captures the canonical 7-column
@@ -81,6 +82,7 @@
 #   Any failure still runs the restore trap: the lane is put back before this script exits.
 set -uo pipefail
 
+# Print CLI usage summary for basalt-lane.sh.
 __basalt_usage() {
     sed -n '/^# usage:/,/^#   Any failure/p' "$0" | sed 's/^# \{0,1\}//'
 }
@@ -90,6 +92,7 @@ case "${1:-}" in
     *) : ;;
 esac
 
+# Emit a warning message to stderr.
 __basalt_warn() { printf '%s\n' "$*" >&2; }
 
 # __basalt_port_pids — pids listening on $PORT plus any serve.server naming

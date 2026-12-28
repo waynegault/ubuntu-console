@@ -3,7 +3,8 @@
 # load-vault-env — Optional Windows-backed vault env loader
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 11
+# Module Version: 12
+#   v12 (2026-12-28): document _lve_cleanup() directly above definition (§18.3 9.5).
 #   v11 (2026-12-22): classified the remaining silent swallows — vault refresh
 #       best-effort paths, /dev/shm mode probe, dual-mode return, tmp source.
 #   v10 (2026-11-11): the SC2317 disable on the sourced/executed return now carries
@@ -104,6 +105,7 @@ _lve_default_names=(
     GOOGLE_API_KEY
 )
 
+# Clean up temporary decrypted vault files on exit.
 _lve_cleanup() {
     [[ -n "$_lve_tmp_file" && -f "$_lve_tmp_file" ]] && rm -f "$_lve_tmp_file"
 }

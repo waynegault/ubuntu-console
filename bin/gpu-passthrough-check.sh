@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-28): document alert_text() directly above definition (§18.3 9.5).
 #   v7 (2026-12-21): v6's hunk indented its block with TABS, which the core-script hygiene
 #     case forbids (tests/tactical-console.bats, "no tabs in core scripts"), reddening both
 #     the full and fast tactical suites on whitespace alone. Same lines, four-space indent.
@@ -258,6 +259,7 @@ arm_evidence() {
     printf 'default=%s; LD_LIBRARY_PATH=%s=%s' "$ARM_DEFAULT" "$WSL_LIBDIR" "$ARM_WSL"
 }
 
+# Format the human-readable GPU passthrough alert message.
 alert_text() {
     case "$STATE" in
         ok)

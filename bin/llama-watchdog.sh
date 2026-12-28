@@ -148,7 +148,8 @@
 # not by this script; this script recovers process death / start-limit states.
 # AI: Do not add streaming, partial-offload, or auto-download logic to this script.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 38
+# Module Version: 39
+#   v39 (2026-12-28): document 4 watchdog helper functions directly above definitions (§18.3 9.5).
 #   v38 (2026-12-27): remove 2 orphan swallow-ok prefixes in power-draw and lane_present helpers.
 #   v37 (2026-12-22): --help/-h prints usage, exit 0, before the lock
 #     and any supervision (it used to run a watchdog tick).
@@ -573,10 +574,12 @@ strike_get() {
     fi
     printf '%s\n' "$v"
 }
+# Clear the persisted failure strike counter for a watchdog target.
 strike_reset() {
     # swallow-ok: write error is explicitly logged as WARNING right beside this redirect
     printf '0\n' > "$1" 2>/dev/null || log "WARNING: cannot write strike file $1 (strikes not reset)"
 }
+# Increment and persist the failure strike counter for a watchdog target.
 strike_inc() {
     local f="$1" n
     n=$(strike_get "$f")
@@ -767,6 +770,7 @@ gpu_busy_reasons() {
     GPU_BUSY_REASONS="${inner//\"/}"
 }
 
+# Return 0 when the GPU is currently busy with an active workload.
 gpu_busy() {
     local j rc
     GPU_BUSY_REASONS=""
@@ -1049,6 +1053,7 @@ gpu_classify_driver_failclosed() {
     gpu_classify_stamp
 }
 
+# Return 0 when the legacy bench lock file is present.
 bench_lock() { [[ -f "${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}" ]]; }
 
 # gpu_claim_held — a live GPU OWNERSHIP CLAIM is held, whatever lock-file convention

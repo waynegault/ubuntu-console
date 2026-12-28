@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11c-llm-server ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 25
+# Module Version: 26
+#   v26 (2026-12-28): document 3 LLM server helper functions directly above definitions (§18.3 9.5).
 #   v25 (2026-12-27): collapse jq identity probes onto single lines directly under their swallow-ok markers.
 #   v24 (2026-12-22): classified 12 silent swallows.
 #   v23 (2026-12-20): __llm_serving_identity — health now has an identity
@@ -62,6 +63,7 @@ readonly _GPU_OFFLOAD_DISABLED=0    # gpu_layers = 0 means CPU-only mode
 # ---- Special-case model names (for custom settings/behavior) ----
 readonly _MODEL_QWEN35_4B="Qwen3.5-4B"
 
+# Print the currently active model entry from the state file or live server.
 function __llm_active_entry() {
     [[ -f "$ACTIVE_LLM_FILE" ]] || return 1
     local active_file
@@ -434,6 +436,7 @@ function __llm_current_user() {
     printf '%s\n' "$_u"
 }
 
+# Return 0 when the managed llama-server instance is currently running.
 function __llm_server_running() {
     local _llm_user _pids
     _llm_user=$(__llm_current_user)
@@ -441,6 +444,7 @@ function __llm_server_running() {
     [[ -n "$_pids" ]]
 }
 
+# Stop the managed llama-server instance and wait for the port to clear.
 function __llm_server_stop() {
     local _llm_user _grace _tries _i
     local _llm_pid _pid _lanes

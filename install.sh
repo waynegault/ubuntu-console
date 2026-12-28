@@ -276,6 +276,7 @@ then
 fi
 echo "  host profile: $HOST_PROFILE"
 
+# Append the tactical-console loader block to a target shell rc file.
 append_loader_block() {
     cat <<LOADER
 # Tactical Console loader
@@ -293,6 +294,7 @@ fi
 LOADER
 }
 
+# Create or update a symlink from source to destination safely.
 link() {
     local src="$REPO/$1" dest="$2"
     if [[ "${PRINT_SUDO:-0}" == "1" ]]; then echo "  $dest -> $src"; return 0; fi
@@ -469,6 +471,7 @@ precommit_install() {
     return 0
 }
 
+# Install a thin executable launcher wrapper in ~/.local/bin.
 launcher() {
     local src="$REPO/$1" dest="$2"
     # Fail closed on a non-executable source.  The shim execs it, so a missing exec

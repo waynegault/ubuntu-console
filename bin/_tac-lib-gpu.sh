@@ -6,7 +6,8 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-28): document _tac_cuda_cycle_check() directly above definition (§18.3 9.5).
 #   v3 (2026-12-26): _tac_cuda_cycle_bump refuses by name when the
 #     ledger lock cannot be taken, instead of charging unlocked —
 #     an unlocked read->rename can overwrite a locked charger's
@@ -787,6 +788,7 @@ _tac_cuda_cycle_bump() {
     return 0
 }
 
+# Check whether the boot CUDA cycle count has reached the safety budget.
 _tac_cuda_cycle_check() {
     local _cycles _budget="${1:-${CUDA_CYCLE_BUDGET:-60}}"
     _cycles="$(_tac_cuda_cycles)"

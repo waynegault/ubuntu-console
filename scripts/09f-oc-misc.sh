@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 09f-oc-misc ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-12-28): document oc-kgraph() directly above definition (§18.3 9.5).
 #   v19 (2026-12-26): oc-restore REFUSES the registry restore when the
 #     11a lock helper is not loaded, exactly as the 11b writers refuse
 #     (rc 3 there): v18 fell through to an unlocked mv in that shell,
@@ -40,6 +41,7 @@
 [[ -n "${__TAC_MOD_09F_OC_MISC_LOADED:-}" ]] && return 0
 __TAC_MOD_09F_OC_MISC_LOADED=1
 
+# CLI dispatcher for OpenClaw knowledge-graph operations (`oc kgraph`).
 function oc-kgraph() {
     local KG_PKG="$TACTICAL_REPO_ROOT/scripts/kgraph"
     if [[ ! -d "$KG_PKG" ]]; then

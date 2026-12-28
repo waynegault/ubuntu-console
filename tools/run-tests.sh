@@ -13,7 +13,8 @@
 #   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 18
+# Module Version: 19
+#   v19 (2026-12-28): document 4 output formatting helpers directly above definitions (§18.3 9.5).
 #   v18 (2026-12-28): add explicit *) default arms to 2 status/line case blocks (§18.3 4.2.4).
 #   v17 (2026-12-27): remove orphan swallow-ok prefix above glob-reading while loop.
 #   v14 (2026-12-19): class-aware re-entrancy — pass through only inside a
@@ -179,9 +180,13 @@ FAIL_SYMBOL=$'\u2717'
 
 # ── Drawing helpers (plain, no box) ─────────────────────────────────────────
 header()     { printf '\033[1m%s\033[0m\n' "  $*"; }
+# Print a dimmed subheader line.
 subheader()  { printf '\033[2m%s\033[0m\n' "  $*"; }
+# Print an indented test status line.
 test_line()  { printf '  %s\n' "$*"; }
+# Print a bold section summary line.
 summary()    { printf '\n\033[1m%s\033[0m\n' "  $*"; }
+# Print a blank separator line.
 spacer()     { echo; }
 
 # ── Parse flags ──────────────────────────────────────────────────────────────

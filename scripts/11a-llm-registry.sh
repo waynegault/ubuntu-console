@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 35
+# Module Version: 36
+#   v36 (2026-12-28): document __llm_registry_row_for_file() directly above definition (§18.3 9.5).
 #   v35 (2026-12-27): fix orphan and short swallow-ok markers on serving identity lookup.
 #   v34 (2026-12-26): __renumber_registry_locked checks its final mv
 #     and keeps stdout for the remaining count alone (audit batch B).
@@ -473,6 +474,7 @@ function __llm_registry_file_for_row() {
     printf '%s\n' "$(printf '%s' "$entry" | cut -d'|' -f3)"
 }
 
+# Print the models.conf registry row matching a given relative model file path.
 function __llm_registry_row_for_file() {
     local entry
     entry=$(__llm_registry_entry_by_file "${1:-}") || return 0

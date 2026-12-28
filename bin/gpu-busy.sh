@@ -200,7 +200,8 @@
 #          on the EXECUTING artefact, never on a word like "grpo" or "unsloth": the
 #          false-BUSY regressions recorded below are exactly that mistake, and a false
 #          BUSY stops a serving lane.)
-# Module Version: 36
+# Module Version: 37
+#   v37 (2026-12-28): document 7 GPU-busy probe functions directly above definitions (§18.3 9.5).
 #   v36 (2026-12-28): add explicit *) default arms to 3 case blocks (§18.3 4.2.4).
 #   v35 (2026-12-27): expand 4 short swallow-ok reasons to self-contained >=25-char markers.
 #   v34 (2026-12-22): the remaining swallow sites are classified — every 2>/dev/null
@@ -523,6 +524,7 @@ util_peak() {
     return 0
 }
 
+# Check whether GPU compute utilisation indicates a non-sanctioned workload.
 util_busy() {
     local m
     m=$(util_peak) || return 1
@@ -844,6 +846,7 @@ sanctioned_residents_only() {
     (( seen ))
 }
 
+# Check whether any non-sanctioned compute app currently holds the GPU.
 foreign_apps_busy() {
     ARMS_RUN+=("foreign-app")
     local pid comm exe smi_out smi_rc _a
@@ -893,6 +896,7 @@ foreign_apps_busy() {
     return 1
 }
 
+# Check whether any declared training/benchmark workload is currently running.
 declared_workload_busy() {
     ARMS_RUN+=("declared-workload")
     local _why=""
@@ -1147,6 +1151,7 @@ _any_executing_process() {
     return 1
 }
 
+# Check whether a live bench/measure lock file currently holds the card.
 lock_busy() {
     ARMS_RUN+=("bench-lock")
     if [ -f "$BENCH_LOCK" ]; then
@@ -1157,6 +1162,7 @@ lock_busy() {
     return 1
 }
 
+# Check whether a live CUDA suspend marker currently owns the card.
 cuda_owner_busy() {
     # Signal 5: another agent owns the CUDA card (the investigator pipeline's
     # flock, taken for the whole of a local-model run).  Path precedence mirrors
@@ -1228,6 +1234,7 @@ training_tenant_busy() {
     return 0
 }
 
+# Aggregate all GPU-busy signals and populate REASONS if busy.
 busy() {
     # Per-call reset, so a --wait loop or a second call cannot accumulate another call's
     # arms. REASONS is reset by each caller; these two are reset here, where the chain
@@ -1254,6 +1261,7 @@ busy() {
         || utilisation_arm
 }
 
+# Render the GPU-busy verdict as JSON or plain text.
 emit() {
     local state="$1" reasons=""
     # An empty REASONS array expanded to a lone empty string, emitting the invalid

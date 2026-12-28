@@ -210,6 +210,7 @@ EMIT_RE='(print\(|logger\.(info|warning)\(|stdout\.write\(|innerText|innerHTML|t
 SUCCESS_RE='(success|saved|saving|created|updated|applied|completed|complete|done|finished|stored|recorded|submitted|installed|refreshed|synced|✓|✔)'
 WRITE_RE='(localStorage\.setItem|sessionStorage\.setItem|indexedDB|writeFileSync|writeFile|appendFile|\.setItem\(|axios\.(post|put|patch)|fetch\([^)]*method|method[[:space:]]*:[[:space:]]*.(POST|PUT|PATCH)|INSERT[[:space:]]+INTO|UPDATE[[:space:]]+[[:alpha:]_]|DELETE[[:space:]]+FROM|COMMIT|\.commit\(|\.save\(|\.create\(|session\.add|write_text|write_bytes|json\.dump|pickle\.dump|csv\.writer|\.to_sql|\.to_csv|open\([^)]*,[^)]*[wa]b?[^)]*\)|os\.replace|os\.rename|shutil\.(copy|move)|tee[[:space:]]|sed[[:space:]]+-i|curl[^|;]*(-X[[:space:]]*(POST|PUT|PATCH)|--data)|git[[:space:]]+(commit|push|add)[[:space:]]|sqlite3[[:space:]]|>>?[[:space:]]*[^&[:space:]]|install[[:space:]]+-[[:alpha:]]|dd[[:space:]]+if=)'
 
+# Flag functions that emit success output without a verified state write.
 check_success_without_write() {
   local f="$1" add="$2"
   [ -n "$add" ] || return 0

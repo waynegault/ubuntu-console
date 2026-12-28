@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 251
+# Module Version: 252
+#   v252 (2026-12-28): document __model_scan() and model() directly above definitions (§18.3 9.5).
 #   v251 (2026-12-27): fix swallow-ok marker quality (18 see, 2 orphan, 21 short)
 #     so every marker carries a self-contained >=25-char reason directly on or above its site.
 #   v250 (2026-12-27): image lane finalised. The ComfyUI sweep's
@@ -2773,6 +2774,7 @@ function __model_eval_rows() {
     return "$_rc"
 }
 
+# Scan the active model directory and rebuild or update models.conf.
 function __model_scan() {
     # A dry run writes no registry byte, so it must stay runnable while a
     # writer holds the lock — and must not queue behind one either.
@@ -8928,6 +8930,7 @@ function __model_partition_rows() {
     done
 }
 
+# Interactive CLI dispatcher for LLM model management (`model`).
 function model() {
     local action="${1:-}"
     (( $# > 0 )) && shift

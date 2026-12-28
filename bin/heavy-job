@@ -346,6 +346,7 @@ esac
 DEADLINE=""
 [ -n "$TIMEOUT" ] && DEADLINE=$(( $(date +%s) + TIMEOUT ))
 LOCK_FDS=()
+# Acquire an exclusive flock for a lock class with optional bounded wait.
 take_lock() {
     local fd lock="$1" holder remaining acquired=0
     exec {fd}>>"$lock"

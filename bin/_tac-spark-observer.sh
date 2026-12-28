@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-spark-observer ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-28): document 3 observer functions directly above definitions (§18.3 9.5).
 #   v3 (2026-12-28): add explicit *) default arm to observer opt-out case (§18.3 4.2.4).
 #   v2 (2026-12-23): wrap the move-aside swallow so its marker stays inside 120
 #     characters (§18.3 8.1.8) — the new file became TRACKED in 54a07b3c and the
@@ -68,6 +69,7 @@ _TAC_SPARK_OBSERVER_CSV=""
 _TAC_SPARK_OBSERVER_TMP_CSV=""
 _TAC_SPARK_OBSERVER_LOG=""
 
+# Emit a warning from the spark observer helper to stderr.
 _tac_spark_warn() {
     printf 'spark-observer: %s\n' "$*" >&2
 }
@@ -99,6 +101,7 @@ _tac_spark_observer_winpath() {
     printf '%s\n' "$_p"
 }
 
+# Start the background spark telemetry observer for a measurement window.
 _tac_spark_observer_start() {
     local _label="${1:-run}" _dir="${2:-${TAC_SPARK_OBSERVER_DIR:-}}"
     # Already capturing in this process, or an ancestor holds it: covered.
@@ -149,6 +152,7 @@ _tac_spark_observer_start() {
     return 0
 }
 
+# Stop the background spark telemetry observer and clean up its PID file.
 _tac_spark_observer_stop() {
     [[ -n "$_TAC_SPARK_OBSERVER_PID" ]] || return 0
     local _pid="$_TAC_SPARK_OBSERVER_PID"

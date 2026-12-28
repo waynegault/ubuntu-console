@@ -16,7 +16,9 @@
 #   tools/capture-golden-fixtures.sh --out tests/fixtures/golden
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-28): document capture() directly above definition (§18.3 9.5).
+#   v1: initial golden fixture capture tool.
 
 set -euo pipefail
 
@@ -68,6 +70,7 @@ CAPTURE_TOTAL=0
 CAPTURE_FAILED=0
 CAPTURE_STALLED=0
 
+# Capture and normalize a command's output into a golden fixture file.
 capture() {
     local name="$1"
     shift

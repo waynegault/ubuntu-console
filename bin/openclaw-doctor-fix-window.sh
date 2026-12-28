@@ -47,7 +47,8 @@
 #       is ~102 s under load, so 3 is the normal outcome on a busy box)
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-28): document 7 helper functions directly above definitions (§18.3 9.5).
 #   v3 (2026-09-30): honour the safe-stop refusal (a DO NOT STOP used to be downgraded to a
 #   warning, so doctor ran against a LIVE Gateway and failed with a misleading contention
 #   error); exit codes now match this header (`exit "$doctor_rc"` returned 1 for a doctor
@@ -96,11 +97,13 @@ HOLD_MAX_AGE_S="${HOLD_MAX_AGE_S:-3600}"
 # stdout for every state including inactive/failed.
 state_of() { systemctl --user is-active "$UNIT"; }
 
+# Remove the doctor-fix hold marker file.
 clear_hold() {
   rm -f "$HOLD"
   systemctl --user unset-environment OPENCLAW_GUARD_HOLD_MAX_AGE
 }
 
+# Start the OpenClaw gateway user unit.
 start_gateway() {
   systemctl --user reset-failed "$UNIT"
   if [ "$(state_of)" != active ]; then
@@ -114,12 +117,14 @@ start_gateway() {
   log "gateway: state=$(state_of)"
 }
 
+# Write the doctor-fix hold marker file to suppress watchdog restarts.
 arm_hold() {
   systemctl --user set-environment OPENCLAW_GUARD_HOLD_MAX_AGE="$HOLD_MAX_AGE_S"
   touch "$HOLD"
   log "hold armed at $HOLD (guard max age ${HOLD_MAX_AGE_S}s)"
 }
 
+# Stop the OpenClaw gateway user unit safely.
 stop_gateway() {
   if [ -x "$PY" ] && [ -f "$SAFE_STOP" ]; then
     log "stopping via the canonical wrapper (verified stop)"
@@ -133,9 +138,11 @@ stop_gateway() {
 # hold_fresh — the guard is the only thing that can undo the stop, so re-touch the switch
 # for as long as this script is running (a hold older than the max age is IGNORED).
 KEEP=""
+# Keep the hold marker refreshed in the background during the fix window.
 start_hold_keeper() {
   ( while [ -e "$HOLD" ]; do touch "$HOLD"; sleep 60; done ) & KEEP=$!
 }
+# Stop the background hold-keeper process if running.
 stop_hold_keeper() { [ -n "$KEEP" ] && kill "$KEEP"; }
 
 if [ "${RESTORE:-0}" = "1" ]; then
@@ -146,6 +153,7 @@ if [ "${RESTORE:-0}" = "1" ]; then
   exit 0
 fi
 
+# Release the hold and restore the gateway on exit.
 restore() {
   stop_hold_keeper
   restore_done=1

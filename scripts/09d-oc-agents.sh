@@ -121,7 +121,8 @@
 #   [SUPERSEDED 2026-10-10 -- see v54: the ollama half of this paragraph no longer applies.
 #   ollama is retired; its config env-ref row and its auth_map tuple are both gone. The
 #   deepseek half still holds.]
-# Module Version: 75
+# Module Version: 76
+#   v76 (2026-12-28): document oc-agent-use() and _human_cap_k() (§18.3 9.5).
 #   v75 (2026-12-27): remove redundant see-note-above and orphan swallow-ok markers.
 #   v74 (2026-12-22): classified 83 silent swallows
 #   v73 (2026-12-08): a `config.patch` the Gateway PERSISTED but could not hot-apply is no
@@ -390,6 +391,7 @@
 [[ -n "${__TAC_MOD_09D_OC_AGENTS_LOADED:-}" ]] && return 0
 __TAC_MOD_09D_OC_AGENTS_LOADED=1
 
+# Switch the active OpenClaw agent model profile.
 function oc-agent-use() {
     local cache="/dev/shm/oc_agent_use.txt"
     local ttl=5
@@ -657,6 +659,7 @@ function oc-agent-use() {
     }
     # Nested helpers — capture $_human (main formatting function) from parent scope
     _human_one() { _human "$1"; }
+    # Format a token count in human-readable k/M units.
     _human_cap_k() {
         local n=$1
         if (( n >= 1000 )); then

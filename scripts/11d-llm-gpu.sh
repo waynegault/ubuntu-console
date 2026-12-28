@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 76
+# Module Version: 77
+#   v77 (2026-12-28): document __tac_cleanup_stale_locks() and __llm_gpu_lock_holder() (§18.3 9.5).
 #   v76 (2026-12-28): add explicit *) default arm to LLM_SPEC_DRAFT_ENABLED case (§18.3 4.2.4).
 #   v75 (2026-12-27): remove orphan swallow-ok prefix above while loop in GPU process scan.
 #   v74 (2026-12-20): __spec_launch_flags takes the row's spec_draft_sampling
@@ -284,6 +285,7 @@ __TAC_MOD_11D_LLM_GPU_LOADED=1
 : "${C_Success:=}"
 : "${C_Highlight:=}"
 
+# Remove stale GPU/bench lock files whose recorded owner PID is no longer alive.
 function __tac_cleanup_stale_locks() {
     local _c_lock _c_pid _c_kf _c_sp _c_my_pid _c_ppid _c_cmd _c_owner
     local _c_fd_path _c_keeper_dir
@@ -681,6 +683,7 @@ function __llm_gpu_lock_path() {
         "${INVESTIGATOR_GPU_LOCK:-${INVESTIGATOR_PRODUCTION_OUTPUT:-$HOME/investigator/production}/runtime/gpu.lock}"
 }
 
+# Print the live PID and description of the current GPU lock holder, if any.
 function __llm_gpu_lock_holder() {
     local _lock_path
     _lock_path=$(__llm_gpu_lock_path)

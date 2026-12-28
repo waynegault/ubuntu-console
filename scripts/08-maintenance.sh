@@ -2,7 +2,8 @@
 # ─── Module: 08-maintenance ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 89
+# Module Version: 90
+#   v90 (2026-12-28): document 5 maintenance/cleanup functions directly above definitions (§18.3 9.5).
 #   v89 (2026-12-27): fix swallow-ok marker quality (4 orphan, 4 short) so all
 #     markers carry self-contained >=25-char reasons on or directly above their site.
 #   v88 (2026-12-26): cl counts the thumbnail/trash steps only
@@ -222,6 +223,7 @@ function __cleanup_temps() {
 # This ensures __check_cooldown works even if caller doesn't declare _cd_sink.
 # Uses a highly unique name to avoid accidental shadowing by caller code.
 _TAC_MAINT_CD_SINK=""
+# Check whether a maintenance action is still inside its cooldown window.
 function __check_cooldown() {
     local key="$1" now="$2" force_mode="${4:-0}"
     local -n __cd_result="${3:-_TAC_MAINT_CD_SINK}"
@@ -2052,6 +2054,7 @@ function __cl_report() {
     __cl_report_win_fix
 }
 
+# Report local user-space reclaimable caches and broken symlinks for `cl --report`.
 function __cl_report_local() {
 
     # Current directory debris
@@ -2130,6 +2133,7 @@ function __cl_report_local() {
 
 }
 
+# Report system-level reclaimable logs, journals, and packages for `cl --report`.
 function __cl_report_system() {
     # Windows System PATH ghosts (WSL-specific check) — fills the array
     # declared by __cl_report so __cl_report_win_fix can read it afterwards.
@@ -2220,6 +2224,7 @@ function __cl_report_system() {
 
 }
 
+# Report Windows-side temp/WSL reclaimable artefacts for `cl --report`.
 function __cl_report_win_fix() {
     # If Windows ghosts found, show PowerShell cleanup script
     if (( ${#__CL_WIN_GHOSTS[@]} > 0 ))
@@ -2328,6 +2333,7 @@ function __cl_paths_cleared() {
     return 0
 }
 
+# Interactive system/cache cleanup command (`cl`).
 function cl() {
     local light_mode=0 report_mode=0 yes_mode=0
 

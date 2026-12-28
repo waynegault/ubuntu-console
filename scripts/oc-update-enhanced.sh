@@ -3,7 +3,8 @@
 # oc-update-enhanced — Enhanced OpenClaw updater helper
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-28): document 4 update helper functions directly above definitions (§18.3 9.5).
 #
 # v2 (2026-10-01): the update's output is STREAMED, not buffered. v1 captured it with
 # `_out=$(openclaw update 2>&1)` and printed it only after the command returned, so a
@@ -21,6 +22,7 @@
 
 set -euo pipefail
 
+# Print a formatted status line for the OpenClaw update helper.
 _print() {
     printf '%s\n' "$*"
 }
@@ -28,6 +30,7 @@ _print() {
 _log_file="$(mktemp)"
 trap 'rm -f "$_log_file"' EXIT
 
+# Run the underlying OpenClaw update command and capture its output.
 _run_update() {
     local _rc
     openclaw update 2>&1 | tee "$_log_file"
@@ -35,6 +38,7 @@ _run_update() {
     return "$_rc"
 }
 
+# Return 0 when update output indicates a filesystem permission error.
 _looks_like_permission_error() {
     local _text="${1:-}"
     [[ "$_text" =~ [Pp]ermission[[:space:]]denied ]] \
@@ -44,6 +48,7 @@ _looks_like_permission_error() {
         || [[ "$_text" =~ EPERM ]]
 }
 
+# Repair ownership on OpenClaw install paths before retrying an update.
 _repair_ownership() {
     local _changed=0
     local _dir

@@ -44,7 +44,8 @@
 # and never touches a production unit.  See --selftest-* options at the foot of the file.
 #
 # AI INSTRUCTION: Increment Module Version on any change.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-28): document 3 helper functions directly above definitions (§18.3 9.5).
 #   v7 (2026-12-27): remove orphan swallow-ok prefix above _unit_state scope branch.
 #   v6 (2026-12-10): recover unit-less Runner.Listener processes left frozen in state T
 #     (SIGSTOP) after a killed clean-room sweep, deferring whenever bin/heavy-job reports BUSY.
@@ -184,6 +185,7 @@ _latest_requests() {
     done
 }
 
+# Read the pending hold request (<pid>\t<ts>) for a runner unit, or empty.
 _request_for() {  # <unit> -> "<pid>\t<ts>" or empty
     local want="$1" unit pid ts
     while IFS=$'\t' read -r unit pid ts; do
@@ -192,6 +194,7 @@ _request_for() {  # <unit> -> "<pid>\t<ts>" or empty
     return 1
 }
 
+# Return 0 if the given numeric PID is currently alive.
 _alive() {  # <pid>
     [[ "$1" =~ ^[0-9]+$ ]] || return 1
     # swallow-ok: no such pid IS the answer this predicate reports (dead requester)
@@ -205,6 +208,7 @@ _strike_get() {  # <unit>
     [[ -r "$f" ]] && n=$(tr -dc '0-9' < "$f" 2>/dev/null)
     printf '%s' "${n:-0}"
 }
+# Persist the consecutive restart strike count for a runner unit.
 _strike_set() {  # <unit> <n>
     # swallow-ok: bookkeeping in /dev/shm; a full or gone /dev/shm must not stop a restart
     mkdir -p "$STRIKES" 2>/dev/null || true

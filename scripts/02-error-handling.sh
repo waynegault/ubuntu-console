@@ -2,7 +2,8 @@
 # ─── Module: 02-error-handling ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-28): document 6 error-handling functions directly above definitions (§18.3 9.5).
 #   v14 (2026-12-17): MISSING-TOOL derives its token from the REDACTED command.
 #   v13 (2026-12-17): mask a `net use` password — the one credential shape with no flag.
 #   v12 (2026-12-13): classify all ERR-trap logging/dedup swallows so trap never recurses.
@@ -40,6 +41,7 @@
 # swallow-ok: best-effort log dir setup before ERR trap is armed
 mkdir -p "$(dirname "$ErrorLogPath")" 2>/dev/null
 
+# Redact secrets and tokens from a command string before logging it.
 function __tac_redact_command() {
     local _cmd="$1"
 
@@ -83,6 +85,7 @@ function __tac_sanitize_log_field() {
     LC_ALL=C tr -d '\000-\010\012-\037\177'
 }
 
+# Return 0 when a failing command is internal shell noise that should not be logged.
 function __tac_is_internal_noise_command() {
     local _cmd="$1"
     case "$_cmd" in
@@ -132,6 +135,7 @@ function __tac_is_normal_systemctl_query() {
     return 1
 }
 
+# Emit a concise remediation hint for common shell failure exit codes.
 function __tac_emit_shell_hint() {
     local _cmd="$1"
     local _hint_key=""
@@ -177,6 +181,7 @@ function __tac_emit_shell_hint() {
     esac
 }
 
+# Suppress rapid duplicate error log entries within the dedup window.
 function __tac_log_dedup_gate() {
     local _signature="$1"
     local _now
@@ -217,6 +222,7 @@ function __tac_log_dedup_gate() {
     return 0
 }
 
+# Rate-limit repeated SSH error log writes via the circuit breaker.
 function __tac_ssh_circuit_breaker_allows_log() {
     local _cmd="$1"
     local _err="$2"
@@ -273,6 +279,7 @@ function __tac_ssh_circuit_breaker_allows_log() {
     return 0
 }
 
+# ERR trap handler that records non-noise shell failures and emits hints.
 function __tac_err_handler() {
     __tac_last_err=$?
     # Strip NUL/control bytes at the SOURCE, before any field is derived from the

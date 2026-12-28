@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-28): document 5 helper functions directly above definitions (§18.3 9.5).
 #   v8 (2026-12-28): add explicit *) default arm to tag parser case (§18.3 4.2.4).
 #   v7 (2026-12-21): name what the Trash-reclaim branch destroyed. It counted the removal and
 #   logged nothing about the subject, so the permanent deletion of a 1.1 GB credential-bearing
@@ -89,7 +90,9 @@ DRY=0
 export PATH="$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 mkdir -p "$(dirname "$LOGF")"
+# Log a timestamped message to stdout and the capture-prune log file.
 _cap_log() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOGF"; }
+# Append a timestamped message to the capture-prune log file silently.
 quiet() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOGF"; }
 
 # ── pass C: update-staging leftovers (added v6, 2026-10-17) ───────────────────
@@ -100,6 +103,7 @@ quiet() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOGF"; }
 STAGE_NM_ROOT="${OPENCLAW_NODE_MODULES_ROOT:-/home/linuxbrew/.linuxbrew/lib/node_modules}"
 STAGE_TMP_DIR="${OPENCLAW_UPDATE_STAGE_TMP_DIR:-/tmp}"
 
+# Echo the age in seconds of a staged capture directory (negative = suspicious).
 stage_age_seconds() {  # $1 = dir; echoes age in seconds; negative = suspicious
   local d="$1" now birth mtime ts
   now=$(date +%s)
@@ -113,6 +117,7 @@ stage_age_seconds() {  # $1 = dir; echoes age in seconds; negative = suspicious
   echo $(( now - ts ))
 }
 
+# Sweep expired staged directories and delete them safely.
 stage_sweep() {
   local d base age
   local -a matches=()
@@ -185,6 +190,7 @@ if [ -z "$LAST_ID" ]; then
   exit 0
 fi
 
+# Echo the age in seconds of a capture directory (negative = suspicious).
 age_seconds() {  # $1 = dir; echoes age in seconds; negative = suspicious
   local d="$1" now birth mtime ts
   now=$(date +%s)

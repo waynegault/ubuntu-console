@@ -18,7 +18,8 @@
 #        tools/docs-sync-check.sh --fix    (rewrite the phrases it derives, then re-check)
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-28): document check_phrase() directly above definition (§18.3 9.5).
 #   v13 (2026-12-28): add explicit *) default arms to 2 suite-count case blocks (§18.3 4.2.4).
 #   v12 (2026-12-22): --help/-h prints usage, exit 0 (was exit 2).
 #   v11 (2026-11-11): resolve python via tools/python-runtime.sh so --fix uses the repo's
@@ -113,6 +114,7 @@ PY
     fi
 }
 
+# Verify that an expected literal phrase appears in README.md (or rewrite under --fix).
 check_phrase() { # <description> <grep -F pattern> [locator]
     local desc="$1" pattern="$2" locator="${3:-}"
     if grep -qF "$pattern" "$README"; then

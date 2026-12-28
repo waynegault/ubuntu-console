@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 52
+# Module Version: 53
+#   v53 (2026-12-28): document cuda_cycles() and __rab_footer() (§18.3 9.5).
 #   v52 (2026-12-27): remove orphan swallow-ok prefix above guarded path resolution.
 #   v51 (2026-12-21): restore executable bit stripped by snapshot push.
 #   v50 (2026-12-20): chunk-plan deferred rows (AUTOTUNE_DEFERRED_ROWS from
@@ -335,6 +336,7 @@ MAX_MODELS_PER_CHUNK="${MAX_MODELS_PER_CHUNK:-0}"   # 0 = unlimited; else halt a
 ROW_CYCLES_MIN="${AUTOTUNE_ROW_CYCLES_MIN:-13}"
 export CUDA_CYCLE_FILE
 
+# Read the current boot CUDA context-cycle count from the ledger.
 cuda_cycles() {
     # swallow-ok: an unreadable or absent cycle file defaults to 0 cycles
     [[ -f "$CUDA_CYCLE_FILE" ]] && cat "$CUDA_CYCLE_FILE" 2>/dev/null || echo 0
@@ -730,6 +732,7 @@ _rab_row_meas_state() {
     printf '%s' "$_ts"
 }
 
+# Print the batch autotune summary footer on exit.
 __rab_footer() {
     local _halt_reason="$1" _needs_restart="$2" _plan="" _resume_root=""
     # Failed rows FIRST: they are owed a run.

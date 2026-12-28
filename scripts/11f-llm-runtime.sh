@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11f-llm-runtime ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 21
+# Module Version: 22
+#   v22 (2026-12-28): document serve() directly above definition (§18.3 9.5).
 #   v21 (2026-12-23): serve guards a missing flag value — `serve --ctx-size`
 #     with nothing after it used to fail the shift 2 and loop forever; it now
 #     names the flag and returns 2. --help/-h prints usage at rc 0, and an
@@ -30,6 +31,7 @@
 [[ -n "${__TAC_MOD_11F_LLM_RUNTIME_LOADED:-}" ]] && return 0
 __TAC_MOD_11F_LLM_RUNTIME_LOADED=1
 
+# Launch or manage a foreground llama-server session (`serve`).
 function serve() {
     # Parse optional overrides before passing to model use
     local ctx_override=""

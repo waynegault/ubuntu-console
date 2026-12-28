@@ -59,7 +59,8 @@
 #
 # AI INSTRUCTION: Increment the Module Version on any change; increment VERSION
 # for significant edits.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-28): document __ttr_log() and __ttr_cleanup() (§18.3 9.5).
 #   v4 (2026-11-10): the card claim flocks ${lockfile}.mutex (never unlinked) and
 #     keeps $lockfile as the PID marker.  Removing the flocked file on release let
 #     a waiter hold the old inode while another process locked a fresh file.
@@ -107,6 +108,7 @@ if (( $# == 0 )); then
     exit 2
 fi
 
+# Emit a timestamped log line for the training timeout runner.
 __ttr_log() {
     local _level="$1"
     shift
@@ -124,6 +126,7 @@ abnormal=0
 # which is what covers a signal or an unexpected abort.
 __ttr_done=0
 
+# Release the training lock and clean up temporary state on exit.
 __ttr_cleanup() {
     local _exit_code="${1:-$?}"
     if (( __ttr_done == 1 )); then

@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 09a-oc-gateway ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 48
+# Module Version: 49
+#   v49 (2026-12-28): document __so_show_errors() and __oc_safe_gateway_shutdown() (§18.3 9.5).
 #   v48 (2026-12-16): no literal LLM_SERVICE_PORT fallback.  The production lane's port is a fact
 #     of the BOX, and the literal here was the XPS's 18081; with the profile unmatched, `so`
 #     reported "Local LLM offline" against a port nothing served on the ASUS.  Both probes now
@@ -156,6 +157,7 @@
 [[ -n "${__TAC_MOD_09A_OC_GATEWAY_LOADED:-}" ]] && return 0
 __TAC_MOD_09A_OC_GATEWAY_LOADED=1
 
+# Print recent OpenClaw gateway startup errors from the user journal.
 function __so_show_errors() {
     local _svc="$1" _errors
     _errors=$(journalctl --user -u "$_svc" --no-pager -n 30 --output=cat 2>&1 \
@@ -1476,6 +1478,7 @@ function __oc_gateway_databases_closed() {
     return 1
 }
 
+# Safely stop the OpenClaw gateway after verifying no active run is disrupted.
 function __oc_safe_gateway_shutdown() {
     local _svc="openclaw-gateway.service"
 

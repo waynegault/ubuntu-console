@@ -14,7 +14,8 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 42
+# Module Version: 43
+#   v43 (2026-12-28): document 5 module-graph lint helpers directly above definitions (§18.3 9.5).
 #   v42 (2026-12-28): add explicit *) default arms to 2 file-filter case blocks (§18.3 4.2.4).
 #   v41 (2026-12-22): every silent swallow is now classified at its site —
 #     `# swallow-ok:` markers on the seven remaining unmarked sites (pin probes,
@@ -273,8 +274,10 @@ _tac_graph_members_raw() {
 # Computed once: a subshell cannot cache into a variable, so this is assigned at
 # load time rather than lazily inside _tac_graph_members.
 _TAC_GRAPH_MEMBER_LIST="$(_tac_graph_members_raw)"
+# Print the cached newline-delimited list of module-graph members.
 _tac_graph_members() { printf '%s\n' "$_TAC_GRAPH_MEMBER_LIST"; }
 
+# Return 0 when the given path belongs to the analysed module graph.
 _tac_is_graph_member() {
     local _rel="${1#"$REPO_ROOT"/}"
     grep -Fqx -- "$_rel" <<< "$_TAC_GRAPH_MEMBER_LIST"
@@ -286,6 +289,7 @@ _tac_is_via_consumer() {
     [[ "${1#"$REPO_ROOT"/}" == "$_TAC_VIA_CONSUMER" ]]
 }
 
+# Return 0 when a file should be skipped by per-file shellcheck because the graph covers it.
 _tac_skip_perfile() {
     _tac_is_via_consumer "$1" && return 0
     _tac_is_graph_member "$1"
@@ -352,6 +356,7 @@ _tac_lint_via_consumer() {
 # SC2034.
 _TAC_VIA_CONSUMER="scripts/prompt-sets.sh"
 
+# Verify that every module-shaped file is covered by the module graph.
 _tac_lint_coverage_guard() {
     local _f _rel _rc=0 _consumers
     for _f in "$REPO_ROOT"/scripts/*.sh
@@ -437,6 +442,7 @@ _tac_in_lint_scope() {
     return 1
 }
 
+# Run shellcheck over the assembled module graph as a single analysis unit.
 _tac_lint_graph() {
     local _entry _out _n
     _entry="$(mktemp)" || return 1
