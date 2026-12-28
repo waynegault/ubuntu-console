@@ -157,6 +157,57 @@ _clock_note() {
     grep -q 'LLM_BENCH_CLOCK_FLOOR_PCT:-60' "$REPO_ROOT/scripts/11g-llm-bench.sh"
 }
 
+@test "policy: autotune P2 thermal door needs sustained share and proven S0 absence" {
+    # Captured Dell row 12, 2026-12-28: P2 window 80/82 SW-thermal samples
+    # at 735 MHz, P1 capture one sample, S0 entries 0 once the host query
+    # asked Id=507 in the filter. The helper is extracted and its two
+    # evidence readers stubbed with those captured shapes.
+    local _defs="$BATS_TEST_TMPDIR/p2-door.sh"
+    awk '/^__autotune_p2_thermal_share\(\) \{/,/^}/' \
+        "$REPO_ROOT/scripts/autotune-model.sh" > "$_defs"
+    [ -s "$_defs" ]
+    run env DEFS="$_defs" SHARE='80/82 samples (97%)' \
+        HP='S0 entries (6h) 0; none in last 6h; lowest draw 3.5W' bash -c '
+        __autotune_throttle_share_text() { printf "%s\n" "$SHARE"; }
+        __autotune_host_power_evidence() { printf "%s\n" "$HP"; }
+        source "$DEFS"
+        __autotune_p2_thermal_share /dev/null
+    '
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"80/82 samples (97%)"* ]]
+    # Standby present: ambiguous, no explanation, VOID stands.
+    run env DEFS="$_defs" SHARE='80/82 samples (97%)' \
+        HP='S0 entries (6h) 2; LAST=x; lowest draw 3.5W' bash -c '
+        __autotune_throttle_share_text() { printf "%s\n" "$SHARE"; }
+        __autotune_host_power_evidence() { printf "%s\n" "$HP"; }
+        source "$DEFS"
+        __autotune_p2_thermal_share /dev/null
+    '
+    [ -z "$output" ]
+    # Unreadable standby log: absence unproven, VOID stands.
+    run env DEFS="$_defs" SHARE='80/82 samples (97%)' \
+        HP='S0 entries (6h) unreadable; unreadable; lowest draw 3.5W' bash -c '
+        __autotune_throttle_share_text() { printf "%s\n" "$SHARE"; }
+        __autotune_host_power_evidence() { printf "%s\n" "$HP"; }
+        source "$DEFS"
+        __autotune_p2_thermal_share /dev/null
+    '
+    [ -z "$output" ]
+    # Thermal blip below the bound explains nothing.
+    run env DEFS="$_defs" SHARE='4/82 samples (4%)' \
+        HP='S0 entries (6h) 0; none in last 6h; lowest draw 3.5W' bash -c '
+        __autotune_throttle_share_text() { printf "%s\n" "$SHARE"; }
+        __autotune_host_power_evidence() { printf "%s\n" "$HP"; }
+        source "$DEFS"
+        __autotune_p2_thermal_share /dev/null
+    '
+    [ -z "$output" ]
+    # The sampler bounds each smi call and the host query filters Id=507.
+    grep -q 'timeout -k 2 "${TAC_SMI_TIMEOUT:-5}" "$_smi"' \
+        "$REPO_ROOT/scripts/autotune-model.sh"
+    grep -q "Id=507;" "$REPO_ROOT/scripts/autotune-model.sh"
+}
+
 # ── Audit batch B: clock-lock teardown, bench env restore, gpu-clock-lock ──
 # Stubs use the captured shapes: nvidia-smi max-clock query answers a bare
 # "3003"; the helper answers its exact locked/cleared lines.  Only rc and

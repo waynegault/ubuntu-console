@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 288
+# Module Version: 289
+#   v289 (2026-12-28): Dell row 12 VOIDed on a thermal clamp the P1 window
+#     could not explain: P1 clock capture held one sample (a hung nvidia-smi
+#     call ate the sampler window), so _THERMAL_EXPLAINS stayed unset while
+#     the P2 window itself showed SW Thermal 0x20 in 80/82 samples at
+#     735 MHz / 74-77 C, and the row was refused as a host clamp after a
+#     300 s wait. Three fixes, floor unchanged: the clock sampler bounds
+#     each smi call with timeout; the host-power query asks Id=507 in the
+#     filter (the ProviderName-only form exited 1 after printing S0=0, so
+#     standby absence was unreadable); and Phase 6 accepts the P2 window's
+#     own sustained thermal share as the explanation when S0 entries read
+#     0 in 6 h (the v238-v240 fact through the P2 door), stamping
+#     thermal-limited instead of VOID. Unexplained or standby-ambiguous
+#     clamps still VOID exactly as before.
 #   v288 (2026-12-28): dflash discovery finds the Glimmer Aggressive draft.
 #     The prefix glob used the full quant stem (...-Aggressive-Q6_K_P), but
 #     the shipped draft is dflash-...-Aggressive-Q8_0.gguf, so HAS_DFLASH
@@ -3853,8 +3866,11 @@ _bench_clock_sampler() {
     [[ -n "$_out" ]] || return 0
     : > "$_out"
     while :; do
-        _line=$("$_smi" --query-gpu="$_q" --format=csv,noheader,nounits \
-            2>/dev/null | head -1 | tr -d ' ') # swallow-ok: background sampler ignores transient smi miss
+        # Bound each call: one hung smi ate a whole P1 window on the Dell
+        # (2026-12-28, row 12: one sample, clock terms unjudged, then VOID).
+        _line=$(timeout -k 2 "${TAC_SMI_TIMEOUT:-5}" "$_smi" \
+            --query-gpu="$_q" --format=csv,noheader,nounits \
+            2>/dev/null | head -1 | tr -d ' ') # swallow-ok: sampler ignores transient smi miss
         [[ -n "$_line" ]] && printf '%s\n' "$_line" >> "$_out"
         sleep "${AUTOTUNE_PLATEAU_INTERVAL_S:-0.5}"
     done
@@ -4001,14 +4017,14 @@ __autotune_host_power_evidence() {
         local _q="\$e=@(Get-WinEvent -FilterHashtable @{LogName='System'; Id=506;"
         _q+=" StartTime=(Get-Date).AddHours(-6)} -EA SilentlyContinue);"
         _q+="Write-Output ('S0=' + \$e.Count);"
-        _q+="\$x=Get-WinEvent -FilterHashtable @{LogName='System';"
+        _q+="\$x=@(Get-WinEvent -FilterHashtable @{LogName='System'; Id=507;"
         _q+=" ProviderName='Microsoft-Windows-Kernel-Power';"
-        _q+=" StartTime=(Get-Date).AddHours(-6)} -EA SilentlyContinue"
-        _q+=" | Where-Object {\$_.Id -eq 507} | Select-Object -First 1;"
+        _q+=" StartTime=(Get-Date).AddHours(-6)} -EA SilentlyContinue);"
         # 507 is the S0 EXIT; 566 is a session transition and was answering here instead
         # (measured 2026-12-15: "Reason SessionUnlock" reported as the power event).
-        _q+="if(\$x){\$m=(\$x.Message -replace '\s+',' ');"
+        _q+="if(\$x.Count -gt 0){\$m=(\$x[0].Message -replace '\s+',' ');"
         _q+="Write-Output ('LAST=' + \$m.Substring(0,[Math]::Min(120,\$m.Length)))}"
+        _q+="else{Write-Output 'LAST=none in last 6h'};exit 0"
         # swallow-ok: the host event log is optional evidence; an unreadable one keeps "unreadable"
         _out=$(timeout -k 5 45 "$_ps" -NoProfile -NonInteractive -Command "$_q" 2>/dev/null) || _rc=$?
         if (( _rc != 0 )); then
@@ -4093,6 +4109,21 @@ __autotune_throttle_share_text() {
     IFS='|' read -r n d p _ <<< "$out"
     (( d > 0 )) || return 0
     printf '%s/%s samples (%s%%)' "$n" "$d" "$p"
+}
+
+# __autotune_p2_thermal_share <raw sample file> — the P2 window's own thermal
+# explanation, or empty. Prints the share text only when SW Thermal held at
+# or above the bound in THIS window and the host log proves no S0 entries in
+# 6 h; standby-ambiguous or unexplained clamps print nothing and still VOID.
+__autotune_p2_thermal_share() {
+    local _share="" _pct="" _hp=""
+    _share=$(__autotune_throttle_share_text "${1:-}") || return 0
+    [[ "$_share" =~ \(([0-9]+)%\) ]] || return 0
+    _pct="${BASH_REMATCH[1]}"
+    (( _pct >= ${LLM_AUTOTUNE_THERMAL_FRACTION_PCT:-50} )) || return 0
+    _hp=$(__autotune_host_power_evidence)
+    [[ "$_hp" == *"S0 entries (6h) 0;"* ]] || return 0
+    printf '%s\n' "$_share"
 }
 
 # __autotune_clock_low_pct <raw sample file> — the LOW END of the window as a percentage of max
@@ -8790,6 +8821,21 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 # power state (Modern Standby)" — is an assumption, and a recorded thermal share
                 # is the evidence that says otherwise.  v239 fixed the P1 form of this; this is
                 # the Phase-6 P2 form.  An UNEXPLAINED floor still refuses exactly as before.
+                if [[ "${_THERMAL_EXPLAINS:-0}" != "1" && "$_clk_verdict" == "floor" ]]; then
+                    _p2_th_share=$(__autotune_p2_thermal_share "/tmp/at-clock-raw-$$")
+                    if [[ -n "${_p2_th_share:-}" ]]; then
+                        _THERMAL_EXPLAINS=1
+                        _THERMAL_PCT="$(printf '%s' "$_p2_th_share" | sed -n 's/.*(\([0-9][0-9]*\)%).*/\1/p')"
+                        _THERMAL_TAG="  [thermal-limited ${_THERMAL_PCT}%]"
+                        [[ "${_meas_state:-}" == "certified" ]] && _meas_state="thermal-limited"
+                        echo "  SW Thermal Slowdown held for ${_p2_th_share} of the P2 window" \
+                             "with no S0 entries in 6 h - thermal-limited WITH THAT SHARE" \
+                             "ATTACHED (not certified-unclamped, not VOID)"
+                        _p2_th_reason="thermal-limited: SW Thermal Slowdown for"
+                        _p2_th_reason+=" ${_p2_th_share} of P2 window, no S0 entries in 6h"
+                        _append_verdict_reason "$_p2_th_reason"
+                    fi
+                fi
                 if [[ "${_THERMAL_EXPLAINS:-0}" == "1" && "$_clk_verdict" == "floor" ]]; then
                     echo "  card at ${_clock_of_max}% of max clock, below the"
                     echo "  ${AUTOTUNE_CLOCK_FLOOR_PCT}% floor, and the thermal share recorded above"
