@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 37
+# Module Version: 38
+#   v38 (2026-12-28): renumber clears ACTIVE_LLM_FILE only when the removed row
+#     IS the pointed-at model; deleting any other row deleted the resident
+#     lane's loaded marker while it kept serving (pointer-loss audit).
 #   v37 (2026-12-28): document 5 registry-lock refusal return 3 codes (§18.3 9.7).
 #   v36 (2026-12-28): document __llm_registry_row_for_file() directly above definition (§18.3 9.5).
 #   v35 (2026-12-27): fix orphan and short swallow-ok markers on serving identity lookup.
@@ -788,6 +791,8 @@ function __renumber_registry() {
 # nested remap and sync_state calls re-enter the same lock by depth.
 function __renumber_registry_locked() {
     local target="$1"
+    local _removed_file=""
+    _removed_file=$(awk -F'|' -v n="$target" '$1 == n {print $3; exit}' "$LLM_REGISTRY")
     local old_registry_snapshot
     old_registry_snapshot=$(mktemp "${LLM_REGISTRY}.old.XXXXXX") || return 1
     # swallow-ok: a failed snapshot copy aborts the renumber via the || { return 1 } block — stderr would only repeat that
@@ -846,7 +851,13 @@ function __renumber_registry_locked() {
         __tac_info "Registry" "[tuning-column remap failed after 2 attempts (rc=${_remap_rc}) — the renumbered rows keep the scan's values, not the previous tuning]" "$C_Warning" >&2
     fi
     rm -f "$old_registry_snapshot"
-    rm -f "$ACTIVE_LLM_FILE"
+    # Only the removed row's own marker dies with it. An unconditional rm
+    # here erased a still-serving lane's loaded marker (2026-12-28 audit:
+    # /dev/shm/active_llm vanished while the Basalt unit ran healthy).
+    if [[ -n "$_removed_file" && -f "$ACTIVE_LLM_FILE" && "$(< "$ACTIVE_LLM_FILE")" == "$_removed_file" ]]
+    then
+        rm -f "$ACTIVE_LLM_FILE"
+    fi
     # swallow-ok: sync_state is best-effort state persistence after the renumber already succeeded; its own contract returns 0 when the registry is unavailable
     __llm_registry_sync_state >/dev/null 2>&1 || true
     echo "$newnum"

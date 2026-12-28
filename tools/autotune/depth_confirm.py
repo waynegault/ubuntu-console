@@ -230,19 +230,30 @@ def confirm_finalists_at_depth(
                 reasons.append(f"finalist {cand.name!r} unmeasured at depth {depth}")
         # Noise screen from the records' own stddev: confirmation samples
         # here are cached means (one probe per finalist), so its internal
-        # spread screen would be vacuous. Margin must clear the larger
-        # coefficient of variation of winner and runner-up.
+        # spread screen would be vacuous. The compared quantities are
+        # MEANS of `reps` probes, so the noise on their difference is the
+        # standard error, not the raw coefficient of variation: comparing
+        # a margin of means against a single-probe CV (the pre-2026-12-28
+        # screen) made certification structurally unreachable however
+        # many reps were measured -- reps could not shrink the screen.
+        # Margin must clear 2x the SE of the difference (~95% screen,
+        # still a heuristic, not a significance proof: reps are small and
+        # probe noise need not be Gaussian or independent).
         exceeds_noise = result.margin_exceeds_noise
+        noise_pct = None
         if len(names) > 1 and result.winner is not None and result.margin_pct is not None:
-            cvs = []
+            ses = []
             for cand_name in (result.winner, result.runner_up):
                 rec = next(
                     (r for r in records.get(cand_name or "", []) if r.test == "tg" and r.depth == depth),
                     None,
                 )
                 if rec is not None and rec.mean_tps > 0.0:
-                    cvs.append(rec.stddev_tps * 100.0 / rec.mean_tps)
-            exceeds_noise = bool(cvs) and result.margin_pct > max(cvs)
+                    cv_pct = rec.stddev_tps * 100.0 / rec.mean_tps
+                    ses.append(cv_pct / max(1, rec.reps) ** 0.5)
+            if ses:
+                noise_pct = 2.0 * sum(se * se for se in ses) ** 0.5
+            exceeds_noise = noise_pct is not None and result.margin_pct > noise_pct
             if not exceeds_noise:
                 reasons.append(f"margin at depth {depth} does not exceed observed noise")
         candidates = []
@@ -275,6 +286,7 @@ def confirm_finalists_at_depth(
             "runner_up": result.runner_up,
             "margin_pct": result.margin_pct,
             "margin_exceeds_noise": exceeds_noise,
+            "margin_noise_pct": noise_pct,
             "candidates": candidates,
         }
     distinct_winners = {w for w in winners.values() if w is not None}

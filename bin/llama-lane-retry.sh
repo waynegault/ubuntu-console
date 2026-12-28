@@ -2,7 +2,16 @@
 # llama-lane-retry.sh [unit] — start this box's primary lane once the card is free.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-28): pointer watchdog. /dev/shm/active_llm was deleted once
+#     while the Basalt unit served healthy (external tool; renumber/stale-reap
+#     unconditional rms were the in-repo suspects, renumber now guarded).
+#     ExecStartPost writes it only at start, so a mid-run deletion left
+#     `model list` showing the resident row unmarked until restart. This
+#     timer already asks every 5 minutes: when the Basalt lane is ACTIVE
+#     and /health says loaded, a missing/wrong pointer is rewritten
+#     atomically and named in the log. Expected pointer/port are parsed
+#     from the unit file in this repo, never literals here.
 #   v2 (2026-12-10): the §18.3 debt the whole-tree lint found on the first commit's push.
 #     The one-arm `case` for -h/--help became an `if` (4.2.4: nothing to default), each
 #     refusal's `exit 2` carries its reason (9.7), and the hand-written `printf >&2` sites
@@ -73,9 +82,42 @@ then
     exit 2   # 2 = refused; nothing was changed
 fi
 
-# Already serving: nothing is owed, and nothing is written.
+# Already serving: the lane is owed nothing, but its loaded marker may be.
 if systemctl --user is-active --quiet "$_unit"
 then
+    if [[ "$_unit" == "llama-basalt-abliterated-chat.service" ]]
+    then
+        _unit_file="$_ROOT/systemd/$_unit"
+        _pointer_file="${TAC_ACTIVE_LLM_FILE:-/dev/shm/active_llm}"
+        # swallow-ok: an unreadable unit file leaves _expected empty and the watchdog skips, named by the ACTIVE line below
+        _expected=$(sed -n 's/.*printf.*> \/dev\/shm\/active_llm.*/&/p' "$_unit_file" 2>/dev/null \
+            | sed -n 's/.*"\([^"]*\.basalt\)".*/\1/p' | head -n 1)
+        # swallow-ok: an unreadable unit file leaves _port empty and the watchdog skips rather than guessing a port
+        _port=$(sed -n 's/^ExecStart=.*--port \([0-9]*\).*/\1/p' "$_unit_file" 2>/dev/null | head -n 1)
+        if [[ -n "$_expected" && -n "$_port" ]]
+        then
+            # swallow-ok: a failed health probe reads as not-loaded below and the pointer is left alone, with a warning
+            _health=$(curl -s -m 5 "http://127.0.0.1:${_port}/health" 2>/dev/null || true)
+            if [[ "$_health" == *'"loaded": true'* || "$_health" == *'"loaded":true'* ]]
+            then
+                _actual=""
+                [[ -f "$_pointer_file" ]] && _actual=$(< "$_pointer_file")
+                if [[ "$_actual" != "$_expected" ]]
+                then
+                    _tmp="${_pointer_file}.tmp.$$"
+                    if printf '%s\n' "$_expected" > "$_tmp" && mv "$_tmp" "$_pointer_file"
+                    then
+                        printf 'llama-lane-retry: %s is ACTIVE — POINTER RESTORED %s (was: %s)\n' \
+                            "$_unit" "$_pointer_file" "${_actual:-missing}"
+                        exit 0
+                    fi
+                    warn "pointer restore FAILED for $_pointer_file"
+                fi
+            else
+                warn "$_unit is ACTIVE but /health does not report loaded — pointer left alone"
+            fi
+        fi
+    fi
     printf 'llama-lane-retry: %s is ACTIVE — nothing to do\n' "$_unit"
     exit 0
 fi

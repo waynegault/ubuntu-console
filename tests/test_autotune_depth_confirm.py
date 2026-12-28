@@ -144,3 +144,38 @@ def test_margin_inside_stddev_noise_is_provisional() -> None:
     assert out["status"] == "provisional"
     assert out["per_depth"]["8192"]["margin_exceeds_noise"] is False
     assert any("does not exceed" in r for r in out["provisional_reasons"])
+
+
+def _rec_reps(depth: int, mean: float, stddev: float, reps: int) -> DepthProbeRecord:
+    return DepthProbeRecord(
+        test="tg",
+        depth=depth,
+        n_prompt=0,
+        n_gen=128,
+        mean_tps=mean,
+        stddev_tps=stddev,
+        reps=reps,
+        engine_build="b13152",
+        engine_commit="1e8a47fce",
+        backends="CUDA",
+    )
+
+
+def test_more_reps_shrink_the_noise_screen() -> None:
+    # Same means/stddevs, different reps: the compared quantities are
+    # means, so noise is the SE of the difference. At reps=3 a 3.7%
+    # margin inside ~5-8% CVs is provisional (Basalt row 13 shape);
+    # at reps=30 the same margin clears 2xSE and certifies. The old
+    # raw-CV screen could never certify at any rep count.
+    def table(reps: int):
+        return {
+            "k8v4": [_rec_reps(0, 143.7, 6.51, reps), _rec_reps(8192, 122.7, 6.02, reps)],
+            "nvfp4": [_rec_reps(0, 128.37, 5.54, reps), _rec_reps(8192, 118.3, 9.44, reps)],
+        }
+
+    few = confirm_finalists_at_depth("m", [Finalist("k8v4"), Finalist("nvfp4")], measure=_measure(table(3)))
+    assert few["status"] == "provisional"
+    assert few["per_depth"]["8192"]["margin_noise_pct"] > few["per_depth"]["8192"]["margin_pct"]
+    many = confirm_finalists_at_depth("m", [Finalist("k8v4"), Finalist("nvfp4")], measure=_measure(table(30)))
+    assert many["status"] == "certified"
+    assert many["winner"] == "k8v4"

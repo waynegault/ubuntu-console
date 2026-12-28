@@ -236,3 +236,23 @@ STUB
     [[ "$output" == *"REFUSED"* ]]
     ! grep -q '^--user start' "$SYSTEMCTL_LOG" 2>/dev/null
 }
+
+@test "retry: active Basalt lane with a deleted pointer gets it restored, lane untouched" {
+    # 2026-12-28: /dev/shm/active_llm vanished mid-run while the unit served
+    # healthy; ExecStartPost only writes at start. The 5-minute retry tick
+    # is the watchdog: health loaded + pointer missing/wrong -> atomic
+    # rewrite, named in output, and NEVER a start/stop of the lane.
+    _retry_systemctl_stub active
+    printf '#!/usr/bin/env bash\nprintf "{\\"loaded\\": true}\\n"\n' > "$BATS_TEST_TMPDIR/retry-stub/curl"
+    chmod +x "$BATS_TEST_TMPDIR/retry-stub/curl"
+    export TAC_ACTIVE_LLM_FILE="$BATS_TEST_TMPDIR/active_llm"
+    run bash "$REPO_ROOT/bin/llama-lane-retry.sh" llama-basalt-abliterated-chat.service
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"POINTER RESTORED"* ]]
+    grep -q '\.basalt$' "$TAC_ACTIVE_LLM_FILE"
+    ! grep -q '^--user start' "$SYSTEMCTL_LOG" 2>/dev/null
+    # Idempotent: a correct pointer is left alone.
+    run bash "$REPO_ROOT/bin/llama-lane-retry.sh" llama-basalt-abliterated-chat.service
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"nothing to do"* ]]
+}

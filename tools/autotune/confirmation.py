@@ -78,8 +78,8 @@ def confirm_top_k(
 
     The winner is the highest median. ``margin_pct`` is its lead over the
     runner-up as a percentage of the runner-up median. ``margin_exceeds_noise``
-    compares that margin with the candidates' trimmed sample spreads: the
-    margin must clear the mean of the two half-spreads. That is a heuristic
+    compares that margin with the candidates' trimmed sample spreads and
+    with 2x the standard error of the median difference. That is a heuristic
     noise screen, not a significance test — it exists so a win inside the
     noise is labelled as one, and callers can demand more rounds instead of
     recording a coin flip as a finding.
@@ -168,10 +168,15 @@ def confirm_top_k(
     if runner is not None and winner.median_tps is not None and runner.median_tps:
         margin_pct = (winner.median_tps - runner.median_tps) * 100.0 / runner.median_tps
         spread_noise = ((winner.trimmed_spread_pct or 0.0) + (runner.trimmed_spread_pct or 0.0)) / 4.0
-        cv_noise = 0.0
+        # Compared quantities are medians of n samples: noise on the
+        # difference is ~2x its standard error (median SE ~1.253*sd/sqrt(n)),
+        # not a single sample's CV -- reps must be able to shrink the screen.
+        se_sq = 0.0
         for cand in (winner, runner):
-            if cand.stddev_tps is not None and cand.median_tps:
-                cv_noise = max(cv_noise, cand.stddev_tps * 100.0 / cand.median_tps)
+            if cand.stddev_tps is not None and cand.median_tps and cand.samples:
+                cv_pct = cand.stddev_tps * 100.0 / cand.median_tps
+                se_sq += (1.253 * cv_pct / len(cand.samples) ** 0.5) ** 2
+        cv_noise = 2.0 * se_sq**0.5
         exceeds = margin_pct > max(spread_noise, cv_noise)
 
     return ConfirmationResult(
@@ -208,6 +213,7 @@ def confirm_top_k_at_depths(
         raise ValueError("depths must be unique")
     results: dict[int, ConfirmationResult] = {}
     for d in checked:
+
         def at_depth(name: str, d: int = d) -> float | None:
             return probe(name, d)
 

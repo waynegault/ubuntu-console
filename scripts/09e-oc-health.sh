@@ -9,7 +9,11 @@
 # SC2015 and SC1091 were listed but fire nowhere in this file and have been dropped.
 # --- Module: 09e-oc-health ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2026-12-28): ocms names each agent's primary -> fallbacks and probes
+#     local primaries, so a silent reroute to cloud is visible BEFORE it
+#     happens (local Tilly fell back to DeepSeek unnoticed when her lane
+#     was down; Hal is cloud-primary by Wayne's choice, shown as such).
 #   v40 (2026-12-27): remove stale orphan swallow-ok marker above systemctl show.
 #   v39 (2026-12-13): classify all 25 swallow sites and flatten multiline cache-refresh
 #     continuations into explicit conditional branches.
@@ -1056,6 +1060,48 @@ function ocms() {
     done <<< "$rows"
     printf '%s\n' "${C_Dim}  source: $shown — \"(provider default)\" means baseUrl is unset and"
     printf '%s\n' "  the bundled provider catalog supplies the endpoint.${C_Reset}"
+    # Fallback visibility: primary -> fallbacks per agent (defaults plus any
+    # agent with its own model), and a live probe of LOCAL primaries. A local
+    # primary whose endpoint does not answer means the next turn silently
+    # reroutes to the fallback -- say so here, where Wayne looks.
+    local routes _routes_jq
+    _routes_jq='
+        . as $root
+        | def route($name; $m):
+            [$name, ($m.primary // "(none)"),
+             (($m.fallbacks // []) | join(", "))] | @tsv;
+          route("defaults"; $root.agents.defaults.model // {}),
+          (($root.agents.entries // {}) | to_entries[]
+           | select(.value.model.primary != null)
+           | route(.key; .value.model))'
+    # swallow-ok: unreadable routes leave the provider table above standing alone
+    routes=$(jq -r "$_routes_jq" "$cfg" 2>/dev/null) || routes=""
+    if [[ -n "$routes" ]]
+    then
+        printf '%s\n' "AGENT ROUTES (primary -> fallbacks; a down local primary reroutes silently)"
+        local agent primary fallbacks provider base health
+        while IFS=$'\t' read -r agent primary fallbacks
+        do
+            provider="${primary%%/*}"
+            # swallow-ok: a missing provider baseUrl reads as cloud below, never as a down local lane
+            base=$(jq -r --arg p "$provider" '.models.providers[$p].baseUrl // ""' "$cfg" 2>/dev/null) || base=""
+            if [[ "$base" == http://127.0.0.1:* || "$base" == http://localhost:* ]]
+            then
+                # swallow-ok: a failed probe IS the finding — empty health prints FALLBACK WOULD FIRE below
+                health=$(curl -s -m 3 "${base%/v1}/health" 2>/dev/null) || health=""
+                if [[ "$health" == *'"loaded": true'* || "$health" == *'"loaded":true'* \
+                   || "$health" == *'"status":"ok"'* || "$health" == *'"status": "ok"'* ]]
+                then
+                    printf '  %-10s %s [local UP] -> %s\n' "$agent" "$primary" "${fallbacks:-(no fallback)}"
+                else
+                    printf '  %-10s %s [local DOWN — FALLBACK WOULD FIRE] -> %s\n' \
+                        "$agent" "$primary" "${fallbacks:-(no fallback)}"
+                fi
+            else
+                printf '  %-10s %s [cloud] -> %s\n' "$agent" "$primary" "${fallbacks:-(no fallback)}"
+            fi
+        done <<< "$routes"
+    fi
     return 0
 }
 
