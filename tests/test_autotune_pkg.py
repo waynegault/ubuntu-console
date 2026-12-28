@@ -43,9 +43,11 @@ from tools.autotune import (
     engram_off_fits,
     ctx_that_kv_affords,
     failure_label,
+    format_clock_sample,
     kv_bytes_per_element,
     measurement_verdict,
     moe_descent_next,
+    nvml_clock_sample,
     oom_remedy,
     position_drift,
     power_trend,
@@ -124,6 +126,27 @@ def test_clock_state_from_samples_edge_cases(tmp_path: Path) -> None:
     assert st is not None
     assert st.drift_pct > 10
     assert st.pct_of_max == 81
+
+
+def test_nvml_clock_sample_format_and_unavailable_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Captured Dell loaded row, 2026-12-28: NVML answered 735/2100 MHz,
+    # 75 C, throttle 0x20, 30.77 W, util.memory 67%, util.gpu 95% under a
+    # sustained decode where every nvidia-smi form hung past its timeout.
+    row = format_clock_sample(735, 2100, 75, 0x20, 30.77, 67, 95)
+    assert row == "735,2100,75,0x0000000000000020,30.77,67,95"
+    # The row round-trips through the window statistics as a loaded sample.
+    samples = tmp_path / "nvml.csv"
+    samples.write_text((row + "\n") * 4, encoding="utf-8")
+    assert clock_state_from_samples(samples) == ClockSampleStats(
+        drift_pct=0, pct_of_max=35, temp_med_c=75, sm_med_mhz=735
+    )
+    assert clock_throttle_from_samples(samples) is True
+    # NVML absent (ASUS GB10 shape): no row, CLI exit 2, caller falls back
+    # to nvidia-smi rather than judging an empty window.
+    assert nvml_clock_sample("/nonexistent/libnvidia-ml.so") is None
+    monkeypatch.setenv("TAC_NVML_LIB", "/nonexistent/libnvidia-ml.so")
+    assert cli_main(["clock-sample"]) == 2
+    assert cli_main(["clock-sample-stream", "--interval", "0.5"]) == 2
 
 
 def test_clock_throttle_from_samples(tmp_path: Path) -> None:

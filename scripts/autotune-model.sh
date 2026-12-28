@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 293
+# Module Version: 294
+#   v294 (2026-12-28): the bench clock sampler reads NVML when present.
+#     Measured on the Dell under a sustained decode: every nvidia-smi
+#     form hangs past its timeout and returns nothing (serial and
+#     concurrent polls alike), so row 12's P1 window held one idle
+#     sample and stamped INDICATIVE on an unreadable clock three runs
+#     running, while NVML answered the same fields in ~0.02 s loaded
+#     (735/2100 MHz, 75 C, 0x20).  tools.autotune clock-sample-stream
+#     is tried first; nvidia-smi remains the fallback where NVML is
+#     absent (ASUS GB10).  Floor, trend and thermal terms unchanged.
 #   v293 (2026-12-28): convert 3 single-bracket [ -z ... ] tests to [[ -z ... ]] (§18.3 6.7).
 #   v292 (2026-12-28): document unknown-arg exit 2 code (§18.3 9.7).
 #   v291 (2026-12-28): document 10 autotune helper functions directly above definitions (§18.3 9.5).
@@ -3879,9 +3888,28 @@ _bench_clock_sampler() {
     # ONE --query-gpu FLAG, NOT TWO (measured 2026-12-13): a second flag REPLACES the first, so
     # splitting the list that way silently dropped clocks.sm and temperature from every sample.
     local _q="clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active"
-    _q+=",power.draw,utilization.memory"
+    _q+=",power.draw,utilization.memory,utilization.gpu"
     [[ -n "$_out" ]] || return 0
     : > "$_out"
+    # NVML FIRST (v294): under a sustained decode on the Dell nvidia-smi
+    # hangs past every timeout and the window captures ~1 idle sample,
+    # while NVML answers the same fields in ~0.02 s loaded.  Probe once;
+    # on success exec the stream so the bench's kill reaches the sampler
+    # process itself.  TAC_CLOCK_SAMPLER=smi forces the smi loop; an
+    # unavailable NVML (ASUS GB10) falls back to it either way.
+    if [[ "${TAC_CLOCK_SAMPLER:-auto}" != "smi" ]]; then
+        local _r="${TAC_HARNESS_ORIG_REPO:-${REPO_ROOT:-${_SELF_DIR:+${_SELF_DIR}/..}}}"
+        _r="${_r:-$PWD}"
+        local _p="${TAC_PYTHON:-${_r}/.venv/bin/python3}"
+        local _interval="${AUTOTUNE_PLATEAU_INTERVAL_S:-0.5}"
+        [[ "$_p" != */* || -x "$_p" ]] || _p="python3"
+        if PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" timeout -k 2 15 "$_p" \
+            -m tools.autotune clock-sample >/dev/null 2>/dev/null; then # swallow-ok: NVML absent falls back to smi
+            exec env PYTHONPATH="${_r}${PYTHONPATH:+:${PYTHONPATH}}" "$_p" \
+                -m tools.autotune clock-sample-stream \
+                --interval "$_interval" >> "$_out" 2>/dev/null # swallow-ok: stream stderr is not sample data
+        fi
+    fi
     while :; do
         # Bound each call: one hung smi ate a whole P1 window on the Dell
         # (2026-12-28, row 12: one sample, clock terms unjudged, then VOID).

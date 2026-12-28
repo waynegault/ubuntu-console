@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -584,3 +586,131 @@ def position_drift(p1: str, p2: str) -> str:
     hi = max(a, b)
     lo = min(a, b)
     return f"{((hi - lo) / hi) * 100.0:.2f}"
+
+
+# ---------------------------------------------------------------------------
+# NVML clock sampling: the loaded window nvidia-smi cannot see on the Dell
+# ---------------------------------------------------------------------------
+# Measured 2026-12-28 on XPS15-9520 (RTX 3050 Ti, WSL2): under a sustained
+# decode every nvidia-smi form hangs past its timeout and returns nothing
+# (serial 5 s, serial 1 s and concurrent polls all captured ~1 idle sample
+# per certification window; the Windows .exe and dmon hung the same way),
+# so row 12's P1 window held one sample and the row stamped INDICATIVE on
+# "P1 SM clock unreadable" three runs running.  The same queries through
+# NVML directly answer in ~0.02 s under the same load (735/2100 MHz,
+# 75 C, 30.7 W, util.gpu 95%, util.memory 67%, throttle 0x20).  The sampler
+# therefore reads NVML when the library is present and falls back to
+# nvidia-smi where it is not (the ASUS GB10 has no NVML device); the CSV
+# schema is identical either way, with utilization.gpu as column 7.
+
+#: NVML library candidates, in order.  TAC_NVML_LIB replaces the list
+#: (the hermetic tests pin it to a nonexistent path for the fallback).
+_NVML_LIB_CANDIDATES = (
+    "/usr/lib/wsl/lib/libnvidia-ml.so.1",
+    "libnvidia-ml.so.1",
+    "libnvidia-ml.so",
+)
+
+_NVML_CLOCK_SM = 1
+_NVML_TEMP_GPU = 0
+
+
+def format_clock_sample(
+    sm_mhz: int,
+    max_sm_mhz: int,
+    temp_c: int,
+    throttle_mask: int,
+    power_w: float,
+    util_memory_pct: int,
+    util_gpu_pct: int,
+) -> str:
+    """One raw clock-sample CSV row: sm,max,temp,throttle,power,util.mem,util.gpu."""
+    return f"{sm_mhz},{max_sm_mhz},{temp_c},0x{throttle_mask:016x},{power_w:.2f},{util_memory_pct},{util_gpu_pct}"
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class NvmlClockSampler:
+    """NVML clock sampler for device 0; raises OSError when NVML is absent.
+
+    One instance per stream: NVML is initialised once, each ``sample()``
+    is a handful of driver calls, and ``close()`` shuts NVML down.  A
+    failed field read returns ``None`` for that sample rather than a
+    fabricated row -- an unreadable clock must stay unjudged, not pass.
+    """
+
+    def __init__(self, lib_path: str | None = None) -> None:
+        candidates: tuple[str, ...]
+        if lib_path is not None:
+            candidates = (lib_path,)
+        elif os.environ.get("TAC_NVML_LIB"):
+            candidates = (os.environ["TAC_NVML_LIB"],)
+        else:
+            candidates = _NVML_LIB_CANDIDATES
+        self._lib: ctypes.CDLL | None = None
+        last_error: OSError | None = None
+        for candidate in candidates:
+            try:
+                self._lib = ctypes.CDLL(candidate)
+                break
+            except OSError as exc:
+                last_error = exc
+        if self._lib is None:
+            raise OSError(f"NVML library unavailable: {last_error}")
+        if self._lib.nvmlInit_v2() != 0:
+            raise OSError("NVML init failed")
+        handle = ctypes.c_void_p()
+        if self._lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) != 0:
+            self._lib.nvmlShutdown()
+            raise OSError("NVML device 0 unavailable")
+        self._handle = handle
+
+    def _uint(self, fn_name: str, *args: int) -> int | None:
+        assert self._lib is not None
+        value = ctypes.c_uint()
+        rc = getattr(self._lib, fn_name)(self._handle, *args, ctypes.byref(value))
+        return int(value.value) if rc == 0 else None
+
+    def sample(self) -> str | None:
+        """One CSV sample row, or ``None`` when any field is unreadable."""
+        assert self._lib is not None
+        sm = self._uint("nvmlDeviceGetClockInfo", _NVML_CLOCK_SM)
+        max_sm = self._uint("nvmlDeviceGetMaxClockInfo", _NVML_CLOCK_SM)
+        temp = self._uint("nvmlDeviceGetTemperature", _NVML_TEMP_GPU)
+        power_mw = self._uint("nvmlDeviceGetPowerUsage")
+        throttle = ctypes.c_ulonglong()
+        throttle_rc = self._lib.nvmlDeviceGetCurrentClocksThrottleReasons(self._handle, ctypes.byref(throttle))
+        util = _NvmlUtilization()
+        util_rc = self._lib.nvmlDeviceGetUtilizationRates(self._handle, ctypes.byref(util))
+        if sm is None or max_sm is None or temp is None or power_mw is None or throttle_rc != 0 or util_rc != 0:
+            return None
+        return format_clock_sample(
+            sm,
+            max_sm,
+            temp,
+            int(throttle.value),
+            power_mw / 1000.0,
+            int(util.memory),
+            int(util.gpu),
+        )
+
+    def close(self) -> None:
+        """Shut NVML down; safe to call more than once."""
+        if self._lib is not None:
+            self._lib.nvmlShutdown()
+            self._lib = None
+
+
+def nvml_clock_sample(lib_path: str | None = None) -> str | None:
+    """One NVML clock sample row, or ``None`` when NVML is unavailable."""
+    try:
+        sampler = NvmlClockSampler(lib_path)
+    except OSError:
+        logger.debug("NVML clock sample unavailable", exc_info=True)
+        return None
+    try:
+        return sampler.sample()
+    finally:
+        sampler.close()

@@ -210,6 +210,57 @@ _clock_note() {
     grep -q "Id=507;" "$REPO_ROOT/scripts/autotune-model.sh"
 }
 
+@test "policy: bench clock sampler reads the NVML stream first, smi is the fallback" {
+    # Captured Dell, 2026-12-28: under a sustained decode every nvidia-smi
+    # form hangs past its timeout (~1 idle sample per window, row 12
+    # INDICATIVE on an unreadable P1 clock), while NVML answers loaded.
+    # The sampler probes tools.autotune clock-sample and execs the stream;
+    # NVML absent (probe exit 2) falls back to the bounded smi loop.
+    local _defs="$BATS_TEST_TMPDIR/sampler.sh"
+    awk '/^_bench_clock_sampler\(\) \{/,/^}/' \
+        "$REPO_ROOT/scripts/autotune-model.sh" > "$_defs"
+    [ -s "$_defs" ]
+    local _stub="$BATS_TEST_TMPDIR/stubbin"
+    mkdir -p "$_stub"
+    cat > "$_stub/python3" <<'EOS'
+#!/usr/bin/env bash
+case "$*" in
+    *clock-sample-stream*) printf '735,2100,75,0x0000000000000020,30.77,67,95\n'; sleep 5 ;;
+    *clock-sample*) exit "${STUB_PROBE_RC:-0}" ;;
+    *) exit 2 ;;
+esac
+EOS
+    cat > "$_stub/nvidia-smi" <<'EOS'
+#!/usr/bin/env bash
+printf '1837,2100,70,0x0000000000000000,28.00,66,94\n'
+EOS
+    chmod +x "$_stub/python3" "$_stub/nvidia-smi"
+    # NVML present: the stream row lands in the sample file.
+    run env REPO_ROOT="$REPO_ROOT" TAC_PYTHON="$_stub/python3" STUB_PROBE_RC=0 \
+        OUT="$BATS_TEST_TMPDIR/nvml.csv" bash -c '
+        source "$1"
+        _bench_clock_sampler nvidia-smi "$OUT" &
+        _pid=$!
+        sleep 1
+        kill "$_pid" 2>/dev/null
+        wait "$_pid" 2>/dev/null
+        cat "$OUT"
+    ' _ "$_defs"
+    [[ "$output" == *"735,2100,75,0x0000000000000020,30.77,67,95"* ]]
+    # NVML absent: the bounded smi loop is the fallback, same schema.
+    run env REPO_ROOT="$REPO_ROOT" TAC_PYTHON="$_stub/python3" STUB_PROBE_RC=2 \
+        OUT="$BATS_TEST_TMPDIR/smi.csv" SMI="$_stub/nvidia-smi" bash -c '
+        source "$1"
+        _bench_clock_sampler "$SMI" "$OUT" &
+        _pid=$!
+        sleep 1
+        kill "$_pid" 2>/dev/null
+        wait "$_pid" 2>/dev/null
+        cat "$OUT"
+    ' _ "$_defs"
+    [[ "$output" == *"1837,2100,70,0x0000000000000000,28.00,66,94"* ]]
+}
+
 @test "policy: p2 contention load excludes the row own decode threads" {
     # Captured Dell row 5, 2026-12-28: ngl 24, threads 6, p2 load 6.70/12
     # stamped indicative for measuring itself. Foreign load is 0.70;

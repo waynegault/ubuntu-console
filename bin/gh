@@ -33,9 +33,25 @@
 #   * A bridge cache present but unusable (mode != 600, or carrying no token) is
 #     REPORTED on stderr before gh runs.  An anomaly is never silent.
 #   * The token is never printed and never written anywhere.
+#   * A caller whose PATH lacks the real gh's directory still reaches it:
+#     bare non-interactive SSH on the Dell carries ~/.local/bin but not
+#     /home/linuxbrew/.linuxbrew/bin (measured 2026-12-28: `gh --version`
+#     and the git credential helper both exited 127), so after the PATH
+#     search the shim checks the known install locations below.
+#     TAC_GH_FALLBACK_DIRS (colon-separated, may be empty) replaces that
+#     list -- the hermetic tests pin it empty or to a fixture so a test
+#     can never reach the box's real gh and its live credential.
+#   * `gh auth status` with a token in the environment is limited to the
+#     active account (--active inserted, named on stderr): the plain form
+#     enumerates stored accounts through the Secret Service, which on the
+#     Dell tries to unlock the locked Default keyring and hangs with no
+#     prompter in a bare SSH session (measured 2026-12-28: plain form
+#     timed out at 60 s, --active answered in 0.6 s).  That enumeration is
+#     the very keyring contact this shim exists to avoid.
+#     TAC_GH_AUTH_STATUS_ALL=1 restores the plain form.
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 1
+# Module Version: 2
 set -euo pipefail
 
 # ── The real gh: the first PATH entry that is not this file ──────────────────
@@ -62,7 +78,29 @@ do
 done < <(printf '%s\n' "${PATH//:/$'\n'}")
 if [[ -z "$_gh_real" ]]
 then
-    printf 'gh: %s is the only gh on PATH — refusing to exec itself\n' "$_gh_self" >&2
+    _gh_fallback="${TAC_GH_FALLBACK_DIRS-/home/linuxbrew/.linuxbrew/bin:${HOME:-}/.linuxbrew/bin:/opt/homebrew/bin}"
+    while IFS= read -r _gh_dir
+    do
+        if [[ -z "$_gh_dir" ]]
+        then
+            continue
+        fi
+        if [[ ! -x "$_gh_dir/gh" ]]
+        then
+            continue
+        fi
+        if [[ "$(readlink -f -- "$_gh_dir/gh")" == "$_gh_self" ]]
+        then
+            continue
+        fi
+        _gh_real="$_gh_dir/gh"
+        break
+    done < <(printf '%s\n' "${_gh_fallback//:/$'\n'}")
+    unset _gh_fallback
+fi
+if [[ -z "$_gh_real" ]]
+then
+    printf 'gh: %s is the only gh on PATH or in the known install locations — refusing to exec itself\n' "$_gh_self" >&2
     # 127 is the shell's own "command not found": there is genuinely no gh to run.
     exit 127
 fi
@@ -102,6 +140,30 @@ then
             fi
         fi
     fi
+fi
+
+# -- auth status: never enumerate stored accounts when a token is present --
+if [[ "${TAC_GH_AUTH_STATUS_ALL:-}" != "1" && $# -ge 2 && "$1" == "auth" && "$2" == "status" ]] \
+    && [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]
+then
+    _gh_active=0
+    for _gh_arg in "$@"
+    do
+        case "$_gh_arg" in
+            --active|--active=*|-a) _gh_active=1 ;;
+            *) ;;
+        esac
+    done
+    unset _gh_arg
+    if [[ "$_gh_active" == "0" ]]
+    then
+        printf '%s%s%s\n' 'gh: auth status limited to the active account (token present; ' \
+            'enumerating stored accounts would unlock the keyring) -- ' \
+            'TAC_GH_AUTH_STATUS_ALL=1 for all accounts' >&2
+        shift 2
+        exec "$_gh_real" auth status --active "$@"
+    fi
+    unset _gh_active
 fi
 
 exec "$_gh_real" "$@"

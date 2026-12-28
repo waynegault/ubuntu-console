@@ -147,8 +147,11 @@ run_shim() {
     # `run -127` declares the expectation: bats warns (BW01) that a bare 127
     # normally means the test's OWN command was not found, and here it is the
     # shim's answer — "there is no gh to run" — that is under test.
+    # TAC_GH_FALLBACK_DIRS pinned empty: the shim otherwise checks the known
+    # install locations (linuxbrew), which on this box hold the REAL gh --
+    # the exact live-credential leak this case exists to prevent.
     run -127 env -u GH_TOKEN -u GITHUB_TOKEN PATH="$SHIM_DIR:$NOGH_DIR" SEEN="$SEEN" \
-        "$SHIM_DIR/gh" auth token
+        TAC_GH_FALLBACK_DIRS= "$SHIM_DIR/gh" auth token
     [ "$status" -eq 127 ]
     [[ "$output" == *"refusing to exec itself"* ]]
 
@@ -158,6 +161,48 @@ run_shim() {
     [[ "$output" != *"gho_"* ]]
     [[ "$output" != *"ghp_"* ]]
     [[ "$output" != *"github_pat_"* ]]
+}
+
+@test "gh shim: finds the real gh in a known install location when PATH lacks it" {
+    # Bare non-interactive SSH on the Dell: PATH carries ~/.local/bin (the
+    # shim) but not /home/linuxbrew/.linuxbrew/bin (the real gh), measured
+    # 2026-12-28 -- `gh --version` and the git credential helper exited 127.
+    # The fixture stands in for linuxbrew via TAC_GH_FALLBACK_DIRS; it is
+    # deliberately NOT on PATH.
+    printf 'export GH_TOKEN=bridged-token-abc\n' > "$CACHE_DIR/tac_win_api_keys"
+    chmod 600 "$CACHE_DIR/tac_win_api_keys"
+    run env -u GH_TOKEN -u GITHUB_TOKEN PATH="$SHIM_DIR:$NOGH_DIR" \
+        TAC_CACHE_DIR="$CACHE_DIR" TAC_GH_FALLBACK_DIRS="$REAL_DIR" \
+        SEEN="$SEEN" "$SHIM_DIR/gh" auth token --hostname github.com
+    [ "$status" -eq 0 ]
+    [ "$(cat "$SEEN")" = "bridged-token-abc" ]
+    [[ "$output" == *"argv: auth token --hostname github.com"* ]]
+}
+
+@test "gh shim: auth status with a token is limited to the active account" {
+    # Plain `gh auth status` enumerates stored accounts through the Secret
+    # Service; on the Dell that tries to unlock the locked Default keyring
+    # and hangs with no prompter in bare SSH (measured 2026-12-28: 60 s
+    # timeout plain, 0.6 s with --active).  The shim inserts --active and
+    # names it on stderr; TAC_GH_AUTH_STATUS_ALL=1 restores the plain form.
+    printf 'export GH_TOKEN=bridged-token-abc\n' > "$CACHE_DIR/tac_win_api_keys"
+    chmod 600 "$CACHE_DIR/tac_win_api_keys"
+    run_shim auth status --hostname github.com
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"argv: auth status --active --hostname github.com"* ]]
+    [[ "$output" == *"limited to the active account"* ]]
+    run env -u GH_TOKEN -u GITHUB_TOKEN PATH="$TEST_PATH" TAC_CACHE_DIR="$CACHE_DIR" \
+        TAC_GH_AUTH_STATUS_ALL=1 SEEN="$SEEN" "$SHIM_DIR/gh" auth status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"argv: auth status"* ]]
+    [[ "$output" != *"--active"* ]]
+}
+
+@test "gh shim: auth status without any token is passed through unchanged" {
+    run_shim auth status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"argv: auth status"* ]]
+    [[ "$output" != *"--active"* ]]
 }
 
 @test "gh shim: install.sh links it to ~/.local/bin/gh" {

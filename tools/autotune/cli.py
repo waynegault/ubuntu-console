@@ -26,8 +26,10 @@ from tools.autotune.clocks import (
     clock_throttle_counts_from_samples,
     clock_throttle_from_samples,
     clock_throttle_pct_from_samples,
+    NvmlClockSampler,
     clock_verdict,
     collapse_cause,
+    nvml_clock_sample,
     position_drift,
     power_trend,
     probe_regime,
@@ -122,6 +124,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_cs = sub.add_parser("clock-state", help="Compute SM drift, pct-of-max, temp median, SM median from CSV")
     p_cs.add_argument("file", nargs="?", default="", help="Sample CSV path")
+
+    sub.add_parser(
+        "clock-sample",
+        help="One NVML clock sample CSV row (exit 2 when NVML is unavailable)",
+    )
+    p_cstream = sub.add_parser(
+        "clock-sample-stream",
+        help="Stream NVML clock sample CSV rows until killed (exit 2 when NVML is unavailable)",
+    )
+    p_cstream.add_argument("--interval", default="0.5", help="Seconds between samples")
 
     p_ct = sub.add_parser("clock-throttle", help="Detect SW thermal slowdown bit 0x20 in CSV samples")
     p_ct.add_argument("file", nargs="?", default="", help="Sample CSV path")
@@ -601,6 +613,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(f"{stats.drift_pct},{stats.pct_of_max},{stats.temp_med_c},{stats.sm_med_mhz}")
         return 0
+
+    if cmd == "clock-sample":
+        row = nvml_clock_sample()
+        if row is None:
+            return 2
+        print(row)
+        return 0
+
+    if cmd == "clock-sample-stream":
+        # The bench sampler's loaded window: nvidia-smi hangs under a
+        # sustained decode on the Dell (measured 2026-12-28) while NVML
+        # answers in ~0.02 s, so the stream is one long-lived process
+        # printing flushed rows until the bench kills it.  Exit 2 with
+        # no output when NVML is absent, so the caller falls back to
+        # nvidia-smi instead of judging an empty window.
+        try:
+            sampler = NvmlClockSampler()
+        except OSError:
+            return 2
+        interval = float(args.interval) if _FLOAT_RE.match(args.interval) else 0.5
+        try:
+            while True:
+                row = sampler.sample()
+                if row is not None:
+                    print(row, flush=True)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            sampler.close()
 
     if cmd == "clock-throttle":
         hit = bool(args.file) and clock_throttle_from_samples(Path(args.file))
