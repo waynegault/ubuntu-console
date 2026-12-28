@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-28): document 2 usage exit 2 codes (§18.3 9.7).
 #   v14 (2026-12-22): set -e added to the strict options — the sweep's fallible
 #     calls are guarded (aggregate_throughput via ||, launches inside its own
 #     error-handled body), so an unexpected failure now stops the run.
@@ -69,10 +70,12 @@ while [[ $# -gt 0 ]]; do
         --max-tokens) MAX_TOKENS="${2:-256}"; shift 2 ;;
         --port) PORT="${2:-18083}"; shift 2 ;;
         --out) OUT="${2:-}"; shift 2 ;;
+        # 2 = unknown CLI argument
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
 
+# 2 = required --model argument missing
 [[ -n "$MODEL" ]] || { echo "Error: --model NUM required" >&2; exit 2; }
 
 # swallow-ok: env.sh failure is handled by the explicit error message and exit 1

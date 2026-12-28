@@ -41,7 +41,8 @@
 # Exit 2 = bad invocation / not a git repository.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-28): document 3 usage/repo exit 2 codes (§18.3 9.7).
 #   v5 (2026-12-22): every silent swallow is now classified at its site —
 #     `# swallow-ok:` markers on the five git/grep probe lines.
 #   (The marker is independent of the `--version` string below, which prints a
@@ -67,14 +68,15 @@ while [[ $# -gt 0 ]]; do
         --worktree) mode="worktree"; shift ;;
         --base)     base="${2:?--base needs a git ref}"; shift 2 ;;
         --repo)     repo="${2:?--repo needs a path}";    shift 2 ;;
+        # 2 = unknown CLI argument
         *) echo "check-module-versions: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
 
-cd "$repo" || exit 2
+cd "$repo" || exit 2  # 2 = target repo directory inaccessible
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
     echo "check-module-versions: not a git repository — nothing to check" >&2
-    exit 2
+    exit 2  # 2 = target path is not a git repository
 fi
 
 if [[ "$mode" == "staged" ]]; then

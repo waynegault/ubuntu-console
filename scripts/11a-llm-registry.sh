@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 36
+# Module Version: 37
+#   v37 (2026-12-28): document 5 registry-lock refusal return 3 codes (§18.3 9.7).
 #   v36 (2026-12-28): document __llm_registry_row_for_file() directly above definition (§18.3 9.5).
 #   v35 (2026-12-27): fix orphan and short swallow-ok markers on serving identity lookup.
 #   v34 (2026-12-26): __renumber_registry_locked checks its final mv
@@ -158,6 +159,7 @@ function __llm_registry_lock_acquire() {
     local _wait="${LLM_REGISTRY_LOCK_WAIT_SECONDS:-30}"
     if [[ -z "$_reg" ]]; then
         __llm_registry_lock_refuse "REFUSING registry write — no registry path is set"
+        # 3 = registry lock refused (missing path, nested lock, missing flock, or busy)
         return 3
     fi
     if (( __LLM_REGISTRY_LOCK_DEPTH > 0 )); then
@@ -167,17 +169,20 @@ function __llm_registry_lock_acquire() {
         fi
         __llm_registry_lock_refuse \
             "REFUSING nested registry lock on $_reg — this shell already holds ${__LLM_REGISTRY_LOCK_PATH}"
+        # 3 = registry lock refused (missing path, nested lock, missing flock, or busy)
         return 3
     fi
     [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=30
     if ! command -v flock >/dev/null 2>&1; then
         __llm_registry_lock_refuse \
             "REFUSING registry write to $_reg — flock is not available to serialise writers"
+        # 3 = registry lock refused (missing path, nested lock, missing flock, or busy)
         return 3
     fi
     local _fd=""
     if ! exec {_fd}>>"${_reg}.lock"; then
         __llm_registry_lock_refuse "REFUSING registry write to $_reg — cannot open lock file ${_reg}.lock"
+        # 3 = registry lock refused (missing path, nested lock, missing flock, or busy)
         return 3
     fi
     if ! flock -x -w "$_wait" "$_fd"; then
@@ -185,6 +190,7 @@ function __llm_registry_lock_acquire() {
         { exec {_fd}>&-; } 2>/dev/null || true
         __llm_registry_lock_refuse \
             "REFUSING registry write to $_reg — another writer held ${_reg}.lock for over ${_wait}s"
+        # 3 = registry lock refused (missing path, nested lock, missing flock, or busy)
         return 3
     fi
     __LLM_REGISTRY_LOCK_FD="$_fd"

@@ -24,7 +24,8 @@
 #        tools/install-shellcheck.sh --print-asset # the asset this host resolves
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-28): document unknown-option exit 2 code (§18.3 9.7).
 #   v6 (2026-12-22): the --version probe swallow is classified at its site (`# swallow-ok:`).
 #   v5 (2026-10-28): aarch64 support.  The asset name and sha256 were x86_64-only,
 #   so the installer could not run on an arm64 box at all.  Both architectures'
@@ -79,6 +80,7 @@ prefix="/usr/local/bin"
 while getopts ":p:" _opt; do
     case "$_opt" in
         p) prefix="$OPTARG" ;;
+        # 2 = unknown CLI option
         *) echo "install-shellcheck: unknown option -${OPTARG:-}" >&2; exit 2 ;;
     esac
 done

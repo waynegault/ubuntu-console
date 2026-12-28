@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11f-llm-runtime ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 22
+# Module Version: 23
+#   v23 (2026-12-28): document 2 invalid-usage return 2 codes (§18.3 9.7).
 #   v22 (2026-12-28): document serve() directly above definition (§18.3 9.5).
 #   v21 (2026-12-23): serve guards a missing flag value — `serve --ctx-size`
 #     with nothing after it used to fail the shift 2 and loop forever; it now
@@ -49,7 +50,8 @@ function serve() {
                     printf '%s\n' "${C_Error}[Missing value: '$1' needs an argument]${C_Reset}"
                     printf '%s\n' \
                         "  ${C_Dim}Usage: serve [MODEL_NUM] [--ctx-size N] [--idle-timeout S]${C_Reset}"
-                    return 2
+                    # 2 = invalid serve CLI option or argument
+                return 2
                 fi
                 if [[ "$1" == --ctx-size || "$1" == --ctx ]]
                 then
@@ -67,6 +69,7 @@ function serve() {
             -*)
                 printf '%s\n' "${C_Error}[Unknown option: '$1']${C_Reset}"
                 printf '%s\n' "  ${C_Dim}Usage: serve [MODEL_NUM] [--ctx-size N] [--idle-timeout S]${C_Reset}"
+                # 2 = invalid serve CLI option or argument
                 return 2
                 ;;
             *)

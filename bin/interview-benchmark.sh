@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-28): document usage return 2 code (§18.3 9.7).
 #   v3 (2026-12-28): document main() directly above definition (§18.3 9.5).
 #   v2 (2026-12-22): the port-probe swallow is classified (`# swallow-ok:`), and the
 #     script runs `set -euo pipefail` — every command that can legitimately fail was
@@ -41,7 +42,7 @@ main() {
     local n="${1:-}"
     if [[ ! "$n" =~ ^[0-9]+$ ]]; then
         echo "usage: $(basename "$0") <model-number>" >&2
-        return 2
+        return 2  # 2 = missing model-number argument
     fi
 
     echo "[interview] starting model #$n through the supported launcher ..."

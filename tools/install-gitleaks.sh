@@ -15,7 +15,8 @@
 #        tools/install-gitleaks.sh --print-asset # the asset this host resolves
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-28): document unknown-option exit 2 code (§18.3 9.7).
 #   v2 (2026-10-28): aarch64 support.  Upstream publishes linux_arm64 as well as
 #   linux_x64; both sha256 values are pinned from the release's own checksums.txt,
 #   and an unsupported host is refused before any download.
@@ -65,6 +66,7 @@ prefix="/usr/local/bin"
 while getopts ":p:" _opt; do
     case "$_opt" in
         p) prefix="$OPTARG" ;;
+        # 2 = unknown CLI option
         *) echo "install-gitleaks: unknown option -${OPTARG:-}" >&2; exit 2 ;;
     esac
 done

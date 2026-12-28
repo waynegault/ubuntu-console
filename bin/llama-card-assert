@@ -41,17 +41,17 @@ case "${_declared,,}" in
     none|cpu)         _want=none ;;
     "")
         _say "no card declared (usage: llama-card-assert <cuda|xe|none> <binary> [lane])"
-        exit 2
+        exit 2  # 2 = missing card argument
         ;;
     *)
         _say "unknown declared card '${_declared}' (want cuda|xe|none)"
-        exit 2
+        exit 2  # 2 = unknown card argument
         ;;
 esac
 
 if [[ -z "$_bin" ]]; then
     _say "no binary named (usage: llama-card-assert <cuda|xe|none> <binary> [lane])"
-    exit 2
+    exit 2  # 2 = missing binary argument
 fi
 
 case "$_want" in

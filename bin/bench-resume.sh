@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-28): document return 3 lock-unavailable codes (§18.3 9.7).
 #   v6 (2026-12-23): profile-source comment is plain prose, not a swallow marker.
 #   v5 (2026-12-23): shellcheck source directive (lint gate).
 #   v4 (2026-12-23): P1 locking.  --plan/--run/--clear serialise on a
@@ -66,7 +67,7 @@ acquire_plan_lock() {
     mkdir -p "$(dirname "$PLAN")" || return 1
     if ! command -v flock >/dev/null 2>&1; then
         printf 'ERROR: flock is unavailable — refusing to touch the bench plan unlocked\n' >&2
-        return 3
+        return 3  # 3 = flock unavailable
     fi
     if ! exec {PLAN_LOCK_FD}>>"${PLAN}.lock"; then
         printf 'ERROR: cannot open plan lock %s.lock\n' "$PLAN" >&2
@@ -75,7 +76,7 @@ acquire_plan_lock() {
     if ! flock -n "$PLAN_LOCK_FD"; then
         printf 'ERROR: another bench-resume holds %s.lock — refusing (a sweep or plan write is in flight)\n' \
             "$PLAN" >&2
-        return 3
+        return 3  # 3 = plan lock busy/held by another bench-resume
     fi
     return 0
 }

@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 253
+# Module Version: 254
+#   v254 (2026-12-28): document 23 non-0/1 exit/return codes (§18.3 9.7).
 #   v253 (2026-12-28): the EVAL and CONTRACT cells name the code that dominates them.
 #     Measured the same day: `model list` showed "0% 0/13 (13 inv)" for three rows whose
 #     thirteen invalids were three different defects — Qwen4-9B answered in prose with no
@@ -2803,7 +2804,7 @@ function __model_scan() {
     if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
         __tac_info "Registry" \
             "[REFUSING model scan — registry lock helper (11a) is not loaded]" "$C_Error"
-        return 3
+        return 3  # 3 = registry lock helper not loaded
     fi
     # The whole scan under the lock: it reads the old registry throughout
     # the walk (prev-row carry), moves shard/archive files, then mv's,
@@ -2825,6 +2826,7 @@ function __model_scan_locked() {
             # Hashing a pack reads all of it (33 GiB for the known one), so it
             # is opt-in; a plain scan records the known/carried hash instead.
             --hash-basalt) _scan_hash_basalt=1; shift ;;
+            # 2 = unknown model scan option
             *) __tac_info "Usage" "[model scan [--dry-run] [--hash-basalt]]" "$C_Error"; return 2 ;;
         esac
     done
@@ -4119,7 +4121,7 @@ function __model_list() {
                 __tac_info "Error" \
                     "[unknown model list argument: '$_list_arg' (want --json or --plain)]" \
                     "$C_Error"
-                return 2
+                return 2  # 2 = invalid model list argument
                 ;;
         esac
     done
@@ -4886,7 +4888,7 @@ function __model_use_configure_params() {
         if [[ ! "$ctx" =~ ^[0-9]+$ ]]
         then
             echo "Error: No context for model: the models.conf row has no autotuned ctx and no --ctx-size was given. Run 'model autotune N' or pass --ctx-size (AUTOTUNE-002)." >&2
-            return 21
+            return 21  # 21 = models.conf row has no valid context size
         fi
     fi
     # swallow-ok: an empty resolver skips the GPU-layer fallback block below, which is where the smi command is used
@@ -8081,14 +8083,14 @@ function __model_delete() {
                 # An unknown flag must not become the target: `model delete
                 # --bogus 3` used to silently delete row 3 (P1 UX guard).
                 __tac_info "Error" "[unknown model delete option: '$1']" "$C_Error"
-                return 2
+                return 2  # 2 = unknown model delete option
                 ;;
             *)
                 if [[ -n "$target" ]]
                 then
                     __tac_info "Error" \
                         "[model delete takes one number: '$target' and '$1']" "$C_Error"
-                    return 2
+                    return 2  # 2 = too many model delete arguments
                 fi
                 target="$1"
                 ;;
@@ -8590,14 +8592,14 @@ function __model_archive() {
                 # An unknown flag must not become the target: `model archive
                 # --bogus 3` used to silently archive row 3 (P1 UX guard).
                 __tac_info "Error" "[unknown model archive option: '$1']" "$C_Error"
-                return 2
+                return 2  # 2 = unknown model archive option
                 ;;
             *)
                 if [[ -n "$target" ]]
                 then
                     __tac_info "Error" \
                         "[model archive takes one number: '$target' and '$1']" "$C_Error"
-                    return 2
+                    return 2  # 2 = too many model archive arguments
                 fi
                 target="$1"
                 ;;
@@ -8719,7 +8721,7 @@ function __model_register_trained() {
                 then
                     __tac_info "Error" \
                         "[register-trained $_arg needs a value]" "$C_Error"
-                    return 2
+                    return 2  # 2 = missing option value
                 fi
                 case "$_arg" in
                     --benchmark)  benchmark="$2" ;;
@@ -8734,7 +8736,7 @@ function __model_register_trained() {
                 # An unknown flag must not become the target file.
                 __tac_info "Error" \
                     "[unknown register-trained option: '$_arg']" "$C_Error"
-                return 2
+                return 2  # 2 = unknown register-trained option
                 ;;
             *)
                 if [[ -n "$target" ]]
@@ -8742,7 +8744,7 @@ function __model_register_trained() {
                     __tac_info "Error" \
                         "[register-trained takes one file: '$target' and '$_arg']" \
                         "$C_Error"
-                    return 2
+                    return 2  # 2 = too many register-trained arguments
                 fi
                 target="$_arg"; shift ;;
         esac
@@ -8848,7 +8850,7 @@ function __model_no_arg_guard() {
     fi
     __tac_info "Error" "[model $_arm takes no arguments: $*]" "$C_Error"
     echo "Usage: $_usage"
-    return 2
+    return 2  # 2 = invalid CLI usage
 }
 
 # __model_edit_distance <a> <b> — Levenshtein distance between two words,
@@ -9095,7 +9097,7 @@ function model() {
             local _guard_rc=0
             __model_no_arg_guard stop "model stop" "$@" || _guard_rc=$?
             if (( _guard_rc == 1 )); then return 0; fi
-            if (( _guard_rc != 0 )); then return 2; fi
+            if (( _guard_rc != 0 )); then return 2; fi  # 2 = usage error from guard
             __model_stop
             ;;
 
@@ -9107,7 +9109,7 @@ function model() {
             local _guard_rc=0
             __model_no_arg_guard lanes "model lanes" "$@" || _guard_rc=$?
             if (( _guard_rc == 1 )); then return 0; fi
-            if (( _guard_rc != 0 )); then return 2; fi
+            if (( _guard_rc != 0 )); then return 2; fi  # 2 = usage error from guard
             # SWITCH-CONSOLE-METRICS-001: the lane-health surface for the two
             # Prometheus counters the resident lanes now expose.  Lives in the
             # telemetry module because it reads the endpoint, not the registry.
@@ -9122,7 +9124,7 @@ function model() {
             local _guard_rc=0
             __model_no_arg_guard recommend "model recommend" "$@" || _guard_rc=$?
             if (( _guard_rc == 1 )); then return 0; fi
-            if (( _guard_rc != 0 )); then return 2; fi
+            if (( _guard_rc != 0 )); then return 2; fi  # 2 = usage error from guard
             __model_recommend
             ;;
 
@@ -9377,6 +9379,7 @@ function model() {
                     __tac_info "Autotune All" "[Complete — all untuned models processed]" "$C_Success"
                 elif (( _at_rc == 3 ))
                 then
+                    # Report adapter-halt exit 3 from autotune-rows to operator.
                     __tac_info "Autotune All" "[STOPPED for the adapter (exit 3) — see the HALTED line above; restart WSL before re-running the printed resume command]" "$C_Error"
                     return 3  # 3 = stopped for adapter / exhausted cycle budget
                 elif (( _at_rc == 4 ))
@@ -9485,7 +9488,7 @@ function model() {
             local _guard_rc=0
             __model_no_arg_guard bench-latest "model bench-latest" "$@" || _guard_rc=$?
             if (( _guard_rc == 1 )); then return 0; fi
-            if (( _guard_rc != 0 )); then return 2; fi
+            if (( _guard_rc != 0 )); then return 2; fi  # 2 = usage error from guard
             __model_bench_latest
             ;;
 
@@ -9497,7 +9500,7 @@ function model() {
             local _guard_rc=0
             __model_no_arg_guard bench-trend "model bench-trend" "$@" || _guard_rc=$?
             if (( _guard_rc == 1 )); then return 0; fi
-            if (( _guard_rc != 0 )); then return 2; fi
+            if (( _guard_rc != 0 )); then return 2; fi  # 2 = usage error from guard
             __model_bench_trend
             ;;
 
@@ -9521,7 +9524,7 @@ function model() {
             local _guard_rc=0
             __model_no_arg_guard "$action" "model $action" "$@" || _guard_rc=$?
             if (( _guard_rc == 1 )); then return 0; fi
-            if (( _guard_rc != 0 )); then return 2; fi
+            if (( _guard_rc != 0 )); then return 2; fi  # 2 = usage error from guard
             __model_token_plan_quota
             ;;
 
@@ -9543,7 +9546,7 @@ function model() {
                 __tac_info "Error" "[unknown model subcommand: '$action']" "$C_Error"
             fi
             __model_usage
-            return 2
+            return 2  # 2 = unknown model subcommand
             ;;
     esac
 }
@@ -10350,11 +10353,11 @@ function __model_token_plan_quota() {
 
     elif [[ "$http_code" == "401" ]]; then
         __tac_info "Token Plan" "Invalid API key — check BAILIAN_TOKEN_PLAN_API_KEY env var" "$C_Error"
-        return 2
+        return 2  # 2 = unauthorized API key
 
     elif [[ "$http_code" == "000" || -z "$http_code" ]]; then
         __tac_info "Token Plan" "Endpoint unreachable (network/VPN?)" "$C_Error"
-        return 2
+        return 2  # 2 = endpoint unreachable
 
     else
         # Surface WHY.  The body carries the provider's own reason, and throwing
@@ -10379,7 +10382,7 @@ function __model_token_plan_quota() {
         else
             __tac_info "Token Plan" "HTTP ${http_code} — unexpected response (no error detail in the body)" "$C_Warning"
         fi
-        return 2
+        return 2  # 2 = non-200 token-plan API response
     fi
 }
 

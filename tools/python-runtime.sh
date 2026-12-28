@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-28): document 2 missing-python return 127 codes (§18.3 9.7).
 #   v4 (2026-10-22): a LINKED WORKTREE resolves the PRIMARY checkout's venv.  The
 #   pre-push hook materialises HEAD with `git worktree add` and runs the gates there;
 #   that tree has no .venv of its own, so the probe fell through to PATH, where
@@ -63,7 +64,8 @@ _tac_python_path() {
         fi
         printf 'python-runtime: TAC_PYTHON is not executable or on PATH: %s\n' \
             "$TAC_PYTHON" >&2
-        return 127
+        # 127 = configured python interpreter not found/executable
+    return 127
     fi
 
     if command -v python3 >/dev/null 2>&1; then
@@ -72,6 +74,7 @@ _tac_python_path() {
     fi
 
     printf '%s\n' "python-runtime: no repository venv, TAC_PYTHON, or PATH python3" >&2
+    # 127 = configured python interpreter not found/executable
     return 127
 }
 

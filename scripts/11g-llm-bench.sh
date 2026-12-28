@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 36
+# Module Version: 37
+#   v37 (2026-12-28): document 8 non-0/1 return codes (2/3/124/130/143) (§18.3 9.7).
 #   v36 (2026-12-28): the contract probe budget goes 1024 -> 4096 tokens
 #     (LLM_BENCH_CONTRACT_MAX_TOKENS).  Measured the same day: five of nineteen
 #     rows in `model list` read CONTRACT 0/6 with every probe coded `empty`,
@@ -201,7 +202,7 @@ function __bench_run_with_timeout() {
     if (( $# == 0 ))
     then
         __tac_info "Bench" "[Timeout wrapper called without a command]" "$C_Error"
-        return 2
+        return 2  # 2 = missing command argument
     fi
     if [[ ! "$timeout_s" =~ ^[0-9]+$ ]] || (( timeout_s < 1 ))
     then
@@ -309,7 +310,7 @@ function __bench_run_with_timeout() {
                 # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
                 set -m 2>/dev/null || true
             fi
-            return 124
+            return 124  # 124 = command timed out
         fi
         sleep 1
     done
@@ -338,7 +339,7 @@ function __bench_run_with_timeout() {
         # swallow-ok: enabling job control; not every context allows it and the waits below do not need it
         set -m 2>/dev/null || true
     fi
-    return 124
+    return 124  # 124 = command timed out
 }
 
 # ---------------------------------------------------------------------------
@@ -1020,8 +1021,8 @@ function __model_bench() {
         return "$_exit_code"
     }
     trap '__bench_cleanup' EXIT
-    trap '__bench_signal_rc=130; __bench_cleanup; return 130' INT
-    trap '__bench_signal_rc=143; __bench_cleanup; return 143' TERM
+    trap '__bench_signal_rc=130; __bench_cleanup; return 130' INT  # 130 = 128+SIGINT
+    trap '__bench_signal_rc=143; __bench_cleanup; return 143' TERM  # 143 = 128+SIGTERM
 
     local bench_run_id
     bench_run_id=$(date +%Y%m%d_%H%M%S)
@@ -2032,11 +2033,11 @@ PYEOF
         if [[ -z "$bench_num" ]]
         then
             __tac_info "Bench" "[Model not in the registry any more: $bench_ref]" "$C_Error"
-            return 2
+            return 2  # 2 = model missing from registry
         fi
         if ! __model_use "$bench_num"
         then
-            return 2
+            return 2  # 2 = model failed to load/start
         fi
         # --eval-only (v187): __model_use already waited for /health, and the
         # row's result is the capability eval — the burn is a TPS measurement
@@ -2048,7 +2049,7 @@ PYEOF
         esac
         if (( _row_eval_only == 0 )) && ! burn
         then
-            return 3
+            return 3  # 3 = burn throughput probe failed
         fi
         # Capability eval while THIS server is up — deliberately inside the row
         # runner: the runner's exit cleanup stops the server it launched, so an

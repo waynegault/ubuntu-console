@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 75
+# Module Version: 76
+#   v76 (2026-12-28): document 4 registry-lock-unloaded return 3 codes (§18.3 9.7).
 #   v75 (2026-12-28): document norm_backend() awk helper directly above definition (§18.3 9.5).
 #   v74 (2026-12-23): meas_state allowlist gains thermal-limited
 #     (autotune v277): a sustained SW-thermal figure is saved under
@@ -894,6 +895,7 @@ function __autotune_surrogate_next_combo() {
 function __llm_autotune_profile_save() {
     if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
         warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        # 3 = registry lock helper not loaded; refusing unlocked write
         return 3
     fi
     __llm_registry_with_lock "$LLM_REGISTRY" __llm_autotune_profile_save_locked "$@"
@@ -1278,6 +1280,7 @@ function __llm_autotune_profile_save_json() {
     [[ -r "${1:-}" && -f "$LLM_REGISTRY" ]] || return 1
     if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
         warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        # 3 = registry lock helper not loaded; refusing unlocked write
         return 3
     fi
     __llm_registry_with_lock "$LLM_REGISTRY" __llm_autotune_profile_save_json_locked "$@"
@@ -1344,6 +1347,7 @@ function __llm_autotune_mark_state() {
     [[ "${2:-}" == "unacceptable" && -n "${1:-}" && -f "$LLM_REGISTRY" ]] || return 1
     if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
         warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        # 3 = registry lock helper not loaded; refusing unlocked write
         return 3
     fi
     __llm_registry_with_lock "$LLM_REGISTRY" __llm_autotune_mark_state_locked "$@"
@@ -2026,6 +2030,7 @@ function __llm_autotune_profiles_remap_by_registry() {
     [[ -s "${1:-}" && -f "${2:-}" ]] || return 0
     if ! declare -F __llm_registry_with_lock >/dev/null 2>&1; then
         warn "autotune: REFUSING registry write — registry lock helper (11a) is not loaded"
+        # 3 = registry lock helper not loaded; refusing unlocked write
         return 3
     fi
     # The lock is on the DESTINATION registry: nested inside scan/renumber

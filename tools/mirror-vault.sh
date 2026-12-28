@@ -3,7 +3,8 @@
 # mirror-vault.sh — Sync Obsidian vault to Windows
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-28): document unknown-option exit 2 code (§18.3 9.7).
 #   v4 (2026-12-22): the findmnt swallow is classified at its site (`# swallow-ok:`).
 # @modular-section: mirror-vault
 # @depends: none (standalone; uses rsync / cp)
@@ -37,6 +38,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run|-n) DRY_RUN=1 ;;
     --delete|--prune) DELETE=1 ;;
+    # 2 = unknown CLI option
     -*) echo "Unknown option: $arg (usage: mirror-vault.sh [--dry-run] [--delete] [src] [dest])" >&2; exit 2 ;;
     *) POSITIONAL+=("$arg") ;;
   esac

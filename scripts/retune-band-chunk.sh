@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-28): document usage exit 2 code (§18.3 9.7).
 #   v16 (2026-12-26): release_suspend goes through the locked,
 #     owner-checked _tac_suspend_clear_own instead of an unlocked
 #     pid-check-then-rm, and a failed clear is named rather than
@@ -97,7 +98,7 @@ SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspen
 if [[ $# -eq 0 ]]
 then
     echo "usage: $0 <row> [row ...]" >&2
-    exit 2
+    exit 2  # 2 = missing row argument
 fi
 
 # The CUDA lane this chunk needs down.  The same unit bin/llama-watchdog.sh owns

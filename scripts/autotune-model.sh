@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 291
+# Module Version: 292
+#   v292 (2026-12-28): document unknown-arg exit 2 code (§18.3 9.7).
 #   v291 (2026-12-28): document 10 autotune helper functions directly above definitions (§18.3 9.5).
 #   v290 (2026-12-28): two more Dell doors from the same night. Row 12's P1
 #     trend wait re-measured into a floor verdict and refused, because the
@@ -1270,6 +1271,7 @@ while [[ $# -gt 0 ]]; do
         --workload) WORKLOAD="${2:-}"; shift 2 ;;
         --allow-contended) ALLOW_CONTENDED=1; shift ;;
         --refuse-contended) ALLOW_CONTENDED=0; shift ;;
+        # 2 = unknown CLI argument
         *) echo "Unknown arg: $1 (usage: autotune-model.sh MODEL_NUM [--workload chat|legal|agentic|mix] [--allow-contended|--refuse-contended])" >&2; exit 2 ;;
     esac
 done

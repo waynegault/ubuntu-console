@@ -148,7 +148,8 @@
 # not by this script; this script recovers process death / start-limit states.
 # AI: Do not add streaming, partial-offload, or auto-download logic to this script.
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 39
+# Module Version: 40
+#   v40 (2026-12-28): document HTTP 503 return 2 code (§18.3 9.7).
 #   v39 (2026-12-28): document 4 watchdog helper functions directly above definitions (§18.3 9.5).
 #   v38 (2026-12-27): remove 2 orphan swallow-ok prefixes in power-draw and lane_present helpers.
 #   v37 (2026-12-22): --help/-h prints usage, exit 0, before the lock
@@ -447,7 +448,7 @@ health() {
     code=$(printf '%s' "$body" | tail -1)
     case "$code" in
         200) return 0 ;;
-        503) return 2 ;;
+        503) return 2 ;;  # 2 = model still loading (HTTP 503)
         *)   curl -sf --max-time 5 "http://127.0.0.1:${port}/v1/models" >/dev/null 2>&1 && return 0 || return 1 ;;
     esac
 }

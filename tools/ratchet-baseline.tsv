@@ -326,13 +326,16 @@
 # real shell functions across 40 files (the remaining 17 are 14 in the
 # byte-identical nas/butler/ mirror, 2 JS functions in bin/qwen-guard-patch.sh,
 # and 1 Python main() call in scripts/10-deployment.sh).
+# 2026-12-28 (v3): 9.7 117 -> 1 TIGHTENED by hand after documenting all 116
+# real non-0/1 exit/return codes across 38 shell files (the sole remaining 1
+# is the literal usage heredoc prose in scripts/check-ctx-profile.sh:79).
 4.2.4	1
 4.2.6	1
 4.3.6	31
 6.7	105
 8.1.8	278
 9.5	17
-9.7	117
+9.7	1
 10.4	47
 10.7	282
 10.8	0

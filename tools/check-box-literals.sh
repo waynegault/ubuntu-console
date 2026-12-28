@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # check-box-literals.sh — refuse one box's own literal in code BOTH boxes run.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-28): document 2 usage/setup exit 2 codes (§18.3 9.7).
 #   v1 (2026-12-16): first cut.  AGENTS.md §1 and docs/box-sensitive-code.md §1 state the rule;
 #     nothing enforced it outside tools/box's own unit tests, so the class survived review.
 #     Measured the same day: seven shared lines carried the Dell's 18081 as LLM_SERVICE_PORT's
@@ -34,6 +35,7 @@ while (( $# ))
 do
     case "$1" in
         --root) REPO_ROOT="${2:?--root needs a directory}"; shift 2 ;;
+        # 2 = invalid CLI usage
         *) echo "usage: $0 [--root DIR]" >&2; exit 2 ;;
     esac
 done
@@ -52,7 +54,7 @@ _hosts='ProArtH7607|XPS15-9520'
 if [[ -z "$_ports" || -z "$_ids" ]]
 then
     echo "ERROR: cannot derive the box facts from config/hosts.d — refusing to pass vacuously." >&2
-    exit 2
+    exit 2  # 2 = cannot derive box facts from config/hosts.d
 fi
 
 # __allowed <path> — 0 when the path's subject IS the boxes (or is this gate itself).

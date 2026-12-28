@@ -59,7 +59,8 @@
 #
 # AI INSTRUCTION: Increment the Module Version on any change; increment VERSION
 # for significant edits.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-28): document non-0/1 exit codes 2/3/4 (§18.3 9.7).
 #   v5 (2026-12-28): document __ttr_log() and __ttr_cleanup() (§18.3 9.5).
 #   v4 (2026-11-10): the card claim flocks ${lockfile}.mutex (never unlinked) and
 #     keeps $lockfile as the PID marker.  Removing the flocked file on release let
@@ -92,6 +93,7 @@ while getopts ":p:l:L:T:k:c:V" _opt; do
         k) grace="$OPTARG" ;;
         c) clear_script="$OPTARG" ;;
         V) echo "train-timeout-runner $VERSION"; exit 0 ;;
+        # 2 = unknown CLI option
         *) echo "train-timeout-runner: unknown option -$OPTARG" >&2; exit 2 ;;
     esac
 done
@@ -105,7 +107,7 @@ lock_mutex="${lockfile}.mutex"
 
 if (( $# == 0 )); then
     echo "train-timeout-runner: no command given (see the header for usage)" >&2
-    exit 2
+    exit 2  # 2 = missing command argument
 fi
 
 # Emit a timestamped log line for the training timeout runner.
@@ -200,18 +202,19 @@ if [[ -e "$_inv_lock" ]]; then
         _inv_holder=$(tr -dc '0-9' < "$_inv_lock" 2>/dev/null || true)
         __ttr_log "ERROR" "CUDA card owned by another agent's run (investigator GPU lock, pid ${_inv_holder:-unknown}) - refusing to become a second consumer"
         echo "train-timeout-runner: CUDA card owned by another run (pid ${_inv_holder:-unknown}); not starting a second one" >&2
-        exit 4
+        exit 4  # 4 = CUDA card owned by another run
     fi
 fi
 
 # --- Claim the card -----------------------------------------------------------
 if [[ -n "$lockfile" ]]; then
     if command -v flock >/dev/null 2>&1; then
+        # 3 = cannot open lock mutex
         exec {lock_fd}>"$lock_mutex" || { __ttr_log "ERROR" "cannot open lock $lock_mutex"; exit 3; }
         if ! flock -w "${LLM_BENCH_LOCK_WAIT_SECONDS:-5}" "$lock_fd"; then
             __ttr_log "ERROR" "the card is already claimed (lock: $lockfile) - refusing to become a second tenant"
             echo "train-timeout-runner: card already claimed ($lockfile)" >&2
-            exit 3
+            exit 3  # 3 = card already claimed by another lock holder
         fi
         lock_held=1
         printf '%s\n' "$$" > "$lockfile"

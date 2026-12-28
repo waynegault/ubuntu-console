@@ -45,7 +45,8 @@
 # (lock file cleanup, model stop) from being bypassed.
 
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-28): document unknown-option exit 2 code (§18.3 9.7).
 #   v5 (2026-12-22): the cleanup-trap swallow sites are classified — every
 #       2>/dev/null / || true now carries a `# swallow-ok:` reason
 #       (check-contracts swallows).  No behaviour change.
@@ -71,7 +72,7 @@ while getopts ":p:l:V" _opt; do
         l) logfile="$OPTARG" ;;
         V) echo "bench-timeout-runner $VERSION"; exit 0 ;;
         *) echo "bench-timeout-runner: unknown option -$OPTARG" >&2
-           exit 2 ;;
+           exit 2 ;;  # 2 = unknown CLI option
     esac
 done
 shift $((OPTIND - 1))

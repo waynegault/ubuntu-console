@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 15
+# Module Version: 16
+#   v16 (2026-12-28): document exit 2 (unknown arg) and exit 3 (server failed) (§18.3 9.7).
 #   v15 (2026-12-19): heavy-job entry is class-aware — pass through only
 #     inside a measure session (legacy HEAVY_JOB_HELD=1 reads as measure);
 #     inside batch/serve it re-execs through `heavy-job --class measure`,
@@ -85,6 +86,7 @@ while [[ $# -gt 0 ]]; do
         --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
         --set) PROMPT_SET="$2"; shift 2 ;;
         --max-consecutive-errors) MAX_CONSECUTIVE_ERRORS="$2"; shift 2 ;;
+        # 2 = unknown CLI argument
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -179,6 +181,7 @@ for (( i = 0; i < ${#PROMPTS[@]}; i++ )); do
             printf '  model status --plain          # is the server up and healthy?\n' >&2
             printf '  grep -c "draft acceptance" %s   # is speculative decoding enabled?\n' \
                 "${LLM_LOG_FILE:-/dev/shm/llama-server.log}" >&2
+            # 3 = ephemeral llama-server failed to start
             exit 3
         fi
         continue

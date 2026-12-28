@@ -2,7 +2,8 @@
 # ─── Module: 04-aliases ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 42
+# Module Version: 43
+#   v43 (2026-12-28): document OpenClaw-not-installed return 127 code (§18.3 9.7).
 #   v42 (2026-12-28): expand single-line for loop in cost underline (§18.3 4.2.6).
 #   v41 (2026-12-22): classified 8 silent swallows.
 #   v40 (2026-12-11): `hf download` lands at the store's `<model>/<QUANT>/` convention
@@ -240,7 +241,7 @@ function openclaw() {
     # Use cached install check (set at profile load time) — avoids forking openclaw --version
     if [[ "$__TAC_OPENCLAW_OK" != "1" ]]; then
         __tac_info "OpenClaw" "[NOT INSTALLED]" "$C_Warning"
-        return 127
+        return 127  # 127 = openclaw CLI not installed
     fi
     if [[ -t 1 ]] && [[ "$1" != "tui" && "$1" != "logs" ]]
     then

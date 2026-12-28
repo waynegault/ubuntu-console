@@ -14,7 +14,8 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 43
+# Module Version: 44
+#   v44 (2026-12-28): document 4 usage/missing-shellcheck exit 2 codes (§18.3 9.7).
 #   v43 (2026-12-28): document 5 module-graph lint helpers directly above definitions (§18.3 9.5).
 #   v42 (2026-12-28): add explicit *) default arms to 2 file-filter case blocks (§18.3 4.2.4).
 #   v41 (2026-12-22): every silent swallow is now classified at its site —
@@ -575,7 +576,8 @@ then
     then
         echo "  FAIL  shellcheck not installed - cannot run static analysis" >&2
         echo "        Install the PINNED release: sudo tools/install-shellcheck.sh" >&2
-        exit 2
+        # 2 = invalid --files usage or required shellcheck not installed
+    exit 2
     fi
     echo "=== ShellCheck (staged) ==="
     _staged_graph=0
@@ -652,13 +654,15 @@ then
     if [[ $# -eq 0 ]]
     then
         echo "usage: $0 --files <path>..." >&2
-        exit 2
+        # 2 = invalid --files usage or required shellcheck not installed
+    exit 2
     fi
     if ! command -v shellcheck >/dev/null 2>&1
     then
         echo "  FAIL  shellcheck not installed - cannot run static analysis" >&2
         echo "        Install the PINNED release: sudo tools/install-shellcheck.sh" >&2
-        exit 2
+        # 2 = invalid --files usage or required shellcheck not installed
+    exit 2
     fi
     echo "=== ShellCheck (explicit files) ==="
     _files_graph=0
@@ -759,6 +763,7 @@ if ! command -v shellcheck >/dev/null 2>&1
 then
     echo "  FAIL  shellcheck not installed - cannot run static analysis" >&2
     echo "        Install the PINNED release: sudo tools/install-shellcheck.sh" >&2
+    # 2 = invalid --files usage or required shellcheck not installed
     exit 2
 fi
 

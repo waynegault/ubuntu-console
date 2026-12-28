@@ -27,7 +27,8 @@
 #        tools/install-bats.sh -p "$HOME/.local"  # install under a user prefix
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 1
+# Module Version: 2
+#   v2 (2026-12-28): document unknown-option exit 2 code (§18.3 9.7).
 #   v1 (2026-10-04): first cut — pinned bats-core v1.11.1, entry-point content
 #   hash verified, idempotent skip when the pin is already at the target prefix.
 VERSION="1.0"
@@ -50,6 +51,7 @@ while getopts ":p:" _opt
 do
     case "$_opt" in
         p) prefix="$OPTARG" ;;
+        # 2 = unknown CLI option
         *) echo "install-bats: unknown option -${OPTARG:-}" >&2; exit 2 ;;
     esac
 done

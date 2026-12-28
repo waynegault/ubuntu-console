@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-28): document 2 active-lock exit 2 codes (§18.3 9.7).
 #   v8 (2026-12-16): the production port comes from the box profile and an empty one is skipped,
 #     so the reaper no longer protects the other box's lane (it carried `:-18081`, the XPS's).
 #   v7 (2026-12-13): classify all 40 probe/read-only error suppressions with explicit
@@ -83,7 +84,7 @@ if (( AUTOTUNE_ACTIVE == 1 )) && [[ "${CLEAN_ORPHANS_IGNORE_ACTIVE_AUTOTUNE:-0}"
     echo "[clean-orphans] Active autotune detected (owner PID=$AUTOTUNE_OWNER_PID, lock=$AUTOTUNE_LOCK_FILE)."
     echo "[clean-orphans] Refusing cleanup to avoid killing a live run."
     echo "[clean-orphans] If this is definitely stale, rerun with CLEAN_ORPHANS_IGNORE_ACTIVE_AUTOTUNE=1."
-    exit 2
+    exit 2  # 2 = active lock refuses cleanup without --force
 fi
 
 # Safety guard 2: do not reap (or delete the lock/PID of) a live bench. The
@@ -112,7 +113,7 @@ if (( BENCH_ACTIVE == 1 )) && [[ "${CLEAN_ORPHANS_IGNORE_ACTIVE_BENCH:-0}" != "1
     echo "[clean-orphans] Active bench detected (lock/PID owner alive, lock=$BENCH_LOCK_FILE)."
     echo "[clean-orphans] Refusing cleanup to avoid killing a live run."
     echo "[clean-orphans] If this is definitely stale, rerun with CLEAN_ORPHANS_IGNORE_ACTIVE_BENCH=1."
-    exit 2
+    exit 2  # 2 = active lock refuses cleanup without --force
 fi
 
 # Gather orphan processes

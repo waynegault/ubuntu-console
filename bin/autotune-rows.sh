@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 64
+# Module Version: 65
+#   v65 (2026-12-28): document trap exit 130 code (§18.3 9.7).
 #   v64 (2026-12-27): fix swallow-ok marker quality (2 orphan, 2 short) in restart/ledger helpers.
 #   v63 (2026-12-27): replace non-ASCII glyphs on executable chunk-plan
 #     echo line with plain ASCII so tools/lint.sh reports zero warnings.
@@ -790,7 +791,7 @@ trap '_autotune_exit_prologue' EXIT
 # with no verdict).  Say it, then exit through the EXIT trap so the hold is still released.
 trap '{ echo "=== WRAPPER KILLED by a signal — the rows were NOT measured to a verdict" \
             | _log_tee
-        exit 130; }' TERM INT
+        exit 130; }' TERM INT  # 130 = interrupted by TERM/INT
 if ! _autotune_wait_ci_idle
 then
     echo "=== ABORT: CI is in flight on this box (rc=7) — NOT launching the batch; a row taken" \

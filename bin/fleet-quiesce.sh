@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-28): document return 2 fail-closed UNKNOWN codes (§18.3 9.7).
 #   v7 (2026-12-28): add explicit *) default arms to _rc and MODE cases (§18.3 4.2.4).
 #   v6 (2026-12-22): `set -euo pipefail`.  Every command that can legitimately
 #       fail was already guarded (`|| _rc=$?`, `if`, `case`); the probe's own
@@ -99,7 +100,7 @@ read_active() {
     _json=$(timeout "$PROBE_TIMEOUT" bash -c "$STATUS_CMD" 2>/dev/null) || _rc=$?
     if [[ "${_rc:-0}" -ne 0 || -z "$_json" ]]; then
         printf 'UNKNOWN: the status probe failed (rc=%s) — not a clear\n' "${_rc:-0}"
-        return 2
+        return 2  # 2 = status probe failed (UNKNOWN)
     fi
     # Parsed in python: the shape is the gateway's, and a shell match on a JSON
     # object silently reads a missing key as zero — the exact false-clear this
@@ -132,7 +133,7 @@ sys.exit(0)
 ')
     _rc=$?
     printf '%s\n' "${_out:-UNKNOWN: the status probe produced no reading — not a clear}"
-    [[ -n "$_out" ]] || return 2
+    [[ -n "$_out" ]] || return 2  # 2 = empty status probe output (UNKNOWN)
     return "$_rc"
 }
 
@@ -154,6 +155,7 @@ drain() {
         (( QUIET )) || printf 'fleet gate: %s\n' "$_last"
         case "$_rc" in
             0) (( QUIET )) || printf 'fleet gate: CLEAR after %ss — safe to reset\n' "$(( SECONDS - _start ))"; return 0 ;;
+            # 2 = status probe returned UNKNOWN (caller fails closed)
             2) (( QUIET )) || printf 'fleet gate: UNKNOWN — the caller fails closed\n'; return 2 ;;
             *) : ;;
         esac

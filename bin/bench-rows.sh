@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 27
+# Module Version: 28
+#   v28 (2026-12-28): document usage exit 2 code (§18.3 9.7).
 #   v27 (2026-12-26): a busy/unopenable resume-plan flock SKIPS the
 #     plan write/clear by name instead of proceeding unlocked.  v26
 #     waited 5s, swallowed the timeout, and wrote/cleared anyway —
@@ -169,7 +170,7 @@ mkdir -p "$LOGDIR"
 
 if (( $# == 0 )); then
     echo "usage: $(basename "$0") [--eval-only|--no-eval] <row> [<row> ...]" >&2
-    exit 2
+    exit 2  # 2 = invalid CLI usage
 fi
 
 # Survive a restart: the plan is the gate bench-resume.sh --run claims after a boot.

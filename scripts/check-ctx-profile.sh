@@ -37,7 +37,8 @@
 #      registry, or a usage error
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-28): document 10 usage/prerequisite exit 2 codes (§18.3 9.7).
 #   v6 (2026-12-28): document usage() directly above definition (§18.3 9.5).
 #   v5 (2026-12-28): add explicit *) default arm to verdict counter case (§18.3 4.2.4).
 #   v4 (2026-12-22): set -e added to the strict options — every fallible command
@@ -60,11 +61,13 @@ _repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=01-constants.sh
 if ! source "$_repo_root/scripts/01-constants.sh"; then
     echo "ERROR: cannot load scripts/01-constants.sh" >&2
+    # 2 = usage error or missing prerequisite/registry data
     exit 2
 fi
 # shellcheck source=11b-llm-autotune.sh
 if ! source "$_repo_root/scripts/11b-llm-autotune.sh"; then
     echo "ERROR: cannot load scripts/11b-llm-autotune.sh" >&2
+    # 2 = usage error or missing prerequisite/registry data
     exit 2
 fi
 
@@ -88,7 +91,8 @@ while (( $# > 0 )); do
         --registry)
             if (( $# < 2 )); then
                 echo "ERROR: --registry needs a path" >&2
-                exit 2
+                # 2 = usage error or missing prerequisite/registry data
+    exit 2
             fi
             _registry="$2"
             shift 2
@@ -96,7 +100,8 @@ while (( $# > 0 )); do
         --reserve)
             if (( $# < 2 )); then
                 echo "ERROR: --reserve needs a value" >&2
-                exit 2
+                # 2 = usage error or missing prerequisite/registry data
+    exit 2
             fi
             _reserve="$2"
             shift 2
@@ -116,24 +121,28 @@ while (( $# > 0 )); do
         *)
             echo "ERROR: unknown argument '${1:-}'" >&2
             usage >&2
-            exit 2
+            # 2 = usage error or missing prerequisite/registry data
+    exit 2
             ;;
     esac
 done
 
 if ! [[ "$_reserve" =~ ^[0-9]+$ ]]; then
     echo "ERROR: reserve '$_reserve' is not a non-negative integer" >&2
+    # 2 = usage error or missing prerequisite/registry data
     exit 2
 fi
 
 if [[ ! -f "$_registry" || ! -r "$_registry" ]]; then
     echo "ERROR: registry '$_registry' is not readable" >&2
+    # 2 = usage error or missing prerequisite/registry data
     exit 2
 fi
 
 _header=""
 if ! IFS= read -r _header < "$_registry"; then
     echo "ERROR: registry '$_registry' has no header" >&2
+    # 2 = usage error or missing prerequisite/registry data
     exit 2
 fi
 
@@ -150,7 +159,8 @@ done
 for _need in name file ctx bench_avg_prompt_tokens; do
     if [[ -z "${_col[$_need]+set}" ]]; then
         echo "ERROR: registry header has no '$_need' column" >&2
-        exit 2
+        # 2 = usage error or missing prerequisite/registry data
+    exit 2
     fi
 done
 # ctx_policy is OPTIONAL for reading: a legacy 44-column header still has a
@@ -202,6 +212,7 @@ printf 'Summary: %d row(s): %d fits, %d over, %d under, %d profile-missing (rese
 
 if (( _measurable == 0 )) && (( _allow_unmeasured == 0 )); then
     echo "ERROR: no row carries a measurable input profile (bench_avg_prompt_tokens)" >&2
+    # 2 = usage error or missing prerequisite/registry data
     exit 2
 fi
 if (( _under > 0 )); then

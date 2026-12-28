@@ -6,7 +6,8 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 13
+# Module Version: 14
+#   v14 (2026-12-28): document non-0/1 cleanroom refusal return codes 5 and 7 (§18.3 9.7).
 #   v13 (2026-12-27): remove 2 orphan swallow-ok prefixes above non-swallow statements.
 #   v12 (2026-12-26): an invalid TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S
 #     falls back to 240, not the pre-v11 90, and the failure message
@@ -657,7 +658,7 @@ _tac_measurement_window_enter() {
         _tac_cleanroom_warn \
             "${_caller}: REFUSING — CI is in flight on this box (rc=7); a row beside it" \
             "would be CONTENDED.  Nothing was measured; re-run when CI is idle."
-        return 7
+        return 7  # 7 = CI job in flight
     fi
     _tac_cleanroom_enter "$_repo" "$_lane" "$_log" || _cleanroom_rc=$?
     if (( _cleanroom_rc != 0 )); then
@@ -665,11 +666,11 @@ _tac_measurement_window_enter() {
             _tac_cleanroom_warn \
                 "${_caller}: REFUSING — a CI job is IN FLIGHT on this box (rc=7); a row beside it" \
                 "would be CONTENDED.  Nothing was measured; re-run when CI is idle."
-            return 7
+            return 7  # 7 = CI job in flight
         fi
         _tac_cleanroom_warn \
             "${_caller}: REFUSING — the clean-room refused (rc=${_cleanroom_rc}); nothing was measured"
-        return 5
+        return 5  # 5 = foreign tenant or cleanroom refusal
     fi
     _TAC_WINDOW_CLEANROOM_ENTERED=1
     _baseline_out="$(_tac_gpu_wait_baseline "$_wait_s" "$_poll_s")" || _baseline_rc=$?

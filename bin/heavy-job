@@ -261,8 +261,10 @@ lock_state() {
 show_status() {
     if [[ "$CLASS" == "measure" ]] && (( CLASS_EXPLICIT )); then
         local main_state main_holder serve_state serve_holder
+        # 5 = lock state could not be read
         lock_state "$LOCK" || return 5
         main_state="$LOCK_STATE"; main_holder="$LOCK_HOLDER"
+        # 5 = serve lock state could not be read
         lock_state "$SERVE_LOCK" || return 5
         serve_state="$LOCK_STATE"; serve_holder="$LOCK_HOLDER"
         if [[ "$main_state" == "free" && "$serve_state" == "free" ]]; then
@@ -290,6 +292,7 @@ show_status() {
     fi
     local lock="$LOCK"
     [[ "$CLASS" == "serve" ]] && lock="$SERVE_LOCK"
+    # 5 = lock state could not be read
     lock_state "$lock" || return 5
     if [[ "$LOCK_STATE" == "free" ]]; then
         printf 'heavy-job: free'

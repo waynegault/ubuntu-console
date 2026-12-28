@@ -48,7 +48,8 @@
 # and the run fails if any counter disagrees.
 # ═══════════════════════════════════════════════════════════════════════════════
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-28): document 2 usage/python-missing exit 2 codes (§18.3 9.7).
 #   v3 (2026-11-11): the exec puts REPO_ROOT on PYTHONPATH.  ratchet_check.py has one
 #       import path (`from tools.fsutil import ...`) instead of a script-mode fallback
 #       to a second module name; this wrapper is what makes that path resolve when the
@@ -70,6 +71,7 @@ case "${1:-}" in
         ;;
     *)
         echo "usage: count-ratchet.sh [--check|--list|--update|--selftest]" >&2
+        # 2 = invalid CLI usage or missing python3 runtime
         exit 2
         ;;
 esac
@@ -79,6 +81,7 @@ esac
 source "$REPO_ROOT/tools/python-runtime.sh"
 if ! _python="$(_tac_python_path "$REPO_ROOT")"; then
     echo "ERROR: python3 is required (the counters parse shell, and are not line greps)." >&2
+    # 2 = required python3 runtime unavailable
     exit 2
 fi
 

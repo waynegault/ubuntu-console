@@ -44,7 +44,8 @@
 # Exit 2 = the check could not run (not a git repository, or the scanner could not run).
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-28): document 4 usage/git-error exit 2 codes (§18.3 9.7).
 #   v3 (2026-12-22): set -e joins set -uo pipefail.  Audit: both git reads and the
 #     scanner call are behind `if !`/`||`; the TSV loops only run guarded continues
 #     and arithmetic; verdict exits are explicit.
@@ -61,13 +62,14 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --repo) repo="${2:?--repo needs a path}"; shift 2 ;;
         --version | -V) echo "check-swallows-staged 2"; exit 0 ;;
+        # 2 = unknown CLI argument
         *) echo "check-swallows-staged: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
 
 if ! git -C "$repo" rev-parse --git-dir >/dev/null; then
     echo "check-swallows-staged: '$repo' is not a git repository — cannot scope to a staged set" >&2
-    exit 2
+    exit 2  # 2 = target path is not a git repository
 fi
 
 # ── The staged set for THIS commit ─────────────────────────────────────────
@@ -76,7 +78,7 @@ fi
 # output, below — a path the scan never emitted is simply not a corpus file.
 staged="$(git -C "$repo" diff --cached --name-only --diff-filter=ACM)" || {
     echo "check-swallows-staged: 'git diff --cached' failed in '$repo'" >&2
-    exit 2
+    exit 2  # 2 = target path is not a git repository
 }
 if [[ -z "$staged" ]]; then
     echo "check-swallows-staged: no staged files — nothing to check"
@@ -96,7 +98,7 @@ done <<< "$staged"
 if ! measured_raw="$("$self_dir/check-contracts.sh" swallows --print-baseline --repo "$repo")"; then
     echo "check-swallows-staged: the swallow scanner could not run" >&2
     echo "check-swallows-staged:   (tools/check-contracts.sh swallows --print-baseline --repo $repo)" >&2
-    exit 2
+    exit 2  # 2 = target path is not a git repository
 fi
 
 declare -A measured=()

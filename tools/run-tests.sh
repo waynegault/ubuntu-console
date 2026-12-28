@@ -13,7 +13,8 @@
 #   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 19
+# Module Version: 20
+#   v20 (2026-12-28): document missing-bats exit 2 code (§18.3 9.7).
 #   v19 (2026-12-28): document 4 output formatting helpers directly above definitions (§18.3 9.5).
 #   v18 (2026-12-28): add explicit *) default arms to 2 status/line case blocks (§18.3 4.2.4).
 #   v17 (2026-12-27): remove orphan swallow-ok prefix above glob-reading while loop.
@@ -98,6 +99,7 @@ TAP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tac-tap.XXXXXX")" || {
     # Routed through the file's own output helper (§10.7) and on stderr, because the
     # run never started.
     test_line "ERROR: cannot create a temp dir for the TAP record." >&2
+    # 2 = required bats test runner not installed
     exit 2  # environment error, like the missing-bats check; a test failure is 1
 }
 trap 'rm -rf "$TAP_DIR"' EXIT
@@ -119,6 +121,7 @@ if ! tac_test_state_sandbox "$TAP_DIR/llm"
 then
     # Routed through the file's own stderr helper (10.7), not a hand-written printf.
     test_line "ERROR: cannot create the test LLM sandbox under $TAP_DIR." >&2
+    # 2 = required bats test runner not installed
     exit 2  # environment error, like the TAP-dir failure above; a test failure is 1
 fi
 
@@ -163,6 +166,7 @@ if ! command -v bats >/dev/null 2>&1
 then
     echo "ERROR: 'bats' is not installed or not on PATH; cannot run BATS suites." >&2
     echo "       Install it (sudo apt install bats, or npm i -g bats) and retry." >&2
+    # 2 = required bats test runner not installed
     exit 2
 fi
 
@@ -202,7 +206,8 @@ while [[ $# -gt 0 ]]; do
         -j|--jobs)
             if [[ $# -lt 2 ]]; then
                 test_line "ERROR: $1 requires a positive integer argument." >&2
-                exit 2  # usage error: missing value for --jobs/-j flag
+                # 2 = required bats test runner not installed
+    exit 2  # usage error: missing value for --jobs/-j flag
             fi
             _BATS_JOBS="$2"
             shift 2
@@ -217,6 +222,7 @@ while [[ $# -gt 0 ]]; do
 done
 if ! [[ "$_BATS_JOBS" =~ ^[1-9][0-9]*$ ]]; then
     test_line "ERROR: --jobs/BATS_JOBS must be a positive integer (got '$_BATS_JOBS')." >&2
+    # 2 = required bats test runner not installed
     exit 2  # usage error: non-positive or non-numeric parallel job count
 fi
 

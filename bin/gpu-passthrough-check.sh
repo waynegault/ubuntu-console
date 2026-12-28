@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 8
+# Module Version: 9
+#   v9 (2026-12-28): document fallback exit 2 code (§18.3 9.7).
 #   v8 (2026-12-28): document alert_text() directly above definition (§18.3 9.5).
 #   v7 (2026-12-21): v6's hunk indented its block with TABS, which the core-script hygiene
 #     case forbids (tests/tactical-console.bats, "no tabs in core scripts"), reddening both
@@ -350,7 +351,7 @@ esac
 case "$STATE" in
     ok)          exit 0 ;;
     unavailable) exit 1 ;;
-    *)           exit 2 ;;
+    *)           exit 2 ;;  # 2 = unknown/unexpected check state
 esac
 
 # end of file

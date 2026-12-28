@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-28): document 2 prerequisite/error exit 2 codes (§18.3 9.7).
 #   v3 (2026-12-27): add blank line after header so v2 changelog prose is not treated as a marker.
 #   v2 (2026-12-22): the ripgrep probe swallow is classified at its site (`# swallow-ok:`).
 
@@ -13,6 +14,7 @@ cd "$REPO_ROOT"
 
 if ! command -v rg >/dev/null 2>&1; then
     echo "ERROR: rg (ripgrep) is required for boundary checks."
+    # 2 = required tool rg not installed
     exit 2
 fi
 
@@ -47,7 +49,8 @@ for pattern in "${FORBIDDEN_PATTERNS[@]}"; do
         # rather than reporting "clean" when the scan could not run.
         echo "ERROR: ripgrep failed (rc=$rg_rc) scanning pattern '$pattern'" >&2
         rm -f "$hit_file"
-        exit 2
+        # 2 = required tool rg not installed
+    exit 2
     fi
 done
 rm -f "$hit_file"
