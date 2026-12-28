@@ -287,6 +287,58 @@ teardown() {
     ! grep -q '^embedding.gguf$' "$TAC_RESUME_PLAN"
 }
 
+@test "autotune-resume: a COMFYUI image creator is never derived into the plan (v44)" {
+    # Measured 2026-12-27: the plan owed Qwen-Image-2.1-Turbo-Q8_0 on every derivation.  The
+    # chunk refuses that row by design (autotune-rows.sh: "llama autotune cannot load it") and
+    # exits 2, which the loop reads as EXIT_PAUSED -- so autotune-resume.service failed with
+    # 1 row still owed, and the NEXT derivation produced the same row.  The unit failed its way
+    # through an unbounded loop and failed-user-units counted it on every tick.
+    #
+    # This case fails against any derivation that does not ask the chunk's OWN question
+    # (backend comfyui / image arch / 'qwen-image' in the name+file), which is the defect.
+    {
+        _row 1 generation.gguf 2.00 no 0.00
+        _row 2 image.gguf      1.00 no 0.00
+    } > "$TAC_RESUME_REGISTRY"
+    awk -F'|' 'BEGIN { OFS = "|" } $1 == 2 { $2 = "qwen-image-2.1-turbo"; $6 = "qwen_image"; $15 = "comfyui" } { print }' \
+        "$TAC_RESUME_REGISTRY" > "$TAC_RESUME_REGISTRY.tmp" && mv "$TAC_RESUME_REGISTRY.tmp" "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/generation.gguf"
+    : > "$TAC_RESUME_MODEL_DIR/image.gguf"
+
+    run "$SCRIPT" --plan 2>&1
+    [ "$status" -eq 0 ]
+
+    grep -q '^generation.gguf$' "$TAC_RESUME_PLAN"
+    ! grep -q '^image.gguf$' "$TAC_RESUME_PLAN"
+}
+
+@test "autotune-resume: an image creator is held out by ARCH alone, and by NAME alone (v44)" {
+    # The chunk's predicate is a DISJUNCTION, so each arm needs its own witness: a row with a
+    # llama-looking backend and name but an image arch, and one with a plain arch but
+    # 'qwen-image' in the file.  A fix that checked only the backend would pass the case above
+    # and fail here -- and a registry that mislabels backend is exactly how this row is
+    # re-created by a rescan.
+    {
+        _row 1 generation.gguf 2.00 no 0.00
+        _row 2 byarch.gguf     1.00 no 0.00
+        _row 3 byname.gguf     1.00 no 0.00
+    } > "$TAC_RESUME_REGISTRY"
+    awk -F'|' 'BEGIN { OFS = "|" }
+        $1 == 2 { $6 = "flux" }
+        $1 == 3 { $2 = "qwen-image-x"; $3 = "Qwen-Image/plain.gguf" }
+        { print }' "$TAC_RESUME_REGISTRY" > "$TAC_RESUME_REGISTRY.tmp" \
+        && mv "$TAC_RESUME_REGISTRY.tmp" "$TAC_RESUME_REGISTRY"
+    : > "$TAC_RESUME_MODEL_DIR/generation.gguf"
+    : > "$TAC_RESUME_MODEL_DIR/byarch.gguf"
+
+    run "$SCRIPT" --plan 2>&1
+    [ "$status" -eq 0 ]
+
+    grep -q '^generation.gguf$' "$TAC_RESUME_PLAN"
+    ! grep -q '^byarch.gguf$' "$TAC_RESUME_PLAN"
+    ! grep -q 'plain.gguf$' "$TAC_RESUME_PLAN"
+}
+
 @test "autotune-resume: a SCOPE row survives the derivation, and a CERTIFIED new quant is not re-run" {
     # v6.  The derivation answers "what is the REGISTRY owed?", and because every registry row reads
     # autotuned=yes it answers "nothing" - so a hand-written plan was re-derived away one boot after it

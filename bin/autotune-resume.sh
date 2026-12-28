@@ -61,7 +61,18 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 43
+# Module Version: 44
+#   v44 (2026-12-28): derive_rows and scope_rows now hold back COMFYUI IMAGE CREATORS.
+#     Measured 2026-12-27: the plan owed Qwen-Image-2.1-Turbo-Q8_0 (backend comfyui, arch
+#     qwen_image) on every derivation.  The chunk refuses that row by DESIGN (autotune-rows.sh
+#     541: "llama autotune cannot load it; use 'model autotune'") and exits 2, which the loop
+#     reads as EXIT_PAUSED -- so the unit failed, 1 row still owed, and the NEXT derivation
+#     produced the same row.  A unit that fails its way through an unbounded loop is not
+#     waiting for a human, it is asking an unanswerable question once per boot, and
+#     failed-user-units counts it every time.  The predicate is the chunk's OWN (backend
+#     comfyui, the image arch set, or 'qwen-image' in the name/question), mirrored here so
+#     the plan cannot contain what the chunk will refuse.  A filter at derivation is the
+#     only place that helps: the chunk's refusal is correct and must not be relaxed.
 #   v43 (2026-12-27): collapse 2-line swallow-ok marker onto single line above pgrep -cf.
 #   v42 (2026-12-26): --ensure-armed on a busy instance lock is rc 0:
 #     the holder IS the campaign moving, so the keeper unit must not
@@ -469,6 +480,13 @@ derive_rows() {
         $1 ~ /^[0-9]+$/ && NF > 1 {
             if (tolower($6) ~ /embedding/) next
             if ($15 == "basalt" || $3 ~ /\.basalt$/) next
+            # v44: a comfyui IMAGE CREATOR is not a llama autotune row at all.  The chunk refuses
+            # it (autotune-rows.sh 541) and exits 2, so deriving it plans work that can only be
+            # refused -- the failure then repeats on the next boot, for ever.  Same predicate as
+            # the chunk, so the plan cannot contain a row the load path will reject.
+            if ($15 == "comfyui") next
+            if (tolower($6) ~ /^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$/) next
+            if (tolower($2 " " $3) ~ /qwen-image/) next
             if (parked != "" && $3 ~ ("^(" parked ")$")) next
             if ($45 == "unacceptable") next
             t = $18 + 0; p = $26 + 0
@@ -503,7 +521,10 @@ scope_rows() {
             # `unacceptable` is TERMINAL too: a row capped by apply_indicative_cap is recorded,
             # not owed, so the scope cannot put it back into the plan.
             if ($1 ~ /^[0-9]+$/ && NF > 1 && ($45 == "certified" || $45 == "unacceptable" \
-                || $15 == "basalt" || $3 ~ /\.basalt$/)) done[$3] = 1
+                || $15 == "basalt" || $3 ~ /\.basalt$/ \
+                || $15 == "comfyui" \
+                || tolower($6) ~ /^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$/ \
+                || tolower($2 " " $3) ~ /qwen-image/)) done[$3] = 1
             next
         }
         $0 == "" { next }
