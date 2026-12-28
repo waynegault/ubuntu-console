@@ -235,20 +235,24 @@ case "$file" in
     findings+="$(check_python "$file")"
     findings+="$(check_format "$file")"
     ;;
+  *) : ;;
 esac
 
 case "$file" in
   *.sh|*.bash|*.zsh|*.ksh) findings+="$(scan_patterns "$file" "${SHELL_PATTERNS[@]}")" ;;
+  *) : ;;
 esac
 
 case "$file" in
   *.json|*.yaml|*.yml|*.toml|*.ini|*.cfg|*.conf|*.cnf|*.env|*.properties|*.service|*.timer|*.socket|*.rules|*.tfvars|*.hcl|*.env.*|*.envrc|*sshd_config|*Dockerfile*)
     findings+="$(scan_patterns "$file" "${CONFIG_PATTERNS[@]}")" ;;
+  *) : ;;
 esac
 
 case "$file" in
   *.py|*.sh|*.bash|*.zsh|*.js|*.mjs|*.cjs|*.ts|*.jsx|*.tsx)
     findings+="$(check_success_without_write "$file" "$added")" ;;
+  *) : ;;
 esac
 
 [ -n "$findings" ] || exit 0

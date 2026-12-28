@@ -200,7 +200,8 @@
 #          on the EXECUTING artefact, never on a word like "grpo" or "unsloth": the
 #          false-BUSY regressions recorded below are exactly that mistake, and a false
 #          BUSY stops a serving lane.)
-# Module Version: 35
+# Module Version: 36
+#   v36 (2026-12-28): add explicit *) default arms to 3 case blocks (§18.3 4.2.4).
 #   v35 (2026-12-27): expand 4 short swallow-ok reasons to self-contained >=25-char markers.
 #   v34 (2026-12-22): the remaining swallow sites are classified — every 2>/dev/null
 #     and || true in this probe now carries a `# swallow-ok:` reason (check-contracts
@@ -729,6 +730,7 @@ _is_non_gpu_resident() {
     case "$_cmdline" in
         *memory-core-local-embedding-worker*) return 0 ;;
         *run_pytest_script.py*|*" -m pytest"*|*"/pytest "*) return 0 ;;
+        *) : ;;
     esac
     return 1
 }
@@ -966,6 +968,7 @@ _is_interpreter() {
         bash|sh|dash|zsh|ksh|ash|busybox) return 0 ;;
         python|python[0-9]*|perl|perl5*|ruby) return 0 ;;
         sudo|doas|su|env|runuser|systemd-run) return 0 ;;
+        *) : ;;
     esac
     return 1
 }
@@ -1288,6 +1291,7 @@ case "${1:-}" in
         emit true
         exit 1
         ;;
+    *) : ;;
 esac
 
 REASONS=()

@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-spark-observer ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-28): add explicit *) default arm to observer opt-out case (§18.3 4.2.4).
 #   v2 (2026-12-23): wrap the move-aside swallow so its marker stays inside 120
 #     characters (§18.3 8.1.8) — the new file became TRACKED in 54a07b3c and the
 #     whole-tree ratchet then counted the line it had not counted while untracked.
@@ -105,6 +106,7 @@ _tac_spark_observer_start() {
     [[ "${TAC_SPARK_OBSERVER_HELD:-}" == "1" ]] && return 0
     case "${TAC_SPARK_OBSERVER:-on}" in
         0|false|no|off) return 0 ;;
+        *) : ;;
     esac
     # Hermetic runs spawn nothing real, unless a stub exe was named.
     if [[ -z "${TAC_SPARK_EXE:-}" ]] && \

@@ -14,7 +14,8 @@
 # warning and error still gates.
 # ==============================================================================
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 41
+# Module Version: 42
+#   v42 (2026-12-28): add explicit *) default arms to 2 file-filter case blocks (§18.3 4.2.4).
 #   v41 (2026-12-22): every silent swallow is now classified at its site —
 #     `# swallow-ok:` markers on the seven remaining unmarked sites (pin probes,
 #     corpus enumerations, the staged-diff read, and the two grep verdict loops).
@@ -407,6 +408,7 @@ _tac_is_shell() {
     fi
     case "$_rel" in
         *.py) return 1 ;;
+        *) : ;;
     esac
     # swallow-ok: an unreadable or absent file yields no shebang and falls through
     if [[ "$_rel" == bin/* ]] && head -1 "$REPO_ROOT/$_rel" 2>/dev/null | grep -q python; then
@@ -687,6 +689,7 @@ then
                 fi
                 continue
                 ;;
+            *) : ;;
         esac
         if ! bash -n "$f" 2>&1
         then

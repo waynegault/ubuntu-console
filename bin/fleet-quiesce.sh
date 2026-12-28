@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 6
+# Module Version: 7
+#   v7 (2026-12-28): add explicit *) default arms to _rc and MODE cases (§18.3 4.2.4).
 #   v6 (2026-12-22): `set -euo pipefail`.  Every command that can legitimately
 #       fail was already guarded (`|| _rc=$?`, `if`, `case`); the probe's own
 #       failures are read inside `read_active`, which is only ever invoked in
@@ -154,6 +155,7 @@ drain() {
         case "$_rc" in
             0) (( QUIET )) || printf 'fleet gate: CLEAR after %ss — safe to reset\n' "$(( SECONDS - _start ))"; return 0 ;;
             2) (( QUIET )) || printf 'fleet gate: UNKNOWN — the caller fails closed\n'; return 2 ;;
+            *) : ;;
         esac
         if (( SECONDS - _start >= BOUND )); then
             (( QUIET )) || printf 'fleet gate: STILL BUSY after %ss (bound) — do not cut these turns\n' "$(( SECONDS - _start ))"
@@ -179,6 +181,7 @@ done
 case "${MODE:-check}" in
     check) check ;;
     drain) drain ;;
+    *) : ;;
 esac
 
 # end of file

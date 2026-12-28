@@ -97,7 +97,8 @@
 # this file.  Nothing about the schedule or the command has to move.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 16
+# Module Version: 17
+#   v17 (2026-12-28): add explicit *) default arm to tool dispatch case (§18.3 4.2.4).
 #   v16 (2026-12-27): expand short swallow-ok reason on log trim check to >=25 chars.
 #   v15 (2026-11-25): retire the commentcap and proofcap arms.  Both patchers are
 #   deleted, so the two -x tests could only ever report "nothing to do" and the arms
@@ -427,6 +428,7 @@ for tool in "${needed[@]}"; do
     testlog) patch="$TESTLOG"; label="test-log patch"; apply_args=(--apply) ;;
     agentmail) patch="$AGENTMAIL"; label="agentmail dist patch"; apply_args=(--apply) ;;
     bats-timeout) patch="$BATSTIMEOUT"; label="VS Code bats-timeout patch"; apply_args=(--apply) ;;
+    *) : ;;
   esac
 
   {

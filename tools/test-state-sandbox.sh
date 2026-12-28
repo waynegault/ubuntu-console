@@ -22,7 +22,8 @@
 # NOT a general-purpose tool: <root> must be an absolute temp dir.  A root inside the
 # live model store is REFUSED, because a "sandbox" there is still the production tree.
 # ==============================================================================
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-28): add explicit *) default arm to model-store guard case (§18.3 4.2.4).
 #   v2 (2026-11-19): every refusal is return 1 through _tac_sandbox_refuse, one stderr
 #   path, and the absolute-path case states why it has no `*)` arm — three count
 #   ratchets (9.7, 10.7, 4.2.4) caught the first cut's shape.
@@ -60,6 +61,7 @@ tac_test_state_sandbox() {
             _tac_sandbox_refuse "refusing a sandbox inside the live model store: $root"
             return 1
             ;;
+        *) : ;;
     esac
     export LLM_STATE_DIR="$root/.llm"
     export LLM_REGISTRY="$root/models.conf"

@@ -2,7 +2,8 @@
 # ─── Module: 04-aliases ───────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # TACTICAL_PROFILE_VERSION auto-computes from the sum of all module versions.
-# Module Version: 41
+# Module Version: 42
+#   v42 (2026-12-28): expand single-line for loop in cost underline (§18.3 4.2.6).
 #   v41 (2026-12-22): classified 8 silent swallows.
 #   v40 (2026-12-11): `hf download` lands at the store's `<model>/<QUANT>/` convention
 #     (Wayne's rule), derived ONCE by tools/hf_local.py and used by this wrapper,
@@ -400,7 +401,9 @@ function os() {
         local total_label="Total cost: ${total_cost_display}"
         local total_len=${#total_label}
         local total_underline=""
-        for ((i=0; i<total_len; i++)); do total_underline+="─"; done
+        for ((i=0; i<total_len; i++)); do
+            total_underline+="─"
+        done
         printf '\n'
         printf '%*s%s\n' "$cost_col" "" "${total_label}"
         printf '%*s%s\n' "$cost_col" "" "${total_underline}"

@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 33
+# Module Version: 34
+#   v34 (2026-12-28): add explicit *) default arms to 3 case blocks (§18.3 4.2.4).
 #   v33 (2026-12-27): fix swallow-ok marker quality (4 orphan, 1 short) in bench helpers.
 #   v32 (2026-12-27): give outcomes/contract probes a 1024-token default
 #     (LLM_BENCH_OUTCOMES_MAX_TOKENS / LLM_BENCH_CONTRACT_MAX_TOKENS) so
@@ -758,6 +759,7 @@ function __model_bench() {
     local _bench_eval_only=0
     case "${LLM_BENCH_EVAL_ONLY:-0}" in
         1|true|yes|on) _bench_eval_only=1; export LLM_BENCH_EVAL=1 ;;
+        *) : ;;
     esac
     if [[ ! -f "$LLM_REGISTRY" ]]
     then
@@ -1863,6 +1865,7 @@ function __bench_eval_contract() {
         case "$_work" in
             legal)   _probe="${PROMPTS_LEGAL[1]:-}" ;;
             agentic) _probe="${PROMPTS_AGENTIC[0]:-}" ;;
+            *) : ;;
         esac
         [[ -n "$_probe" ]] || continue
         _resp_file="$_run_dir/${_safe}.contract.${_work}.responses.jsonl"
@@ -2024,6 +2027,7 @@ PYEOF
         local _row_eval_only=0
         case "${LLM_BENCH_EVAL_ONLY:-0}" in
             1|true|yes|on) _row_eval_only=1 ;;
+            *) : ;;
         esac
         if (( _row_eval_only == 0 )) && ! burn
         then

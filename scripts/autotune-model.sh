@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 286
+# Module Version: 287
+#   v287 (2026-12-28): expand 6 single-line for loops in beam search (§18.3 4.2.6).
 #   v286 (2026-12-27): fix swallow-ok marker quality (3 orphan, 1 short) in probe helpers.
 #   v285 (2026-12-27): replace non-ASCII glyphs on executable echo lines
 #     (bullet, em-dash, approx) with plain ASCII so tools/lint.sh reports
@@ -6562,8 +6563,12 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
         local _b3 _u3 bi=0 ui=0 _i _nb _nu
         local -a out=()
         IFS=':' read -r _b3 _u3 <<< "$key"
-        for _i in "${!BATCHES[@]}"; do [[ "${BATCHES[$_i]}" == "$_b3" ]] && bi=$_i && break; done
-        for _i in "${!UBATCHES[@]}"; do [[ "${UBATCHES[$_i]}" == "$_u3" ]] && ui=$_i && break; done
+        for _i in "${!BATCHES[@]}"; do
+            [[ "${BATCHES[$_i]}" == "$_b3" ]] && bi=$_i && break
+        done
+        for _i in "${!UBATCHES[@]}"; do
+            [[ "${UBATCHES[$_i]}" == "$_u3" ]] && ui=$_i && break
+        done
         [[ $bi -gt 0 ]] && out+=("${BATCHES[$((bi-1))]}:$_u3")
         [[ $bi -lt $(( ${#BATCHES[@]} - 1 )) ]] && out+=("${BATCHES[$((bi+1))]}:$_u3")
         [[ $ui -gt 0 ]] && out+=("$_b3:${UBATCHES[$((ui-1))]}")
@@ -6587,7 +6592,9 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
         FILTERED_ANCHORS=("${SPACE[@]:0:4}")
     fi
     _a2=""
-    for _a2 in "${FILTERED_ANCHORS[@]}"; do beam_eval "$_a2"; done
+    for _a2 in "${FILTERED_ANCHORS[@]}"; do
+        beam_eval "$_a2"
+    done
 
     # Surrogate exploration (v247): greedy neighbours only confirm the
     # anchor prior. Ask the GP/EI surrogate which unprobed combo is
@@ -6654,19 +6661,25 @@ elif [[ $ANY_OK == true && -n $BEST_COMBO ]] && [[ $BEST_CTX -gt 0 ]]; then
                 while IFS= read -r _nk; do
                     [[ -n $_nk ]] || continue
                     _in=0
-                    for _sk in "${SPACE[@]}"; do [[ "$_sk" == "$_nk" ]] && _in=1 && break; done
+                    for _sk in "${SPACE[@]}"; do
+                        [[ "$_sk" == "$_nk" ]] && _in=1 && break
+                    done
                     [[ $_in == 1 ]] || continue
                     [[ -n "${SEEN[$_nk]:-}" ]] && continue
                     _dup=0
                     _fk=""
-                    for _fk in "${FRONTIER[@]}"; do [[ "$_fk" == "$_nk" ]] && _dup=1 && break; done
+                    for _fk in "${FRONTIER[@]}"; do
+                        [[ "$_fk" == "$_nk" ]] && _dup=1 && break
+                    done
                     [[ $_dup == 1 ]] && continue
                     FRONTIER+=("$_nk")
                 done < <(beam_neighbors "$_bk")
             done
             (( ${#FRONTIER[@]} > 0 )) || break
             _nk2=""
-            for _nk2 in "${FRONTIER[@]}"; do beam_eval "$_nk2"; done
+            for _nk2 in "${FRONTIER[@]}"; do
+                beam_eval "$_nk2"
+            done
             if ! __autotune_beam_round_improved "$_round_best_before" "${BEST_TPS:-0}" "$_beam_min_gain_pct"; then
                 echo "  beam search: converged at ${BEST_COMBO//:/\/} (${BEST_TPS} tps" \
                      "— <${_beam_min_gain_pct}% gain in round ${_round})"

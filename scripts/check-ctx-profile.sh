@@ -37,7 +37,8 @@
 #      registry, or a usage error
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-28): add explicit *) default arm to verdict counter case (§18.3 4.2.4).
 #   v4 (2026-12-22): set -e added to the strict options — every fallible command
 #     on the read path is already guarded (if/||/explicit exit), so an unexpected
 #     failure now stops the check instead of printing a partial table.
@@ -182,6 +183,7 @@ while IFS= read -r _line; do
         profile-fits:*) _fits=$(( _fits + 1 )) ;;
         profile-over:*) _over=$(( _over + 1 )) ;;
         profile-under:*) _under=$(( _under + 1 )) ;;
+        *) : ;;
     esac
 
     _note=""

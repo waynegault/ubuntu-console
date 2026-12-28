@@ -18,7 +18,8 @@
 #        tools/docs-sync-check.sh --fix    (rewrite the phrases it derives, then re-check)
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version.
-# Module Version: 12
+# Module Version: 13
+#   v13 (2026-12-28): add explicit *) default arms to 2 suite-count case blocks (§18.3 4.2.4).
 #   v12 (2026-12-22): --help/-h prints usage, exit 0 (was exit 2).
 #   v11 (2026-11-11): resolve python via tools/python-runtime.sh so --fix uses the repo's
 #   .venv/bin/python3 instead of failing when TAC_PYTHON names a stale external path.
@@ -163,6 +164,7 @@ do
         tactical-console.bats)      bats_full=$n ;;
         tactical-console-fast.bats) bats_fast=$n ;;
         tactical-console-function-availability.bats) bats_funcavail=$n ;;
+        *) : ;;
     esac
 done
 python_total=$(grep -hcE '^\s*def test_' "$REPO_ROOT"/tests/test_*.py | awk '{s+=$1} END {print s+0}')
@@ -191,6 +193,7 @@ do
     case "$_dir" in
         unit)        unit_sum=$_sum ;;
         integration) integration_sum=$_sum ;;
+        *) : ;;
     esac
     # This one needs its OWN locator: a new suite file adds a term, so the expected
     # string's digit-run generalisation would demand the old term count and never match.

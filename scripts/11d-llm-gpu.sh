@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # --- Module: 11d-llm-gpu ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 75
+# Module Version: 76
+#   v76 (2026-12-28): add explicit *) default arm to LLM_SPEC_DRAFT_ENABLED case (§18.3 4.2.4).
 #   v75 (2026-12-27): remove orphan swallow-ok prefix above while loop in GPU process scan.
 #   v74 (2026-12-20): __spec_launch_flags takes the row's spec_draft_sampling
 #     (col 53) as a sixth positional / LLM_SPEC_DRAFT_SAMPLING and emits
@@ -2258,6 +2259,7 @@ function __spec_launch_flags() {
     # SPEC-DEC-005 knob: disable draft decoding under load (per-server).
     case "${LLM_SPEC_DRAFT_ENABLED:-1}" in
         0|false|FALSE|no|NO|off|OFF) return 0 ;;
+        *) : ;;
     esac
 
     local _type="${LLM_SPEC_TYPE:-${1:-${row_spec_type:-}}}"

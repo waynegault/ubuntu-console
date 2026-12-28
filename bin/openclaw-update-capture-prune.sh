@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 7
+# Module Version: 8
+#   v8 (2026-12-28): add explicit *) default arm to tag parser case (§18.3 4.2.4).
 #   v7 (2026-12-21): name what the Trash-reclaim branch destroyed. It counted the removal and
 #   logged nothing about the subject, so the permanent deletion of a 1.1 GB credential-bearing
 #   Doctor capture at 2026-12-17T05:10:26Z left one anonymous line and had to be reconstructed
@@ -166,6 +167,7 @@ while IFS=$'\t' read -r tag a b _c; do
   case "$tag" in
     LASTID=*) LAST_ID="${tag#LASTID=}" ;;
     SET)      [ -n "${a:-}" ] && STATUS_OF["$a"]="${b:-?}" ;;
+    *) : ;;
   esac
 done < <(node -e '
   const fs=require("fs"), path=require("path");

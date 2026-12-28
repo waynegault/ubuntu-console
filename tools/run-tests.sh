@@ -13,7 +13,8 @@
 #   tools/run-tests.sh --jobs N           # run up to N BATS cases in parallel
 #   tools/run-tests.sh -- --filter "bash" # pass extra args to bats
 # ==============================================================================
-# Module Version: 17
+# Module Version: 18
+#   v18 (2026-12-28): add explicit *) default arms to 2 status/line case blocks (§18.3 4.2.4).
 #   v17 (2026-12-27): remove orphan swallow-ok prefix above glob-reading while loop.
 #   v14 (2026-12-19): class-aware re-entrancy — pass through only inside a
 #     measure/batch session; inside serve it re-execs through
@@ -449,6 +450,7 @@ for (( i = 0; i < total; i++ )); do
     case "${T_STATUS[$i]}" in
         ok)   (( SEC_PASS[$p]++ )) ;;
         skip) (( SEC_SKIP[$p]++ )) ;;
+        *) : ;;
     esac
 done
 
@@ -512,6 +514,7 @@ if [[ "${_MODE:-}" != "fast" ]]; then
         # Skip remaining header/footer/warning lines
         case "$_py_line" in
             ===*|--*|collected*|Platform*|plugins*|$'\u26a0'*) continue ;;
+            *) : ;;
         esac
         # pytest verbose line format: "path::TestClass::test_name PASSED"
         if [[ "$_py_line" =~ ^(.*)::([^[]+.*[A-Za-z].*)\ (PASSED|FAILED|ERROR|SKIP|SKIPPED).*$ ]]; then

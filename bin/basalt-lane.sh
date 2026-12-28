@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # basalt-lane.sh — serve a .basalt pack through the Basalt engine on this box, then put the lane back.
-# Module Version: 21
+# Module Version: 22
+#   v22 (2026-12-28): add explicit *) default arm to top-level help case (§18.3 4.2.4).
 #   v21 (2026-12-27): fix swallow-ok marker quality (1 see/orphan/short, 1 short) in basalt lane helpers.
 #   v20 (2026-12-26): the clock sampler captures the canonical 7-column
 #     shape (sm,max,temp,throttle,power,util.memory,utilization.gpu).
@@ -86,6 +87,7 @@ __basalt_usage() {
 
 case "${1:-}" in
     -h|--help) __basalt_usage; exit 0 ;;
+    *) : ;;
 esac
 
 __basalt_warn() { printf '%s\n' "$*" >&2; }
