@@ -358,7 +358,10 @@ _hold_gpu_lock() {
 
 @test "two cards read 0 and 25: the peak is 25, never the concatenation 025" {
     local fake="$BATS_TEST_TMPDIR/smi-two-cards"
-    printf '#!/usr/bin/env bash\nprintf "0\\n25\\n"\n' > "$fake"
+    # Answer ONLY the utilisation query with two cards; every other probe
+    # (compute-apps included, now TAC_SMI_BIN-honouring via _smi) is empty,
+    # or pid 0/25 read as foreign apps and the util arm is never reached.
+    printf '#!/usr/bin/env bash\ncase "$*" in *utilization.gpu*) printf "0\\n25\\n" ;; *) printf "" ;; esac\n' > "$fake"
     chmod +x "$fake"
     run env TAC_SMI_BIN="$fake" TAC_TEST_TMPDIR="$BATS_TEST_TMPDIR" \
         "$REPO_ROOT/bin/gpu-busy.sh" --json
@@ -372,7 +375,7 @@ _hold_gpu_lock() {
 
 @test "two idle cards read BUSY=false, not a bogus large percentage" {
     local fake="$BATS_TEST_TMPDIR/smi-idle-cards"
-    printf '#!/usr/bin/env bash\nprintf "0\\n0\\n"\n' > "$fake"
+    printf '#!/usr/bin/env bash\ncase "$*" in *utilization.gpu*) printf "0\\n0\\n" ;; *) printf "" ;; esac\n' > "$fake"
     chmod +x "$fake"
     run env TAC_SMI_BIN="$fake" TAC_TEST_TMPDIR="$BATS_TEST_TMPDIR" \
         "$REPO_ROOT/bin/gpu-busy.sh" --json
