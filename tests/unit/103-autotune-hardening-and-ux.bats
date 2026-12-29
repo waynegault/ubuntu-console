@@ -602,6 +602,30 @@ STUB
     [[ "$output" == *"COUNTED:5002|CI|queued"* ]] || { echo "this box's own queued run was dropped (got '$output')"; return 1; }
 }
 
+@test "ci gate: a hung gh is bounded, never wedges the gate (TAC_CI_GH_TIMEOUT_S)" {
+    # The gate asks gh about contention; an unbounded `gh run list` meant a
+    # hung gh (network stall, keyring prompt in a bare session) wedged the
+    # gate itself — neither proceed nor refuse-by-name.  What this case would
+    # catch: any gh call in _tac-lib-ci.sh losing its timeout, which reads
+    # here as two 30s sleeps instead of two 1s bounds.
+    local _gh="$SANDBOX/stub-gh-hung"
+    cat > "$_gh" <<'STUB'
+#!/usr/bin/env bash
+sleep 30
+STUB
+    chmod +x "$_gh"
+    local _t0=$SECONDS
+    run env TAC_CI_GH_TIMEOUT_S=1 TAC_HOST_CI_BOX=ARM64 bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        if _out=$(_tac_ci_queue_behind "$2"); then printf "COUNTED:%s\n" "$_out"; else printf "NONE\n"; fi
+    ' _ "$REPO_ROOT" "$_gh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NONE"* ]] || { echo "hung gh did not read as none-known (got '$output')"; return 1; }
+    # queue_behind asks twice (running-jobs list, then queue list): ~2s at
+    # the 1s bound, never the stub's 30s sleep.
+    (( SECONDS - _t0 < 15 )) || { echo "gate took $((SECONDS - _t0))s behind a hung gh"; return 1; }
+}
+
 @test "ci gate: 'c' finds a run GitHub still calls queued and cancels it by id" {
     # Measured 2026-12-11 01:09 UTC = 01:09 GMT: run 48687042773 read `queued` in
     # `gh run list` while its job "Behavioral BATS (unit + integration) (ARM64)" was

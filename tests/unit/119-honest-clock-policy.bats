@@ -421,6 +421,16 @@ _run_cleanup() {
             bench_pid_file="$BATS_TEST_TMPDIR/bench.pid"
             bench_lock_file="$BATS_TEST_TMPDIR/bench.lock"
             source "$1"
+            # ESTABLISH the pre-state instead of inheriting it (the same
+            # premise bug test 15 fixed 2026-12-27): a shell that sourced
+            # the modules, or a bench/autotune environment, already carries
+            # __BENCH_MODE / LLM_AUTOTUNE_SKIP_LOCK / the LLAMA_* defaults,
+            # so the snapshot faithfully recorded them set and the
+            # BENCH_MODE-unset assertion reddened on its own premise
+            # (reproduced 2026-12-28 with those vars exported).
+            unset LLAMA_GPU_LAYERS TAC_CTX_SIZE LLAMA_BATCH_SIZE \
+                  LLAMA_UBATCH_SIZE LLAMA_PARALLEL_SLOTS __BENCH_MODE \
+                  LLM_AUTOTUNE_RESTORE_PREV LLM_AUTOTUNE_SKIP_LOCK
             # Operator state: one exported, one set-unexported, rest unset.
             export LLAMA_GPU_LAYERS=999
             TAC_CTX_SIZE=8192

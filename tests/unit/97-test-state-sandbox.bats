@@ -72,7 +72,10 @@ setup() {
     (( sb_ln < bats_ln )) || { echo "sandbox at line $sb_ln, bats at $bats_ln"; return 1; }
 
     # ...and its failure is a RUN error, not a silently-unsandboxed run.
-    run grep -A4 'if ! tac_test_state_sandbox' "$RUNNER"
+    # -A6, not -A4: the runner's stderr-helper and exit-code comments sit
+    # between the guard and `exit 2` (measured 2026-12-28: two CI runs red
+    # on this line alone, the code correct, the window one line short).
+    run grep -A6 'if ! tac_test_state_sandbox' "$RUNNER"
     [ "$status" -eq 0 ]
     [[ "$output" == *"exit 2"* ]]
     [[ "$output" == *"cannot create the test LLM sandbox"* ]]

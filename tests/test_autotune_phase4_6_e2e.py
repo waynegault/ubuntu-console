@@ -235,6 +235,8 @@ case "$*" in
     # the bus silent, tools.autotune clocks.clock_verdict's v229 rule refuses any window whose
     # level sits under the floor, so a row that the XPS criterion says must certify was VOIDed.
     # 62% is this repo's own measured decode reading (autotune-model.sh v212 header, 2026-12-13).
+    *clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active,power.draw,utilization.memory,utilization.gpu*)
+        printf '%s, %s, 45, %s, 25.0, %s, 95\\n' '{sm_clock}' '{max_clock}' '{throttle_hex}' '{mem_bus_pct}' ;;
     *clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active,power.draw,utilization.memory*)
         printf '%s, %s, 45, %s, 25.0, %s\\n' '{sm_clock}' '{max_clock}' '{throttle_hex}' '{mem_bus_pct}' ;;
     *clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active*)
@@ -317,6 +319,14 @@ esac
             "AUTOTUNE_PORT": str(_free_port()),
             "LLAMA_CUDA_SERVER_BIN": str(fake_server),
             "TAC_SMI_BIN": str(smi_path),
+            # CLOCK INSTRUMENT IS A BOX FACT TOO (2026-12-28): the sampler
+            # prefers the NVML stream (autotune v294), which reads the REAL
+            # card straight past the stub smi — idle clocks, util ~7, every
+            # sample filtered unloaded, P1 unjudged, row INDICATIVE.  Four
+            # cases red on CI and locally while the stub modelled a clean
+            # card.  Pin the smi loop so the stub is the instrument, and
+            # the stub answers the sampler's seven-field query above.
+            "TAC_CLOCK_SAMPLER": "smi",
             "TAC_DMESG_BIN": str(dmesg_stub),
             "TAC_JOURNALCTL_BIN": str(journalctl_stub),
             "TAC_UPTIME_FILE": str(uptime_file),
@@ -422,6 +432,8 @@ def test_e2e_thermal_throttle_0x20_is_thermal_limited_and_keeps_certified(tmp_pa
         smi_path,
         """#!/bin/sh
 case "$*" in
+    *clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active,power.draw,utilization.memory,utilization.gpu*)
+        printf '1500, 1500, 84, 0x0000000000000020, 25.0, 62, 95\\n' ;;
     *clocks.sm,clocks.max.sm,temperature.gpu,clocks_throttle_reasons.active*)
         printf '1500, 1500, 84, 0x0000000000000020\\n' ;;
     *pstate*clocks_throttle_reasons.active*)

@@ -6,7 +6,15 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 26
+# Module Version: 27
+#   v27 (2026-12-28): every gh call the gate makes is BOUNDED (_tac_ci_gh,
+#     TAC_CI_GH_TIMEOUT_S, default 30s).  The run-list/view/api/cancel calls
+#     were unbounded: a hung gh (network stall, keyring prompt in a bare
+#     session) wedged the gate itself, so a measurement could neither
+#     proceed nor refuse by name.  A timed-out gh now reads exactly like
+#     the unauthenticated/offline gh the callers already handle: empty
+#     answer, refusal by name, never a silent proceed.  Same bound shape
+#     as scripts/09c-oc-core.sh (`timeout -k 10 30 gh run list`).
 #   v26 (2026-12-27): collapse 2-line swallow-ok marker onto single line above queue probe.
 #   v25 (2026-12-23): the [w] wait is BOUNDED SHORT by default (600s, was
 #     3600s) and heartbeats.  Measured 2026-12-23: bench waited the full
@@ -461,6 +469,27 @@ _tac_cleanroom_runners_in_flight() {
     return 1
 }
 
+# _tac_ci_gh <gh_bin> <args...> — one gh call, bounded by TAC_CI_GH_TIMEOUT_S
+# (default 30s, kill-after 5s).  The gate must never wedge on the tool it
+# asks about contention: a hung gh is the same fact as an offline one, and
+# every caller already treats an empty/failed answer as "cannot name it"
+# and refuses by name.  An unusable bound falls back to the default rather
+# than to no bound at all.
+_tac_ci_gh() {
+    local _gh="$1"
+    shift
+    local _t="${TAC_CI_GH_TIMEOUT_S:-30}"
+    [[ "$_t" =~ ^[0-9]+$ ]] && (( _t > 0 )) || _t=30
+    if command -v timeout >/dev/null 2>&1
+    then
+        timeout -k 5 "$_t" "$_gh" "$@"
+    else
+        # No coreutils timeout on this box: run gh directly rather than
+        # refusing every gate question; the bound is a guard, not a gate.
+        "$_gh" "$@"
+    fi
+}
+
 # _tac_ci_run_on_other_box <gh_bin> <run_id> — 0 when a run's in-progress jobs belong ONLY
 # to another host's runner label (e.g. X64 vs ARM64), 1 when this box's or unknown.
 _tac_ci_run_on_other_box() {
@@ -471,7 +500,7 @@ _tac_ci_run_on_other_box() {
     _box="$(_tac_ci_this_box_tag)"
     [[ -n "$_box" ]] || return 1
     # swallow-ok: gh view may fail or be unstubbed in tests; empty returns 1 (allow cancel)
-    _jobs="$("$_gh" run view "$_id" --json jobs 2>/dev/null)" || return 1
+    _jobs="$(_tac_ci_gh "$_gh" run view "$_id" --json jobs 2>/dev/null)" || return 1
     [[ -n "$_jobs" ]] || return 1
     local _repo_lib
     _repo_lib="${_TAC_CLEANROOM_REPO:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}"
@@ -530,14 +559,14 @@ _tac_ci_runs_running_jobs() {
     _box="$(_tac_ci_this_box_tag)"
     _sel_all='.[] | select(.status=="queued" or .status=="in_progress") | "\(.status)|\(.databaseId)|\(.workflowName)"'
     _sel_job='.jobs[] | select(.status=="in_progress") | "\(.name)|\(.runner_name)"'
-    # swallow-ok: gh may be unauthenticated or offline; an empty answer refuses by name above
-    _rows="$("$_gh" run list --limit 20 --json databaseId,workflowName,status --jq "$_sel_all" 2>/dev/null)" || _rows=""
+    _rows="$(_tac_ci_gh "$_gh" run list --limit 20 --json databaseId,workflowName,status \
+        --jq "$_sel_all" 2>/dev/null)" || _rows="" # swallow-ok: gh offline reads empty; refusal names it
     [[ -n "$_rows" ]] || return 1
     while IFS='|' read -r _status _id _name
     do
         [[ -n "$_id" ]] || continue
-        # swallow-ok: an unreadable run (deleted, or a permission gap) names no job and is skipped
-        _jobs="$("$_gh" api "repos/{owner}/{repo}/actions/runs/$_id/jobs" --jq "$_sel_job" 2>/dev/null)" || _jobs=""
+        _jobs="$(_tac_ci_gh "$_gh" api "repos/{owner}/{repo}/actions/runs/$_id/jobs" \
+            --jq "$_sel_job" 2>/dev/null)" || _jobs="" # swallow-ok: unreadable run names no job and is skipped
         while IFS='|' read -r _job _runner
         do
             [[ -n "$_job" ]] || continue
@@ -598,7 +627,7 @@ _tac_ci_run_named_other_box() {
     _box="$(_tac_ci_this_box_tag)"
     [[ -n "$_box" ]] || return 1
     # swallow-ok: a failed or empty view is "unknown", which returns 1 and counts the run
-    _names="$("$_gh" run view "$_id" --json jobs --jq '.jobs[].name' 2>/dev/null)" || return 1
+    _names="$(_tac_ci_gh "$_gh" run view "$_id" --json jobs --jq '.jobs[].name' 2>/dev/null)" || return 1
     [[ -n "$_names" ]] || return 1
     while IFS= read -r _n; do
         [[ -n "$_n" ]] || continue
@@ -633,8 +662,8 @@ _tac_ci_queue_behind() {
         _skip="$(printf '%s\n' "$_running" | cut -d'|' -f1 | tr '\n' ' ')"
         _skip=" $_skip "
     fi
-    # swallow-ok: gh may be unauthenticated or offline; an empty answer is "none known"
-    _rows="$("$_gh" run list --limit 20 --json databaseId,workflowName,status --jq "$_sel" 2>/dev/null)" || _rows=""
+    _rows="$(_tac_ci_gh "$_gh" run list --limit 20 --json databaseId,workflowName,status \
+        --jq "$_sel" 2>/dev/null)" || _rows="" # swallow-ok: gh offline reads as none known
     [[ -n "$_rows" ]] || return 1
     while IFS='|' read -r _status _id _name
     do
@@ -820,7 +849,7 @@ _tac_ci_cancel_in_flight() {
             continue
         fi
         # swallow-ok: a failed cancel is warned on the else branch below
-        if "$_gh" run cancel "$_id" >/dev/null 2>&1
+        if _tac_ci_gh "$_gh" run cancel "$_id" >/dev/null 2>&1
         then
             _tac_cleanroom_msg \
                 "=== CI cancelled on your choice: run $_id ($_name) — job '${_job}' was in_progress on ${_runner}"
@@ -1036,7 +1065,7 @@ _tac_ci_drain_cancelled() {
     [[ "$_max" =~ ^[0-9]+$ ]] || _max=120
     [[ "$_poll" =~ ^[0-9]+$ ]] && (( _poll > 0 )) || _poll=5
     command -v "$_gh" >/dev/null 2>&1 || return 1
-    _active="$("$_gh" run list --limit 20 --json status \
+    _active="$(_tac_ci_gh "$_gh" run list --limit 20 --json status \
         --jq '[.[] | select(.status=="queued" or .status=="in_progress")] | length' \
         2>/dev/null)" || _active="" # swallow-ok: gh failure reads empty; drain does not apply
     [[ "$_active" == "0" ]] || return 1
