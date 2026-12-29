@@ -82,6 +82,7 @@ teardown() {
     local reg="$STUB_DIR/models.conf"
     mkdir -p "$store/Neutrino-2" "$STUB_DIR/state" "$STUB_DIR/home"
     printf 'weights-bytes' > "$store/Neutrino-2/neutrino-2-server.weights"
+    printf 'draft-bytes' > "$store/Neutrino-2/neutrino-2-draft-server.weights"
     cat > "$store/Neutrino-2/config.json" <<'JSON'
 {"model_type":"neutrino2","max_position_embeddings":131072,"library_name":"fermion"}
 JSON
@@ -120,9 +121,14 @@ JSON
     [[ "$output" == *"Neutrino-2/neutrino-2-server.weights"* ]]
     [[ "$output" == *"|fermion|"* ]]
     [[ "$output" == *"|neutrino2|999|131072|32768|"* ]]
+    [[ "$output" == *"1 draft-skipped"* ]]
+    [[ "$output" != *"Unsupported"*"neutrino-2-draft-server.weights"* ]]
+    local reg_section="${output#*---REG---}"; reg_section="${reg_section%%---NOTICES---*}"
+    [[ "$reg_section" != *"neutrino-2-draft-server.weights"* ]]
     # Once registered, Neutrino-2 must not appear in nonregistry notices.
     local notices="${output##*---NOTICES---}"
     [[ "$notices" != *"neutrino-2-server.weights"* ]]
+    [[ "$notices" != *"neutrino-2-draft-server.weights"* ]]
 }
 
 @test "autotune-rows refuses an explicitly named Fermion .weights row" {

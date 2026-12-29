@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 258
+# Module Version: 259
+#   v259 (2026-12-29): Fermion draft .weights (Neutrino-2-Draft) are
+#     speculative companions, not standalone rows: scan skips *-draft-*.weights
+#     and nonregistry notices stay silent for them, so rescan registers only
+#     the 4.5G server pack (15 rows), not the 0.1G draft as a duplicate.
 #   v258 (2026-12-29): wire Fermion (.weights, backend=fermion) as a managed
 #     engine alongside Basalt and ComfyUI: model scan registers Neutrino/Fermion
 #     .weights on FERMION_ENABLE=1 hosts, model use/stop/status/info/default
@@ -1388,6 +1392,17 @@ function __model_is_draft_head() {
     return 1
 }
 
+# __model_is_fermion_draft_weights <path> — true for a Fermion speculative
+# draft pack (neutrino-2-draft-server.weights, config model_type
+# neutrino2-draft, target_model Neutrino-2). It rides beside the server
+# pack and must never register as a second standalone Fermion row.
+function __model_is_fermion_draft_weights() {
+    local _base="${1##*/}"
+    local _lc="${_base,,}"
+    [[ "$_lc" == *-draft-*.weights || "$_lc" == draft-*.weights \
+        || "$_lc" == *-draft.weights ]]
+}
+
 # __model_split_shard_walk <dir> — every split-GGUF shard under the store, excluding the
 # store's own machinery directories (HF cache trees, blobs, backups, locks).
 function __model_split_shard_walk() {
@@ -1708,6 +1723,7 @@ function __model_nonregistry_notices() {
         [[ $'\n'"$_registered"$'\n' == *$'\n'"$_rel"$'\n'* ]] && continue
         if [[ "$_rel" == *.weights ]]
         then
+            __model_is_fermion_draft_weights "$_rel" && continue
             if [[ "${_rel,,}" == *neutrino* ]]
             then
                 local _line="unsupported: ${_rel} — Neutrino/Fermion .weights"
@@ -3573,7 +3589,7 @@ function __model_scan_locked() {
     # Fermion .weights packs (e.g. Neutrino-2): registered on FERMION_ENABLE=1
     # hosts when sibling config.json names library_name=fermion or filename
     # matches *neutrino*.  Unknown .weights stay unregistered for notices.
-    local _skip_fermion_host=0 _fermion_found=0 _fermion_registered=0
+    local _skip_fermion_host=0 _fermion_found=0 _fermion_registered=0 _skip_fermion_draft=0
     local _fw _frel _ffname _fdir _fcfg
     while IFS= read -r _fw
     do
@@ -3582,6 +3598,11 @@ function __model_scan_locked() {
         _ffname="${_frel##*/}"
         _fdir="$(dirname "$_fw")"
         _fcfg="$_fdir/config.json"
+        if __model_is_fermion_draft_weights "$_frel"
+        then
+            ((++_skip_fermion_draft))
+            continue
+        fi
         if [[ "${_frel,,}" != *neutrino* ]] \
             && ! { [[ -f "$_fcfg" ]] && grep -q '"library_name"[[:space:]]*:[[:space:]]*"fermion"' "$_fcfg"; }
         then
@@ -3654,10 +3675,11 @@ function __model_scan_locked() {
             "${_skip_fermion_host} Fermion .weights pack(s) — FERMION_ENABLE=0 on ${TAC_HOST_PROFILE_ID:-unmatched}" \
             "$C_Dim"
     fi
-    if (( _fermion_found > 0 ))
+    if (( _fermion_found > 0 || _skip_fermion_draft > 0 ))
     then
         local _fermion_msg="${_fermion_registered} pack(s) registered as engine=fermion rows"
-        _fermion_msg+=" (${_fermion_found} found, ${_skip_fermion_host} host-skipped)"
+        _fermion_msg+=" (${_fermion_found} found, ${_skip_fermion_host} host-skipped,"
+        _fermion_msg+=" ${_skip_fermion_draft} draft-skipped)"
         __tac_info "Fermion" "$_fermion_msg" "$C_Dim"
     fi
 
@@ -3690,6 +3712,7 @@ function __model_scan_locked() {
     do
         [[ -f "$_weights_path" ]] || continue
         _weights_rel="${_weights_path#"$LLAMA_MODEL_DIR"/}"
+        __model_is_fermion_draft_weights "$_weights_rel" && continue
         if [[ -f "$tmpconf" ]] && grep -Fq "|${_weights_rel}|" "$tmpconf"
         then
             continue

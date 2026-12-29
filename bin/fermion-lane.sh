@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # fermion-lane.sh — serve a Neutrino/Fermion .weights pack on this box, then put the lane back.
-# Module Version: 2
+# Module Version: 3
+#   v3 (2026-12-29): default .weights selection excludes *-draft-*.weights;
+#     sorted find picked neutrino-2-draft-server.weights before the server pack.
 #   v2 (2026-12-29): wrap smoke JSON payload under 120 chars (§18.3 8.1.8)
 #     and emit stderr via cat in __fermion_warn (§18.3 10.7).
 #   v1 (2026-12-29): initial Fermion lane wrapper mirroring bin/basalt-lane.sh.
@@ -214,12 +216,13 @@ then
 fi
 if [[ -z "$WEIGHTS" ]]
 then
-    # swallow-ok: missing .weights is reported explicitly by the guard below
-    WEIGHTS="$(find -L "$MODEL_DIR" -maxdepth 1 -type f -name '*.weights' 2>/dev/null | sort | head -n 1)"
+    WEIGHTS="$(find -L "$MODEL_DIR" -maxdepth 1 -type f -name '*.weights' \
+        ! -iname '*-draft-*.weights' ! -iname 'draft-*.weights' \
+        ! -iname '*-draft.weights' | sort | head -n 1)"
 fi
 if [[ -z "$WEIGHTS" || ! -f "$WEIGHTS" ]]
 then
-    __fermion_warn "fermion-lane: REFUSING — no .weights file in $MODEL_DIR"
+    __fermion_warn "fermion-lane: REFUSING — no non-draft .weights file in $MODEL_DIR"
     exit 1
 fi
 if [[ -n "${TAC_HOST_PROFILE_MATCHED:-}" && "$TAC_HOST_PROFILE_MATCHED" != "1" ]]
