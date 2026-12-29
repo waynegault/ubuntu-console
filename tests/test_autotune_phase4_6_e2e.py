@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AUTOTUNE_MODEL = REPO_ROOT / "scripts" / "autotune-model.sh"
 MAKE_GGUF = REPO_ROOT / "tests" / "helpers" / "make-gguf-fixture.py"
@@ -382,6 +384,12 @@ def test_e2e_clean_certification_writes_verified_certified_row(tmp_path: Path) -
     assert row[44] == "certified"
 
 
+# TWO SEQUENTIAL AUTOTUNE RUNS, EACH SUBPROCESS-BOUNDED AT 120s, CANNOT FIT THE
+# CI lane's per-test --timeout=120: measured 129.76s and passing on the ASUS
+# under Behavioral BATS contention (2026-12-29, successor head 45097e1d, where
+# the 120s bound killed it).  300s is the two subprocess bounds plus setup;
+# a genuine hang still fails inside each subprocess bound first.
+@pytest.mark.timeout(300)
 def test_e2e_thermal_throttle_0x20_is_thermal_limited_and_keeps_certified(tmp_path: Path) -> None:
     """A throttled re-run is thermal-limited and does not supersede a certified row.
 
