@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 38
+# Module Version: 40
+#   v40 (2026-12-29): __llm_loaded_file recognizes an active Fermion (.weights)
+#     lane via __llm_fermion_lane_loaded on FERMION_PORT (18096).
+#   v39 (2026-12-29): sync_state is a no-op when normalised output is
+#     byte-identical (cmp guard + mode preserve): model list/status no
+#     longer replace models.conf (new inode/mtime) on every read.
 #   v38 (2026-12-28): renumber clears ACTIVE_LLM_FILE only when the removed row
 #     IS the pointed-at model; deleting any other row deleted the resident
 #     lane's loaded marker while it kept serving (pointer-loss audit).
@@ -602,6 +607,19 @@ function __llm_basalt_lane_loaded() {
         && ! [[ "$_health" =~ \"loading\"[[:space:]]*:[[:space:]]*true ]]
 }
 
+# __llm_fermion_lane_loaded — true when the active row is a .weights pack and
+# its lane answers HTTP 200 on FERMION_PORT (it never binds LLM_PORT).
+function __llm_fermion_lane_loaded() {
+    [[ -f "$ACTIVE_LLM_FILE" ]] || return 1
+    local _active=""
+    _active=$(< "$ACTIVE_LLM_FILE")
+    [[ "${_active,,}" == *.weights ]] || return 1
+    local _code="" _furl="http://127.0.0.1:${FERMION_PORT:-18096}/health"
+    # swallow-ok: unreachable FERMION_PORT within a second means not serving
+    _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "$_furl" 2>/dev/null || true)
+    [[ "$_code" == "200" ]]
+}
+
 # __llm_registry_file_for_identity <identity> — registry file an endpoint
 # identity (full path, path suffix, or unique basename) names, or empty.
 function __llm_registry_file_for_identity() {
@@ -632,7 +650,7 @@ function __llm_registry_file_for_identity() {
 # a file no registry row names — no '>' is the honest mark then).
 function __llm_loaded_file() {
     local _active="${1:-}"
-    if __llm_basalt_lane_loaded; then
+    if __llm_basalt_lane_loaded || __llm_fermion_lane_loaded; then
         printf '%s\n' "$_active"
         return 0
     fi
@@ -767,6 +785,16 @@ function __llm_registry_sync_state_locked() {
     # output cannot overwrite a populated registry.
     if [[ -s "$_reg_tmp" ]] && [[ "$(wc -l < "$_reg_tmp")" -ge 2 ]]
     then
+        # No-op guard: identical normalisation must not replace the file.
+        # model list/status call sync on every read; unconditional mv churned
+        # inode/mtime and defeated watchers/backups. Preserve mode on rewrite.
+        if cmp -s "$_reg_tmp" "$LLM_REGISTRY"
+        then
+            rm -f "$_reg_tmp"
+            return 0
+        fi
+        # swallow-ok: mode preserve is best-effort; mktemp 600 is safe fallback
+        chmod --reference="$LLM_REGISTRY" "$_reg_tmp" 2>/dev/null || true
         mv "$_reg_tmp" "$LLM_REGISTRY" || return 1
     else
         rm -f "$_reg_tmp"

@@ -251,7 +251,7 @@ def test_nonregistry_notices_name_embedding_and_neutrino(tmp_path):
     assert res.returncode == 0, res.stderr
     assert "embedding: harrier-oss-v1-0.6b/Q8_0/harrier-oss-v1-0.6b-Q8_0.gguf" in res.stdout
     assert "unsupported: Neutrino-2/neutrino-2-server.weights" in res.stdout
-    assert "no Fermion lane wired" in res.stdout
+    assert "FERMION_ENABLE=1" in res.stdout
     assert "Not in registry (no row, by design):" in res.stdout
     # Row count unchanged: notices add no registry rows.
     assert len(registry.read_text().splitlines()) == 3
@@ -286,7 +286,7 @@ def test_scan_dry_run_names_embedding_and_unsupported(tmp_path):
         f'LLAMA_DRIVE_ROOT="{tmp_path}"\nLLM_STATE_DIR="{tmp_path}/state"\n'
         f'TAC_STATE_DIR="{tmp_path}/tac"\nACTIVE_LLM_FILE="{tmp_path}/active_llm"\n'
         f'LLM_DEFAULT_FILE="{tmp_path}/default.conf"\nQUANT_GUIDE="{tmp_path}/no-guide"\n'
-        "__LLAMA_DRIVE_MOUNTED=1\nLLM_SCAN_WRITE_GUARD_SEC=0\n"
+        "__LLAMA_DRIVE_MOUNTED=1\nLLM_SCAN_WRITE_GUARD_SEC=0\nFERMION_ENABLE=0\n"
         "__gguf_metadata() { printf 'Alpha|qwen2|40|8192|8\\n'; }\n"
         "__llm_server_running() { return 1; }\n__test_port() { return 1; }\n"
         'printf "%s\\n" "$LLM_REGISTRY_HEADER" > "$LLM_REGISTRY"\n'
@@ -301,7 +301,7 @@ def test_scan_dry_run_names_embedding_and_unsupported(tmp_path):
     assert "RC=0" in res.stdout, res.stdout + res.stderr
     assert "harrier-oss-v1-0.6b" in res.stdout and "not a chat row" in res.stdout
     assert "Neutrino-2/neutrino-2-server.weights" in res.stdout
-    assert "no Fermion lane wired" in res.stdout
+    assert "FERMION_ENABLE=1" in res.stdout
     # Dry-run wrote nothing: header only, no embedding/neutrino rows.
     assert len(registry.read_text().splitlines()) == 1
 

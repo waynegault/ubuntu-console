@@ -1291,3 +1291,16 @@ _hold_registry_lock() {
         || { echo "file was deleted despite the lock refusal"; return 1; }
     grep -q '^1|Alpha|' "$LLM_REGISTRY"
 }
+
+@test "sync_state no-op: identical normalisation leaves inode and mtime untouched" {
+    export ACTIVE_LLM_FILE="$TMPDIR_BATS/active_llm"
+    export LLM_DEFAULT_FILE="$TMPDIR_BATS/default_llm"
+    rm -f "$ACTIVE_LLM_FILE" "$LLM_DEFAULT_FILE"
+    __llm_registry_sync_state
+    local before after
+    before=$(stat -c "%i %Y" "$LLM_REGISTRY")
+    sleep 1
+    __llm_registry_sync_state
+    after=$(stat -c "%i %Y" "$LLM_REGISTRY")
+    [ "$before" = "$after" ] || { echo "registry replaced on no-op sync: $before -> $after"; return 1; }
+}

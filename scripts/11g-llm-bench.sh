@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 38
+# Module Version: 40
+#   v40 (2026-12-29): skip Fermion (.weights, backend=fermion) rows in the
+#     llama.cpp GGUF bench with an explicit operator message when named.
+#   v39 (2026-12-29): bench-diff treats blank/FAIL/VOID cells as unmeasured
+#     (was 0.0 baseline inventing UP trends); bench-latest prints counted
+#     coverage against the registry so a partial file cannot read as whole.
 #   v38 (2026-12-29): defer __bench_power_acquire and __bench_spark_observer_start
 #     until after _tac_ci_gate passes so a CI-gated refusal (rc=7) neither flips
 #     the Windows power scheme nor records an idle-wait spark-bench CSV.
@@ -1075,6 +1080,17 @@ function __model_bench() {
                 _bench_basalt_msg+=" launches llama.cpp and cannot read it;"
                 _bench_basalt_msg+=" use 'model eval ${num}' or 'model autotune ${num}']"
                 __tac_info "Bench" "$_bench_basalt_msg" "$C_Warning"
+            fi
+            continue
+        fi
+        if [[ "${_backend:-}" == "fermion" || "${file,,}" == *.weights ]]
+        then
+            if (( ${#bench_selectors[@]} > 0 ))
+            then
+                local _bench_fermion_msg="[#${num} ${name} is a Fermion .weights pack —"
+                _bench_fermion_msg+=" llama.cpp bench cannot read it;"
+                _bench_fermion_msg+=" use 'bin/fermion-lane.sh --smoke' or 'model use ${num}']"
+                __tac_info "Bench" "$_bench_fermion_msg" "$C_Warning"
             fi
             continue
         fi
@@ -2721,10 +2737,11 @@ function __model_bench_diff() {
     printf "${C_Dim}  %s${C_Reset}\n" "$_diff_rule"
 
     awk -F'\t' '
-        # Extract the leading numeric TPS value from a formatted TSV cell.
+        # Blank/FAIL/VOID is unmeasured (-1 sentinel, as bench-trend), never 0.
         function tps_num(raw, val) {
             val = raw
             gsub(/ tps/, "", val)
+            if (val !~ /^[0-9]+(\.[0-9]+)?$/) return -1
             return val + 0
         }
         FNR == NR {
@@ -2736,7 +2753,13 @@ function __model_bench_diff() {
             if ($1 == "#" || $2 == "model") next
             model = $2
             newv = tps_num($4)
-            oldv = ((model in old) ? old[model] : 0)
+            oldv = ((model in old) ? old[model] : -1)
+            if (oldv < 0 || newv < 0) {
+                printf "  %-30s %-8s %-8s %-8s %s\n", model, \
+                    (oldv < 0 ? "-" : sprintf("%.1f", oldv)), \
+                    (newv < 0 ? "-" : sprintf("%.1f", newv)), "-", "UNMEASURED"
+                next
+            }
             delta = newv - oldv
             pct = (oldv > 0 ? (delta * 100.0 / oldv) : 0)
             trend = (delta > 0.05 ? "UP" : (delta < -0.05 ? "DOWN" : "FLAT"))
@@ -2766,6 +2789,19 @@ function __model_bench_latest() {
         $1 == "#" || $2 == "model" { next }
         { printf "  %-4s %-30s %-7s %s\n", $1, $2, $3, $4 }
     ' "$latest_bench"
+    # Counted coverage: a partial latest file must not read as the whole bench.
+    local _cov_measured _cov_rows _cov_eligible _cov_total
+    _cov_measured=$(awk -F'\t' '$1 != "#" && $2 != "model" && $4 ~ /^[0-9]/ {n++} END {print n+0}' "$latest_bench")
+    _cov_rows=$(awk -F'\t' '$1 != "#" && $2 != "model" {n++} END {print n+0}' "$latest_bench")
+    _cov_total=0; _cov_eligible=0
+    if [[ -f "$LLM_REGISTRY" ]]
+    then
+        read -r _cov_total _cov_eligible < <(awk -F'|' \
+            '$1 != "#" && $1 != "" {t++; if ($15 != "comfyui" && $15 != "basalt") e++} END {print t+0, e+0}' \
+            "$LLM_REGISTRY")
+    fi
+    __tac_info "Coverage" \
+        "[${_cov_measured} measured / ${_cov_rows} in file; registry ${_cov_total}, eligible ${_cov_eligible}]" "$C_Dim"
     __tac_footer
 }
 

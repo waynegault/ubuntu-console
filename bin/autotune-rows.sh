@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 65
+# Module Version: 66
+#   v66 (2026-12-29): exclude Fermion (.weights, backend=fermion) rows from
+#     derived scopes and refuse them when named explicitly (mirroring basalt).
 #   v65 (2026-12-28): document trap exit 130 code (§18.3 9.7).
 #   v64 (2026-12-27): fix swallow-ok marker quality (2 orphan, 2 short) in restart/ledger helpers.
 #   v63 (2026-12-27): replace non-ASCII glyphs on executable chunk-plan
@@ -401,6 +403,12 @@ do
         warn "  llama.cpp/llama-bench, which cannot read it (serve it with: model use $_r)"
         exit 1
     fi
+    if [[ "${_rfile,,}" == *.weights ]]
+    then
+        warn "autotune-rows: REFUSING — '$_rfile' is a Fermion .weights pack; autotune drives"
+        warn "  llama.cpp/llama-bench, which cannot read it (serve it with: model use $_r)"
+        exit 1
+    fi
 done
 # THE LANE IS THE PROFILE'S, never a hardcoded unit name (v28).  This read
 # `${LLAMA_CUDA_LANE_UNIT:-llama-cuda-llama32-3b-chat.service}`, and that fallback is the
@@ -459,7 +467,8 @@ case "${1:-}" in
         shift
         mapfile -t ROWS < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
             $1 ~ /^[0-9]+$/ && $19 != "yes" && !($19 == "slow" && $45 != "indicative") \
-                && $15 != "basalt" && $15 != "comfyui" && tolower($3) !~ /\.basalt$/ \
+                && $15 != "basalt" && $15 != "fermion" && $15 != "comfyui" \
+                && tolower($3) !~ /\.(basalt|weights)$/ \
                 && tolower($6) !~ /^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$/ \
                 && tolower($2 " " $3) !~ /(qwen-image|stable-diffusion|sdxl|text-to-image|image-gen)/ \
                 && tolower($6) !~ /embedding/ \
@@ -470,7 +479,8 @@ case "${1:-}" in
     --all)
         shift
         mapfile -t ROWS < <(awk -F'|' -v draft_archs="${LLM_DRAFT_ARCHS:-}" '
-            $1 ~ /^[0-9]+$/ && $15 != "basalt" && $15 != "comfyui" && tolower($3) !~ /\.basalt$/ \
+            $1 ~ /^[0-9]+$/ && $15 != "basalt" && $15 != "fermion" && $15 != "comfyui" \
+                && tolower($3) !~ /\.(basalt|weights)$/ \
                 && tolower($6) !~ /^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$/ \
                 && tolower($2 " " $3) !~ /(qwen-image|stable-diffusion|sdxl|text-to-image|image-gen)/ \
                 && tolower($6) !~ /embedding/ \

@@ -603,6 +603,7 @@ jobs:
                tests/unit/117-spark-observer.bats \
                tests/unit/118-mem-guard.bats \
                tests/unit/119-honest-clock-policy.bats \
+               tests/unit/120-fermion-lane.bats \
             2>&1 | tee "$RUNNER_TEMP/unit-tests.tap"
 
       - name: Upload the unit suite's output

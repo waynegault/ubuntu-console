@@ -18,7 +18,9 @@
 #        tools/docs-sync-check.sh --fix    (rewrite the phrases it derives, then re-check)
 # ==============================================================================
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2026-12-29): guard README prose BATS total (bridges all N BATS cases);
+#     it drifted to 2,536 against a counted 2873 while the table stayed right.
 #   v14 (2026-12-28): document check_phrase() directly above definition (§18.3 9.5).
 #   v13 (2026-12-28): add explicit *) default arms to 2 suite-count case blocks (§18.3 4.2.4).
 #   v12 (2026-12-22): --help/-h prints usage, exit 0 (was exit 2).
@@ -265,6 +267,8 @@ check_in_file "$MAIN" "README counts table: python" \
     "| Python | \`tests/test_*.py\` | ${python_total} |"
 check_in_file "$MAIN" "README counts table: total" \
     "| **Total** | | **${grand_total}** | | |"
+check_in_file "$MAIN" "README prose BATS total" \
+    "bridges all **${bats_total} BATS cases**"
 
 # ── 4. env.sh library-loader phrase (unchanged from the old inline check) ──
 check_phrase "env.sh library-loader description" "Non-interactive library loader (all modules except 13-init.sh)"

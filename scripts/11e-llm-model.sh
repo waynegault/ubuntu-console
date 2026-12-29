@@ -1,7 +1,17 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 256
+# Module Version: 258
+#   v258 (2026-12-29): wire Fermion (.weights, backend=fermion) as a managed
+#     engine alongside Basalt and ComfyUI: model scan registers Neutrino/Fermion
+#     .weights on FERMION_ENABLE=1 hosts, model use/stop/status/info/default
+#     dispatch through bin/fermion-lane.sh (FERMION_PORT 18096), nonregistry
+#     notices skip registered .weights, and model autotune/bench/recommend
+#     route Fermion rows cleanly without touching llama.cpp.
+#   v257 (2026-12-29): list --json normalises image rows at top level
+#     (autotuned/meas_state from the sweep artefact, was no/- contradicting
+#     plain list); doctor counts active != default as an issue instead of
+#     displaying the divergence under "0 issue(s)".
 #   v256 (2026-12-29): update Neutrino-2 non-registry notice from stale
 #     "no aarch64 runtime" to "no Fermion lane wired" (fermion-research 0.3.46
 #     now ships linux_aarch64 wheels on PyPI).
@@ -1463,6 +1473,20 @@ function __model_is_basalt_row() {
     [[ "${1:-}" == "basalt" || "${2,,}" == *.basalt ]]
 }
 
+# __model_is_fermion_row <backend> <file> — true when a registry row is a
+# Fermion .weights pack.
+function __model_is_fermion_row() {
+    [[ "${1:-}" == "fermion" || "${2,,}" == *.weights ]]
+}
+
+# __model_fermion_row_is <num> — true when registry row N is a Fermion pack.
+function __model_fermion_row_is() {
+    [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]] || return 1
+    awk -F'|' -v n="$1" \
+        '$1 == n && ($15 == "fermion" || tolower($3) ~ /\.weights$/) {f=1} END {exit !f}' \
+        "$LLM_REGISTRY"
+}
+
 # __model_is_image_creator <name> <file> <arch> — true for a diffusion
 # image GGUF (Qwen-Image, Flux, SDXL...). It is not a llama.cpp model:
 # llama-server cannot read its tensors (measured 2026-12-26, row 4:
@@ -1499,11 +1523,14 @@ function __model_image_row_is() {
 
 
 # __model_engine_disp <backend> <name> <file> <arch> — the ENGINE word
-# every surface prints: basalt pack, comfyui image creator, else llama.
+# every surface prints: basalt pack, fermion pack, comfyui image creator, else llama.
 function __model_engine_disp() {
     if __model_is_basalt_row "${1:-}" "${3:-}"
     then
         printf '%s\n' "basalt"
+    elif __model_is_fermion_row "${1:-}" "${3:-}"
+    then
+        printf '%s\n' "fermion"
     elif [[ "${1:-}" == "comfyui" ]] || __model_is_image_creator "${2:-}" "${3:-}" "${4:-}"
     then
         printf '%s\n' "comfyui"
@@ -1678,19 +1705,21 @@ function __model_nonregistry_notices() {
     do
         [[ -f "$_path" ]] || continue
         _rel="${_path#"$_store"/}"
+        [[ $'\n'"$_registered"$'\n' == *$'\n'"$_rel"$'\n'* ]] && continue
         if [[ "$_rel" == *.weights ]]
         then
             if [[ "${_rel,,}" == *neutrino* ]]
             then
-                local _line="unsupported: ${_rel} — proprietary Neutrino/Fermion"
-                _line+=" .weights, no Fermion lane wired; not in registry"
+                local _line="unsupported: ${_rel} — Neutrino/Fermion .weights"
+                _line+=" (enable FERMION_ENABLE=1 and run 'model scan'); not in registry"
                 _lines+=("$_line")
             else
-                _lines+=("unsupported: ${_rel} — proprietary .weights format, no llama/ComfyUI lane; not in registry")
+                local _uline="unsupported: ${_rel} — proprietary .weights format,"
+                _uline+=" no llama/ComfyUI/Fermion lane; not in registry"
+                _lines+=("$_uline")
             fi
             continue
         fi
-        [[ $'\n'"$_registered"$'\n' == *$'\n'"$_rel"$'\n'* ]] && continue
         if [[ "${_rel##*/}" =~ -([0-9]{5})-of-[0-9]{5}\.gguf$ \
             && "${BASH_REMATCH[1]}" != "00001" ]]
         then
@@ -1750,6 +1779,247 @@ function __model_basalt_host_supported() {
     [[ "${TAC_HOST_PROFILE_ARCH:-}" == "aarch64" \
         && "${TAC_HOST_PROFILE_SHARED_MEMORY:-}" == "1" \
         && "${TAC_HOST_PROFILE_CUDA:-}" == "1" ]]
+}
+
+# __model_fermion_host_supported — true when FERMION_ENABLE is enabled on the
+# active host profile (default 1 on Spark, 0 on 4 GiB discrete cards).
+function __model_fermion_host_supported() {
+    [[ "${FERMION_ENABLE:-}" == "1" ]] && return 0
+    [[ "${FERMION_ENABLE:-}" == "0" ]] && return 1
+    __model_basalt_host_supported
+}
+
+# __model_fermion_validate <relative-file> — preflight a Fermion .weights row
+# before touching active/default pointers or displacing any serving lane.
+function __model_fermion_validate() {
+    local _rel="$1"
+    if ! __model_fermion_host_supported
+    then
+        __tac_info "Error" \
+            "[Fermion lane disabled on ${TAC_HOST_PROFILE_ID:-this box} (FERMION_ENABLE=0)]" \
+            "$C_Error"
+        return 1
+    fi
+    local _full="$LLAMA_MODEL_DIR/$_rel"
+    if [[ ! -f "$_full" ]]
+    then
+        __tac_info "Error" "[Fermion weights not found: $_full]" "$C_Error"
+        return 1
+    fi
+    local _bin="${FERMION_BIN:-$HOME/fermion-venv/bin/fermion}"
+    if [[ ! -x "$_bin" ]]
+    then
+        __tac_info "Error" \
+            "[No Fermion binary at $_bin (set FERMION_BIN) — active model unchanged]" \
+            "$C_Error"
+        return 1
+    fi
+    return 0
+}
+
+# __model_fermion_lane_pid_file — where `model use` records the Fermion lane pid.
+function __model_fermion_lane_pid_file() {
+    printf '%s/fermion-lane.pid\n' "${LLM_STATE_DIR:-$HOME/.llm}"
+}
+
+# __model_fermion_lane_pid — echo live pid of the Fermion lane started by
+# `model use`, or empty when absent/stale.
+function __model_fermion_lane_pid() {
+    local _pf _pid _cmd
+    _pf="$(__model_fermion_lane_pid_file)"
+    [[ -r "$_pf" ]] || return 0
+    read -r _pid < "$_pf" || return 0
+    [[ "$_pid" =~ ^[0-9]+$ && -r "/proc/$_pid/cmdline" ]] || return 0
+    _cmd=$(tr '\0' ' ' < "/proc/$_pid/cmdline")
+    [[ "$_cmd" == *fermion-lane.sh* ]] && printf '%s\n' "$_pid"
+}
+
+# __model_fermion_health_ok — true when FERMION_PORT /health answers HTTP 200.
+function __model_fermion_health_ok() {
+    local _code="" _furl="http://127.0.0.1:${FERMION_PORT:-18096}/health"
+    # swallow-ok: unreachable health endpoint during startup is the not-ready answer
+    _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$_furl" 2>/dev/null || true)
+    [[ "$_code" == "200" ]]
+}
+
+# __model_fermion_stop_lane — stop the Fermion lane started by `model use`.
+function __model_fermion_stop_lane() {
+    local _pid _i
+    _pid="$(__model_fermion_lane_pid)"
+    if [[ -n "$_pid" ]]
+    then
+        # swallow-ok: process already exited before SIGTERM is the state sought
+        kill -TERM "$_pid" 2>/dev/null || true
+        for (( _i = 1; _i <= 30; _i++ ))
+        do
+            # swallow-ok: kill -0 rc 1 means the lane wrapper has exited cleanly
+            kill -0 "$_pid" 2>/dev/null || break
+            sleep 1
+        done
+    fi
+    rm -f "$(__model_fermion_lane_pid_file)"
+    local _lane="${FERMION_LANE_BIN:-}"
+    if [[ -z "$_lane" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _lane="${_src%/*}/../bin/fermion-lane.sh"
+    fi
+    if [[ -x "$_lane" ]]
+    then
+        "$_lane" --clear-stale --port "${FERMION_PORT:-18096}" >/dev/null || return 1
+    fi
+    return 0
+}
+
+# __model_use_stop_alt_lanes — stop any active Basalt or Fermion lane before
+# switching back to a GGUF row.
+function __model_use_stop_alt_lanes() {
+    if [[ -n "$(__model_basalt_lane_pid)" ]]
+    then
+        __model_basalt_stop_lane || return 1
+        rm -f "$ACTIVE_LLM_FILE"
+    fi
+    if [[ -n "$(__model_fermion_lane_pid)" ]]
+    then
+        __model_fermion_stop_lane || return 1
+        rm -f "$ACTIVE_LLM_FILE"
+    fi
+    return 0
+}
+
+# __model_use_fermion — serve the resolved Fermion row through bin/fermion-lane.sh.
+function __model_use_fermion() {
+    __model_fermion_validate "$file" || return 1
+    local _ctx="${ctx:-32768}"
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    local _port="${FERMION_PORT:-18096}"
+    local _active_now=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
+    if [[ "$_active_now" == "$file" && -n "$(__model_fermion_lane_pid)" ]] \
+        && __model_fermion_health_ok
+    then
+        __tac_info "Fermion" \
+            "[#${num} ${name} is already active on http://127.0.0.1:${_port}/v1 (ctx $_ctx)]" \
+            "$C_Success"
+        return 0
+    fi
+    __model_idle_release_stop
+    if [[ -n "$(__model_basalt_lane_pid)" ]]
+    then
+        __model_basalt_stop_lane || return 1
+    fi
+    __model_fermion_stop_lane || return 1
+    local _lane="${FERMION_LANE_BIN:-}"
+    if [[ -z "$_lane" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _lane="${_src%/*}/../bin/fermion-lane.sh"
+    fi
+    if [[ ! -x "$_lane" ]]
+    then
+        __tac_info "Error" "[No executable fermion-lane wrapper at $_lane]" "$C_Error"
+        return 1
+    fi
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    mkdir -p "$_state"
+    local _log="$_state/fermion-lane-model-use.log"
+    __tac_info "Fermion" \
+        "[starting #${num} ${name} through fermion-lane (ctx $_ctx, port $_port)]" \
+        "$C_Dim"
+    nohup "$_lane" --serve --weights "$LLAMA_MODEL_DIR/$file" \
+        --port "$_port" --ctx "$_ctx" >"$_log" 2>&1 </dev/null &
+    local _lpid=$!
+    printf '%s\n' "$_lpid" > "$(__model_fermion_lane_pid_file)"
+    local _i _bound="${FERMION_START_TIMEOUT_S:-180}"
+    for (( _i = 1; _i <= _bound; _i++ ))
+    do
+        if __model_fermion_health_ok
+        then
+            printf '%s\n' "$file" > "$ACTIVE_LLM_FILE"
+            # swallow-ok: best-effort registry sync after verified /health ready
+            __llm_registry_sync_state >/dev/null 2>&1 || true
+            __tac_info "Fermion" \
+                "[#${num} ${name} ready at http://127.0.0.1:${_port}/v1 (pid $_lpid)]" \
+                "$C_Success"
+            return 0
+        fi
+        # swallow-ok: kill -0 rc 1 means the background lane exited early
+        if ! kill -0 "$_lpid" 2>/dev/null
+        then
+            rm -f "$(__model_fermion_lane_pid_file)"
+            __tac_info "Error" \
+                "[fermion-lane exited before health ready — see $_log]" "$C_Error"
+            return 1
+        fi
+        sleep 1
+    done
+    __tac_info "Error" \
+        "[fermion-lane did not answer /health within ${_bound}s — see $_log]" "$C_Error"
+    return 1
+}
+
+# __model_stop_fermion_if_active — stop a serving Fermion lane and clear active.
+function __model_stop_fermion_if_active() {
+    local _active=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _active=$(< "$ACTIVE_LLM_FILE")
+    [[ -n "$(__model_fermion_lane_pid)" || "${_active,,}" == *.weights ]] || return 1
+    __model_fermion_stop_lane
+    rm -f "$ACTIVE_LLM_FILE"
+    # swallow-ok: best-effort registry sync after lane stop completes
+    __llm_registry_sync_state >/dev/null 2>&1 || true
+    __tac_info "Fermion" "[Fermion lane stopped]" "$C_Success"
+    return 0
+}
+
+# __model_status_fermion <output-mode> — status for an active .weights row.
+function __model_status_fermion() {
+    local output_mode="$1" _status_active=""
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _status_active=$(< "$ACTIVE_LLM_FILE")
+    [[ "${_status_active,,}" == *.weights ]] || return 1
+    local _f_entry="" _f_num="" _f_name="" _f_file="" _f_size="" _f_rest=""
+    # swallow-ok: unregistered pack still reports file path and health state
+    _f_entry=$(__llm_registry_entry_by_file "$_status_active" 2>/dev/null || true)
+    if [[ -n "$_f_entry" ]]
+    then
+        IFS='|' read -r _f_num _f_name _f_file _f_size _f_rest <<< "$_f_entry"
+    fi
+    local _f_online=0 _f_port="${FERMION_PORT:-18096}"
+    __model_fermion_health_ok && _f_online=1
+    if [[ "$output_mode" == "json" ]]
+    then
+        local _online_json=false _health_json=UNHEALTHY
+        if (( _f_online == 1 )); then _online_json=true; _health_json=OK; fi
+        printf '{"online":%s,"port":%s,"engine":"fermion","active_num":"%s",' \
+            "$_online_json" "$_f_port" "$(__llm_json_escape "$_f_num")"
+        printf '"active_name":"%s","active_file":"%s","size":"%s","health":"%s"}\n' \
+            "$(__llm_json_escape "$_f_name")" "$(__llm_json_escape "$_status_active")" \
+            "$(__llm_json_escape "$_f_size")" "$_health_json"
+        return 0
+    fi
+    if [[ "$output_mode" == "plain" ]]
+    then
+        printf '%s\n' "online=$_f_online"
+        printf '%s\n' "port=$_f_port"
+        printf '%s\n' "engine=fermion"
+        printf '%s\n' "active_num=$_f_num"
+        printf '%s\n' "active_name=$_f_name"
+        printf '%s\n' "active_file=$_status_active"
+        printf '%s\n' "size=$_f_size"
+        return 0
+    fi
+    if (( _f_online == 1 ))
+    then
+        __tac_info "Status" \
+            "[ONLINE — #${_f_num:-?} ${_f_name:-$_status_active} (fermion, port $_f_port)]" \
+            "$C_Success"
+    else
+        __tac_info "Status" \
+            "[OFFLINE — active pointer names ${_status_active} (fermion, port $_f_port)]" \
+            "$C_Warning"
+    fi
+    return 0
 }
 
 # __model_basalt_known_sha256 <basename> <size_gb> — the recorded hash of the
@@ -3300,6 +3570,97 @@ function __model_scan_locked() {
         __tac_info "Basalt" "$_basalt_msg" "$C_Dim"
     fi
 
+    # Fermion .weights packs (e.g. Neutrino-2): registered on FERMION_ENABLE=1
+    # hosts when sibling config.json names library_name=fermion or filename
+    # matches *neutrino*.  Unknown .weights stay unregistered for notices.
+    local _skip_fermion_host=0 _fermion_found=0 _fermion_registered=0
+    local _fw _frel _ffname _fdir _fcfg
+    while IFS= read -r _fw
+    do
+        [[ -f "$_fw" ]] || continue
+        _frel="${_fw#"$LLAMA_MODEL_DIR"/}"
+        _ffname="${_frel##*/}"
+        _fdir="$(dirname "$_fw")"
+        _fcfg="$_fdir/config.json"
+        if [[ "${_frel,,}" != *neutrino* ]] \
+            && ! { [[ -f "$_fcfg" ]] && grep -q '"library_name"[[:space:]]*:[[:space:]]*"fermion"' "$_fcfg"; }
+        then
+            continue
+        fi
+        ((++_fermion_found))
+        if ! __model_fermion_host_supported
+        then
+            ((++_skip_fermion_host))
+            continue
+        fi
+        if __model_in_flight "$_fw"
+        then
+            __tac_info "Skipping" "possibly in-flight $_frel (mtime inside LLM_SCAN_WRITE_GUARD_SEC)" "$C_Warning"
+            continue
+        fi
+        local _fbytes
+        _fbytes=$(__model_scan_row_bytes "$LLAMA_MODEL_DIR" "$_frel")
+        [[ -n "$_fbytes" ]] && (( _fbytes > 0 )) || continue
+        local _fsize_gb
+        _fsize_gb=$(awk "BEGIN{printf \"%.1f\", $_fbytes/1024/1024/1024}")
+        local _farch="neutrino2" _fmax_ctx="131072" _fdef_name=""
+        if [[ -f "$_fcfg" ]]
+        then
+            local _cfg_arch _cfg_ctx
+            _cfg_arch=$(sed -n 's/.*"model_type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_fcfg" | head -n 1)
+            _cfg_ctx=$(sed -n 's/.*"max_position_embeddings"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' \
+                "$_fcfg" | head -n 1)
+            [[ -n "$_cfg_arch" ]] && _farch="$_cfg_arch"
+            [[ "$_cfg_ctx" =~ ^[0-9]+$ ]] && _fmax_ctx="$_cfg_ctx"
+        fi
+        _fdef_name="$(basename "$_fdir")"
+        [[ "$_fdef_name" == "$(basename "$LLAMA_MODEL_DIR")" ]] && _fdef_name="${_ffname%.weights}"
+        local _fprev="" _fp_name="" _fp_ctx="" _fp_default="no" _fp_active="no"
+        if [[ -f "$LLM_REGISTRY" ]]
+        then
+            # swallow-ok: no previous row leaves defaults for a newly scanned pack
+            _fprev=$(awk -F'|' -v f="$_frel" '$3 == f {print; exit}' "$LLM_REGISTRY" 2>/dev/null || true)
+        fi
+        if [[ -n "$_fprev" ]]
+        then
+            local _fp_rest=""
+            IFS='|' read -r _ _fp_name _ _ _ _ _ _ _fp_ctx _ _ _ _ _ _ _ _ _ _ \
+                _fp_default _fp_active _fp_rest <<< "$_fprev"
+        fi
+        local _fctx="${_fp_ctx:-32768}"
+        [[ "$_fctx" =~ ^[0-9]+$ ]] && (( _fctx > 0 )) || _fctx=32768
+        ((++num))
+        local -a _ff=(
+            "$num" "${_fp_name:-$_fdef_name}" "$_frel" "${_fsize_gb}G"
+            "fermion/auto/auto" "$_farch" "999" "$_fmax_ctx" "$_fctx" "0"
+            "0" "0" "1" "0" "fermion" "auto" "on" "0" "no"
+            "${_fp_default:-no}" "${_fp_active:-no}"
+            "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" ""
+            "1.1" "256"
+            "" "" "" "" "" "" "" "" "" "" ""
+            "" ""
+        )
+        local _fline
+        _fline=$(IFS='|'; printf '%s' "${_ff[*]}")
+        echo "$_fline" >> "$tmpconf"
+        ((++_fermion_registered))
+    done < <(find -L "$LLAMA_MODEL_DIR" \
+        \( -name '.cache' -o -name 'blobs' -o -name 'backups' -o -name 'xet' \
+           -o -name '.locks' -o -name 'models--*' \) -prune \
+        -o -type f -name '*.weights' -print 2>/dev/null | sort) # swallow-ok: unreadable store dirs skipped
+    if (( _skip_fermion_host > 0 ))
+    then
+        __tac_info "Skipped" \
+            "${_skip_fermion_host} Fermion .weights pack(s) — FERMION_ENABLE=0 on ${TAC_HOST_PROFILE_ID:-unmatched}" \
+            "$C_Dim"
+    fi
+    if (( _fermion_found > 0 ))
+    then
+        local _fermion_msg="${_fermion_registered} pack(s) registered as engine=fermion rows"
+        _fermion_msg+=" (${_fermion_found} found, ${_skip_fermion_host} host-skipped)"
+        __tac_info "Fermion" "$_fermion_msg" "$C_Dim"
+    fi
+
     local _skip_total=$(( _skip_floor + _skip_projector + _skip_draft + _skip_embedding ))
     if (( _skip_total > 0 ))
     then
@@ -3329,15 +3690,19 @@ function __model_scan_locked() {
     do
         [[ -f "$_weights_path" ]] || continue
         _weights_rel="${_weights_path#"$LLAMA_MODEL_DIR"/}"
+        if [[ -f "$tmpconf" ]] && grep -Fq "|${_weights_rel}|" "$tmpconf"
+        then
+            continue
+        fi
         if [[ "${_weights_rel,,}" == *neutrino* ]]
         then
-            __tac_info "Unsupported" \
-                "[${_weights_rel} — proprietary Neutrino/Fermion .weights, no Fermion lane wired; not in registry]" \
-                "$C_Warning"
+            local _wmsg="[${_weights_rel} — Neutrino/Fermion .weights"
+            _wmsg+=" (enable FERMION_ENABLE=1 and run 'model scan'); not in registry]"
+            __tac_info "Unsupported" "$_wmsg" "$C_Warning"
         else
-            __tac_info "Unsupported" \
-                "[${_weights_rel} — proprietary .weights format, no llama/ComfyUI lane; not in registry]" \
-                "$C_Warning"
+            local _uwmsg="[${_weights_rel} — proprietary .weights format,"
+            _uwmsg+=" no llama/ComfyUI/Fermion lane; not in registry]"
+            __tac_info "Unsupported" "$_uwmsg" "$C_Warning"
         fi
     done < <(find -L "$LLAMA_MODEL_DIR" \
         \( -name '.cache' -o -name 'blobs' -o -name 'backups' -o -name 'xet' \
@@ -3443,8 +3808,9 @@ function __model_scan_locked() {
         do
             [[ "$_qnum" == "#"* || -z "$_qname" ]] && continue
             [[ "$_qfile" == "$active_file" ]] && continue
-            # A .basalt pack is not a GGUF quant: the guide rates GGUF filenames.
+            # A .basalt or .weights pack is not a GGUF quant: the guide rates GGUF filenames.
             [[ "$_qbe" == "basalt" || "${_qfile,,}" == *.basalt ]] && continue
+            [[ "$_qbe" == "fermion" || "${_qfile,,}" == *.weights ]] && continue
             [[ "$_qbe" == "comfyui" ]] && continue
             local _qrating=""
             local _r _pat _d
@@ -4189,6 +4555,11 @@ function __model_list() {
                     printf -v _img_json '{"certified":"%s","s_per_image":%s,"verdict":"%s","stamp":"%s"}' \
                         "$(__llm_json_escape "$_img_cert")" "$_img_secs" \
                         "$(__llm_json_escape "$_img_verdict")" "$(__llm_json_escape "$_img_stamp")"
+                    # Top-level fields must agree with plain list: registry cells
+                    # are deliberately blank for image rows, artefact is record.
+                    autotuned="yes"
+                    meas_state="image ${_img_cert} certified"
+                    tps="-"
                 fi
             fi
             # Numeric fields print unquoted: an empty registry cell would
@@ -4450,6 +4821,8 @@ function __model_list() {
         "QUANT    weight precision, then the K/V cache precision - higher is better, slower."
         "ENGINE   llama = a GGUF served by llama.cpp; basalt = a .basalt pack served"
         "         through bin/basalt-lane.sh (Spark/aarch64 only; KV autotune);"
+        "         fermion = a Neutrino/Fermion .weights pack served through"
+        "         bin/fermion-lane.sh (FERMION_PORT 18096);"
         "         comfyui = an image creator: not a llama row, never llama-"
         "         autotuned; 'model autotune N' sweeps it in ComfyUI and a"
         "         certified config shows as VERDICT=image <config>, TUNED=yes,"
@@ -4598,6 +4971,9 @@ function __model_default() {
         local _def_sha=""
         _def_sha=$(awk -F'|' '{print $52}' <<< "$entry")
         __model_basalt_validate "$file" "$_def_sha" || return 1
+    elif __model_is_fermion_row "$_def_backend" "$file"
+    then
+        __model_fermion_validate "$file" || return 1
     fi
     # swallow-ok: a best-effort mkdir: the write below is checked and reports its own failure
     mkdir -p "$(dirname "$LLM_DEFAULT_FILE")" 2>/dev/null
@@ -6716,11 +7092,8 @@ function __model_use() {
     # __model_use_basalt after its preflight — so exactly one monitor
     # follows one lane without a refused `model use` disarming the old one.
     __model_use_resolve_model "$@" || return 1
-    if __model_is_basalt_row "${row_backend:-}" "${file:-}"
-    then
-        __model_use_basalt
-        return $?
-    fi
+    if __model_is_basalt_row "${row_backend:-}" "${file:-}"; then __model_use_basalt; return $?; fi
+    if __model_is_fermion_row "${row_backend:-}" "${file:-}"; then __model_use_fermion; return $?; fi
     # An image creator has no llama lane: check/start ComfyUI and
     # print its URL instead of attempting a llama launch (which
     # cannot read its tensors) or displacing a resident lane.
@@ -6768,15 +7141,11 @@ function __model_use() {
         _tac_mem_guard_alloc_release
         return 1
     fi
-    # Switching back to a GGUF: only now does the Basalt lane go down.
-    if [[ -n "$(__model_basalt_lane_pid)" ]]
+    # Switching back to a GGUF: only now do Basalt/Fermion lanes go down.
+    if ! __model_use_stop_alt_lanes
     then
-        if ! __model_basalt_stop_lane
-        then
-            _tac_mem_guard_alloc_release
-            return 1
-        fi
-        rm -f "$ACTIVE_LLM_FILE"
+        _tac_mem_guard_alloc_release
+        return 1
     fi
     if ! __model_use_claim_cuda_card
     then
@@ -7024,6 +7393,7 @@ function __model_stop() {
     # record = no-op) and signals only a pid whose cmdline names the monitor.
     __model_idle_release_stop
     __model_stop_basalt_if_active && return 0
+    __model_stop_fermion_if_active && return 0
     __llm_server_stop
     # Release the CUDA card mark this lane took (__model_use_claim_cuda_card) so
     # the watchdog may bring the CUDA lane back.  Left in place when a bench or
@@ -7299,7 +7669,7 @@ function __model_status() {
     # swallow-ok: best-effort registry sync: the status report carries its own result
     __llm_registry_sync_state >/dev/null 2>&1 || true
 
-    __model_status_basalt "$output_mode" && return 0
+    { __model_status_basalt "$output_mode" || __model_status_fermion "$output_mode"; } && return 0
 
     if __llm_server_running && __test_port "$LLM_PORT"
     then
@@ -7473,6 +7843,9 @@ function __model_info() {
     then
         __tac_info "engine" "basalt (bin/basalt-lane.sh, port ${BASALT_PORT:-18095})" "$C_Text"
         __tac_info "pack_sha256" "${pack_sha256:-not recorded — model scan --hash-basalt records it}" "$C_Text"
+    elif __model_is_fermion_row "$backend" "$file"
+    then
+        __tac_info "engine" "fermion (bin/fermion-lane.sh, port ${FERMION_PORT:-18096})" "$C_Text"
     elif [[ "$_info_engine" == "comfyui" ]]
     then
         __tac_info "engine" \
@@ -7833,6 +8206,16 @@ function __model_doctor() {
     (( default_set )) || ((++issues))
     (( default_in_registry )) || ((++issues))
     (( gpu_visible )) || ((++issues))
+    # Active != default is a footgun (no-arg serve swaps loaded -> default),
+    # not a cosmetic display difference: count it.
+    local active_default_diverge=0
+    if [[ -n "$active_num" && -n "$default_file" ]]
+    then
+        local _active_file=""
+        IFS='|' read -r _ _ _active_file _ <<< "$active_entry"
+        [[ "$_active_file" != "$default_file" ]] && active_default_diverge=1
+    fi
+    (( active_default_diverge == 0 )) || ((++issues))
 
     if [[ "$output_mode" == "json" ]]
     then
@@ -7851,6 +8234,7 @@ function __model_doctor() {
         printf '"health_ok":%s,' "$([[ $health_ok -eq 1 ]] && echo true || echo false)"
         printf '"active_num":"%s",' "$(__llm_json_escape "$active_num")"
         printf '"active_name":"%s",' "$(__llm_json_escape "$active_name")"
+        printf '"active_default_diverge":%s,' "$([[ $active_default_diverge -eq 1 ]] && echo true || echo false)"
         printf '"issues":%s' "$issues"
         printf '}\n'
         (( issues == 0 ))
@@ -7873,6 +8257,7 @@ function __model_doctor() {
         printf '%s\n' "health_ok=$health_ok"
         printf '%s\n' "active_num=$active_num"
         printf '%s\n' "active_name=$active_name"
+        printf '%s\n' "active_default_diverge=$active_default_diverge"
         printf '%s\n' "issues=$issues"
         (( issues == 0 ))
         return
@@ -7904,6 +8289,11 @@ function __model_doctor() {
         __tac_info "Active Model" "[#${active_num} ${active_name:-unknown}]" \
             "$([[ $active_known -eq 1 ]] && printf '%s' "$C_Success" || printf '%s' "$C_Warning")"
     fi
+    if (( active_default_diverge ))
+    then
+        __tac_info "Active vs Default" \
+            "[DIVERGE loaded #${active_num} != default; no-arg serve swaps]" "$C_Warning"
+    fi
     __tac_info "Summary" "[$issues issue(s)]" \
         "$([[ $issues -eq 0 ]] && printf '%s' "$C_Success" || printf '%s' "$C_Warning")"
     __tac_footer
@@ -7930,8 +8320,9 @@ function __model_recommend() {
     do
         [[ "$num" == "#" || -z "$num" ]] && continue
         [[ -f "$LLAMA_MODEL_DIR/$file" ]] || continue
-        # A .basalt pack has no llama.cpp tps to rank; `model list` shows it.
+        # A .basalt or .weights pack has no llama.cpp tps to rank; `model list` shows it.
         __model_is_basalt_row "$backend" "$file" && continue
+        __model_is_fermion_row "$backend" "$file" && continue
 
         local score=0
         local rating tps_num size_tenths=0
@@ -9021,6 +9412,7 @@ function __llm_build_rollback_tree() {
 # refuses it. Every named row must reach its own engine exactly once.
 function __model_partition_rows() {
     _PART_BASALT=()
+    _PART_FERMION=()
     _PART_IMAGE=()
     _PART_OTHER=()
     local _a
@@ -9029,6 +9421,9 @@ function __model_partition_rows() {
         if [[ "$_a" =~ ^[0-9]+$ ]] && __model_basalt_row_is "$_a"
         then
             _PART_BASALT+=("$_a")
+        elif [[ "$_a" =~ ^[0-9]+$ ]] && __model_fermion_row_is "$_a"
+        then
+            _PART_FERMION+=("$_a")
         elif [[ "$_a" =~ ^[0-9]+$ ]] && __model_image_row_is "$_a"
         then
             _PART_IMAGE+=("$_a")
@@ -9502,6 +9897,14 @@ function model() {
                     local _at_i_rc=0
                     __model_image_autotune "$_at_irow" || _at_i_rc=$?
                     _at_final=$(__model_aggregate_rc "$_at_final" "$_at_i_rc")
+                done
+                local _at_frow
+                for _at_frow in "${_PART_FERMION[@]}"
+                do
+                    local _f_at_msg="[#${_at_frow} is a Fermion .weights pack —"
+                    _f_at_msg+=" Fermion manages its own kernels; use 'model use ${_at_frow}'"
+                    _f_at_msg+=" or 'bin/fermion-lane.sh --smoke']"
+                    __tac_info "Fermion" "$_f_at_msg" "$C_Warning"
                 done
             fi
             return "$_at_final"

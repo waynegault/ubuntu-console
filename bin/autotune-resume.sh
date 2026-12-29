@@ -61,7 +61,9 @@
 #            NO LONGER a pause on its own - the loop keeps going while rows are owed.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 44
+# Module Version: 45
+#   v45 (2026-12-29): exclude Fermion (.weights, backend=fermion) rows in
+#     derive_rows and scope_rows (mirroring basalt and comfyui).
 #   v44 (2026-12-28): derive_rows and scope_rows now hold back COMFYUI IMAGE CREATORS.
 #     Measured 2026-12-27: the plan owed Qwen-Image-2.1-Turbo-Q8_0 (backend comfyui, arch
 #     qwen_image) on every derivation.  The chunk refuses that row by DESIGN (autotune-rows.sh
@@ -480,6 +482,7 @@ derive_rows() {
         $1 ~ /^[0-9]+$/ && NF > 1 {
             if (tolower($6) ~ /embedding/) next
             if ($15 == "basalt" || $3 ~ /\.basalt$/) next
+            if ($15 == "fermion" || $3 ~ /\.weights$/) next
             # v44: a comfyui IMAGE CREATOR is not a llama autotune row at all.  The chunk refuses
             # it (autotune-rows.sh 541) and exits 2, so deriving it plans work that can only be
             # refused -- the failure then repeats on the next boot, for ever.  Same predicate as
@@ -522,6 +525,7 @@ scope_rows() {
             # not owed, so the scope cannot put it back into the plan.
             if ($1 ~ /^[0-9]+$/ && NF > 1 && ($45 == "certified" || $45 == "unacceptable" \
                 || $15 == "basalt" || $3 ~ /\.basalt$/ \
+                || $15 == "fermion" || $3 ~ /\.weights$/ \
                 || $15 == "comfyui" \
                 || tolower($6) ~ /^(qwen_image|qwen-image|flux|sdxl|sd3|z_image)$/ \
                 || tolower($2 " " $3) ~ /qwen-image/)) done[$3] = 1
