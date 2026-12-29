@@ -1,7 +1,18 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 254
+# Module Version: 255
+#   v255 (2026-12-29): `model use` validates the row/args (and, on the llama
+#     path, ctx/download/backend/fit and the sweep-ownership refusal) BEFORE
+#     stopping the idle-release monitor, so a refused use leaves the serving
+#     lane's monitor running; a ComfyUI row never stops it at all (resident
+#     lanes are undisplaced).  The stop now sits at displacement: inside
+#     __model_use_claim_cuda_card after its refusals, and in
+#     __model_use_basalt after its preflight.
+#     Also: model list --json emitted a literal backslash-newline after
+#     the arch field (inside the single-quoted printf format), so the
+#     output was not parseable JSON; the format is now one line, and empty numeric
+#     cells print null instead of an invalid bare comma.
 #   v254 (2026-12-28): document 23 non-0/1 exit/return codes (§18.3 9.7).
 #   v253 (2026-12-28): the EVAL and CONTRACT cells name the code that dominates them.
 #     Measured the same day: `model list` showed "0% 0/13 (13 inv)" for three rows whose
@@ -2189,6 +2200,9 @@ function __model_use_basalt() {
     # and a ctx-change restart — on our own lock (2026-12-19).
     __model_basalt_already_active && return 0
     __model_basalt_lock_preflight || return 1
+    # Validation and preflight passed and displacement is next: end the
+    # previous lane's idle-release monitor (a refusal above left it running).
+    __model_idle_release_stop
     # A different lane (or a stale one) goes down first; its trap restores the
     # production lane before the new pack takes the card.
     __model_basalt_stop_lane || return 1
@@ -4175,11 +4189,18 @@ function __model_list() {
                         "$(__llm_json_escape "$_img_verdict")" "$(__llm_json_escape "$_img_stamp")"
                 fi
             fi
+            # Numeric fields print unquoted: an empty registry cell would
+            # emit "threads":, and break the whole document.  Absent is
+            # null, never a fabricated zero.
+            local _num_field
+            for _num_field in num gpu_layers ctx threads batch ubatch parallel fit_target_mb
+            do
+                [[ "${!_num_field}" =~ ^-?[0-9]+$ ]] || printf -v "$_num_field" 'null'
+            done
             [[ "${in_vram:-no}" == "yes" ]] && is_active="true"
             [[ "${is_default:-no}" == "yes" ]] && is_default_json="true"
             (( first )) || printf ',\n'
-            printf '    {"num":%s,"name":"%s","file":"%s","size":"%s","quant_cache":"%s","arch":"%s",\
-"gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","engine":"%s","pack_sha256":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s,"image_autotune":%s}' \
+            printf '    {"num":%s,"name":"%s","file":"%s","size":"%s","quant_cache":"%s","arch":"%s","gpu_layers":%s,"gguf_ctx":"%s","ctx":%s,"threads":%s,"batch":%s,"ubatch":%s,"parallel":%s,"fit":%s,"backend":"%s","engine":"%s","pack_sha256":"%s","mmap_mode":"%s","flash_attn":"%s","tps":"%s","autotuned":"%s","quant_rating":"%s","active":%s,"default":%s,"meas_state":"%s","meas_drift_pct":"%s","eval_accuracy":%s,"image_autotune":%s}' \
                 "$num" "$(__llm_json_escape "$name")" "$(__llm_json_escape "$file")" "$size" "$(__llm_json_escape "$quant_cache")" \
                 "$(__llm_json_escape "$arch")" "$gpu_layers" "$(__llm_json_escape "${gguf_ctx:--}")" "$ctx" "$threads" "$batch" "$ubatch" "$parallel" "$fit_target_mb" \
                 "$(__llm_json_escape "$backend")" "$_engine_json" "$(__llm_json_escape "${pack_sha256:-}")" "$(__llm_json_escape "${mmap_mode:-auto}")" "$(__llm_json_escape "${flash_attn:-on}")" "$(__llm_json_escape "${tps:--}")" "$(__llm_json_escape "${autotuned:-no}")" "$(__llm_json_escape "$quant_rating")" "$is_active" "$is_default_json" "$(__llm_json_escape "${meas_state:--}")" "$(__llm_json_escape "${meas_drift:--}")" "$_eval_acc" "$_img_json"
@@ -5134,6 +5155,12 @@ not stopping a lane an autotune or bench run owns; stop that run first, or wait 
             return 1
         fi
     fi
+
+    # 1c. The claim will proceed: end the previous lane's idle-release
+    #     monitor before anything is displaced, so it cannot fire on the
+    #     port this launch is about to take.  After the refusals above, so
+    #     a refused claim leaves the serving lane's monitor running.
+    __model_idle_release_stop
 
     # 2. Displace our own CUDA service lanes.  Never the Xe ones.
     #    WHICH lanes those are is a fact about the box, so it comes from the profile:
@@ -6680,10 +6707,12 @@ function __model_use() {
     # swap.  A listener on LLM_PORT is the lane this launch is about to replace.
     local _model_swap=0
     __test_port "$LLM_PORT" && _model_swap=1
-    # A monitor from a previous launch would watch the port this launch is about to
-    # take; end it first, so exactly one monitor follows one lane.
-    __model_idle_release_stop
-
+    # The idle-release monitor is NOT stopped here: row/args validation and
+    # every refusal below must leave the serving lane exactly as it was,
+    # monitor included.  It is ended at displacement instead — inside
+    # __model_use_claim_cuda_card after its ownership refusals, and in
+    # __model_use_basalt after its preflight — so exactly one monitor
+    # follows one lane without a refused `model use` disarming the old one.
     __model_use_resolve_model "$@" || return 1
     if __model_is_basalt_row "${row_backend:-}" "${file:-}"
     then

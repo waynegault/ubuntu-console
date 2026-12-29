@@ -9,7 +9,14 @@
 # SC2015 and SC1091 were listed but fire nowhere in this file and have been dropped.
 # --- Module: 09e-oc-health ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 41
+# Module Version: 42
+#   v42 (2026-12-29): ocms routes also name defaults/subagents, every agent
+#     that inherits defaults (Hal has no model of his own, so he was absent
+#     from the table his fallback would fire in), and per-agent subagent
+#     routes; a local primary's endpoint is printed beside its UP/DOWN
+#     verdict.  Measured that day: defaults.subagents primary was the
+#     cuda-qwen4 lane on :18091, down, silently rerouting subagents to the
+#     cloud fallback — and ocms showed neither the route nor the port.
 #   v41 (2026-12-28): ocms names each agent's primary -> fallbacks and probes
 #     local primaries, so a silent reroute to cloud is visible BEFORE it
 #     happens (local Tilly fell back to DeepSeek unnoticed when her lane
@@ -1060,8 +1067,11 @@ function ocms() {
     done <<< "$rows"
     printf '%s\n' "${C_Dim}  source: $shown — \"(provider default)\" means baseUrl is unset and"
     printf '%s\n' "  the bundled provider catalog supplies the endpoint.${C_Reset}"
-    # Fallback visibility: primary -> fallbacks per agent (defaults plus any
-    # agent with its own model), and a live probe of LOCAL primaries. A local
+    # Fallback visibility: primary -> fallbacks for defaults, the
+    # defaults/subagents route, EVERY agent (one with no model of its own
+    # inherits defaults and is labelled so — Hal is that shape, and omitting
+    # him hid the route his turns actually take), and any per-agent
+    # subagents route; plus a live probe of LOCAL primaries. A local
     # primary whose endpoint does not answer means the next turn silently
     # reroutes to the fallback -- say so here, where Wayne looks.
     local routes _routes_jq
@@ -1071,9 +1081,17 @@ function ocms() {
             [$name, ($m.primary // "(none)"),
              (($m.fallbacks // []) | join(", "))] | @tsv;
           route("defaults"; $root.agents.defaults.model // {}),
+          (if $root.agents.defaults.subagents.model.primary != null
+           then route("defaults/subagents";
+                      $root.agents.defaults.subagents.model)
+           else empty end),
           (($root.agents.entries // {}) | to_entries[]
-           | select(.value.model.primary != null)
-           | route(.key; .value.model))'
+           | route(.key + (if .value.model.primary == null
+                           then " (inherits defaults)" else "" end);
+                   (.value.model // $root.agents.defaults.model // {}))),
+          (($root.agents.entries // {}) | to_entries[]
+           | select(.value.subagents.model.primary != null)
+           | route(.key + "/subagents"; .value.subagents.model))'
     # swallow-ok: unreadable routes leave the provider table above standing alone
     routes=$(jq -r "$_routes_jq" "$cfg" 2>/dev/null) || routes=""
     if [[ -n "$routes" ]]
@@ -1092,13 +1110,14 @@ function ocms() {
                 if [[ "$health" == *'"loaded": true'* || "$health" == *'"loaded":true'* \
                    || "$health" == *'"status":"ok"'* || "$health" == *'"status": "ok"'* ]]
                 then
-                    printf '  %-10s %s [local UP] -> %s\n' "$agent" "$primary" "${fallbacks:-(no fallback)}"
+                    printf '  %-28s %s [local UP %s] -> %s\n' \
+                        "$agent" "$primary" "$base" "${fallbacks:-(no fallback)}"
                 else
-                    printf '  %-10s %s [local DOWN — FALLBACK WOULD FIRE] -> %s\n' \
-                        "$agent" "$primary" "${fallbacks:-(no fallback)}"
+                    printf '  %-28s %s [local DOWN %s — FALLBACK WOULD FIRE] -> %s\n' \
+                        "$agent" "$primary" "$base" "${fallbacks:-(no fallback)}"
                 fi
             else
-                printf '  %-10s %s [cloud] -> %s\n' "$agent" "$primary" "${fallbacks:-(no fallback)}"
+                printf '  %-28s %s [cloud] -> %s\n' "$agent" "$primary" "${fallbacks:-(no fallback)}"
             fi
         done <<< "$routes"
     fi

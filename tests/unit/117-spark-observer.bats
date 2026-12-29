@@ -95,6 +95,24 @@ _run_observer() {
     grep -q 'Reliability' "$csv"
 }
 
+@test "spark observer: the monitor inherits no caller fds" {
+    # The wedge shape: a caller fd (BATS TAP pipe, heavy-job lock) held by
+    # the 86400 s monitor after the caller finished.  Open fd 9 in the
+    # holder, start the stub, and read the monitor's own fd table.
+    run env TAC_HOST_PROFILE=asus-n1n-rtx-spark \
+        TAC_SPARK_EXE="$TMP/bin/spark.exe" TAC_TEST_HERMETIC=1 bash -c '
+        source "$1/bin/_tac-spark-observer.sh"
+        exec 9>"$2/held-fd"
+        _tac_spark_observer_start bench "$2/results"
+        sleep 0.5
+        ls -l "/proc/$_TAC_SPARK_OBSERVER_PID/fd"
+        _tac_spark_observer_stop
+    ' _ "$REPO_ROOT" "$TMP"
+    [ "$status" -eq 0 ] || { echo "rc=$status: $output"; return 1; }
+    [[ "$output" != *"held-fd"* ]] \
+        || { echo "monitor inherited the caller fd: $output"; return 1; }
+}
+
 @test "spark observer: nested start rides the parent capture" {
     run env TAC_HOST_PROFILE=asus-n1n-rtx-spark \
         TAC_SPARK_EXE="$TMP/bin/spark.exe" TAC_SPARK_OBSERVER_HELD=1 bash -c '

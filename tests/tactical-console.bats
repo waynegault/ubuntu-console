@@ -3416,6 +3416,47 @@ JSON
     [[ "$output" != *"REDACTME-not-a-real-key"* ]]
 }
 
+@test "openclaw: oc ms names defaults, subagents and inheriting agents, with a down local primary" {
+    # Captured shape (ASUS, 2026-12-29): defaults cloud, defaults/subagents
+    # primary a local lane that was DOWN (silent cloud reroute), hal with no
+    # model of his own (inherits defaults), tilly with her own local route.
+    # ocms showed only defaults + tilly: the down subagent route and Hal
+    # were both invisible where Wayne looks.
+    export OPENCLAW_CONFIG_PATH="$TAC_TEST_TMPDIR/ocms-routes.json"
+    cat > "$OPENCLAW_CONFIG_PATH" <<'JSON'
+{
+  "models": { "providers": {
+    "cloudflash": { "baseUrl": "https://api.example.com/v1",
+      "apiKey": { "source": "env", "id": "CLOUD_KEY" }, "models": [] },
+    "cuda-qwen4": { "baseUrl": "http://127.0.0.1:1/v1", "models": [] },
+    "basalt": { "baseUrl": "http://127.0.0.1:1/v1", "models": [] }
+  } },
+  "agents": {
+    "defaults": {
+      "model": { "primary": "cloudflash/flash",
+                 "fallbacks": ["cloudflash/flash"] },
+      "subagents": { "model": { "primary": "cuda-qwen4/qwen4",
+                                "fallbacks": ["cloudflash/flash"] } }
+    },
+    "entries": {
+      "hal": { "subagents": { "allowAgents": ["rook"] } },
+      "tilly": { "model": { "primary": "basalt/pack",
+                            "fallbacks": ["cloudflash/flash"] } }
+    }
+  }
+}
+JSON
+
+    run ocms
+    [ "$status" -eq 0 ] || { echo "ocms rc=$status: $output"; return 1; }
+    [[ "$output" == *"defaults/subagents"*"cuda-qwen4/qwen4"*"local DOWN"*"127.0.0.1:1"*"FALLBACK WOULD FIRE"*"cloudflash/flash"* ]] \
+        || { echo "down subagent route not named: $output"; return 1; }
+    [[ "$output" == *"hal (inherits defaults)"*"cloudflash/flash"*"[cloud]"* ]] \
+        || { echo "inheriting agent not named: $output"; return 1; }
+    [[ "$output" == *"tilly"*"basalt/pack"* ]] \
+        || { echo "own-route agent missing: $output"; return 1; }
+}
+
 @test "openclaw: oc ms reports a missing config instead of an empty table" {
     export OPENCLAW_CONFIG_PATH="$TAC_TEST_TMPDIR/absent.json"
 

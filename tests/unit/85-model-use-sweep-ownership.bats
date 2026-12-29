@@ -44,6 +44,24 @@ setup() {
     export TAC_TEST_TMPDIR="$SANDBOX/tac"
     export TAC_CACHE_DIR="$SANDBOX/cache"
     export HEAVY_JOB_LOCK="$SANDBOX/heavy-job.lock"
+    # The suspend RELEASE waits (default 30 s, poll 3 s) for bin/gpu-busy.sh to
+    # call the REAL card free.  Unstubbed, each __model_bench case below paid
+    # that wait in full whenever the box read busy (measured 2026-12-29 on
+    # ASUS: cases 7, 8 and 23 took 33 s, 32 s and ~33 s, almost all of it
+    # `sleep 3` in _tac_suspend_release, and the file hit CI's 900 s per-file
+    # bound in run 52530899257) — a hermetic case reading the live card.
+    # The handover wait itself is covered in 93-suspend-hold-liveness.bats;
+    # here the property is hold/release ORDERING, so the wait is zero, the
+    # same seam 88-cleanroom-stop-seam.bats and 92-autotune-ledger-restart
+    # already use.
+    export TAC_SUSPEND_RELEASE_WAIT_S=0
+    # The claim now ends the idle-release monitor at displacement; its pid
+    # file is sandboxed so a case can never signal the box's real monitor.
+    export LLM_IDLE_PID_FILE="$SANDBOX/idle-release.pid"
+    # This file is not the observer suite (117-spark-observer.bats is): a
+    # real spark.exe spawned here inherits the BATS TAP fd and wedges the
+    # file at EOF for its 86400 s duration (measured 2026-12-29, below).
+    export TAC_SPARK_OBSERVER=off
     mkdir -p "$HOME" "$TAC_TEST_TMPDIR" "$TAC_CACHE_DIR"
 
     # shellcheck source=env.sh
@@ -118,6 +136,44 @@ _live_pid() { printf '%s\n' "$PPID"; }
     [ "$status" -ne 0 ]
     [ ! -s "$STOP_LOG" ]
     [ ! -e "$LAUNCH_MARKER" ]
+}
+
+@test "an invalid row refuses BEFORE the idle-release monitor is stopped" {
+    # Refusal paths are non-mutating: a mistyped row must not disarm the
+    # serving lane's idle-release monitor on its way to the error.
+    local idle_log="$SANDBOX/idle-stopped"
+    __model_idle_release_stop() { printf 'stopped\n' >> "$idle_log"; }
+
+    run model use 999
+    [ "$status" -ne 0 ]
+    [ ! -e "$idle_log" ] || { echo "monitor stopped for a nonexistent row"; return 1; }
+
+    run model use notanumber
+    [ "$status" -ne 0 ]
+    [ ! -e "$idle_log" ] || { echo "monitor stopped for a non-numeric row"; return 1; }
+}
+
+@test "a live-marker refusal leaves the idle-release monitor running" {
+    local idle_log="$SANDBOX/idle-stopped"
+    __model_idle_release_stop() { printf 'stopped\n' >> "$idle_log"; }
+    _live_pid > "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+
+    run model use 1
+
+    [ "$status" -ne 0 ]
+    [ ! -s "$STOP_LOG" ]
+    [ ! -e "$idle_log" ] || { echo "monitor stopped on a refused claim"; return 1; }
+}
+
+@test "a claim that proceeds stops the idle-release monitor at displacement" {
+    local idle_log="$SANDBOX/idle-stopped"
+    __model_idle_release_stop() { printf 'stopped\n' >> "$idle_log"; }
+    rm -f "$LLAMA_WATCHDOG_CUDA_SUSPEND_FILE"
+
+    run __model_use_claim_cuda_card
+
+    [ "$status" -eq 0 ]
+    [ "$(cat "$idle_log")" = "stopped" ]
 }
 
 @test "a marker whose owner pid is DEAD reads as not held: the claim proceeds" {
@@ -826,6 +882,15 @@ EOF
         export LLM_BENCH_COOLDOWN_SEC=0
         export LLM_BENCH_MAX_CONSECUTIVE_FAILURES=0
         export LLM_BENCH_EVAL=0
+        # HERMETIC, like cases 7/8: without it, __model_bench past the CI
+        # gate acquires the real power scheme and spawns the real Spark
+        # observer (11g v38 moved both past the gate, out of the stubbed
+        # heavy-lock acquire this case used to hide behind), and the
+        # stubbed heavy-lock release below never stops either.  Measured
+        # 2026-12-29: spark.exe monitor --duration 86400 orphaned holding
+        # the BATS TAP pipe — all 24 cases ok, file wedged to the 900 s CI
+        # bound in run 52530899257.
+        export TAC_BENCH_HERMETIC=1
         export FAKE_AT="$8/fake-autotune.sh"
         export CLEANROOM_ARG="$8/cleanroom-log-arg"
         source "$9/env.sh" >/dev/null || exit 90

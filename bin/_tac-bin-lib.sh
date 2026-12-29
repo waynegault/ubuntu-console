@@ -16,7 +16,14 @@
 # errexit/pipefail/nounset, so each script keeps its own `set` line.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 73
+# Module Version: 74
+#   v74 (2026-12-29): _tac_suspend_release's handover wait is a WALL-CLOCK
+#     bound and the gpu-busy probe inside it is timeout-wrapped.  The old
+#     loop counted only its own 3 s polls, so a slow or hung detector
+#     (gpu-busy.sh's nvidia-smi calls carry no timeout) stretched a nominal
+#     30 s wait without limit — the EXIT-trap hang the wait's own comment
+#     says must not happen, and the shape behind test file 85 hitting CI's
+#     900 s bound (run 52530899257).
 #   v73 (2026-12-27): fix swallow-ok marker quality (3 orphan, 4 short) in suspend helpers.
 #   v72 (2026-12-26): suspend release/clear_own refuse by name when
 #     the marker mutex cannot be taken or the rm does not land — the
@@ -1116,16 +1123,31 @@ _tac_suspend_release() {
     local _sh _wait _poll _waited=0 _stuck=1
     _sh="${TAC_GPU_BUSY_SH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu-busy.sh}"
     _wait="${TAC_SUSPEND_RELEASE_WAIT_S:-30}"
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=30
     _poll="${TAC_SUSPEND_RELEASE_POLL_S:-3}"
-    if [[ -x "$_sh" ]]; then
-        while (( _waited < _wait )); do
-            if "$_sh" --json >/dev/null 2>&1; then
+    if ! [[ "$_poll" =~ ^[0-9]+$ ]] || (( _poll < 1 )); then
+        _poll=3
+    fi
+    if [[ -x "$_sh" ]] && (( _wait > 0 )); then
+        # WALL CLOCK, not poll-counting: the detector's own runtime is part
+        # of the wait, and each probe is bounded by what is left of it, so
+        # a hung gpu-busy.sh cannot hold this release past _wait.
+        local _deadline=$(( SECONDS + _wait )) _left _probe
+        while (( SECONDS < _deadline )); do
+            _left=$(( _deadline - SECONDS ))
+            _probe="$_left"
+            (( _probe > 10 )) && _probe=10
+            if timeout -k 2 "$_probe" "$_sh" --json >/dev/null 2>&1; then
                 _stuck=0
                 break
             fi
+            _left=$(( _deadline - SECONDS ))
+            (( _left > 0 )) || break
+            (( _left < _poll )) && _poll="$_left"
             sleep "$_poll"
-            _waited=$(( _waited + _poll ))
         done
+        _waited=$(( _wait - (_deadline - SECONDS) ))
+        (( _waited > _wait )) && _waited="$_wait"
         if (( _stuck == 1 )); then
             log "suspend-release: card still held after ${_waited}s - releasing the marker anyway (watchdog is the backstop)"
         elif (( _waited > 0 )); then

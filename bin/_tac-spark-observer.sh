@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-spark-observer ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 5
+# Module Version: 6
+#   v6 (2026-12-29): the monitor spawn closes inherited fds >= 3 and takes
+#     stdin from /dev/null.  It inherited the caller's fds, so a bench run
+#     under BATS left spark.exe (duration 86400) holding the suite's TAP
+#     pipe open after the last case: every case passed and the file still
+#     hit CI's 900 s bound (run 52530899257; reproduced locally, the
+#     orphaned monitor was the pipe's only remaining writer).  A lock fd
+#     inherited the same way would hold the heavy-job lock for a day.
 #   v5 (2026-12-29): suppress interactive bash job-control noise ([1] PID /
 #     [1]+ Terminated) when spawning spark.exe from a sourced shell function.
 #   v4 (2026-12-28): document 3 observer functions directly above definitions (§18.3 9.5).
@@ -149,8 +156,19 @@ _tac_spark_observer_start() {
     local -a _args=(monitor --duration "$_duration" --csv "$_win_csv")
     local _had_monitor=0
     [[ "$-" == *m* ]] && { _had_monitor=1; set +m; }
-    # swallow-ok: redirect silences interactive bash [job] pid notice; monitor stderr goes to log
-    { "$_exe" "${_args[@]}" >"$_TAC_SPARK_OBSERVER_LOG" 2>&1 & _TAC_SPARK_OBSERVER_PID=$!; } 2>/dev/null
+    # The monitor must not inherit the caller's fds: it outlives the spawn
+    # by design (duration 86400), so an inherited BATS TAP pipe wedges the
+    # suite at EOF and an inherited lock fd holds the lock.  Close >= 3 in
+    # the spawn subshell, then exec so the pid recorded is the monitor's.
+    { ( for _fd_path in /proc/"$BASHPID"/fd/*; do
+            _fd_num="${_fd_path##*/}"
+            if [[ "$_fd_num" =~ ^[0-9]+$ ]] && (( _fd_num >= 3 )); then
+                # swallow-ok: closing an inherited fd that may already be closed
+                eval "exec ${_fd_num}>&-" 2>/dev/null || true
+            fi
+        done
+        exec "$_exe" "${_args[@]}" >"$_TAC_SPARK_OBSERVER_LOG" 2>&1 </dev/null
+      ) & _TAC_SPARK_OBSERVER_PID=$!; } 2>/dev/null # swallow-ok: silences bash [job] notice; stderr to log
     # swallow-ok: disown prevents interactive [1]+ Terminated notice; stop kills by PID directly
     disown "$_TAC_SPARK_OBSERVER_PID" 2>/dev/null || true
     (( _had_monitor )) && set -m

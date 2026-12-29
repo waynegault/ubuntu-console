@@ -345,6 +345,25 @@ _hold_marker_mutex() {
     [ "$status" -eq 0 ] || { echo "retune release_suspend misbehaved rc=$status: $output"; return 1; }
 }
 
+@test "release: a HUNG gpu-busy detector cannot stretch the handover wait" {
+    # The wait counted only its own polls, so a detector that never answers
+    # (gpu-busy.sh's nvidia-smi calls carry no timeout) held the release —
+    # and an EXIT trap — without limit.  Stubbed from that shape: a detector
+    # that sleeps far past the wait.  The release must still land, bounded
+    # by the wait, and the marker must still be removed (fail-open).
+    local hung="$BATS_TEST_TMPDIR/gpu-busy-hung.sh"
+    printf '#!/usr/bin/env bash\nsleep 30\n' > "$hung"
+    chmod +x "$hung"
+    local t0=$SECONDS
+    run timeout 20 env TAC_GPU_BUSY_SH="$hung" \
+        TAC_SUSPEND_RELEASE_WAIT_S=2 TAC_SUSPEND_RELEASE_POLL_S=1 \
+        bash -c "source '$LIB' 2>/dev/null; _tac_suspend_acquire '$MARK' || exit 9; _tac_suspend_release '$MARK'"
+    local took=$(( SECONDS - t0 ))
+    [ "$status" -eq 0 ] || { echo "release rc=$status after ${took}s: $output"; return 1; }
+    [ "$took" -lt 15 ] || { echo "hung detector stretched the wait to ${took}s"; return 1; }
+    [ ! -e "$MARK" ] || { echo "marker left standing after a bounded release"; return 1; }
+}
+
 @test "11g: the bench suspend fallback refuses by name, never an unowned rm" {
     local bench="$REPO_ROOT/scripts/11g-llm-bench.sh"
     ! grep -q 'rm -f "$_bench_cuda_suspend"' "$bench" \

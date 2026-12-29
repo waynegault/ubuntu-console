@@ -303,6 +303,11 @@ _cl_stubs() {
     run model list --json
     [[ "$status" -eq 0 ]]
     [[ "$output" == *'"models"'* ]]
+    # And it must PARSE: a literal backslash-newline inside the printf
+    # format once made every row invalid JSON while this substring
+    # check stayed green (measured 2026-12-29 on ASUS).
+    python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert d["models"][0]["gpu_layers"] == 999' <<< "$output" \
+        || { echo "model list --json does not parse: $output"; return 1; }
     run model list --help
     [[ "$status" -eq 0 ]]
     [[ "$output" == *"Usage: model list"* ]]
