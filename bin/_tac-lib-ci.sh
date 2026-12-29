@@ -6,7 +6,9 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 27
+# Module Version: 28
+#   v28 (2026-12-29): _tac_ci_wait_idle names the busy runner/run id at wait
+#     entry and on 60s heartbeats so the operator can see what is blocking.
 #   v27 (2026-12-28): every gh call the gate makes is BOUNDED (_tac_ci_gh,
 #     TAC_CI_GH_TIMEOUT_S, default 30s).  The run-list/view/api/cancel calls
 #     were unbounded: a hung gh (network stall, keyring prompt in a bare
@@ -948,6 +950,16 @@ _tac_ci_wait_idle() {
     [[ "$_poll" =~ ^[0-9]+$ ]] || _poll=15
     (( _poll > 0 )) || _poll=15
     _tac_cleanroom_msg "=== waiting up to ${_max}s for CI to finish (poll ${_poll}s)"
+    local _detail="" _wait_run_id=""
+    while IFS= read -r _detail
+    do
+        [[ -n "$_detail" ]] || continue
+        _tac_cleanroom_msg "    $_detail"
+        if [[ -z "$_wait_run_id" && "$_detail" =~ run[[:space:]]id:[[:space:]]*([0-9]+) ]]
+        then
+            _wait_run_id="${BASH_REMATCH[1]}"
+        fi
+    done < <(_tac_ci_busy_runner_detail)
     while _tac_cleanroom_runners_in_flight
     do
         if (( _waited >= _max ))
@@ -966,8 +978,9 @@ _tac_ci_wait_idle() {
         # operator could not tell gate-wait from measurement for 111 min).
         if (( _waited > 0 && _waited % 60 == 0 && _waited < _max ))
         then
+            local _run_note="${_wait_run_id:+ (run ${_wait_run_id})}"
             _tac_cleanroom_msg \
-                "=== still waiting for CI: ${_waited}s elapsed, $(( _max - _waited ))s of bound left"
+                "=== still waiting for CI: ${_waited}s elapsed, $(( _max - _waited ))s of bound left${_run_note}"
         fi
     done
     _tac_cleanroom_msg "=== CI runner idle after ${_waited}s — proceeding"

@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Fragment: _tac-spark-observer ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2026-12-29): suppress interactive bash job-control noise ([1] PID /
+#     [1]+ Terminated) when spawning spark.exe from a sourced shell function.
 #   v4 (2026-12-28): document 3 observer functions directly above definitions (§18.3 9.5).
 #   v3 (2026-12-28): add explicit *) default arm to observer opt-out case (§18.3 4.2.4).
 #   v2 (2026-12-23): wrap the move-aside swallow so its marker stays inside 120
@@ -144,9 +146,14 @@ _tac_spark_observer_start() {
     [[ "$_duration" =~ ^[0-9]+$ ]] && (( _duration >= 1 )) || _duration=86400
     local _win_csv=""
     _win_csv="$(_tac_spark_observer_winpath "$_TAC_SPARK_OBSERVER_TMP_CSV")"
-    "$_exe" monitor --duration "$_duration" --csv "$_win_csv" \
-        >"$_TAC_SPARK_OBSERVER_LOG" 2>&1 &
-    _TAC_SPARK_OBSERVER_PID=$!
+    local -a _args=(monitor --duration "$_duration" --csv "$_win_csv")
+    local _had_monitor=0
+    [[ "$-" == *m* ]] && { _had_monitor=1; set +m; }
+    # swallow-ok: redirect silences interactive bash [job] pid notice; monitor stderr goes to log
+    { "$_exe" "${_args[@]}" >"$_TAC_SPARK_OBSERVER_LOG" 2>&1 & _TAC_SPARK_OBSERVER_PID=$!; } 2>/dev/null
+    # swallow-ok: disown prevents interactive [1]+ Terminated notice; stop kills by PID directly
+    disown "$_TAC_SPARK_OBSERVER_PID" 2>/dev/null || true
+    (( _had_monitor )) && set -m
     export TAC_SPARK_OBSERVER_HELD=1
     printf 'spark-observer: capturing telemetry -> %s\n' "$_TAC_SPARK_OBSERVER_CSV" >&2
     return 0

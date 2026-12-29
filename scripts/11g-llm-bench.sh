@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 37
+# Module Version: 38
+#   v38 (2026-12-29): defer __bench_power_acquire and __bench_spark_observer_start
+#     until after _tac_ci_gate passes so a CI-gated refusal (rc=7) neither flips
+#     the Windows power scheme nor records an idle-wait spark-bench CSV.
 #   v37 (2026-12-28): document 8 non-0/1 return codes (2/3/124/130/143) (§18.3 9.7).
 #   v36 (2026-12-28): the contract probe budget goes 1024 -> 4096 tokens
 #     (LLM_BENCH_CONTRACT_MAX_TOKENS).  Measured the same day: five of nineteen
@@ -530,11 +533,6 @@ function __bench_heavy_lock_acquire() {
     done
     export HEAVY_JOB_HELD=measure
     _bench_acquired_heavy=1
-    # Locks held: switch to AlwaysOn-LLM for the bench (v21).  After the
-    # locks, so a bench refused or queued behind another holder never
-    # flips the scheme; the release rides __bench_heavy_lock_release.
-    __bench_power_acquire
-    __bench_spark_observer_start
     return 0
 }
 
@@ -1141,6 +1139,12 @@ function __model_bench() {
         __bench_cleanup
         return "$__bench_signal_rc"   # signalled during the gate wait: stop, do not enter clean-room
     fi
+
+    # Past the CI gate: switch to AlwaysOn-LLM and start Spark telemetry now
+    # so a CI-gated refusal (rc=7) neither flips the power scheme nor files an
+    # idle-wait CSV; release rides __bench_heavy_lock_release via __bench_cleanup.
+    __bench_power_acquire
+    __bench_spark_observer_start
 
     # The probe's failure IS the answer: an inactive timer has nothing to stop.
     __bench_watchdog_hold _bench_watchdog_was_active "$bench_watchdog_timer"

@@ -751,6 +751,8 @@ EOS
         llama-cuda-qwen4-35b-a3b-chat.service
         llama-cuda-qwen3coder-30b-chat.service
         llama-cuda-qwen3embedding-embed.service
+        llama-cuda-glimmer-q8-chat.service
+        llama-basalt-abliterated-chat.service
         llama-cpu-qwen3coder-30b-chat.service
         llama-cpu-heartbeat-qwen25-3b-chat.service
     )
@@ -759,10 +761,12 @@ EOS
     for u in "${lanes[@]}"; do
         launcher=$(sed -nE 's/^ExecStart=([^ ]+).*/\1/p' "$REPO_ROOT/systemd/$u")
         case "$u" in
-            llama-xe-*)   [[ "$launcher" == */llama-xe-server ]] \
-                              || { echo "FAIL: $u runs '${launcher:-<none>}'"; return 1; } ;;
-            llama-cuda-*) [[ "$launcher" == */llama-cuda-server ]] \
-                              || { echo "FAIL: $u runs '${launcher:-<none>}'"; return 1; } ;;
+            llama-xe-*)     [[ "$launcher" == */llama-xe-server ]] \
+                                || { echo "FAIL: $u runs '${launcher:-<none>}'"; return 1; } ;;
+            llama-cuda-*)   [[ "$launcher" == */llama-cuda-server ]] \
+                                || { echo "FAIL: $u runs '${launcher:-<none>}'"; return 1; } ;;
+            llama-basalt-*) [[ "$launcher" == */basalt ]] \
+                                || { echo "FAIL: $u runs '${launcher:-<none>}'"; return 1; } ;;
             # A CPU lane may name the CPU build directly.  bin/llama-cpu-server is the
             # convention, but the heartbeat tier documents why it does not use the
             # wrapper ("so the lane starts even if install.sh has not linked the wrapper
