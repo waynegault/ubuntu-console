@@ -424,3 +424,12 @@ _cl_stubs() {
     [[ "$output" == *"6 subsystems cleaned"* ]] \
         || { echo "refused deletions were counted as cleaned: $output"; return 1; }
 }
+
+@test "evidence honesty: bench diff unmeasured, doctor divergence, image json, gpu-busy bounds" {
+    grep -q "UNMEASURED" "$REPO_ROOT/scripts/11g-llm-bench.sh"
+    grep -q "Coverage" "$REPO_ROOT/scripts/11g-llm-bench.sh"
+    grep -q "active_default_diverge" "$REPO_ROOT/scripts/11e-llm-model.sh"
+    grep -q "meas_state=\"image" "$REPO_ROOT/scripts/11e-llm-model.sh"
+    grep -q "_smi() { timeout" "$REPO_ROOT/bin/gpu-busy.sh"
+    ! grep -qE "\\$\(nvidia-smi --query" "$REPO_ROOT/bin/gpu-busy.sh"
+}

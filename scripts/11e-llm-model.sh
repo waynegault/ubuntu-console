@@ -1836,7 +1836,7 @@ function __model_fermion_lane_pid() {
 
 # __model_fermion_health_ok — true when FERMION_PORT /health answers HTTP 200.
 function __model_fermion_health_ok() {
-    local _code="" _furl="http://127.0.0.1:${FERMION_PORT:-18096}/health"
+    local _code="" _furl="http://127.0.0.1:${FERMION_PORT}/health"
     # swallow-ok: unreachable health endpoint during startup is the not-ready answer
     _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$_furl" 2>/dev/null || true)
     [[ "$_code" == "200" ]]
@@ -1867,7 +1867,7 @@ function __model_fermion_stop_lane() {
     fi
     if [[ -x "$_lane" ]]
     then
-        "$_lane" --clear-stale --port "${FERMION_PORT:-18096}" >/dev/null || return 1
+        "$_lane" --clear-stale --port "${FERMION_PORT}" >/dev/null || return 1
     fi
     return 0
 }
@@ -1893,7 +1893,7 @@ function __model_use_fermion() {
     __model_fermion_validate "$file" || return 1
     local _ctx="${ctx:-32768}"
     [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
-    local _port="${FERMION_PORT:-18096}"
+    local _port="${FERMION_PORT}"
     local _active_now=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
     if [[ "$_active_now" == "$file" && -n "$(__model_fermion_lane_pid)" ]] \
@@ -1985,7 +1985,7 @@ function __model_status_fermion() {
     then
         IFS='|' read -r _f_num _f_name _f_file _f_size _f_rest <<< "$_f_entry"
     fi
-    local _f_online=0 _f_port="${FERMION_PORT:-18096}"
+    local _f_online=0 _f_port="${FERMION_PORT}"
     __model_fermion_health_ok && _f_online=1
     if [[ "$output_mode" == "json" ]]
     then
@@ -4822,7 +4822,7 @@ function __model_list() {
         "ENGINE   llama = a GGUF served by llama.cpp; basalt = a .basalt pack served"
         "         through bin/basalt-lane.sh (Spark/aarch64 only; KV autotune);"
         "         fermion = a Neutrino/Fermion .weights pack served through"
-        "         bin/fermion-lane.sh (FERMION_PORT 18096);"
+        "         bin/fermion-lane.sh (host-profile FERMION_PORT);"
         "         comfyui = an image creator: not a llama row, never llama-"
         "         autotuned; 'model autotune N' sweeps it in ComfyUI and a"
         "         certified config shows as VERDICT=image <config>, TUNED=yes,"
@@ -7845,7 +7845,7 @@ function __model_info() {
         __tac_info "pack_sha256" "${pack_sha256:-not recorded — model scan --hash-basalt records it}" "$C_Text"
     elif __model_is_fermion_row "$backend" "$file"
     then
-        __tac_info "engine" "fermion (bin/fermion-lane.sh, port ${FERMION_PORT:-18096})" "$C_Text"
+        __tac_info "engine" "fermion (bin/fermion-lane.sh, port ${FERMION_PORT})" "$C_Text"
     elif [[ "$_info_engine" == "comfyui" ]]
     then
         __tac_info "engine" \

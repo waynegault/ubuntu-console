@@ -614,7 +614,7 @@ function __llm_fermion_lane_loaded() {
     local _active=""
     _active=$(< "$ACTIVE_LLM_FILE")
     [[ "${_active,,}" == *.weights ]] || return 1
-    local _code="" _furl="http://127.0.0.1:${FERMION_PORT:-18096}/health"
+    local _code="" _furl="http://127.0.0.1:${FERMION_PORT}/health"
     # swallow-ok: unreachable FERMION_PORT within a second means not serving
     _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "$_furl" 2>/dev/null || true)
     [[ "$_code" == "200" ]]

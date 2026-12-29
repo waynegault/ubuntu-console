@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # gpu-busy.sh — reliable "CUDA card actually in use" detector for local-llm gating.
+# Version: 1.22.0 (2026-12-29): every nvidia-smi/systemctl probe is
+#          timeout-bounded (TAC_SMI_TIMEOUT, default 10s) via _smi/_systemctl_bounded;
+#          a wedged driver probe previously hung watchdog/standby/build callers.
 # Version: 1.21.0 (2026-11-26, T-JARVIS-134 admittance): utilisation_arm() asks whether the
 #          card can FIT a lane before it lets an unattributable reading stop one. See the block
 #          inside the arm.
@@ -417,16 +420,23 @@ SANCTIONED_LANE_PORT="${LLAMA_CUDA_LANE_PORT:-}"
 # Always prints the configured port first, so an unreadable unit listing (no systemd
 # user manager, a stub in a test, a lane not yet installed) degrades to exactly the
 # single-port behaviour this replaces — the fail-closed direction is unchanged.
+# Bounded probes: nvidia-smi hangs under sustained decode / driver wedge
+# (measured Dell 2026-12-29); no caller of this script may hang on it.
+# _smi — bounded nvidia-smi probe.
+_smi() { timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" "${TAC_SMI_BIN:-nvidia-smi}" "$@"; }
+# _systemctl_bounded — bounded systemctl probe.
+_systemctl_bounded() { timeout -k 2 "${TAC_SMI_TIMEOUT:-10}" systemctl "$@"; }
+
 _sanctioned_lane_ports() {
     local _u _p _units
     [[ -n "$SANCTIONED_LANE_PORT" ]] && printf '%s\n' "$SANCTIONED_LANE_PORT"
     # swallow-ok: no user manager -> no derived ports, never an abort
-    _units=$(systemctl --user list-units --type=service --state=running 'llama-cuda-*' 2>/dev/null \
+    _units=$(_systemctl_bounded --user list-units --type=service --state=running 'llama-cuda-*' 2>/dev/null \
                  --no-legend | awk '{print $1}')
     while IFS= read -r _u; do
         [[ -n "$_u" ]] || continue
         # swallow-ok: an unreadable unit yields no port, and the configured port is still asked
-        _p=$(systemctl --user show -p ExecStart --value "$_u" 2>/dev/null \
+        _p=$(_systemctl_bounded --user show -p ExecStart --value "$_u" 2>/dev/null \
              | sed -n 's/.*--port[= ]\([0-9]\{1,5\}\).*/\1/p' | head -1)
         [[ "$_p" =~ ^[0-9]+$ ]] && printf '%s\n' "$_p"
     done <<< "$_units"
@@ -482,7 +492,7 @@ sanctioned_lane_serving() {
 _gpu_free_mib() {
     local _v
     # swallow-ok: the `|| return 1` below IS the gate -- a failed or unparseable read answers "could not measure", never free memory, so the caller keeps its fail-closed stop; stderr is dropped because the exit STATUS is the signal and the error text is never read as a figure.
-    _v=$("${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null \
+    _v=$(_smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null \
         | head -1 | tr -d ' ') || return 1
     [[ "$_v" =~ ^[0-9]+$ ]] || return 1
     printf '%s' "$_v"
@@ -505,7 +515,7 @@ util_peak() {
         # discrete RTX 3050 Ti appears in this table and its Iris Xe never does
         # (oneAPI, not NVML), so any second NVML row would corrupt the reading here.
         # swallow-ok: the exit status is captured as rc and gated on the next line; stderr text is never read as a figure
-        out=$("${TAC_SMI_BIN:-nvidia-smi}" --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null); rc=$?
+        out=$(_smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null); rc=$?
         # While the driver is unavailable every sample is a *crashing* nvidia-smi, and
         # each crash makes WSL capture a core dump (kernel-log noise + jitter). One
         # failed probe is enough proof they will all fail: stop sampling and let
@@ -757,7 +767,7 @@ _is_non_gpu_resident() {
 _reports_no_device_memory() {
     local _pid="$1" _query
     # The failed read is turned into a foreign-app verdict by the parser below.
-    _query=$(nvidia-smi --query-compute-apps=pid,used_gpu_memory \
+    _query=$(_smi --query-compute-apps=pid,used_gpu_memory \
         --format=csv,noheader,nounits 2>/dev/null)  # swallow-ok: failed read yields foreign verdict below
     # The pid must be PRESENT and every line parseable; a table that does not name this
     # pid is not a reading about it.
@@ -809,7 +819,7 @@ sanctioned_residents_only() {
     # stderr is dropped because a driver fault is answered by the explicit
     # "|| return 1" (not-busy-only), never by reading the error text as a pid.
     # swallow-ok: driver fault is handled by empty check and /proc fallback below
-    smi_out=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
+    smi_out=$(_smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
     if [[ -z "$smi_out" ]]; then
         # On a SHARED-MEMORY host the empty table is the NORMAL reading while our own
         # lanes hold the card (AGENTS.md §1), so ask /proc instead of concluding "no
@@ -856,7 +866,7 @@ foreign_apps_busy() {
     # yielding the nonsense reason "foreign-app pid=Failed to initialize NVML...".
     # We cannot prove the GPU is free, so FAIL CLOSED with a truthful reason.
     # swallow-ok: NVML's own error text goes to STDOUT, so stderr is noise; smi_rc below is the gate
-    smi_out=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
+    smi_out=$(_smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
     smi_rc=$?
     if (( smi_rc != 0 )) || grep -qvE '^[0-9]*$' <<< "${smi_out:-0}"; then
         REASONS+=("nvidia-smi-unavailable")
@@ -1190,7 +1200,7 @@ cuda_owner_busy() {
     # swallow-ok: an unreadable lock file yields no pid; the consumer check below then answers "unknown", never an abort
     _pid=$(tr -dc '0-9' < "$_lock" 2>/dev/null || true)
     # swallow-ok: an unreadable table is answered by the `unknown` branch below, not by an error
-    _apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
+    _apps=$(_smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null)
     if [[ -z "${_apps//[[:space:]]/}" ]]; then
         # EMPTY is its own observation: the table is unreadable, not the card idle.
         _consumer="unknown"
@@ -1225,7 +1235,7 @@ training_tenant_busy() {
     _any_executing_process '/train-timeout-runner\.sh' train-timeout-runner.sh || return 1
     local _used
     # swallow-ok: a failed probe only drops the footprint figure; the tenant match above already decided BUSY
-    _used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+    _used=$(_smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
     if [[ "$_used" =~ ^[0-9]+$ ]]; then
         REASONS+=("declared:training vram=${_used}MiB")
     else
