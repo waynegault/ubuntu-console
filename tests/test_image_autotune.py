@@ -251,7 +251,7 @@ def test_nonregistry_notices_name_embedding_and_neutrino(tmp_path):
     assert res.returncode == 0, res.stderr
     assert "embedding: harrier-oss-v1-0.6b/Q8_0/harrier-oss-v1-0.6b-Q8_0.gguf" in res.stdout
     assert "unsupported: Neutrino-2/neutrino-2-server.weights" in res.stdout
-    assert "no aarch64 runtime" in res.stdout
+    assert "no Fermion lane wired" in res.stdout
     assert "Not in registry (no row, by design):" in res.stdout
     # Row count unchanged: notices add no registry rows.
     assert len(registry.read_text().splitlines()) == 3
@@ -301,7 +301,7 @@ def test_scan_dry_run_names_embedding_and_unsupported(tmp_path):
     assert "RC=0" in res.stdout, res.stdout + res.stderr
     assert "harrier-oss-v1-0.6b" in res.stdout and "not a chat row" in res.stdout
     assert "Neutrino-2/neutrino-2-server.weights" in res.stdout
-    assert "no aarch64 runtime" in res.stdout
+    assert "no Fermion lane wired" in res.stdout
     # Dry-run wrote nothing: header only, no embedding/neutrino rows.
     assert len(registry.read_text().splitlines()) == 1
 

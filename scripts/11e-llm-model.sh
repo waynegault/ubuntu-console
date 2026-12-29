@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 255
+# Module Version: 256
+#   v256 (2026-12-29): update Neutrino-2 non-registry notice from stale
+#     "no aarch64 runtime" to "no Fermion lane wired" (fermion-research 0.3.46
+#     now ships linux_aarch64 wheels on PyPI).
 #   v255 (2026-12-29): `model use` validates the row/args (and, on the llama
 #     path, ctx/download/backend/fit and the sweep-ownership refusal) BEFORE
 #     stopping the idle-release monitor, so a refused use leaves the serving
@@ -1656,8 +1659,8 @@ function __model_use_comfyui() {
 # registry row BY DESIGN, named instead of silently invisible:
 # embedding GGUFs (Wayne 2026-11-05: no embedding rows; the lane
 # declares its own model — harrier on :18080) and unsupported
-# proprietary .weights (Neutrino-2: Fermion runtime, no aarch64
-# build). Human surfaces only (list footer); --json/--plain keep
+# proprietary .weights (Neutrino-2: Fermion runtime, no Fermion
+# lane wired yet). Human surfaces only (list footer); --json/--plain keep
 # their registry-only shape and row counts never move. Only GGUFs
 # the registry does not name are embedding-checked, and only over
 # the scan's 300 MB floor, so the check stays one file on this box.
@@ -1680,7 +1683,7 @@ function __model_nonregistry_notices() {
             if [[ "${_rel,,}" == *neutrino* ]]
             then
                 local _line="unsupported: ${_rel} — proprietary Neutrino/Fermion"
-                _line+=" .weights, no aarch64 runtime; not in registry"
+                _line+=" .weights, no Fermion lane wired; not in registry"
                 _lines+=("$_line")
             else
                 _lines+=("unsupported: ${_rel} — proprietary .weights format, no llama/ComfyUI lane; not in registry")
@@ -3313,8 +3316,7 @@ function __model_scan_locked() {
     # .weights pack in the store are models Wayne put there, and a
     # bare count reads as "scan cannot see them". Still no row for
     # either (embedding by Wayne's 2026-11-05 ruling; .weights has
-    # no lane here — Neutrino-2's Fermion runtime has no aarch64
-    # build), so registry counts/consumers are unchanged.
+    # no Fermion lane wired yet), so registry counts/consumers are unchanged.
     local _emb_name
     for _emb_name in "${_embedding_names[@]}"
     do
@@ -3330,7 +3332,7 @@ function __model_scan_locked() {
         if [[ "${_weights_rel,,}" == *neutrino* ]]
         then
             __tac_info "Unsupported" \
-                "[${_weights_rel} — proprietary Neutrino/Fermion .weights, no aarch64 runtime; not in registry]" \
+                "[${_weights_rel} — proprietary Neutrino/Fermion .weights, no Fermion lane wired; not in registry]" \
                 "$C_Warning"
         else
             __tac_info "Unsupported" \
