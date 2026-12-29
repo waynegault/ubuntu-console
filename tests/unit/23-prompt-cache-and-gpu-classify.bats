@@ -865,8 +865,10 @@ EOS
     # call is moved below __model_use_claim_cuda_card.
     awk '/^function __model_use\(\)/,/^}/' "$LAUNCHER" > "$SANDBOX/use.sh"
     local pf claim
-    pf=$(grep -n '__model_use_fit_preflight' "$SANDBOX/use.sh" | head -1 | cut -d: -f1)
-    claim=$(grep -n '__model_use_claim_cuda_card' "$SANDBOX/use.sh" | head -1 | cut -d: -f1)
+    # Comment lines do not run: a comment naming the claim above the
+    # preflight call is not the claim running first (2026-12-29).
+    pf=$(grep -n '__model_use_fit_preflight' "$SANDBOX/use.sh" | grep -v ':[[:space:]]*#' | head -1 | cut -d: -f1)
+    claim=$(grep -n '__model_use_claim_cuda_card' "$SANDBOX/use.sh" | grep -v ':[[:space:]]*#' | head -1 | cut -d: -f1)
     [[ -n "$pf" && -n "$claim" ]]
     (( pf < claim ))
 }
