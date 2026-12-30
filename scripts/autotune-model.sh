@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 295
+# Module Version: 296
+#   v296 (2026-12-30): history-append now records engine-build provenance
+#     (LLAMA_BUILD_ID) beside the samples, per the Bayesian preregistration
+#     readiness criteria; depth stays unrecorded here because the P1
+#     certifying window is not a depth-axis (0/8192) measurement.
 #   v295 (2026-12-28): the NVML sampler no longer probes under load.
 #     Row 12 rerun with v294: the clock-sample probe was killed at its
 #     15 s timeout in all three filled windows (P1, P2, P2-lift), so
@@ -9263,6 +9267,7 @@ if [[ $ANY_OK == true && -n $BEST_COMBO ]]; then
                 --p2-state "$_hist_p2" \
                 --p2-tps "${_meas_pos2:-}" --drift-pct "${_meas_drift_pct:-}" \
                 --thermal-pct "${_THERMAL_PCT:-}" \
+                --engine-build "${LLAMA_BUILD_ID:-}" \
                 --meas-state "${_meas_state:-indicative}" \
                 || echo "  WARNING: the measurement history record was NOT written (history-append failed)"
         else

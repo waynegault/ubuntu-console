@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # fermion-lane.sh — serve a Neutrino/Fermion .weights pack on this box, then put the lane back.
-# Module Version: 3
+# Module Version: 4
+#   v4 (2026-12-30): --dry-run validates binary/weights/port and prints the
+#     exact serve command + displacement without taking a lock, entering
+#     the window, loading a model, or binding a port; --port/--ctx/--hold/
+#     --kv are validated before any stand-down (an invalid --kv used to be
+#     discovered by the server dying inside the window); a draft .weights
+#     or a non-canonical pack name under the default model name is refused
+#     by name, because the engine resolves neutrino-2 by canonical filename
+#     in FERMION_MODEL_DIR and would silently load a different pack than
+#     the one --weights named.  Prepared only; no serving run in this change.
 #   v3 (2026-12-29): default .weights selection excludes *-draft-*.weights;
 #     sorted find picked neutrino-2-draft-server.weights before the server pack.
 #   v2 (2026-12-29): wrap smoke JSON payload under 120 chars (§18.3 8.1.8)
@@ -15,9 +24,11 @@
 #     verified stale-server clear, and EXIT restore trap).
 #
 # usage: fermion-lane.sh [--smoke] [--serve] [--hold SECONDS] [--clear-stale]
+#        [--dry-run]
 #        [--model-dir PATH] [--weights PATH] [--model NAME]
 #        [--port N] [--ctx N] [--kv TYPE] [--alias NAME]
 #   --clear-stale    clear a verified stale Fermion server on --port and exit
+#   --dry-run        validate and print the serve command; load/bind nothing
 #   --serve          serving, not measuring: no CI contention gate/prompt
 #   --smoke          load, run ONE generation, print response summary, and restore
 #   --hold SECONDS   serve for SECONDS (default 0 = until interrupted), then restore
@@ -131,7 +142,9 @@ _FERMION_CLEAR_STALE=0
 for _arg in "$@"; do
     case "$_arg" in
         --smoke) _FERMION_CLASS=measure ;;
-        --clear-stale) _FERMION_CLEAR_STALE=1 ;;
+        # --clear-stale and --dry-run take no lock: one clears a verified
+        # orphan, the other only reads and prints.
+        --clear-stale|--dry-run) _FERMION_CLEAR_STALE=1 ;;
         *) ;;
     esac
 done
@@ -160,11 +173,13 @@ fi
 # ---- arguments ------------------------------------------------------------
 SMOKE=0
 CLEAR_STALE=0
+DRY_RUN=0
 SERVE=0
 HOLD_S=0
 MODEL_DIR="${FERMION_MODEL_DIR:-${LLAMA_MODEL_DIR:-}/Neutrino-2}"
 WEIGHTS=""
 MODEL_NAME="${FERMION_MODEL_NAME:-neutrino-2}"
+MODEL_EXPLICIT=0
 PORT="${FERMION_PORT:-18096}" # box-literal-ok: lane default, host profile FERMION_PORT overrides
 CTX="${FERMION_MAX_CONTEXT:-32768}"
 KV="${FERMION_KV:-auto}"
@@ -174,11 +189,12 @@ do
     case "$1" in
         --smoke) SMOKE=1; shift ;;
         --clear-stale) CLEAR_STALE=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
         --serve) SERVE=1; shift ;;
         --hold) HOLD_S="${2:?--hold needs seconds}"; shift 2 ;;
         --model-dir) MODEL_DIR="${2:?--model-dir needs a path}"; shift 2 ;;
         --weights) WEIGHTS="${2:?--weights needs a path}"; shift 2 ;;
-        --model) MODEL_NAME="${2:?--model needs a name}"; shift 2 ;;
+        --model) MODEL_NAME="${2:?--model needs a name}"; MODEL_EXPLICIT=1; shift 2 ;;
         --port) PORT="${2:?--port needs a number}"; shift 2 ;;
         --ctx) CTX="${2:?--ctx needs a number}"; shift 2 ;;
         --kv) KV="${2:?--kv needs a mode}"; shift 2 ;;
@@ -186,6 +202,33 @@ do
         *) __fermion_warn "fermion-lane: unknown argument: $1"; exit 2 ;;   # 2 = usage error
     esac
 done
+
+# Validate every argument that can be known wrong BEFORE the window
+# stands anything down: the server discovering an invalid --kv/--ctx
+# inside the window costs a production stand-down for a typo.
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 ))
+then
+    __fermion_warn "fermion-lane: unknown argument value: --port $PORT (want 1-65535)"
+    exit 2   # 2 = usage error
+fi
+if ! [[ "$CTX" =~ ^[0-9]+$ ]] || (( CTX < 1 ))
+then
+    __fermion_warn "fermion-lane: unknown argument value: --ctx $CTX (want a positive integer)"
+    exit 2   # 2 = usage error
+fi
+if ! [[ "$HOLD_S" =~ ^[0-9]+$ ]]
+then
+    __fermion_warn "fermion-lane: unknown argument value: --hold $HOLD_S (want seconds >= 0)"
+    exit 2   # 2 = usage error
+fi
+case "$KV" in
+    auto|compact|balanced|fp16|fkv5) : ;;
+    *)
+        __fermion_warn "fermion-lane: unknown argument value: --kv $KV" \
+            "(want auto|compact|balanced|fp16|fkv5, the engine's own choices)"
+        exit 2   # 2 = usage error
+        ;;
+esac
 
 if (( CLEAR_STALE == 1 ))
 then
@@ -229,6 +272,52 @@ if [[ -n "${TAC_HOST_PROFILE_MATCHED:-}" && "$TAC_HOST_PROFILE_MATCHED" != "1" ]
 then
     __fermion_warn "fermion-lane: REFUSING — the host profile did not match; nothing was stood down"
     exit 1
+fi
+# The engine resolves the default model by CANONICAL filename inside
+# FERMION_MODEL_DIR (neutrino-2-server.weights); --weights only sets that
+# directory.  A draft companion or a renamed pack named here would
+# therefore load a different file than the operator named, silently.
+# Refuse both by name; an explicit --model is the operator naming the
+# engine-side identity themselves.
+_weights_base="$(basename "$WEIGHTS")"
+case "${_weights_base,,}" in
+    *-draft-*.weights|draft-*.weights|*-draft.weights)
+        __fermion_warn "fermion-lane: REFUSING — $_weights_base is a speculative" \
+            "draft companion, not a standalone server pack; nothing was stood down"
+        exit 1
+        ;;
+    *) : ;;
+esac
+if (( MODEL_EXPLICIT == 0 )) && [[ "$_weights_base" != "neutrino-2-server.weights" ]]
+then
+    __fermion_warn "fermion-lane: REFUSING — --weights names $_weights_base but the" \
+        "engine resolves $MODEL_NAME as neutrino-2-server.weights in $MODEL_DIR;" \
+        "pass --model explicitly if that is really the pack to serve"
+    exit 1
+fi
+
+if (( DRY_RUN == 1 ))
+then
+    _dry_pids="$(__fermion_port_pids)"
+    echo "fermion-lane dry-run: nothing loaded, bound, locked, or stood down"
+    echo "  binary : $FERMION_BIN"
+    echo "  weights: $WEIGHTS"
+    echo "  command: FERMION_MODEL_DIR=$MODEL_DIR $FERMION_BIN serve $MODEL_NAME" \
+        "--host 127.0.0.1 --port $PORT --ctx $CTX --kv $KV${ALIAS:+ --served-model-name $ALIAS}"
+    if [[ -n "$_dry_pids" ]]
+    then
+        echo "  port   : $PORT HELD by pid(s) $_dry_pids — a real run refuses or clears only a verified Fermion holder"
+    else
+        echo "  port   : $PORT free"
+    fi
+    if (( SMOKE == 1 ))
+    then
+        echo "  mode   : --smoke (measure lock + clean-room window; production tenants stood down, then restored)"
+    else
+        echo "  mode   : serve (serve lock + window; production tenants stood down, then restored on exit)"
+    fi
+    echo "  health : GET http://127.0.0.1:$PORT/health (200 = loaded), smoke POST /v1/chat/completions"
+    exit 0
 fi
 
 SUSPEND="${LLAMA_WATCHDOG_CUDA_SUSPEND_FILE:-/dev/shm/llama-watchdog-cuda.suspend}"

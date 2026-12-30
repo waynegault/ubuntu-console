@@ -70,6 +70,19 @@ for _a in "$@"; do [ "$_prev" = "--ctx" ] && _ctx="$_a"; _prev="$_a"; done
 python3 - "$BASALT_PORT" "$_ctx" <<'PY' &
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        import json, os
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        req = os.environ.get("BASALT_STUB_REQUESTS")
+        if req:
+            with open(req, "a", encoding="utf-8") as fh:
+                fh.write(body.decode("utf-8", "replace") + "\n")
+        out = json.dumps({"choices": [{"message": {"role": "assistant",
+            "content": "OK"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(out)))
+        self.end_headers(); self.wfile.write(out)
     def do_GET(self):
         import json
         body = json.dumps({"status": "ok", "loaded": True,
@@ -86,6 +99,7 @@ while :; do sleep 1; done
 STUB
     chmod +x "$BASALT_LANE_BIN"
     export BASALT_STUB_ARGV="$TMP/lane-argv.txt"
+    export BASALT_STUB_REQUESTS="$TMP/lane-requests.jsonl"
     # Isolate the heavy-job locks: preflight must never read the real
     # box locks, or a serving lane on the ASUS fails hermetic tests
     # with its own BUSY record (2026-12-19).  Lock tests override this.
@@ -605,9 +619,25 @@ with open(write, "w", encoding="utf-8") as fh:
     json.dump(artefact, fh)
 print(json.dumps(artefact))
 PY
+    cat > "$TMP/fake-repo/tools/llm_task_quality.py" <<'PY'
+import json, os, sys
+args = sys.argv[1:]
+workload = args[args.index("--workload") + 1]
+lines = [ln for ln in sys.stdin.read().splitlines() if ln.strip()]
+log = os.environ.get("CHECKER_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("%s %d\n" % (workload, len(lines)))
+if os.environ.get("FAKE_CHECKER_FAIL_WORKLOAD") == workload:
+    print(json.dumps({"workload": workload, "error": "fake broken checker"}))
+    sys.exit(2)
+print(json.dumps({"workload": workload, "passed": len(lines),
+                  "probes": len(lines), "policy": "strict"}))
+PY
     export TACTICAL_REPO_ROOT="$TMP/fake-repo"
     export TAC_PYTHON="$(command -v python3)"
     export OUTCOME_ARGV="$TMP/outcome-argv.txt"
+    export CHECKER_LOG="$TMP/checker-log.txt"
 }
 
 @test "basalt eval: outcome cases run against the lane, artefacts and report land, lane stops" {
@@ -685,6 +715,101 @@ PY
     local report="$LLM_STATE_DIR/evals/latest/qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt.capability.json"
     grep -q '"status": "failed_identity_mismatch"' "$report"
     grep -q '"identity": "mismatch"' "$report"
+}
+
+@test "basalt eval: contract probes run beside outcomes and promote to latest" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n; n="$(basalt_num)"
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    local safe="qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt"
+    [ -f "$LLM_STATE_DIR/evals/latest/${safe}.contract.json" ] \
+        || { echo "latest contract artefact missing: $output"; return 1; }
+    # Same probes, same repeat as the GGUF phase: legal x3, agentic x3.
+    grep -qx "legal 3" "$CHECKER_LOG" || { echo "checker: $(cat "$CHECKER_LOG")"; return 1; }
+    grep -qx "agentic 3" "$CHECKER_LOG"
+    [ "$(wc -l < "$BASALT_STUB_REQUESTS")" -eq 6 ] \
+        || { echo "probe POSTs: $(cat "$BASALT_STUB_REQUESTS")"; return 1; }
+    grep -q '"max_tokens": 4096' "$BASALT_STUB_REQUESTS" \
+        || grep -q '"max_tokens":4096' "$BASALT_STUB_REQUESTS" \
+        || { echo "contract budget not 4096: $(cat "$BASALT_STUB_REQUESTS")"; return 1; }
+    local report="$LLM_STATE_DIR/evals/latest/${safe}.capability.json"
+    grep -q '"contract": "evaluated"' "$report" || { echo "report: $(cat "$report")"; return 1; }
+    grep -q '"contract_artefact":' "$report"
+    grep -q '"passed": 3' "$report"
+}
+
+@test "basalt eval: contract-only run skips outcomes entirely" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n; n="$(basalt_num)"
+    export LLM_BENCH_SKIP_OUTCOMES=1
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    [ ! -f "$OUTCOME_ARGV" ] || { echo "outcome tool ran in a contract-only eval"; return 1; }
+    local safe="qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt"
+    [ -f "$LLM_STATE_DIR/evals/latest/${safe}.contract.json" ] \
+        || { echo "latest contract artefact missing: $output"; return 1; }
+    [ ! -f "$LLM_STATE_DIR/evals/latest/${safe}.outcomes.json" ] \
+        || { echo "outcomes artefact written by a contract-only eval"; return 1; }
+    grep -q '"status": "evaluated"' \
+        "$LLM_STATE_DIR/evals/latest/${safe}.capability.json"
+}
+
+@test "basalt eval: LLM_BENCH_SKIP_CONTRACT skips only the contract axis" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n; n="$(basalt_num)"
+    export LLM_BENCH_SKIP_CONTRACT=1
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    local safe="qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt"
+    [ -f "$LLM_STATE_DIR/evals/latest/${safe}.outcomes.json" ]
+    [ ! -f "$LLM_STATE_DIR/evals/latest/${safe}.contract.json" ] \
+        || { echo "contract artefact written despite the skip knob"; return 1; }
+    [ ! -f "$CHECKER_LOG" ] || { echo "checker ran despite the skip knob"; return 1; }
+    grep -q '"contract": "skipped: LLM_BENCH_SKIP_CONTRACT=1"' \
+        "$LLM_STATE_DIR/evals/latest/${safe}.capability.json" \
+        || { echo "report: $(cat "$LLM_STATE_DIR/evals/latest/${safe}.capability.json")"; return 1; }
+}
+
+@test "basalt eval: a broken checker keeps contract per-run, latest untouched" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n; n="$(basalt_num)"
+    export FAKE_CHECKER_FAIL_WORKLOAD=agentic
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    local safe="qwen4-35b-a3b_basalt-NVFP4_Qwen4-35B-A3B-NVFP4.basalt"
+    [ ! -f "$LLM_STATE_DIR/evals/latest/${safe}.contract.json" ] \
+        || { echo "partial contract promoted to latest/"; return 1; }
+    ls "$LLM_STATE_DIR"/evals/*-basalt-"$n"/"${safe}.contract.json" >/dev/null \
+        || { echo "per-run contract artefact missing"; return 1; }
+    grep -q '"contract": "partial:' \
+        "$LLM_STATE_DIR/evals/latest/${safe}.capability.json" \
+        || { echo "report: $(cat "$LLM_STATE_DIR/evals/latest/${safe}.capability.json")"; return 1; }
+}
+
+@test "basalt eval: a systemd-served pack (no lane pid) is reused, not displaced" {
+    __model_scan >/dev/null
+    _fake_outcome_tool
+    local n; n="$(basalt_num)"
+    run __model_use "$n"
+    [ "$status" -eq 0 ] || { echo "use failed: $output"; return 1; }
+    # The systemd boot lane writes the active pointer but no lane pid
+    # file; deleting it reproduces that state exactly.
+    rm -f "$LLM_STATE_DIR/basalt-lane.pid"
+    local argv_before; argv_before="$(cat "$BASALT_STUB_ARGV")"
+    export LLM_BENCH_SKIP_OUTCOMES=1
+    run model eval "$n"
+    [ "$status" -eq 0 ] || { echo "eval failed: $output"; return 1; }
+    [[ "$output" == *"evaluated"* ]] || { echo "not evaluated: $output"; return 1; }
+    [ "$(cat "$BASALT_STUB_ARGV")" = "$argv_before" ] \
+        || { echo "eval relaunched the lane instead of reusing it"; return 1; }
+    run curl -s --max-time 2 "http://127.0.0.1:$BASALT_PORT/health"
+    [[ "$output" == *'"loaded": true'* ]] \
+        || { echo "resident lane was stopped by eval: $output"; return 1; }
 }
 
 @test "basalt eval: missing binary is a structured skip, not a refusal" {

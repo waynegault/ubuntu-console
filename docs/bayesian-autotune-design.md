@@ -114,6 +114,25 @@ nothing here is hardware-validated, fed by real registry/history
 rows, or called by the sweep yet, and certification still does not
 depend on the surrogate in any direction.
 
+Update 2026-12-30 (schema/grouping only, still advisory): the
+preregistration gaps in the data model are closed as fields --
+`SurrogateObservation` and the history `MeasurementRecord` now carry
+box, depth, engine-build provenance and a group key (box, model,
+depth), derived only when box and depth are both known and honestly
+absent otherwise (old history records read back with the fields
+absent, never back-filled); `build_record` derives `stddev_tps` from
+the recorded samples; `history-append` accepts `--depth` /
+`--engine-build` / `--group` and the sweep passes its
+`LLAMA_BUILD_ID`. `validate_surrogate_loo` now holds out the whole
+group (plus name twins) where a group is recorded, one scored row
+per group. What this does NOT do: run the validation, beat the
+preregistered baselines, or let the surrogate decide certification
+(`decides_certification=False` stands). Readiness is still counted
+per box against the preregistered bar (>= 30 scored cases, >= 10
+groups, depth/build/stddev recorded on 100% of cases); records
+written before 2026-12-30 carry no depth or build, so they do not
+count toward it however many certified rows exist.
+
 Still not implemented: baseline A/B/A re-probes between phases, the
 feasibility mask feeding the surrogate (capacity arithmetic exists
 in `sizing.py`; only the ceiling bound above is wired into the

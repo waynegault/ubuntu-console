@@ -413,9 +413,9 @@ def warm_start_prior(
     # pooled prior by 46% (audit 2026-12-20).
     pre_weights = [a / (v + _MIN_HETEROGENEITY_SD**2) for (_, _, v, a) in usable]
     weighted_mean = sum(w * y for w, (_, y, _, _) in zip(pre_weights, usable, strict=True)) / sum(pre_weights)
-    dispersion = sum(
-        w * (y - weighted_mean) ** 2 for w, (_, y, _, _) in zip(pre_weights, usable, strict=True)
-    ) / sum(pre_weights)
+    dispersion = sum(w * (y - weighted_mean) ** 2 for w, (_, y, _, _) in zip(pre_weights, usable, strict=True)) / sum(
+        pre_weights
+    )
     mean_within = sum(w * v for w, (_, _, v, _) in zip(pre_weights, usable, strict=True)) / sum(pre_weights)
     heterogeneity_var = min(
         max(dispersion - mean_within, _MIN_HETEROGENEITY_SD**2),
@@ -432,8 +432,7 @@ def warm_start_prior(
     else:
         centre_note = "shrinkage centre is the caller-supplied global efficiency"
     pooled_log = (
-        sum(w * y for w, (_, y, _, _) in zip(weights, usable, strict=True))
-        + shrinkage_pseudo_count * centre_log
+        sum(w * y for w, (_, y, _, _) in zip(weights, usable, strict=True)) + shrinkage_pseudo_count * centre_log
     ) / (total_weight + shrinkage_pseudo_count)
     pooled_efficiency = min(math.exp(pooled_log), 1.0)
 
@@ -504,6 +503,8 @@ class LooRow:
     predicted_sd_tps: float
     z: float
     covered_90: bool
+    #: Grouped-LOO key the row was held out under ("" = name-only legacy).
+    group: str = ""
 
 
 @dataclass(frozen=True)
@@ -538,6 +539,7 @@ class SurrogateValidation:
             "rows": [
                 {
                     "name": r.name,
+                    "group": r.group,
                     "observed_tps": r.observed_tps,
                     "predicted_mean_tps": r.predicted_mean_tps,
                     "predicted_sd_tps": r.predicted_sd_tps,
@@ -567,7 +569,13 @@ def validate_surrogate_loo(
     held-out row into its own prediction's scale. Only certified,
     measured rows are held out; provisional rows still teach the
     remaining fit at their discounted weight but are never scored,
-    and unmeasured rows are ignored, never zero. The verdict is a
+    and unmeasured rows are ignored, never zero. Holdout is grouped
+    where the observation carries a group key (box, model, depth --
+    the preregistered unit): every observation sharing the group, and
+    every twin sharing the candidate name, leaves the fit, so a
+    same-group config cannot teach the held-out answer. Rows without
+    a group fall back to name-only holdout and say so in their row.
+    The verdict is a
     stated heuristic screen — coverage of the 90% interval and RMS
     standardised residual — not a calibration proof, and candidates
     from one sweep are correlated, so even ``consistent`` is not
@@ -580,19 +588,29 @@ def validate_surrogate_loo(
     provisional_excluded = 0
     unmeasured_ignored = 0
     held_out: list[int] = []
+    seen_keys: set[str] = set()
     for index, row in enumerate(observations):
         if row.mean_tps is None or not math.isfinite(row.mean_tps) or row.mean_tps <= 0.0:
             unmeasured_ignored += 1
         elif not row.certified:
             provisional_excluded += 1
-        elif row.name not in {observations[j].name for j in held_out}:
-            held_out.append(index)  # one scored row per candidate; twins held out too
+        else:
+            # One scored row per group (or per candidate name when no
+            # group was recorded); twins are held out with it below.
+            key = row.group_key or f"name:{row.name}"
+            if key not in seen_keys:
+                seen_keys.add(key)
+                held_out.append(index)
     for index in held_out:
         row = observations[index]
         assert row.mean_tps is not None
-        # Hold out EVERY observation of this candidate: a provisional or
-        # certified twin left in would teach the held-out answer.
-        rest = [obs for obs in observations if obs.name != row.name]
+        # Hold out EVERY observation of this group and candidate: a
+        # provisional or certified twin left in would teach the answer.
+        rest = [
+            obs
+            for obs in observations
+            if obs.name != row.name and not (row.group_key and obs.group_key == row.group_key)
+        ]
         ranking = rank_candidates(
             candidates,
             rest,
@@ -615,13 +633,16 @@ def validate_surrogate_loo(
                 predicted_sd_tps=predictive_sd,
                 z=z,
                 covered_90=abs(z) <= _Z_90,
+                group=row.group_key,
             )
         )
     notes = [
+        "grouped leave-one-out (box, model, depth) where recorded; name-only otherwise",
         "leave-one-out over certified rows only; provisional rows teach but are not scored",
         "explicit baseline: held-out rows cannot leak into their own scale",
         "heuristic screen, not a calibration proof or hardware validation",
     ]
+
     def _metrics() -> dict[str, float | None]:
         if not rows:
             return {"mean_z": None, "mean_relative_sd": None, "mean_log_score": None}
@@ -629,8 +650,7 @@ def validate_surrogate_loo(
             "mean_z": statistics.fmean(r.z for r in rows),
             "mean_relative_sd": statistics.fmean(r.predicted_sd_tps / r.observed_tps for r in rows),
             "mean_log_score": statistics.fmean(
-                -0.5 * r.z * r.z - math.log(r.predicted_sd_tps) - 0.5 * math.log(2.0 * math.pi)
-                for r in rows
+                -0.5 * r.z * r.z - math.log(r.predicted_sd_tps) - 0.5 * math.log(2.0 * math.pi) for r in rows
             ),
         }
 
@@ -770,9 +790,9 @@ def certification_advice(
 
     surrogate_pick: str | None = None
     if ranking is not None and ranking.predictions:
-        surrogate_pick = ranking.recommended or max(
-            ranking.predictions, key=lambda p: (p.posterior_mean_tps, p.name)
-        ).name
+        surrogate_pick = (
+            ranking.recommended or max(ranking.predictions, key=lambda p: (p.posterior_mean_tps, p.name)).name
+        )
     surrogate_agrees: bool | None = None
     reasons: list[str] = []
     if surrogate_pick is not None and winner is not None:

@@ -344,6 +344,39 @@ _cl_stubs() {
     [[ "$output" == *"Unknown option: '--bogus'"* ]]
 }
 
+@test "guard: no-arg serve refuses to silently swap loaded for default" {
+    # Row 1 is the fixture row; add row 2 as the default, load row 1.
+    python3 - "$LLM_REGISTRY" <<'PY'
+import sys
+fields = [""] * 51
+fields[0] = "2"; fields[1] = "Other 3B"; fields[2] = "other3b.gguf"
+fields[3] = "1.0G"; fields[4] = "Q4/q8_0/q8_0"; fields[5] = "qwen2"
+fields[6] = "999"; fields[7] = "32768"; fields[8] = "32768"
+fields[14] = "llama_server"
+with open(sys.argv[1], "a") as fh:
+    fh.write("|".join(fields) + "\n")
+PY
+    export LLM_DEFAULT_FILE="$TMP/default_model.conf"
+    printf '%s\n' "other3b.gguf" > "$LLM_DEFAULT_FILE"
+    printf '%s\n' "qwen3b.gguf" > "$ACTIVE_LLM_FILE"
+    model() { printf 'model %s\n' "$*" >> "$CALLS"; }
+    run serve
+    [[ "$status" -eq 1 ]]
+    [[ "$output" == *"loaded #1 Qwen 3B != default #2"* ]]
+    [[ "$output" == *"serve 2"* ]]
+    [[ ! -s "$CALLS" ]]
+    # Explicit row still swaps; the stated opt-in restores the old route.
+    run serve 2
+    [[ "$status" -eq 0 ]]
+    grep -qx "model use 2" "$CALLS"
+    TAC_SERVE_ALLOW_DEFAULT_SWAP=1 run serve
+    [[ "$status" -eq 0 ]]
+    # Loaded == default: no-arg serve proceeds.
+    printf '%s\n' "other3b.gguf" > "$ACTIVE_LLM_FILE"
+    run serve
+    [[ "$status" -eq 0 ]]
+}
+
 @test "guard: register-trained missing value errors by name, no hang" {
     export -f __model_register_trained __tac_info
     export C_Error C_Dim C_Reset C_Warning C_Success C_Highlight

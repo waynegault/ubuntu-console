@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 259
+# Module Version: 260
+#   v260 (2026-12-30): Basalt CONTRACT axis wired: __model_basalt_eval_contract
+#     mirrors the GGUF __bench_eval_contract probes/checker/latest gating
+#     against the serving pack lane, outcomes and contract skip independently
+#     (LLM_BENCH_SKIP_OUTCOMES=1 is the contract-only run), the capability
+#     report records axes.contract + contract_artefact/summary, and a pack
+#     already serving under systemd (active pointer + /health loaded, no lane
+#     pid file) is reused by eval instead of displaced and killed under its
+#     Restart=always unit.  Prepared only; no probe run in this change.
 #   v259 (2026-12-29): Fermion draft .weights (Neutrino-2-Draft) are
 #     speculative companions, not standalone rows: scan skips *-draft-*.weights
 #     and nonregistry notices stay silent for them, so rescan registers only
@@ -2724,6 +2732,7 @@ function __model_basalt_eval_python() {
 
 # __model_basalt_capability_report <num> <name> <file> <status> <reason>
 #   <serving-identity> <identity> <serving-ctx> <kv> <outcomes-path>
+#   [contract-path] [contract-note]
 # Writes the structured capability report every Basalt eval leaves behind
 # — evaluated or skipped — to evals/latest/<safe>.capability.json and
 # prints its path.  A skipped eval with no artefact is indistinguishable
@@ -2731,7 +2740,7 @@ function __model_basalt_eval_python() {
 function __model_basalt_capability_report() {
     local _num="$1" _name="$2" _file="$3" _status="$4" _reason="$5"
     local _serving="$6" _identity="$7" _serving_ctx="$8" _kv="$9"
-    local _outcomes="${10:-}"
+    local _outcomes="${10:-}" _contract="${11:-}" _contract_note="${12:-}"
     local _state="${LLM_STATE_DIR:-$HOME/.llm}"
     local _safe="${_file//[^A-Za-z0-9._-]/_}"
     local _dir="$_state/evals/latest"
@@ -2748,6 +2757,8 @@ function __model_basalt_capability_report() {
     BASALT_CAP_SERVING="$_serving" BASALT_CAP_IDENTITY="$_identity" \
     BASALT_CAP_CTX="$_serving_ctx" BASALT_CAP_KV="$_kv" \
     BASALT_CAP_OUTCOMES="$_outcomes" \
+    BASALT_CAP_CONTRACT="$_contract" \
+    BASALT_CAP_CONTRACT_NOTE="$_contract_note" \
     BASALT_CAP_HOST="${TAC_HOST_PROFILE_ID:-unmatched}" \
     BASALT_CAP_HOST_SUPPORTED="$_host_supported" \
     BASALT_CAP_PORT="${BASALT_PORT:-18095}" \
@@ -2756,6 +2767,22 @@ import datetime, json, os
 env = os.environ
 ctx = env.get("BASALT_CAP_CTX", "")
 outcomes_path = env.get("BASALT_CAP_OUTCOMES", "") or None
+contract_path = env.get("BASALT_CAP_CONTRACT", "") or None
+contract_note = env.get("BASALT_CAP_CONTRACT_NOTE", "")
+contract_summary = None
+if contract_path and os.path.isfile(contract_path):
+    try:
+        with open(contract_path, encoding="utf-8") as handle:
+            _con = json.load(handle) or {}
+        contract_summary = {
+            workload: {
+                "passed": (_con.get(workload) or {}).get("passed"),
+                "probes": (_con.get(workload) or {}).get("probes"),
+            }
+            for workload in ("legal", "agentic")
+        }
+    except Exception:
+        contract_summary = None
 summary = None
 if outcomes_path and os.path.isfile(outcomes_path):
     try:
@@ -2781,10 +2808,15 @@ report = {
     "axes": {
         "outcomes": "evaluated" if summary is not None else "not_evaluated",
         "perf": "skipped: Basalt speed is the autotune record (model autotune)",
-        "contract": "skipped: outcomes is the Basalt capability axis",
+        "contract": (
+            "evaluated" if contract_summary is not None
+            else contract_note or "not_evaluated"
+        ),
     },
     "outcomes_artefact": outcomes_path,
     "outcomes_summary": summary,
+    "contract_artefact": contract_path,
+    "contract_summary": contract_summary,
     "evaluated_at": datetime.datetime.now(datetime.timezone.utc)
         .strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
@@ -2811,8 +2843,10 @@ function __model_basalt_eval_outcomes() {
         _repo="${_src%/*}/.."
     fi
     local _tool="$_repo/tools/llm_outcome_cases.py"
-    local _run_dir
-    _run_dir="$_state/evals/$(date +%Y%m%d_%H%M%S)-basalt-${_num}"
+    # Shared with the contract axis when the caller declared _run_dir, so
+    # one eval leaves one per-run directory holding both artefacts.
+    [[ -n "${_run_dir:-}" ]] \
+        || _run_dir="$_state/evals/$(date +%Y%m%d_%H%M%S)-basalt-${_num}"
     # swallow-ok: mkdir failure is named by the status below
     if [[ ! -f "$_tool" ]] || ! mkdir -p "$_run_dir" \
         "$_state/evals/latest" "$_state/outcomes" 2>/dev/null  # swallow-ok: failure named by status below
@@ -2864,6 +2898,171 @@ function __model_basalt_eval_outcomes() {
     fi
 }
 
+# __model_basalt_eval_contract_workload <workload> <probe> — probe one
+# workload LLM_BENCH_CONTRACT_REPEAT times and judge the responses.
+# Dynamic scope from __model_basalt_eval_contract: _run_dir, _safe,
+# _repeat, _con_mt, _req_timeout, _url, _payload_filter, _tool, _py,
+# _log in; _con_files, _con_bad, _notes out.
+function __model_basalt_eval_contract_workload() {
+    local _work="$1" _probe="$2"
+    local _resp_file="$_run_dir/${_safe}.contract.${_work}.responses.jsonl"
+    # swallow-ok: an unwritable responses file skips this workload; note says so
+    : > "$_resp_file" 2>/dev/null || return 0
+    local _got=0 _rep _payload _resp
+    for (( _rep=0; _rep < _repeat; _rep++ ))
+    do
+        # swallow-ok: a payload that cannot be built skips this rep; count is real
+        _payload=$(jq -nc --arg p "$_probe" --argjson mt "$_con_mt" "$_payload_filter" 2>/dev/null) || _payload=""
+        [[ -n "$_payload" ]] || break
+        local -a _curl=(curl -fsS --max-time "$_req_timeout" \
+            -H "Content-Type: application/json")
+        _curl+=(-d "$_payload" "$_url")
+        # swallow-ok: a failed probe request is not counted; _got is the real n
+        _resp=$("${_curl[@]}" 2>/dev/null) || _resp=""
+        [[ -n "$_resp" ]] || continue
+        # swallow-ok: an unwritable responses file loses this sample only
+        printf '%s\n' "$_resp" >> "$_resp_file" 2>/dev/null || true
+        _got=$(( _got + 1 ))
+    done
+    if (( _got == 0 ))
+    then
+        _notes="${_notes:+$_notes; }contract-${_work}: no responses"
+        return 0
+    fi
+    local _checker_out="$_run_dir/${_safe}.contract.${_work}.json"
+    local -a _tk=("$_py" "$_tool" --workload "$_work" \
+        --repeat "$_got" --json)
+    # The checker's rc IS the verdict (0 pass / 1 fail); anything else
+    # is a broken checker, and its output is not a verdict.
+    local _checker_rc=0
+    "${_tk[@]}" < "$_resp_file" > "$_checker_out" 2>>"$_log" \
+        || _checker_rc=$?
+    (( _checker_rc <= 1 )) || _con_bad=1
+    _con_files+=("$_checker_out")
+}
+
+# __model_basalt_eval_contract_merge — merge the per-workload verdicts
+# and promote to evals/latest/ only on a COMPLETE contract, same rule
+# as the GGUF phase: both workloads judged, no broken checker, merge
+# rc 0.  A partial verdict stays per-run and never overwrites the last
+# complete one.  Dynamic scope: _run_dir, _safe, _state, _serving,
+# _file, _py, _log, _con_files, _con_bad, _notes in; _contract,
+# _contract_note out.
+function __model_basalt_eval_contract_merge() {
+    local _con_json="$_run_dir/${_safe}.contract.json" _merge_rc=0
+    local _served="${_serving:-${_file##*/}}"
+    "$_py" - "$_run_dir" "$_safe" "$_served" "${_con_files[@]}" <<'PYEOF' > "$_con_json" 2>>"$_log"
+import json, os, sys
+d, safe, model = sys.argv[1], sys.argv[2], sys.argv[3]
+out = {"model": model, "policy": "strict"}
+bad = False
+for path in sys.argv[4:]:
+    workload = os.path.basename(path).rsplit(".", 2)[-2]
+    try:
+        with open(path, encoding="utf-8") as handle:
+            out[workload] = json.load(handle)
+    except Exception as exc:  # a missing verdict is recorded, and gates latest/
+        out[workload] = {"error": str(exc)}
+        bad = True
+print(json.dumps(out))
+sys.exit(1 if bad else 0)
+PYEOF
+    _merge_rc=$?
+    if [[ "$_merge_rc" -eq 0 && "$_con_bad" -eq 0 \
+        && ${#_con_files[@]} -eq 2 && -s "$_con_json" ]]
+    then
+        _contract="$_state/evals/latest/${_safe}.contract.json"
+        # swallow-ok: latest/ is a convenience copy; per-run artefact is the record
+        cp "$_con_json" "$_contract" 2>/dev/null || _contract=""
+        [[ -n "$_contract" ]] \
+            || _contract_note="partial: latest/ copy failed; per-run $_con_json"
+    else
+        _contract_note="partial: ${#_con_files[@]}/2 workloads, merge rc=${_merge_rc}"
+        _contract_note+="; latest/ not updated; per-run $_con_json"
+        [[ -n "$_notes" ]] && _contract_note+="; $_notes"
+    fi
+}
+
+# __model_basalt_eval_contract — run the task-quality contract probes
+# against the serving Basalt lane, mirroring the GGUF phase
+# (__bench_eval_contract in 11g) probe for probe: PROMPTS_LEGAL[1] and
+# PROMPTS_AGENTIC[0], LLM_BENCH_CONTRACT_REPEAT (default 3) each at
+# temperature 0 with the same 4096-token budget, judged by the same
+# tools/llm_task_quality.py strict checker.  The pack lane serves the
+# same OpenAI surface and the same no-model-field payload shape its
+# own smoke uses, so no probe is softened for Basalt.  Dynamic scope
+# from __model_basalt_eval: _num, _file, _state, _safe, _serving,
+# _run_dir in; _contract (promoted latest/ path, or empty) and
+# _contract_note out.  A contract failure never fails the eval by
+# itself, exactly as on the GGUF path: it lands in the note/report.
+function __model_basalt_eval_contract() {
+    _contract=""
+    _contract_note=""
+    if [[ "${LLM_BENCH_SKIP_CONTRACT:-0}" == "1" ]]
+    then
+        _contract_note="skipped: LLM_BENCH_SKIP_CONTRACT=1"
+        return 0
+    fi
+    # prompt-sets.sh is a standalone library, not an interactive module —
+    # load it on demand through the shared helper, same guard as 11g.
+    if ! type -t __prompt_set_revision >/dev/null
+    then
+        __tac_source_submodules "${TACTICAL_REPO_ROOT:-.}/scripts" \
+            "llm-model" prompt-sets || true # swallow-ok: missing prompt-sets degrades to a named note
+    fi
+    local _repo="${TACTICAL_REPO_ROOT:-}"
+    if [[ -z "$_repo" ]]
+    then
+        local _src
+        _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _repo="${_src%/*}/.."
+    fi
+    local _tool="$_repo/tools/llm_task_quality.py"
+    [[ -n "${_run_dir:-}" ]] \
+        || _run_dir="$_state/evals/$(date +%Y%m%d_%H%M%S)-basalt-${_num}"
+    if [[ ! -f "$_tool" ]] || ! mkdir -p "$_run_dir" \
+        "$_state/evals/latest" 2>/dev/null # swallow-ok: mkdir failure named by note below
+    then
+        _contract_note="not_evaluated: contract tool or artefact dir unavailable ($_tool)"
+        return 0
+    fi
+    # swallow-ok: command -v probe; absence is named in the note below
+    if ! command -v jq >/dev/null 2>&1
+    then
+        # Named, not silent: without jq every payload build fails and
+        # the axis would read as unanswered probes, not a missing tool.
+        _contract_note="not_evaluated: jq unavailable on PATH (probe payloads cannot be built)"
+        return 0
+    fi
+    local _log="$_run_dir/${_safe}.eval.log"
+    local _py
+    _py="$(__model_basalt_eval_python)"
+    local _repeat="${LLM_BENCH_CONTRACT_REPEAT:-3}"
+    [[ "$_repeat" =~ ^[0-9]+$ ]] || _repeat=3
+    (( _repeat < 1 )) && _repeat=1
+    # 4096, not 1024: the same budget the GGUF contract phase uses, for
+    # the same measured reason (11g v36) — a thinking model spends 1024
+    # inside reasoning_content and the column reports the budget.
+    local _con_mt="${LLM_BENCH_CONTRACT_MAX_TOKENS:-4096}"
+    [[ "$_con_mt" =~ ^[0-9]+$ ]] && (( _con_mt >= 1 )) || _con_mt=4096
+    local _req_timeout="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
+    [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
+    local _url="http://127.0.0.1:${BASALT_PORT:-18095}/v1/chat/completions"
+    local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:$mt,temperature:0}'
+    local _con_bad=0 _notes=""
+    local -a _con_files=()
+    [[ -n "${PROMPTS_LEGAL[1]:-}" ]] \
+        && __model_basalt_eval_contract_workload legal "${PROMPTS_LEGAL[1]}"
+    [[ -n "${PROMPTS_AGENTIC[0]:-}" ]] \
+        && __model_basalt_eval_contract_workload agentic "${PROMPTS_AGENTIC[0]}"
+    if (( ${#_con_files[@]} == 0 ))
+    then
+        _contract_note="not_evaluated: ${_notes:-contract produced no verdicts}"
+        return 0
+    fi
+    __model_basalt_eval_contract_merge
+}
+
 # __model_basalt_eval_restore — stop a lane this eval started and put
 # the previously active model back.  Dynamic scope from
 # __model_basalt_eval: _started, _prior_active, _file in; _reason, _rc out.
@@ -2887,6 +3086,39 @@ then
 fi
 }
 
+
+# __model_basalt_eval_axes — run the outcomes and contract axes, each
+# skippable independently (LLM_BENCH_SKIP_OUTCOMES=1 is the
+# contract-only run; both set is a named skip, not an evaluation).
+# Dynamic scope from __model_basalt_eval: _status, _reason, _contract,
+# _contract_note in/out.
+function __model_basalt_eval_axes() {
+    if [[ "${LLM_BENCH_SKIP_OUTCOMES:-0}" == "1" \
+        && "${LLM_BENCH_SKIP_CONTRACT:-0}" == "1" ]]
+    then
+        _status="skipped_axes_disabled"
+        _reason="LLM_BENCH_SKIP_OUTCOMES=1 and LLM_BENCH_SKIP_CONTRACT=1"
+        _contract_note="skipped: LLM_BENCH_SKIP_CONTRACT=1"
+        return 0
+    fi
+    if [[ "${LLM_BENCH_SKIP_OUTCOMES:-0}" == "1" ]]
+    then
+        _status="evaluated"
+        _reason="outcomes skipped: LLM_BENCH_SKIP_OUTCOMES=1"
+    else
+        __model_basalt_eval_outcomes
+    fi
+    __model_basalt_eval_contract
+    if [[ -n "$_contract" ]]
+    then
+        _reason="${_reason:+$_reason; }contract probes against :${BASALT_PORT:-18095}/v1"
+        [[ "$_status" == "failed" ]] || _status="evaluated"
+    elif [[ -n "$_contract_note" ]]
+    then
+        _reason="${_reason:+$_reason; }$_contract_note"
+    fi
+}
+
 # __model_basalt_eval <num> — capability-evaluate a .basalt row.
 #
 # The GGUF eval harness launches llama.cpp, which cannot read a pack, so
@@ -2896,10 +3128,13 @@ fi
 # lane already serving it), verify the serving identity, then run the
 # same held-out outcome cases the GGUF eval runs, writing the same
 # artefacts (evals/latest/<safe>.outcomes.json + outcomes/) so model
-# list/info/report read a Basalt rating exactly like a GGUF one.  Perf
-# is not re-measured here — the Basalt autotune record is its speed
-# figure — and the contract axis stays GGUF-only; both skips are named
-# in the structured capability report every run leaves behind.
+# list/info/report read a Basalt rating exactly like a GGUF one, and
+# the contract axis runs the same probes/checker/latest gating as the
+# GGUF phase (__model_basalt_eval_contract).  Perf is not re-measured
+# here — the Basalt autotune record is its speed figure — and that
+# skip is named in the structured capability report every run leaves
+# behind.  Outcomes and contract skip independently:
+# LLM_BENCH_SKIP_OUTCOMES=1 is the contract-only run.
 #
 # Spark-only fail-soft: an unsupported host, a missing pack/binary, or a
 # lane that cannot start is a SKIPPED report (rc 0), never a loud
@@ -2922,11 +3157,17 @@ function __model_basalt_eval() {
     local _safe="${_file//[^A-Za-z0-9._-]/_}"
     local _status="" _reason="" _serving="" _identity=unknown
     local _serving_ctx="" _outcomes="" _rc=0
+    local _contract="" _contract_note="" _run_dir=""
     local _prior_active=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _prior_active=$(< "$ACTIVE_LLM_FILE")
     local _was_serving=0 _started=0
-    if [[ "$_prior_active" == "$_file" && -n "$(__model_basalt_lane_pid)" ]] \
-        && __model_basalt_health_ok
+    # Reuse a pack already serving this row — lane-started OR the systemd
+    # boot lane (llama-basalt-abliterated-chat.service), which writes the
+    # active pointer but no lane pid file.  Requiring the pid file here
+    # displaced the resident pack and killed its server under a
+    # Restart=always unit; the identity check below still gates scoring,
+    # and a lane this eval did not start is never stopped by it.
+    if [[ "$_prior_active" == "$_file" ]] && __model_basalt_health_ok
     then
         _was_serving=1
     fi
@@ -2969,12 +3210,8 @@ function __model_basalt_eval() {
                 _status="failed_identity_mismatch"
                 _reason=":${BASALT_PORT:-18095} serves '${_serving}', not $_file — not scoring the wrong model"
                 _rc=1
-            elif [[ "${LLM_BENCH_SKIP_OUTCOMES:-0}" == "1" ]]
-            then
-                _status="skipped_outcomes_disabled"
-                _reason="LLM_BENCH_SKIP_OUTCOMES=1"
             else
-                __model_basalt_eval_outcomes
+                __model_basalt_eval_axes
             fi
         fi
     fi
@@ -2982,7 +3219,7 @@ function __model_basalt_eval() {
     local _report=""
     _report=$(__model_basalt_capability_report "$_num" "$_name" "$_file" \
         "$_status" "$_reason" "$_serving" "$_identity" "$_serving_ctx" \
-        "$_kv" "$_outcomes") || _report=""
+        "$_kv" "$_outcomes" "$_contract" "$_contract_note") || _report=""
     if [[ -z "$_report" ]]
     then
         __tac_info "Eval" \
@@ -9600,7 +9837,7 @@ function model() {
                     echo ""
                     echo "Rate capability at each row's recorded config (no autotune, no burn)."
                     echo "Equivalent to: model bench --eval-only [MODEL ...]"
-                    echo "Basalt rows: outcome cases against the pack lane (Spark-only;"
+                    echo "Basalt rows: outcome cases + contract probes against the pack lane (Spark-only;"
                     echo "  elsewhere a structured skipped report, rc 0). No selectors = all rows."
                     echo "Artefacts write to \$LLM_STATE_DIR/evals/ and \$LLM_STATE_DIR/outcomes/."
                     echo "Knobs: LLM_BENCH_OUTCOMES_REPEAT (default 1), LLM_BENCH_CONTRACT_REPEAT (default 3)."

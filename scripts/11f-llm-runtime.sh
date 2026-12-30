@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11f-llm-runtime ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 23
+# Module Version: 24
+#   v24 (2026-12-30): no-arg serve refuses to silently swap a loaded model
+#     for a different default (loaded row 13 abliterated Basalt vs default
+#     row 14 stock Basalt on the ASUS, deliberate divergence): it names both
+#     rows and the explicit routes, rc 1, nothing stopped or started.
+#     TAC_SERVE_ALLOW_DEFAULT_SWAP=1 is the stated opt-in to the old swap.
 #   v23 (2026-12-28): document 2 invalid-usage return 2 codes (§18.3 9.7).
 #   v22 (2026-12-28): document serve() directly above definition (§18.3 9.5).
 #   v21 (2026-12-23): serve guards a missing flag value — `serve --ctx-size`
@@ -31,6 +36,43 @@
 # loader and directly by the profile/env loaders, so run the body once.
 [[ -n "${__TAC_MOD_11F_LLM_RUNTIME_LOADED:-}" ]] && return 0
 __TAC_MOD_11F_LLM_RUNTIME_LOADED=1
+
+# __serve_default_swap_refused <default-num> — true (and prints why) when a
+# loaded model differs from the default and no-arg serve must not swap it
+# silently.  Loaded != default can be deliberate (a standby default beside
+# the model actually serving); the explicit routes are serve N,
+# model default N, or TAC_SERVE_ALLOW_DEFAULT_SWAP=1.
+function __serve_default_swap_refused() {
+    local _def_num="$1" _def_file="" _active_file=""
+    # swallow-ok: empty default file skips the guard; caller resolved the number
+    _def_file=$(__llm_default_file 2>/dev/null || true)
+    if [[ -f "${ACTIVE_LLM_FILE:-/dev/shm/active_llm}" ]]
+    then
+        _active_file=$(< "${ACTIVE_LLM_FILE:-/dev/shm/active_llm}")
+    fi
+    if [[ -z "$_active_file" || -z "$_def_file" \
+        || "$_active_file" == "$_def_file" \
+        || "${TAC_SERVE_ALLOW_DEFAULT_SWAP:-}" == "1" ]]
+    then
+        return 1
+    fi
+    local _active_entry="" _active_num="" _active_name=""
+    # swallow-ok: an unregistered active file is named by file below
+    _active_entry=$(__llm_registry_entry_by_file "$_active_file" 2>/dev/null || true)
+    if [[ -n "$_active_entry" ]]
+    then
+        IFS='|' read -r _active_num _active_name _ <<< "$_active_entry"
+    fi
+    local _msg="[loaded ${_active_num:+#$_active_num }"
+    _msg+="${_active_name:-$_active_file} != default #$_def_num;"
+    _msg+=" no-arg serve will not swap silently]"
+    __tac_info "Local LLM" "$_msg" "$C_Error"
+    printf '%s\n' \
+        "  ${C_Dim}Run 'serve $_def_num' to swap explicitly," \
+        "  'model default ${_active_num:-N}' to align the default," \
+        "  or TAC_SERVE_ALLOW_DEFAULT_SWAP=1 serve.${C_Reset}"
+    return 0
+}
 
 # Launch or manage a foreground llama-server session (`serve`).
 function serve() {
@@ -64,6 +106,8 @@ function serve() {
             --help|-h|help)
                 printf '%s\n' "Usage: serve [MODEL_NUM] [--ctx-size N] [--idle-timeout S]"
                 printf '%s\n' "  Start model MODEL_NUM (or the default) via 'model use'."
+                printf '%s\n' "  No-arg serve will not silently swap a loaded model for a"
+                printf '%s\n' "  different default; name the row (serve N) to swap."
                 return 0
                 ;;
             -*)
@@ -109,6 +153,10 @@ function serve() {
         def_num=$(__llm_default_number 2>/dev/null || true)
         if [[ -n "$def_num" ]]
         then
+            if __serve_default_swap_refused "$def_num"
+            then
+                return 1
+            fi
             model use "$def_num"
         else
             local def_file=""

@@ -90,8 +90,29 @@ class MeasurementRecord(BaseModel):
     thermal_pct: int | None = Field(default=None, ge=0, le=100)
     second_position: SecondPosition
     meas_state: Literal["certified", "indicative", "thermal-limited"]
+    #: Preregistration provenance (2026-12-30), all optional so records
+    #: written before these fields existed still read back -- with the
+    #: fields honestly absent (depth None, build/group ""), never
+    #: back-filled.  ``stddev_tps`` is derived from the recorded samples
+    #: by build_record; ``group`` is (box, model, depth) and is derived
+    #: only when box and depth are both known.
+    depth: int | None = Field(default=None, ge=0)
+    engine_build: str = ""
+    group: str = ""
+    stddev_tps: float | None = Field(default=None, ge=0)
 
-    @field_validator("ctx", "batch", "ubatch", "clock_pct_of_max", "thermal_pct", "median", "spread_pct", mode="before")
+    @field_validator(
+        "ctx",
+        "batch",
+        "ubatch",
+        "clock_pct_of_max",
+        "thermal_pct",
+        "median",
+        "spread_pct",
+        "depth",
+        "stddev_tps",
+        mode="before",
+    )
     @classmethod
     def _no_bool(cls, value: Any) -> Any:
         return _reject_bool(value)
@@ -132,8 +153,16 @@ def build_record(
     clock_pct_of_max: int | None = None,
     thermal_pct: int | None = None,
     ts_utc: str | None = None,
+    depth: int | None = None,
+    engine_build: str = "",
+    group: str = "",
 ) -> MeasurementRecord:
-    """Build a record, deriving the median and the full spread from *samples*."""
+    """Build a record, deriving median, full spread, stddev and group.
+
+    The group is derived only from a known box AND depth: pooling an
+    unknown depth into a fabricated group would leak across depths,
+    which the preregistration forbids.  An explicit *group* wins.
+    """
     return MeasurementRecord(
         ts_utc=ts_utc or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         box=box,
@@ -153,6 +182,10 @@ def build_record(
         thermal_pct=thermal_pct,
         second_position=second_position,
         meas_state=meas_state,
+        depth=depth,
+        engine_build=engine_build,
+        group=group or (f"{box}|{model}|depth={depth}" if box and depth is not None else ""),
+        stddev_tps=round(statistics.stdev(samples), 4) if len(samples) > 1 else 0.0,
     )
 
 

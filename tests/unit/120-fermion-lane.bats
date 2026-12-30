@@ -140,3 +140,48 @@ JSON
     [ "$status" -eq 1 ]
     [[ "$output" == *"Fermion .weights"* ]]
 }
+
+@test "fermion-lane --dry-run validates and prints without loading or binding" {
+    mkdir -p "$STUB_DIR/Neutrino-2"
+    printf 'weights-bytes' > "$STUB_DIR/Neutrino-2/neutrino-2-server.weights"
+    run env HEAVY_JOB_HELD=1 LLM_HOST_PROFILE=asus-n1n-rtx-spark \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 1" FERMION_BIN="$STUB_DIR/fermion" \
+        FERMION_MODEL_DIR="$STUB_DIR/Neutrino-2" \
+        "$SCRIPT" --dry-run --smoke --port 18197
+    [ "$status" -eq 0 ] || { echo "dry-run failed: $output"; return 1; }
+    [[ "$output" == *"nothing loaded, bound, locked, or stood down"* ]]
+    [[ "$output" == *"serve neutrino-2 --host 127.0.0.1 --port 18197 --ctx 32768 --kv auto"* ]] \
+        || { echo "serve command not printed exactly: $output"; return 1; }
+    [[ "$output" == *"port   : 18197 free"* ]]
+    [[ "$output" != *"suspend:"* ]]
+}
+
+@test "fermion-lane refuses invalid --kv/--port/--ctx/--hold before the window" {
+    local flag
+    for flag in "--kv bogus" "--port 70000" "--port abc" "--ctx 0" "--hold -1"; do
+        # shellcheck disable=SC2086 # deliberate word split of the flag pair
+        run env HEAVY_JOB_HELD=1 LLM_HOST_PROFILE=asus-n1n-rtx-spark \
+            TAC_HOST_FACTS_OVERRIDE="aarch64 1 1" FERMION_BIN="$STUB_DIR/fermion" \
+            FERMION_MODEL_DIR="$STUB_DIR" "$SCRIPT" --smoke $flag
+        [ "$status" -eq 2 ] || { echo "$flag: rc=$status: $output"; return 1; }
+        [[ "$output" != *"suspend:"* ]] || { echo "$flag reached the window"; return 1; }
+    done
+}
+
+@test "fermion-lane refuses draft and non-canonical --weights by name" {
+    mkdir -p "$STUB_DIR/Neutrino-2"
+    printf 'draft-bytes' > "$STUB_DIR/Neutrino-2/neutrino-2-draft-server.weights"
+    printf 'weights-bytes' > "$STUB_DIR/Neutrino-2/neutrino-2-server.weights"
+    printf 'renamed-bytes' > "$STUB_DIR/Neutrino-2/my-pack.weights"
+    run env HEAVY_JOB_HELD=1 LLM_HOST_PROFILE=asus-n1n-rtx-spark \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 1" FERMION_BIN="$STUB_DIR/fermion" \
+        "$SCRIPT" --dry-run --weights "$STUB_DIR/Neutrino-2/neutrino-2-draft-server.weights"
+    [ "$status" -eq 1 ] || { echo "draft: rc=$status: $output"; return 1; }
+    [[ "$output" == *"draft companion"* ]]
+    run env HEAVY_JOB_HELD=1 LLM_HOST_PROFILE=asus-n1n-rtx-spark \
+        TAC_HOST_FACTS_OVERRIDE="aarch64 1 1" FERMION_BIN="$STUB_DIR/fermion" \
+        "$SCRIPT" --dry-run --weights "$STUB_DIR/Neutrino-2/my-pack.weights"
+    [ "$status" -eq 1 ] || { echo "renamed: rc=$status: $output"; return 1; }
+    [[ "$output" == *"neutrino-2-server.weights"* ]]
+    [[ "$output" != *"suspend:"* ]]
+}

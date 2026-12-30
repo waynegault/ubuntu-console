@@ -363,6 +363,15 @@ class SurrogateObservation(BaseModel):
     mean_tps: float | None = None
     stddev_tps: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     certified: bool = False
+    #: Preregistration provenance (2026-12-30): box, prompt depth and
+    #: engine build, plus the explicit group key.  Empty/None means
+    #: unrecorded -- never defaulted into existence, so readiness counts
+    #: see the gap.  ``group`` is (box, model identity, depth); when it
+    #: is not supplied it is derived only from a known box AND depth.
+    box: str = ""
+    depth: int | None = Field(default=None, ge=0)
+    engine_build: str = ""
+    group: str = ""
 
     @field_validator("mean_tps", "stddev_tps", mode="before")
     @classmethod
@@ -370,6 +379,22 @@ class SurrogateObservation(BaseModel):
         if value is None:
             return None
         return _reject_bool_float(value)
+
+    @field_validator("depth", mode="before")
+    @classmethod
+    def _no_bool_depth(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_int(value)
+
+    @property
+    def group_key(self) -> str:
+        """Grouped-LOO key, or "" when box/depth were not recorded."""
+        if self.group:
+            return self.group
+        if self.box and self.depth is not None:
+            return f"{self.box}|{self.name}|depth={self.depth}"
+        return ""
 
 
 class SurrogatePrediction(BaseModel):

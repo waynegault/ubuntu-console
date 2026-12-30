@@ -295,6 +295,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ha.add_argument("--thermal-pct", default="", help="SW Thermal Slowdown share, percent (v238)")
     p_ha.add_argument("--meas-state", required=True, choices=["certified", "indicative", "thermal-limited"])
     p_ha.add_argument("--workload", default="")
+    p_ha.add_argument("--depth", default="", help="Prompt depth of the samples, if known (blank = unrecorded)")
+    p_ha.add_argument("--engine-build", default="", help="Engine build provenance, e.g. llama.cpp build id")
+    p_ha.add_argument("--group", default="", help="Explicit (box, model, depth) group key; derived when blank")
 
     p_ef = sub.add_parser("engram-fits", help="Check whether Engram off-arm fits pool")
     p_ef.add_argument("dev_mib", nargs="?", default="", help="Device weights MiB")
@@ -1118,6 +1121,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             thermal_pct=int(args.thermal_pct) if args.thermal_pct else None,
             second_position=second,
             meas_state=args.meas_state,
+            depth=int(args.depth) if args.depth else None,
+            engine_build=args.engine_build,
+            group=args.group,
         )
         append_record(args.file, history_record)
         print(f"history: appended {args.file} (median {history_record.median} tps, p2 {second.state})")

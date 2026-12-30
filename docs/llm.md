@@ -288,12 +288,13 @@ Edit `config/quant-guide.conf` directly to adjust ratings as hardware or advice 
 | `model bench` | Benchmark all on-disk models: if a model row has `autotuned=no`, `bench` runs autotune first (full legitimate parameter sweep for that model), then starts model, runs burn-in, and records TPS. Each measured row also runs the capability-eval stage by default (perf profile, held-out correctness, task contract — see below); `--no-eval` restores speed-only and `--eval-only` rates capability without the autotune/burn. Discouraged quants from `quant-guide.conf` are skipped for auto-autotune unless `LLM_ALLOW_AUTOTUNE_DISCOURAGED=1` is set. Once `autotuned=yes`, bench will not auto-retune that model unless the row is reset. Results persist to `~/.llm/bench_*.tsv` and `~/.llm/evals/` (under `$HOME`, beside the registry — NOT on `$LLAMA_DRIVE_ROOT`). The TSV's TPS is this run's raw measurement under whatever else shared the box; the registry's `tps` (col 18) is the autotune-certified figure — the two answer different questions and are not interchangeable. |
 | `model autotune N [--workload chat&#124;legal&#124;agentic&#124;mix]` / `model autotune all` | Auto-tune runtime config for model #N (or every untuned model). Objective priority: **1) no OOM, 2) maximum context, 3) maximum TPS**. Saves the per-model profile for `model use` and `model bench`. Models whose GGUF cannot be loaded (unsupported architecture, corrupted file) are reported as **unsupported model** and autotune aborts early instead of grinding through all combos. **Image creators** (diffusion GGUFs: Qwen-Image, Flux, SDXL; scan tags `backend=comfyui`, list shows `ENGINE=comfyui`; before any sweep `VERDICT=image`, `TUNED=-`, and once a config certifies `VERDICT=image <config>`, `TUNED=yes`, `TOK/S=<s>/img` from `$LLM_STATE_DIR/image-autotune/latest.json`, also shown by `model info N`/`model report`) are never llama-autotuned/benched/evaluated — llama.cpp cannot read their tensors. `model autotune N` on one routes to the ComfyUI image lane (`bin/image-autotune.py`): fixed prompts/seeds, steps 4/6/8/12, sampler, cache and resolution sweep, s/image plus PSNR/edge similarity to the 8-step reference and a contact sheet; a config certifies only if >10% faster and quality-equivalent on every prompt, else the 8-step reference stays certified. `model use N` on an image row checks/starts ComfyUI (`COMFYUI_URL`, default `http://127.0.0.1:8188`; `COMFYUI_AUTOSTART=0` opts out) and prints its URL — no llama lane, no active/default change, resident lanes untouched — and `model default N` refuses an image row. Embedding GGUFs (e.g. harrier) get no registry row by design; Neutrino/Fermion `.weights` packs (e.g. Neutrino-2) register as `engine=fermion` on `FERMION_ENABLE=1` hosts and are served through `bin/fermion-lane.sh` (`FERMION_PORT`, default `18096`), while unregistered or unknown `.weights` files are named in `model scan` and the `model list` footer instead of leaving them invisible. |
 | `model bench-diff` / `model bench-compare` | Compare two benchmark TSV runs |
+| `tools/bench_coverage.py` | Read-only coverage join: per registry row, which artefact families (latest/any bench TSV, eval TSV, Basalt JSON, image record, outcomes, autotune history) actually measured it, with n/N denominators and unmatched (renumbered/removed) artefact rows counted. No single artefact covers every row; `-` is unmeasured, never zero |
 | `model bench-history` | Summarise recent saved benchmark TSV runs |
 | `model report [--json] [--recommended N]` | Fleet capability scorecard; wraps `tools/llm_selection_report.py` |
 | `model delete N` | Permanently delete model #N from disk and deregister. Supports `--dry-run`. |
 | `model archive N` | Move model #N to `/mnt/m/archive/` and deregister. Supports `--dry-run`. |
 | `model download` | Download GGUF models from Hugging Face Hub (`repo:file` format). Checks `quant-guide.conf` and warns on discouraged quants. Validates disk space before downloading. |
-| `serve N` | Convenience alias for `model use N` |
+| `serve N` | Convenience alias for `model use N`. No-arg `serve` starts the default only when nothing different is loaded: loaded != default can be deliberate (e.g. a standby stock default beside the abliterated pack actually serving), so no-arg `serve` refuses with both rows named rather than silently swapping; `serve N` swaps explicitly, `model default N` aligns the default, and `TAC_SERVE_ALLOW_DEFAULT_SWAP=1 serve` is the stated opt-in. `model doctor` counts the divergence as an issue (`active_default_diverge`) |
 | `halt` | Convenience alias for `model stop` |
 | `wake` | Lock GPU persistence mode (`nvidia-smi -pm 1`) to prevent WDDM sleep |
 | `mlogs` | Open the llama-server log file in VS Code |
@@ -481,6 +482,18 @@ defaulting to this box's `$LLM_STATE_DIR`.  `model info N` renders
 `eval_accuracy`, `eval_contract`, and `eval_perf` independently for one row
 (so a partial eval still surfaces whichever axes ran), and `model list`'s
 `EVAL` column summarises correctness and contract side-by-side.
+
+Basalt (`.basalt`) rows run the outcomes and contract axes against the
+serving pack lane through `model eval N` — the same legal/agentic probes,
+repeat, token budget, strict checker, and `latest/` promotion gating as
+GGUF rows, writing the same `<safe>.contract.json` artefact so
+`model list`/`info`/`report` read a Basalt CONTRACT cell exactly like a
+GGUF one; perf is not re-measured (the autotune record is its speed
+figure) and that skip is named in the row capability report.
+`LLM_BENCH_SKIP_OUTCOMES=1 model eval N` is the contract-only run. A pack
+already serving the row (lane-started or the systemd boot lane) is reused
+and left serving; otherwise the eval starts the lane and restores the
+previously active model afterwards.
 
 `LLM_BENCH_SKIP_PERF` / `LLM_BENCH_SKIP_OUTCOMES` /
 `LLM_BENCH_SKIP_CONTRACT` skip one axis;
