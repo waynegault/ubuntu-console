@@ -159,10 +159,11 @@ JSON
 @test "fermion-lane refuses invalid --kv/--port/--ctx/--hold before the window" {
     local flag
     for flag in "--kv bogus" "--port 70000" "--port abc" "--ctx 0" "--hold -1"; do
-        # shellcheck disable=SC2086 # deliberate word split of the flag pair
+        local -a flag_parts=()
+        read -r -a flag_parts <<< "$flag"
         run env HEAVY_JOB_HELD=1 LLM_HOST_PROFILE=asus-n1n-rtx-spark \
             TAC_HOST_FACTS_OVERRIDE="aarch64 1 1" FERMION_BIN="$STUB_DIR/fermion" \
-            FERMION_MODEL_DIR="$STUB_DIR" "$SCRIPT" --smoke $flag
+            FERMION_MODEL_DIR="$STUB_DIR" "$SCRIPT" --smoke "${flag_parts[@]}"
         [ "$status" -eq 2 ] || { echo "$flag: rc=$status: $output"; return 1; }
         [[ "$output" != *"suspend:"* ]] || { echo "$flag reached the window"; return 1; }
     done

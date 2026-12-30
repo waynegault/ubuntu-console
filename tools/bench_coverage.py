@@ -160,11 +160,11 @@ def build_report(registry: Path, state_dir: Path) -> CoverageReport:
     """Join every artefact family in *state_dir* onto the registry rows."""
     report = CoverageReport(registry=str(registry), state_dir=str(state_dir))
     report.rows = parse_registry(registry)
-    by_num_name = {(row.num, row.name): row for row in report.rows}
-    by_file = {row.file: row for row in report.rows if row.file}
+    by_num_name = {(r.num, r.name): r for r in report.rows}
+    by_file = {r.file: r for r in report.rows if r.file}
     by_name: dict[str, list[RowCoverage]] = {}
-    for row in report.rows:
-        by_name.setdefault(row.name, []).append(row)
+    for r in report.rows:
+        by_name.setdefault(r.name, []).append(r)
 
     bench_files = sorted(state_dir.glob("bench_*.tsv"))
     report.bench_files = len(bench_files)
@@ -174,7 +174,7 @@ def build_report(registry: Path, state_dir: Path) -> CoverageReport:
             report.latest_bench = path.name
             report.latest_bench_rows = len(cells_rows)
         for cells in cells_rows:
-            row = by_num_name.get((cells[0].strip(), cells[1].strip() if len(cells) > 1 else ""))
+            row: RowCoverage | None = by_num_name.get((cells[0].strip(), cells[1].strip() if len(cells) > 1 else ""))
             if row is None:
                 report.unmatched_bench_rows += 1
                 continue

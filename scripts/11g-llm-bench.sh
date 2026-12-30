@@ -1,7 +1,20 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 40
+# Module Version: 42
+#   v42 (2026-12-30): three bench fixes from 2026-12-30 01:02 run:
+#     (1) wrap LLM_BENCH_SKIP_PERF eval-note block in if..fi — bare `&&`
+#         ran lines 2-3 unconditionally on every unclamped row (rows 1-3);
+#     (2) silence interactive bash `[1] <pid>` job noise in __bench_clock_start
+#         via grouped 2>/dev/null + disown;
+#     (3) __bench_clock_intermittent_boost: a CPU-bound/partial-offload row
+#         (<10% loaded samples) whose loaded peak demonstrably boosted >= floor
+#         (e.g. Nemotron 120B ngl 88: 19/1029=1.8% loaded, peak 2190/3003=73%)
+#         is intermittent GPU load ('clock unjudged'), not a VOID host clamp.
+#   v41 (2026-12-30): clamp-wait budget starts at first VOID (a long row
+#     expired it before the verdict existed); prior serving ctx captured
+#     and restored (Basalt 262144 came back 32768); gate-refusal cleanup
+#     no longer claims to stop a server it never displaced.
 #   v40 (2026-12-29): skip Fermion (.weights, backend=fermion) rows in the
 #     llama.cpp GGUF bench with an explicit operator message when named.
 #   v39 (2026-12-29): bench-diff treats blank/FAIL/VOID cells as unmeasured
@@ -969,7 +982,12 @@ function __model_bench() {
         # server, restore the lanes, release the lock) read exactly like a hang —
         # measured 2026-12-11, "bench still seems stuck" asked after the box appeared.
         # Say what the silence is doing.
-        __tac_info "Cleanup" "[stopping the model server and restoring lanes...]" "$C_Dim"
+        if (( __bench_signal_rc != 0 || _bench_cleanroom_entered == 1 ))
+        then
+            __tac_info "Cleanup" "[stopping the model server and restoring lanes...]" "$C_Dim"
+        else
+            __tac_info "Cleanup" "[nothing displaced — releasing bench holds only]" "$C_Dim"
+        fi
         # Kill any subprocesses we spawned
         if (( ${#bench_cleanup_spawned_pids[@]} > 0 ))
         then
@@ -1239,8 +1257,17 @@ function __model_bench() {
     # Capture the model to restore afterwards as its FILE name (the stable identity): a
     # bench is exactly the window in which a rescan is plausible, and "restore whatever
     # sits at row 26 now" is how the wrong model gets started afterwards.
-    local _bench_prev_file=""
+    local _bench_prev_file="" _bench_prev_ctx=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _bench_prev_file=$(< "$ACTIVE_LLM_FILE")
+    # Capture the SERVING ctx, not the registry ctx: the Basalt boot lane
+    # serves 262144 while its row tunes at 32768, and a restore through
+    # __model_use alone silently shrank the window (2026-12-30).
+    if [[ "$_bench_prev_file" == *.basalt ]] && declare -f __model_basalt_health_ctx &>/dev/null
+    then
+        # swallow-ok: unreachable Basalt health falls back to registry ctx on restore
+        _bench_prev_ctx=$(__model_basalt_health_ctx 2>/dev/null || true)
+        [[ "$_bench_prev_ctx" =~ ^[0-9]+$ ]] || _bench_prev_ctx=""
+    fi
     local _bench_clamped=0
     # A QUEUE THAT FAILS THE SAME WAY MUST NOT KEEP GOING (Wayne, 2026-09-10: "after 2
     # consecutive failures, stop and try to fix").  Measured 2026-12-10 12:33-12:47: an
@@ -1292,7 +1319,7 @@ function __bench_clear_vram() {
 function __bench_clock_start() {
     __BENCH_CLK_LOG="${1:?__bench_clock_start needs a log path}"
     : > "$__BENCH_CLK_LOG"
-    (
+    { (
         while :
         do
             # Columns 4-5 (v25) are temperature and throttle reasons: the
@@ -1305,8 +1332,9 @@ function __bench_clock_start() {
                 --format=csv,noheader,nounits >> "$__BENCH_CLK_LOG"
             sleep 0.5
         done
-    ) &
-    __BENCH_CLK_PID=$!
+    ) & __BENCH_CLK_PID=$!; } 2>/dev/null # swallow-ok: silence interactive job-control banner
+    # swallow-ok: disown prevents interactive shell `[1]+ Terminated` noise on stop
+    disown "$__BENCH_CLK_PID" 2>/dev/null || true
 }
 
 # __bench_clock_stop — end the sampler started by __bench_clock_start.
@@ -1458,6 +1486,34 @@ function __bench_verdicts() {
     printf 'quality=%s perf=%s\n' "$_q" "$_p"
 }
 
+# __bench_clock_intermittent_boost <log> <floor> — echo "<loaded>|<total>|<peak_pct>"
+# and return 0 when a row was predominantly CPU-bound (<10% of samples at
+# util >= 50%) AND demonstrably boosted to >= <floor>% of max clock during
+# loaded bursts.  A host Modern Standby clamp is a hard ceiling (~22-29% max)
+# and cannot boost >= 60% under load (measured 2026-12-30 row 4 Nemotron 120B
+# ngl 88: 19/1029 = 1.8% loaded, peak loaded 2190/3003 MHz = 73%).
+function __bench_clock_intermittent_boost() {
+    local _log="$1" _floor="$2" _out=""
+    [[ -f "$_log" ]] || return 1
+    _out=$(awk -F', *' -v fl="$_floor" '
+        $2 + 0 > 0 {
+            tot++
+            if ($3 + 0 >= 50) {
+                ld++
+                pct = int(($1 * 100) / $2)
+                if (pct > pk) pk = pct
+            }
+        }
+        END {
+            if (tot > 0 && ld > 0 && (ld * 100 / tot) < 10 && pk >= fl) {
+                printf "%d|%d|%d\n", ld, tot, pk
+            }
+        }' "$_log")
+    [[ -n "$_out" ]] || return 1
+    printf '%s\n' "$_out"
+    return 0
+}
+
 # __bench_clock_note <log> — set __BENCH_CLK_NOTE to the row's clock verdict.
 # Empty = judged sane; 'thermal-limited: ...' = sustained SW thermal clamp
 # (v25, perf labelled not comparable, row stands); 'VOID: ...' = standby or
@@ -1490,6 +1546,14 @@ function __bench_clock_note() {
     fi
     if (( _pct >= _floor ))
     then
+        return 0
+    fi
+    local _ib="" _ib_ld="" _ib_tot="" _ib_pk=""
+    if _ib=$(__bench_clock_intermittent_boost "$_log" "$_floor")
+    then
+        IFS='|' read -r _ib_ld _ib_tot _ib_pk <<< "$_ib"
+        __BENCH_CLK_NOTE="clock unjudged (intermittent GPU load: ${_ib_ld}/${_ib_tot}"
+        __BENCH_CLK_NOTE+=" loaded, peak ${_ib_pk}% >= ${_floor}% floor)"
         return 0
     fi
     # BELOW THE FLOOR (v25): the floor stands; the LABEL is decided by
@@ -1740,10 +1804,12 @@ function __bench_eval_row() {
     # v184: __bench_run_single_model sets LLM_BENCH_SKIP_PERF when its own read
     # of the still-running clock sampler saw a clamp — name the skip in the TSV
     # so an absent perf profile is explained rather than looking like a failure.
-    [[ "${LLM_BENCH_SKIP_PERF:-0}" == "1" ]] &&
+    if [[ "${LLM_BENCH_SKIP_PERF:-0}" == "1" ]]
+    then
         _eval_notes="${_eval_notes:+$_eval_notes; }perf verdict: clamped/thermal-limited"
         _eval_notes+=" (profile skipped, not comparable to unclamped);"
         _eval_notes+=" quality verdict: outcomes/contract judged separately"
+    fi
 
     # The id the served endpoint reports is the identity the outcomes artefact
     # records, and the one llm_selection_report.py joins on (basename-normalised
@@ -2400,7 +2466,10 @@ PYEOF
         then
             _wait_step=300
         fi
-        local _wait_deadline=$(( SECONDS + _wait_budget ))
+        # Budget starts when the clamp is KNOWN, not at row start: a row
+        # whose eval+burn outlasts the budget expired the wait before its
+        # VOID verdict existed, so no retry ever ran (2026-12-30 row 4).
+        local _wait_deadline=0
         while :
         do
             # A PLAIN CALL, not $(...): the attempt sets __BENCH_ROW_RC and
@@ -2427,6 +2496,7 @@ PYEOF
                 [[ "$_attempt_rc" == "0" ]] && bench_reason="${_clk_note#VOID: }"
                 break
             fi
+            (( _wait_deadline == 0 )) && _wait_deadline=$(( SECONDS + _wait_budget ))
             if (( _wait_budget == 0 )) || (( SECONDS >= _wait_deadline ))
             then
                 bench_reason="$_clk_note"
@@ -2636,8 +2706,15 @@ PYEOF
         # swallow-ok: missing prior model row skips restore cleanly via empty guard on next line
         _bench_prev_num=$(__llm_registry_row_for_file "$_bench_prev_file" 2>/dev/null || true)
         __tac_info "Restoring" "Model #${_bench_prev_num:-?} ${_bench_prev_file}" "$C_Dim"
-        # swallow-ok: best-effort prior model restore during cleanup
-        [[ -n "$_bench_prev_num" ]] && __model_use "$_bench_prev_num" 2>/dev/null
+        if [[ -n "$_bench_prev_num" && -n "${_bench_prev_ctx:-}" ]]
+        then
+            # swallow-ok: best-effort prior model restore with captured ctx during cleanup
+            TAC_CTX_SIZE="$_bench_prev_ctx" __model_use "$_bench_prev_num" 2>/dev/null
+        elif [[ -n "$_bench_prev_num" ]]
+        then
+            # swallow-ok: best-effort prior model restore during cleanup
+            __model_use "$_bench_prev_num" 2>/dev/null
+        fi
     fi
 
     if (( _bench_cleanroom_entered == 1 )) && declare -f _tac_cleanroom_restore &>/dev/null

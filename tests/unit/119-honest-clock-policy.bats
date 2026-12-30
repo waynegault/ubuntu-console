@@ -49,8 +49,8 @@ _fn11g() {
 _clock_note() {
     local _defs="$BATS_TEST_TMPDIR/clock-defs.sh" _f
     : > "$_defs"
-    for _f in __bench_clock_level __bench_clock_stats __bench_standby_evidence \
-        __bench_verdicts __bench_clock_note; do
+    for _f in __bench_clock_level __bench_clock_stats __bench_clock_intermittent_boost \
+        __bench_standby_evidence __bench_verdicts __bench_clock_note; do
         _fn11g "$_f" >> "$_defs"
     done
     run env LLM_BENCH_STANDBY_EVIDENCE="$1" CLK_LOG="$CLK_LOG" bash -c '
@@ -569,4 +569,66 @@ _run_cleanup() {
     [ "$status" -eq 0 ]
     [ "$(grep -c CHARGED <<< "$output")" -eq 1 ]
     [[ "$output" == *"CUDA cycle ledger NOT charged: _tac_cuda_cycle_bump is not loaded"* ]]
+}
+
+@test "bench eval notes: unclamped row (LLM_BENCH_SKIP_PERF=0) never appends clamped skip text" {
+    # Regression (2026-12-30): bare `[[ ... ]] &&` followed by 3 lines ran lines
+    # 2-3 unconditionally on every unclamped row, printing `(profile skipped,
+    # not comparable to unclamped)` on rows 1-3.
+    local blk="$BATS_TEST_TMPDIR/eval_notes_blk.sh"
+    awk '/LLM_BENCH_SKIP_PERF:-0/{on=1} on{print} on&&/^    fi$/{exit}' \
+        "$REPO_ROOT/scripts/11g-llm-bench.sh" > "$blk"
+    [ -s "$blk" ]
+    run bash -c '
+        _eval_notes=""
+        LLM_BENCH_SKIP_PERF=0
+        source "$1"
+        printf "UNCLAMPED=[%s]\n" "$_eval_notes"
+        _eval_notes=""
+        LLM_BENCH_SKIP_PERF=1
+        source "$1"
+        printf "CLAMPED=[%s]\n" "$_eval_notes"
+    ' _ "$blk"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"UNCLAMPED=[]"* ]]
+    [[ "$output" == *"CLAMPED=[perf verdict: clamped/thermal-limited (profile skipped, not comparable to unclamped); quality verdict: outcomes/contract judged separately]"* ]]
+}
+
+@test "bench clock verdict: intermittent CPU-bound boost is unjudged; real clamp stays VOID" {
+    # Measured 2026-12-30 row 4 (Nemotron 120B ngl 88): 19/1029 (1.8%) loaded
+    # samples, median 25%, peak loaded 2190/3003 (73% >= 60% floor).
+    : > "$CLK_LOG"
+    local _i
+    for (( _i = 0; _i < 200; _i++ )); do
+        printf '208, 3003, 0, 50.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    done
+    for (( _i = 0; _i < 10; _i++ )); do
+        printf '643, 3003, 70, 55.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    done
+    printf '2190, 3003, 71, 60.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    _clock_note absent
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NOTE=clock unjudged (intermittent GPU load:"* ]]
+    # Real clamp (sustained load, never boosts >= 60%): stays VOID.
+    : > "$CLK_LOG"
+    for (( _i = 0; _i < 12; _i++ )); do
+        printf '643, 3003, 90, 55.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    done
+    _clock_note absent
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NOTE=VOID: card clamped"* ]]
+}
+
+@test "bench clock start: interactive shell emits no job-control pid banner" {
+    local defs="$BATS_TEST_TMPDIR/clk_start.sh"
+    { _fn11g __bench_clock_start; _fn11g __bench_clock_stop; } > "$defs"
+    [ -s "$defs" ]
+    run bash -ic '
+        source "$1"
+        nvidia-smi() { echo "2400, 3003, 90, 60.0, 0x0"; }
+        __bench_clock_start "$2"
+        __bench_clock_stop
+    ' _ "$defs" "$CLK_LOG"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"[1]"* ]]
 }

@@ -118,6 +118,13 @@ teardown() {
         kill -TERM "$(cat "$LLM_STATE_DIR/basalt-lane.pid")" 2>/dev/null || true
         sleep 1
     fi
+    # The systemd-served case deletes the pid file on purpose; the stub
+    # then holds bats' stdout pipe open forever and the file wedges
+    # (measured 2026-12-30, CI 111 wedged 900s, local stubs left behind).
+    # Kill by the stub's unique TMP path regardless of the pid file.
+    pkill -TERM -f "$BASALT_LANE_BIN" 2>/dev/null || true
+    sleep 1
+    pkill -KILL -f "$BASALT_LANE_BIN" 2>/dev/null || true
     rm -rf "$TMP"
 }
 
