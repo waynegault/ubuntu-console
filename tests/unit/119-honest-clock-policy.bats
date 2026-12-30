@@ -576,9 +576,16 @@ _run_cleanup() {
     # 2-3 unconditionally on every unclamped row, printing `(profile skipped,
     # not comparable to unclamped)` on rows 1-3.
     local blk="$BATS_TEST_TMPDIR/eval_notes_blk.sh"
-    awk '/LLM_BENCH_SKIP_PERF:-0/{on=1} on{print} on&&/^    fi$/{exit}' \
+    # Anchor on the guard's full if-line, not the bare variable: an earlier
+    # LLM_BENCH_SKIP_PERF:-0 mention (comment, another branch) must not
+    # shift the extraction onto the wrong block.
+    awk 'index($0, "if [[ \"${LLM_BENCH_SKIP_PERF:-0}\" == \"1\" ]]") {on=1}
+         on{print}
+         on&&/^    fi$/{exit}' \
         "$REPO_ROOT/scripts/11g-llm-bench.sh" > "$blk"
     [ -s "$blk" ]
+    [[ "$(head -1 "$blk")" == *'if [['* ]]
+    [[ "$(tail -1 "$blk")" == "    fi" ]]
     run bash -c '
         _eval_notes=""
         LLM_BENCH_SKIP_PERF=0
@@ -596,7 +603,7 @@ _run_cleanup() {
 
 @test "bench clock verdict: intermittent CPU-bound boost is unjudged; real clamp stays VOID" {
     # Measured 2026-12-30 row 4 (Nemotron 120B ngl 88): 19/1029 (1.8%) loaded
-    # samples, median 25%, peak loaded 2190/3003 (73% >= 60% floor).
+    # samples, 3 samples >= 60% floor, peak loaded 2190/3003 (72%).
     : > "$CLK_LOG"
     local _i
     for (( _i = 0; _i < 200; _i++ )); do
@@ -606,9 +613,23 @@ _run_cleanup() {
         printf '643, 3003, 70, 55.0, 0x0000000000000400\n' >> "$CLK_LOG"
     done
     printf '2190, 3003, 71, 60.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    printf '2100, 3003, 72, 60.0, 0x0000000000000400\n' >> "$CLK_LOG"
     _clock_note absent
     [ "$status" -eq 0 ]
     [[ "$output" == *"NOTE=clock unjudged (intermittent GPU load:"* ]]
+    # A SINGLE boosted sample is a spike, not demonstrated capability:
+    # same shape minus one boost must NOT read as intermittent.
+    : > "$CLK_LOG"
+    for (( _i = 0; _i < 200; _i++ )); do
+        printf '208, 3003, 0, 50.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    done
+    for (( _i = 0; _i < 10; _i++ )); do
+        printf '643, 3003, 70, 55.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    done
+    printf '2190, 3003, 71, 60.0, 0x0000000000000400\n' >> "$CLK_LOG"
+    _clock_note absent
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"intermittent GPU load"* ]]
     # Real clamp (sustained load, never boosts >= 60%): stays VOID.
     : > "$CLK_LOG"
     for (( _i = 0; _i < 12; _i++ )); do

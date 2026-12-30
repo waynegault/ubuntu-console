@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 42
+# Module Version: 43
+#   v43 (2026-12-30): review follow-ups to v42 — intermittent boost requires
+#     >= 2 loaded samples at/above floor (single spike disqualified, verified
+#     on the real 2026-12-30 logs); clock sampler keeps real stderr via a
+#     saved fd while the grouped redirect silences only the `[1] <pid>`
+#     launch banner; disown dropped.
 #   v42 (2026-12-30): three bench fixes from 2026-12-30 01:02 run:
 #     (1) wrap LLM_BENCH_SKIP_PERF eval-note block in if..fi — bare `&&`
 #         ran lines 2-3 unconditionally on every unclamped row (rows 1-3);
@@ -1261,7 +1266,10 @@ function __model_bench() {
     [[ -f "$ACTIVE_LLM_FILE" ]] && _bench_prev_file=$(< "$ACTIVE_LLM_FILE")
     # Capture the SERVING ctx, not the registry ctx: the Basalt boot lane
     # serves 262144 while its row tunes at 32768, and a restore through
-    # __model_use alone silently shrank the window (2026-12-30).
+    # __model_use alone silently shrank the window (2026-12-30).  Basalt is
+    # the only engine with a health-reported serving ctx today; if another
+    # lane ever serves at a ctx its registry row does not carry, it needs
+    # the same capture here.
     if [[ "$_bench_prev_file" == *.basalt ]] && declare -f __model_basalt_health_ctx &>/dev/null
     then
         # swallow-ok: unreachable Basalt health falls back to registry ctx on restore
@@ -1319,22 +1327,31 @@ function __bench_clear_vram() {
 function __bench_clock_start() {
     __BENCH_CLK_LOG="${1:?__bench_clock_start needs a log path}"
     : > "$__BENCH_CLK_LOG"
-    { (
-        while :
-        do
-            # Columns 4-5 (v25) are temperature and throttle reasons: the
-            # thermal-limited verdict needs the 0x20 share and plateau
-            # from the SAME loaded window as the clock level.
-            local _clk_q="clocks.sm,clocks.max.sm,utilization.gpu"
-            _clk_q+=",temperature.gpu,clocks_throttle_reasons.active"
-            # swallow-ok: a transient smi failure skips one sample; the median needs samples, not every one
-            nvidia-smi --query-gpu="$_clk_q" 2>/dev/null \
-                --format=csv,noheader,nounits >> "$__BENCH_CLK_LOG"
-            sleep 0.5
-        done
-    ) & __BENCH_CLK_PID=$!; } 2>/dev/null # swallow-ok: silence interactive job-control banner
-    # swallow-ok: disown prevents interactive shell `[1]+ Terminated` noise on stop
-    disown "$__BENCH_CLK_PID" 2>/dev/null || true
+    # An interactive shell prints a `[1] <pid>` launch line for async jobs.
+    # The grouped 2>/dev/null silences that announcement, and the sampler
+    # keeps its real stderr through the saved fd — without it the group
+    # redirect would swallow nvidia-smi's own diagnostics too (2026-12-30).
+    local _clk_err_fd
+    exec {_clk_err_fd}>&2
+    {
+        (
+            while :
+            do
+                # Columns 4-5 (v25) are temperature and throttle reasons: the
+                # thermal-limited verdict needs the 0x20 share and plateau
+                # from the SAME loaded window as the clock level.
+                local _clk_q="clocks.sm,clocks.max.sm,utilization.gpu"
+                _clk_q+=",temperature.gpu,clocks_throttle_reasons.active"
+                # swallow-ok: a transient smi failure skips one sample; the median needs samples, not every one
+                nvidia-smi --query-gpu="$_clk_q" 2>/dev/null \
+                    --format=csv,noheader,nounits >> "$__BENCH_CLK_LOG"
+                sleep 0.5
+            done
+        ) 2>&${_clk_err_fd} &
+        __BENCH_CLK_PID=$!
+    # swallow-ok: silences only the interactive `[1] <pid>` banner; sampler stderr uses saved fd
+    } 2>/dev/null
+    exec {_clk_err_fd}>&-
 }
 
 # __bench_clock_stop — end the sampler started by __bench_clock_start.
@@ -1486,12 +1503,13 @@ function __bench_verdicts() {
     printf 'quality=%s perf=%s\n' "$_q" "$_p"
 }
 
-# __bench_clock_intermittent_boost <log> <floor> — echo "<loaded>|<total>|<peak_pct>"
-# and return 0 when a row was predominantly CPU-bound (<10% of samples at
-# util >= 50%) AND demonstrably boosted to >= <floor>% of max clock during
-# loaded bursts.  A host Modern Standby clamp is a hard ceiling (~22-29% max)
-# and cannot boost >= 60% under load (measured 2026-12-30 row 4 Nemotron 120B
-# ngl 88: 19/1029 = 1.8% loaded, peak loaded 2190/3003 MHz = 73%).
+# __bench_clock_intermittent_boost <log> <floor> — echo
+# "<loaded>|<total>|<peak_pct>|<boosted>" and return 0 when a row was
+# predominantly CPU-bound (<10% of samples at util >= 50%) AND demonstrably
+# boosted: at least TWO loaded samples reached >= <floor>% of max clock
+# (a single spike is not evidence the card can hold the clock — measured
+# 2026-12-30 row 4 Nemotron 120B ngl 88: 19/1029 = 1.8% loaded, 3 samples
+# >= 60%, peak loaded 2190/3003 MHz = 72%).
 function __bench_clock_intermittent_boost() {
     local _log="$1" _floor="$2" _out=""
     [[ -f "$_log" ]] || return 1
@@ -1502,11 +1520,12 @@ function __bench_clock_intermittent_boost() {
                 ld++
                 pct = int(($1 * 100) / $2)
                 if (pct > pk) pk = pct
+                if (pct >= fl) hi++
             }
         }
         END {
-            if (tot > 0 && ld > 0 && (ld * 100 / tot) < 10 && pk >= fl) {
-                printf "%d|%d|%d\n", ld, tot, pk
+            if (tot > 0 && ld > 0 && (ld * 100 / tot) < 10 && hi >= 2) {
+                printf "%d|%d|%d|%d\n", ld, tot, pk, hi
             }
         }' "$_log")
     [[ -n "$_out" ]] || return 1
@@ -1548,12 +1567,12 @@ function __bench_clock_note() {
     then
         return 0
     fi
-    local _ib="" _ib_ld="" _ib_tot="" _ib_pk=""
+    local _ib="" _ib_ld="" _ib_tot="" _ib_pk="" _ib_hi=""
     if _ib=$(__bench_clock_intermittent_boost "$_log" "$_floor")
     then
-        IFS='|' read -r _ib_ld _ib_tot _ib_pk <<< "$_ib"
+        IFS='|' read -r _ib_ld _ib_tot _ib_pk _ib_hi <<< "$_ib"
         __BENCH_CLK_NOTE="clock unjudged (intermittent GPU load: ${_ib_ld}/${_ib_tot}"
-        __BENCH_CLK_NOTE+=" loaded, peak ${_ib_pk}% >= ${_floor}% floor)"
+        __BENCH_CLK_NOTE+=" loaded, ${_ib_hi} samples >= ${_floor}% floor, peak ${_ib_pk}%)"
         return 0
     fi
     # BELOW THE FLOOR (v25): the floor stands; the LABEL is decided by
