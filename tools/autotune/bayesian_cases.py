@@ -100,7 +100,10 @@ def cases_from_depth_record(record: dict[str, Any], *, box: str, ts_utc: str | N
     telemetry = record.get("telemetry") if isinstance(record.get("telemetry"), dict) else {}
     stamp = ts_utc or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     cases: list[BayesianCaseRecord] = []
-    per_depth = record.get("per_depth") if isinstance(record.get("per_depth"), dict) else {}
+    # Bind once so the isinstance guard narrows: re-calling .get() in the
+    # conditional expression leaves mypy with Any | dict | None (CI 52758961922).
+    per_depth_raw = record.get("per_depth")
+    per_depth: dict[str, Any] = per_depth_raw if isinstance(per_depth_raw, dict) else {}
     for depth_key in sorted(per_depth, key=lambda value: int(value)):
         depth_data = per_depth[depth_key] or {}
         depth = int(depth_data.get("depth", depth_key))
