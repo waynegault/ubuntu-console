@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 260
+# Module Version: 261
+#   v261 (2026-12-30): `model autotune N` on a Fermion .weights row is an
+#     explicit REFUSING (rc 2 aggregated, first failure still wins in mixed
+#     lists) instead of a bracketed note with rc 0 that read as success
+#     though nothing was measured; the refusal names the next steps
+#     (fermion-lane --smoke, or model use N) and that the row stays untuned.
 #   v260 (2026-12-30): Basalt CONTRACT axis wired: __model_basalt_eval_contract
 #     mirrors the GGUF __bench_eval_contract probes/checker/latest gating
 #     against the serving pack lane, outcomes and contract skip independently
@@ -10158,15 +10163,26 @@ function model() {
                     __model_image_autotune "$_at_irow" || _at_i_rc=$?
                     _at_final=$(__model_aggregate_rc "$_at_final" "$_at_i_rc")
                 done
-                local _at_frow
-                for _at_frow in "${_PART_FERMION[@]}"
-                do
-                    local _f_at_msg="[#${_at_frow} is a Fermion .weights pack —"
-                    _f_at_msg+=" Fermion manages its own kernels; use 'model use ${_at_frow}'"
-                    _f_at_msg+=" or 'bin/fermion-lane.sh --smoke']"
-                    __tac_info "Fermion" "$_f_at_msg" "$C_Warning"
-                done
             fi
+            # A named Fermion row is refused, never silently noted: rc 2
+            # aggregated (a mixed list still runs its other rows first, and
+            # an earlier failure/stop code still wins).  Printed even after
+            # a GGUF stop (3/4) — the row is not autotunable on any re-run.
+            local _at_frow
+            for _at_frow in "${_PART_FERMION[@]}"
+            do
+                local _f_at_msg="[REFUSING #${_at_frow} — Fermion .weights packs are"
+                _f_at_msg+=" not autotunable: Fermion manages its own kernels, so"
+                _f_at_msg+=" there is no llama.cpp sweep to run; nothing was"
+                _f_at_msg+=" measured or changed and the row stays untuned]"
+                __tac_info "Autotune" "$_f_at_msg" "$C_Error"
+                local _f_next_msg="[next: 'bin/fermion-lane.sh --smoke' proves serving"
+                _f_next_msg+=" (displaces production, restores it after), or"
+                _f_next_msg+=" 'model use ${_at_frow}' serves :${FERMION_PORT:-18096}" # box-literal-ok: lane default
+                _f_next_msg+=" until 'model stop']"
+                __tac_info "Autotune" "$_f_next_msg" "$C_Warning"
+                _at_final=$(__model_aggregate_rc "$_at_final" 2)
+            done
             return "$_at_final"
             ;;
 
