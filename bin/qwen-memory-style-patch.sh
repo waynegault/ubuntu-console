@@ -75,7 +75,7 @@
 # patcher is re-runnable by anyone) here.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 11
+# Module Version: 12
 #   v11 (2026-12-10): clause (10) -- a topic already split into a FAMILY is extended in the child
 #   that owns it, never re-created whole.  WHY: measured in ~/.qwen, a note split along its own
 #   section boundaries into an index plus three children (22,982 B -> 1,884 B) was re-created
@@ -497,8 +497,19 @@ SUPERSEDED = (
 
 MIN_ANCHOR = '"Memory file format reference:",...MEMORY_FRONTMATTER_EXAMPLE]'
 SPACED_ANCHOR = '"Memory file format reference:",\n  ...MEMORY_FRONTMATTER_EXAMPLE\n]'
+# 0.35.0 spelling: the extractor prompt became an ARRAY LITERAL built by a helper, so there is no
+# MEMORY_FRONTMATTER_EXAMPLE identifier any more.  The array is one of three occurrences of the
+# phrase; the extractor's is the one that also carries the "If nothing durable should be saved"
+# bullet, so the anchor names that bullet to make the match unique.
+MANGLED_PREFIX = (
+    '"- If nothing durable should be saved, make no file changes.",'
+    '"",...si,...ai,...Pt,"","Memory file format reference:",...no]'
+)
+MANGLED_ANCHOR = '"","Memory file format reference:",...no]'
 
 src = p.read_text(encoding="utf-8")
+
+ANCHOR_TAIL = MANGLED_ANCHOR if MANGLED_PREFIX in src else (MIN_ANCHOR if src.count(MIN_ANCHOR) == 1 else SPACED_ANCHOR)
 
 # Pre-conditions: the extractor prompt is present exactly once, and exactly one of the two
 # anchor spellings matches exactly once.
@@ -508,9 +519,11 @@ if src.count(EXTRACTOR) != 1:
     )
 min_hits = src.count(MIN_ANCHOR)
 spaced_hits = src.count(SPACED_ANCHOR)
-if min_hits + spaced_hits != 1:
+mangled_hits = src.count(MANGLED_PREFIX)
+if min_hits + spaced_hits + mangled_hits != 1:
     raise SystemExit(
-        f"refusing to patch: no single anchor matched (minified={min_hits}, pretty-printed={spaced_hits})"
+        f"refusing to patch: no single anchor matched (minified={min_hits}, "
+        f"pretty-printed={spaced_hits}, 0.35.0={mangled_hits})"
     )
 
 if src.count(rule_literal) == 1:
@@ -528,7 +541,12 @@ for old_literal in SUPERSEDED:
         break
 
 if not upgraded:
-    if min_hits == 1:
+    if mangled_hits == 1:
+        # 0.35.0: insert the rule element immediately before the format-reference pair, keeping
+        # the two-element tail intact so the join separator is unchanged.
+        new = "/* %s */%s,%s" % (marker, rule_literal, MANGLED_ANCHOR)
+        src = src.replace(MANGLED_ANCHOR, new)
+    elif min_hits == 1:
         new = "/* %s */%s," % (marker, rule_literal) + MIN_ANCHOR
         src = src.replace(MIN_ANCHOR, new)
     else:
@@ -548,9 +566,9 @@ for old_literal in SUPERSEDED:
         )
 if src.count(EXTRACTOR) != 1:
     raise SystemExit("refusing to patch: the extractor prompt sentence did not survive the edit")
-if src.count(MIN_ANCHOR) + src.count(SPACED_ANCHOR) != 1:
+if src.count(MIN_ANCHOR) + src.count(SPACED_ANCHOR) + src.count(MANGLED_ANCHOR) != 1:
     raise SystemExit("refusing to patch: the anchor did not survive the edit")
-if src.index(marker) > src.index(MIN_ANCHOR if min_hits == 1 else SPACED_ANCHOR):
+if src.index(marker) > src.index(ANCHOR_TAIL):
     raise SystemExit("refusing to patch: the rule landed after the format reference, not before it")
 
 p.write_text(src, encoding="utf-8")

@@ -77,6 +77,15 @@
 #   are now recognised, and the replacement is emitted in the matching style:
 #     0.23.4-0.24.5:  var RELOCATED_READ_ONLY_GIT_SUBCOMMANDS = /* @__PURE__ */ new Set(["cat-file", "rev-parse"]);
 #     0.24.6:         var RELOCATED_READ_ONLY_GIT_SUBCOMMANDS=new Set(["cat-file","rev-parse"]);
+#
+# 0.35.0 SUPPORT (added 2026-12-30)
+#   The 0.35.0 companion minifies the declaration into a comma-separated var statement with a
+#   one- or two-letter identifier, so the NAME is no longer a stable anchor:
+#     var yt=new Set(["cat-file","rev-parse"]),kt=new Set(["--filters","--output","--textconv"]);
+#   The stock pair is unchanged in meaning, so the patch is still needed.  The third spelling
+#   therefore anchors on the VALUE (`=<ident>=new Set(["cat-file","rev-parse"])`) and rewrites
+#   only that set, keeping the identifier and the trailing comma that joins the next declarator.
+#   Deliberately NOT keyed on `yt`: the minifier renames it on every release.
 #   (The doc's first draft of the 0.24.6 re-audit said "no var"; that was a grep-pattern
 #   artefact — the pattern excluded it.  The var IS there; only the @__PURE__ annotation
 #   and the spacing changed.)
@@ -113,10 +122,13 @@
 # this file.  The companion to it, qwen-guard-selfheal.sh, is tracked beside it.
 #
 # AI INSTRUCTION: Increment version on significant changes.
-# Module Version: 4
+# Module Version: 5
 #   v2 (2026-10-15): embedded Python uses the shared repository-venv-first resolver.
 #   v3 (2026-10-25): add /home/wayne/github-wsl/ubuntu-console to the mutating-repository allowlist.
 #   v4 (2026-10-30): repo relocated to ~/github-wsl/ubuntu-console - allowlist repointed.
+#   v5 (2026-12-30): 0.35.0 minified spelling supported - allowlist anchored on the VALUE (the
+#                    identifier is mangled), and the git-token / mutating-repo hunks ported to
+#                    the minified names (v = realpath, P = isWithinRoot, q = executableBaseName).
 set -euo pipefail
 
 _BIN_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
@@ -131,6 +143,11 @@ MARKER_WRITE="LOCAL PATCH 2026-10-01 (allowed mutating repositories)"
 
 STOCK_0245='var RELOCATED_READ_ONLY_GIT_SUBCOMMANDS = /* @__PURE__ */ new Set(["cat-file", "rev-parse"]);'
 STOCK_0246='var RELOCATED_READ_ONLY_GIT_SUBCOMMANDS=new Set(["cat-file","rev-parse"]);'
+# 0.35.0 minified spelling: the identifier is mangled, so match the VALUE only.
+STOCK_MANGLED='new Set(["cat-file","rev-parse"])'
+# 0.35.0 layout signature: the minified unrecognised-run evaluator.  This, not the state, is
+# what selects the mangled hunk set (see the style-selection comment).
+MANGLED_LAYOUT='async function oe(e,o,t,i,r){'
 
 # Repository roots this box may mutate from OUTSIDE the session working directory.  The two
 # ~/.qwen stores are git repositories and the second is nested inside the first, so both are
@@ -178,7 +195,14 @@ do
         else
             state_ro="BROKEN"
         fi
-    elif ! grep -qF "$STOCK_0245" "$f" && ! grep -qF "$STOCK_0246" "$f"
+    elif grep -qF "$MANGLED_LAYOUT" "$f"
+    then
+        # A mangled chunk that carries no allowlist marker is patched but unmarked - the state
+        # 0.35.0 v5 passes left behind (the write was committed, the marker spelling was not
+        # what the state detection greps for).  Fall through to the style block, which restamps.
+        state_ro="applied"
+    elif ! grep -qF "$STOCK_0245" "$f" && ! grep -qF "$STOCK_0246" "$f" \
+        && ! grep -qF "$STOCK_MANGLED" "$f"
     then
         state_ro="UNKNOWN"
     fi
@@ -219,7 +243,15 @@ do
         continue
     fi
 
-    if [[ "$state_ro" == "applied" ]]
+    # The 0.35.0 layout is detected by its own minified evaluator signature, NOT by the state:
+    # once the allowlist hunk has landed, state_ro reads "applied" and the value anchor is gone,
+    # so a state-keyed choice would fall back to the un-minified hunks and their anchors would
+    # miss every time (measured 2026-12-30: patched 0.35.0 refused on "predicate ... occurs 0
+    # times" exactly that way).  The signature survives our own edit, so it stays true.
+    if grep -qF "$MANGLED_LAYOUT" "$f"
+    then
+        style="mangled"
+    elif [[ "$state_ro" == "applied" ]]
     then
         style=""
     elif grep -qF "$STOCK_0246" "$f"
@@ -239,7 +271,7 @@ do
     # re-check the promises (stock verbs, allowlisted roots, the inserted symbols) before the
     # new text is written.
     if ! PATCH_FILE="$f" PATCH_STYLE="$style" PATCH_ROOTS="$roots_as_json" "$PYTHON_BIN" - <<'PY'
-import json, os, pathlib
+import json, os, pathlib, re
 
 p = pathlib.Path(os.environ["PATCH_FILE"])
 style = os.environ["PATCH_STYLE"]
@@ -345,6 +377,29 @@ elif style == "0246":
     # 0.24.6 spelling: `var` present, no @__PURE__ annotation, no spaces after commas.
     STOCK = 'var RELOCATED_READ_ONLY_GIT_SUBCOMMANDS=new Set(["cat-file","rev-parse"]);'
     hunks.append(("read-only allowlist", STOCK, 'var RELOCATED_READ_ONLY_GIT_SUBCOMMANDS=new Set([\n' + VERBS_AND_COMMENT + ']);'))
+elif style == "mangled":
+    # 0.35.0 spelling: the identifier is minified, and the declaration is one comma-separated
+    # `var` statement, so there is NO semicolon to replace.  Anchor on the value, keep the
+    # identifier, and leave the following declarator (the disqualifying-flags set) untouched.
+    matches = list(re.finditer(r'([A-Za-z_$][\w$]*)=new Set\(\["cat-file","rev-parse"\]\)', src))
+    if not matches and "'log'" in src and '"cat-file"' in src:
+        # Already patched by an earlier pass: the 23-verb set is there, only the marker was
+        # missing and has just been stamped back.  Nothing to do for this hunk.
+        matches = []
+        hunks_none = True
+    if matches and len(matches) != 1:
+        raise SystemExit(
+            f"refusing to patch: the mangled stock allowlist matched {len(matches)} times (expected exactly 1)"
+        )
+    if matches:
+        STOCK = matches[0].group(0)
+        hunks.append(("read-only allowlist", STOCK,
+                      matches[0].group(1) + '=new Set([\n' + VERBS_AND_COMMENT + '])'))
+
+# v5: a mangled chunk that already carries the 23-verb set needs no allowlist hunk at all.
+# The value is ours, only the marker line was missing, and that was stamped back above.
+if style == "mangled" and "'log'" in src and '"cat-file"' in src:
+    hunks = [h for h in hunks if h[0] != "read-only allowlist"]
 
 # The replacement replaces the whole declaration, so every verb the stock set carried must be
 # present in it.  This is the check that would have caught the 2026-09-27 drop.
@@ -354,17 +409,82 @@ for label, _old, new in hunks:
             if required not in new:
                 raise SystemExit(f"refusing to patch: {required} is missing from the replacement allowlist")
 
-# States 2 and 3 are applied in the same pass, so one window reload covers both.
-hunks += [
-    ("git-token rule: predicate at the evaluateUnrecognizedRun entry", A1_OLD, A1_NEW),
-    ("git-token rule: helpers inserted before evaluateUnrecognizedRun", A2_OLD, A2_NEW),
-    ("mutating-repo allowlist: git-invocation repository gate", W1_OLD, W1_NEW),
-    ("mutating-repo allowlist: discovered-repository gate", W2_OLD, W2_NEW),
-    ("mutating-repo allowlist: unrecognized-run gate + honest denial", W3_OLD, W3_NEW),
-    ("honest denial: directory-argument working-directory gate", W4_OLD, W4_NEW),
-]
+# The 0.35.0 chunk renamed and restructured the guard: the path helpers are minified (`v` is
+# realpathNearestExistingAsync, `P` is isWithinRoot, `q` is executableBaseName), the token
+# predicate is `at.test(d.text)` where `at` is still /\bgit\b/i (so the 2026-10-01 false
+# positive is still live), and every OUTSIDE_TARGET gate has a single spelling.  The hunks
+# below therefore carry the same three promises in the 0.35.0 spelling; `denyUnrecognizedGitToken`
+# and the W4 working-directory wording have no counterpart here and are NOT ported.
+M1_OLD = 'if(!e.some(d=>at.test(d.text)))return;'
+M1_NEW = 'if(!e.some(d=>isGitCommandPositionToken(d)))return;'
+M2_OLD = 'async function oe(e,o,t,i,r){'
+M2_NEW = '''// LOCAL PATCH 2026-10-01 (git token must name git)
+// LOCAL PATCH 2026-10-01 (allowed mutating repositories)
+var ALLOWED_MUTATING_GIT_REPOSITORY_ROOTS = new Set([__ROOTS__]);
+async function isAllowedMutatingGitTarget(target) {
+  const canonicalTarget = await v(target);
+  for (const root of ALLOWED_MUTATING_GIT_REPOSITORY_ROOTS) {
+    if (P(canonicalTarget, await v(root))) return true;
+  }
+  return false;
+}
+function isGitCommandPositionToken(token) {
+  return q(token) === "git" || /(?:^|[\\\\/])\\.git(?:[\\\\/]|$)/i.test(token.text);
+}
+''' + M2_OLD
+M3_OLD = 'if(y=await v(y),!P(y,r.canonicalEffectiveCwd))return W(le,y)'
+M3_NEW = 'if(y=await v(y),!P(y,r.canonicalEffectiveCwd)&&!await isAllowedMutatingGitTarget(y))return W(le,y)'
+M4_OLD = 'if(!P(r,o.canonicalEffectiveCwd))return W(le,r)'
+M4_NEW = 'if(!P(r,o.canonicalEffectiveCwd)&&!await isAllowedMutatingGitTarget(r))return W(le,r)'
+M5_OLD = 'return P(a,i.canonicalEffectiveCwd)?Ee(a,i):W(le,a)'
+M5_NEW = 'return P(a,i.canonicalEffectiveCwd)||await isAllowedMutatingGitTarget(a)?Ee(a,i):W(le,a)'
+M2_NEW = M2_NEW.replace("__ROOTS__", roots_literal)
 
-applied = []
+if style == "mangled":
+    # States 2 and 3 in the 0.35.0 spelling, same pass, one window reload.
+    hunks += [
+        ("git-token rule: predicate at the evaluateUnrecognizedRun entry", M1_OLD, M1_NEW),
+        ("git-token rule: helpers inserted before the unrecognised-run evaluator", M2_OLD, M2_NEW),
+        ("mutating-repo allowlist: git-invocation repository gate", M3_OLD, M3_NEW),
+        ("mutating-repo allowlist: discovered-repository gate", M4_OLD, M4_NEW),
+        ("mutating-repo allowlist: unrecognized-run gate", M5_OLD, M5_NEW),
+    ]
+else:
+    # States 2 and 3 are applied in the same pass, so one window reload covers both.
+    hunks += [
+        ("git-token rule: predicate at the evaluateUnrecognizedRun entry", A1_OLD, A1_NEW),
+        ("git-token rule: helpers inserted before evaluateUnrecognizedRun", A2_OLD, A2_NEW),
+        ("mutating-repo allowlist: git-invocation repository gate", W1_OLD, W1_NEW),
+        ("mutating-repo allowlist: discovered-repository gate", W2_OLD, W2_NEW),
+        ("mutating-repo allowlist: unrecognized-run gate + honest denial", W3_OLD, W3_NEW),
+        ("honest denial: directory-argument working-directory gate", W4_OLD, W4_NEW),
+    ]
+
+# v5's first pass on 0.35.0 wrote the helpers WITHOUT the marker comments, so an upgrade from
+# that pass must restamp them rather than insert a second copy (two identical function
+# declarations is a syntax error at load time, and `node --check` would not catch a
+# redeclaration in module scope only if it is a var/function pair — never risk it).
+MARKER_LINES = (
+    '// LOCAL PATCH 2026-10-01 (git token must name git)\n'
+    '// LOCAL PATCH 2026-10-01 (allowed mutating repositories)\n'
+)
+M2_UNMARKED = M2_NEW.replace(MARKER_LINES, '')
+preapplied = []
+if style == "mangled" and M2_NEW not in src and M2_UNMARKED in src:
+    src = src.replace(M2_UNMARKED, M2_NEW)
+    preapplied.append('markers stamped into the inserted helpers')
+MARKER_RO_LINE = "// LOCAL PATCH 2026-09-16"
+if style == "mangled" and MARKER_RO_LINE not in src and '"cat-file"' in src and '"rev-parse"' in src:
+    # The allowlist value is ours (it carries 23 verbs), but its marker line was lost by an
+    # earlier unmarked pass.  Stamp it back before the hunks are applied, so the write is
+    # idempotent and `--check` can see the state.
+    import re as _re
+    _m = _re.search(r'([A-Za-z_$][\w$]*)=new Set\(\["cat-file"', src)
+    if _m:
+        src = src.replace(_m.group(0), MARKER_RO_LINE + '\n' + _m.group(0), 1)
+        preapplied.append('allowlist marker stamped')
+
+applied = list(preapplied)
 already = []
 for label, old, new in hunks:
     if new in src:
@@ -379,15 +499,17 @@ for label, old, new in hunks:
     applied.append(label)
 
 # Post-conditions: everything this patch promises must be present in the text about to be written.
-for symbol in (
+required_symbols = [
     '"cat-file"',
     '"rev-parse"',
     "isGitCommandPositionToken",
     "isAllowedMutatingGitTarget",
     "ALLOWED_MUTATING_GIT_REPOSITORY_ROOTS",
-    "denyUnrecognizedGitToken",
-    "WORKDIR_OUTSIDE_DENIAL_PREFIX",
-):
+]
+if style != "mangled":
+    # These two exist only in the un-minified layout; 0.35.0 has no counterpart for either.
+    required_symbols += ["denyUnrecognizedGitToken", "WORKDIR_OUTSIDE_DENIAL_PREFIX"]
+for symbol in required_symbols:
     if symbol not in src:
         raise SystemExit(f"refusing to patch: post-condition failed, {symbol} is absent from the result")
 for root in roots:
