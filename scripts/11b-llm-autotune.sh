@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # ─── Module: 11b-llm-autotune ───────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 76
+# Module Version: 77
+#   v77 (2026-12-30): depth-confirm appends schema-complete Bayesian
+#     case records (box/depth/build/stddev/group/clamp evidence) to
+#     $LLM_STATE_DIR/bayesian-cases.jsonl; readiness is counted per
+#     box and validation still does not run until eligibility is met.
 #   v76 (2026-12-28): document 4 registry-lock-unloaded return 3 codes (§18.3 9.7).
 #   v75 (2026-12-28): document norm_backend() awk helper directly above definition (§18.3 9.5).
 #   v74 (2026-12-23): meas_state allowlist gains thermal-limited
@@ -815,6 +819,10 @@ function __autotune_depth_confirm_finalists() {
         _args+=(--finalist "$_f")
     done
     [[ -n "${AUTOTUNE_LLAMA_BENCH:-}" ]] && _args+=(--llama-bench "$AUTOTUNE_LLAMA_BENCH")
+    if [[ -n "${LLM_STATE_DIR:-}" ]]; then
+        _args+=(--box "${TAC_HOST_PROFILE:-}"
+            --bayesian-file "$LLM_STATE_DIR/bayesian-cases.jsonl")
+    fi
     PYTHONPATH="$_repo" "$_py" -m tools.autotune depth-confirm "${_args[@]}"
     local _rc=$?
     if [[ $_rc -eq 3 ]]; then

@@ -13,6 +13,13 @@ from pathlib import Path
 
 from tools.fsutil import atomic_write_text
 
+from tools.autotune.bayesian_cases import (
+    append_cases,
+    cases_from_depth_record,
+    read_cases,
+    readiness,
+    render_readiness,
+)
 from tools.autotune.basalt_bench import (
     BasaltBenchError,
     confirm_basalt_candidates,
@@ -423,6 +430,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "left behind by a kill for depth-confirm-resume",
     )
     p_dc.add_argument("--registry", default="", help="registry path recorded in the pending record for stale-row guard")
+    p_dc.add_argument("--box", default="", help="host profile recorded on Bayesian case records")
+    p_dc.add_argument(
+        "--bayesian-file",
+        default="",
+        help="append schema-complete Bayesian case records to this JSONL file",
+    )
+
+    p_br = sub.add_parser(
+        "bayesian-readiness",
+        help="Count preregistered Bayesian eligibility per box; never runs validation",
+    )
+    p_br.add_argument("--file", required=True, help="Bayesian case JSONL path")
+    p_br.add_argument("--box", required=True, help="host profile to count, never pooled")
+    p_br.add_argument("--json", action="store_true", help="full readiness JSON")
 
     p_dcr = sub.add_parser(
         "depth-confirm-resume",
@@ -545,6 +566,8 @@ def _dispatch_depth_confirm(args: argparse.Namespace) -> int:
                     llama_bench=args.llama_bench,
                     out=args.out,
                     registry=getattr(args, "registry", "") or "",
+                    box=getattr(args, "box", "") or "",
+                    bayesian_file=getattr(args, "bayesian_file", "") or "",
                 ),
             )
         _dc_started = time.monotonic()
@@ -584,6 +607,15 @@ def _dispatch_depth_confirm(args: argparse.Namespace) -> int:
     except (DepthProbeError, ValueError) as exc:
         print(f"[autotune] depth-confirm failed: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "bayesian_file", ""):
+        appended = append_cases(
+            args.bayesian_file,
+            cases_from_depth_record(depth_record, box=getattr(args, "box", "") or ""),
+        )
+        print(
+            f"[autotune] bayesian cases appended: {appended} -> {args.bayesian_file}",
+            file=sys.stderr,
+        )
     text = json.dumps(depth_record, sort_keys=True)
     print(text)
     if args.out:
@@ -941,6 +973,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd == "depth-confirm":
         return _dispatch_depth_confirm(args)
 
+    if cmd == "bayesian-readiness":
+        try:
+            report = readiness(read_cases(args.file), box=args.box)
+        except ValueError as exc:
+            print(f"[autotune] bayesian-readiness failed: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, sort_keys=True) if args.json else render_readiness(report))
+        return 0
+
     if cmd == "depth-confirm-resume":
         # Rebuild the depth-confirm invocation from the pending record a
         # killed probe left behind.  Stale guards first: a changed model
@@ -979,6 +1020,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             fits="",
             pending_out=args.pending,
             registry=pending.get("registry") or "",
+            box=pending.get("box") or "",
+            bayesian_file=pending.get("bayesian_file") or "",
         )
         # Re-enter the depth-confirm handler with the rebuilt args; its
         # pending write refreshes the record and completion clears it.

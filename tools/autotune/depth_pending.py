@@ -60,6 +60,8 @@ def build_pending(
     llama_bench: str,
     out: str,
     registry: str = "",
+    box: str = "",
+    bayesian_file: str = "",
 ) -> dict[str, Any]:
     return {
         "schema": SCHEMA,
@@ -77,6 +79,8 @@ def build_pending(
         "out": out,
         "registry": registry,
         "registry_row_sha256": _registry_row_sha256(registry, model),
+        "box": box,
+        "bayesian_file": bayesian_file,
     }
 
 

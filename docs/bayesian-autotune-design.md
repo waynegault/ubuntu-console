@@ -125,7 +125,17 @@ the recorded samples; `history-append` accepts `--depth` /
 `--engine-build` / `--group` and the sweep passes its
 `LLAMA_BUILD_ID`. `validate_surrogate_loo` now holds out the whole
 group (plus name twins) where a group is recorded, one scored row
-per group. What this does NOT do: run the validation, beat the
+per group. Collection completed 2026-12-30: every depth-confirm candidate is
+appended to `$LLM_STATE_DIR/bayesian-cases.jsonl` with box, model,
+config/extra args, depth, mean/stddev/reps, engine build/commit,
+backends, certified/provisional status, winner flag, telemetry status,
+clamp-free evidence and group.  Only the certified winner at a depth
+with every field present and telemetry `ok` is an eligible scored
+case; provisional, non-winning, unknown-telemetry and box-less records
+are retained for counting/teaching and are never scored.
+`tools.autotune bayesian-readiness --file ... --box ...` counts
+eligible cases/groups/max group share per box against R1-R6.  What
+this does NOT do: run the validation, beat the
 preregistered baselines, or let the surrogate decide certification
 (`decides_certification=False` stands). Readiness is still counted
 per box against the preregistered bar (>= 30 scored cases, >= 10
