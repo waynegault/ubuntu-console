@@ -73,6 +73,8 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: .github/ci-requirements.txt
 
       - name: Install dependencies
         id: python_deps
@@ -94,6 +96,7 @@ jobs:
       # with the investigator).  Re-adding a suite here that ci.yml already runs is a
       # duplicate, not extra coverage.
       - name: Run the unit suites CI excludes
+        timeout-minutes: 30
         if: ${{ !cancelled() && steps.install_bats.outcome == 'success' }}
         run: |
           # 38-heavy-job.bats USED TO BE LISTED HERE, and on 2026-11-21 it was moved to
@@ -114,7 +117,8 @@ jobs:
           # The SIX below stay, and each has a reason that is not the one above: 12 is
           # excluded from CI on a lock rationale this workflow has separately corrected
           # (it sandboxes INVESTIGATOR_GPU_LOCK), and 05-08 are here for cadence.
-          bats --print-output-on-failure tests/unit/05-spec-dec-threads.bats \
+          tools/run-bats-bounded.sh --per-file-seconds 900 --formatter tap \
+               tests/unit/05-spec-dec-threads.bats \
                tests/unit/06-spec-dec-stats.bats \
                tests/unit/07-spec-dec-launch.bats \
                tests/unit/08-autotune-workload.bats \
@@ -122,37 +126,35 @@ jobs:
                tests/unit/12-gpu-exclusivity.bats
 
       - name: Run the function-availability suite
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.install_bats.outcome == 'success' }}
-        run: bats --print-output-on-failure tests/tactical-console-function-availability.bats
+        run: >-
+          tools/run-bats-bounded.sh --per-file-seconds 600 --formatter tap
+          tests/tactical-console-function-availability.bats
 
       # The integration suites are deliberately NOT repeated here: ci.yml runs
       # 01-maintenance, 02-model-lifecycle, 03-backup-restore, 04-watchdog,
       # 05-refresh-keys and e2e-bench-autotune on every push, on the same commit.
 
-      - name: Ruff lint
-        if: ${{ !cancelled() && steps.python_deps.outcome == 'success' }}
-        run: ruff check .
-
-      - name: Run Python tests
-        if: ${{ !cancelled() && steps.python_deps.outcome == 'success' }}
-        # Directories, not a file list: the list silently omitted 17 suites.  The
-        # host-coupled BATS bridge runs in this workflow's own BATS lane below, not
-        # here.  NO `-x`: the first failure must not hide every later one.
-        run: python -m pytest -m "not host_coupled" --timeout=120 -q
-
-      - name: Docs sync check
-        if: ${{ !cancelled() }}
-        run: tools/docs-sync-check.sh
+      # Ruff, the not-host_coupled Python suite and docs-sync are NOT
+      # repeated here: ci.yml's python and docs-sync jobs already judged
+      # this commit on push, on both boxes.  The nightly's value is the
+      # suites only it runs (above and below); re-proving the push verdict
+      # cost most of its runtime.  python_deps stays: the BATS suites
+      # spawn Python tooling.
 
       # LAST, deliberately: the 387-case suite is the longest step, and its old position at the
       # top is exactly why a single failing case SKIPPED every suite after it.  With the suites
       # above guarded on their own prerequisites, a red here now hides nothing.
       - name: Run full behavioural suite
+        timeout-minutes: 60
         if: ${{ !cancelled() && steps.install_bats.outcome == 'success' }}
         # --print-output-on-failure on every bats invocation here: a failed
         # `run ...; [ "$status" -eq 0 ]` assertion otherwise prints only the failed line and
         # discards the captured output, which is where a script-under-test names the cause.
         # Verified 2026-09-18 with a two-arm control (markers absent without, present with).
-        run: bats --print-output-on-failure tests/tactical-console.bats
+        run: >-
+          tools/run-bats-bounded.sh --per-file-seconds 2700 --formatter tap
+          tests/tactical-console.bats
 
 # end of file
