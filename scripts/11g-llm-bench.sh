@@ -1,7 +1,13 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 43
+# Module Version: 44
+#   v44 (2026-12-31): the bench says what it is and what it skipped.  Rows print as
+#     `[4/11] row 7: name` (position AND registry id, which had drifted apart and read as a
+#     numbering bug); the banner names Capability Eval ON/OFF and a Launch Gate line with
+#     the real holder; and every excluded row is listed with its reason instead of the skip
+#     being gated on selectors.  Eval columns: `UNSCORED` replaces a 0.000 that was never
+#     graded, and a missing ttft reads n/a(no-first-token) rather than a bare '-'.
 #   v43 (2026-12-30): review follow-ups to v42 — intermittent boost requires
 #     >= 2 loaded samples at/above floor (single spike disqualified, verified
 #     on the real 2026-12-30 logs); clock sampler keeps real stderr via a
@@ -1078,6 +1084,11 @@ function __model_bench() {
     fi
 
     local -a b_num=() b_name=() b_file=() b_size=() b_arch=() b_gpu=() b_tps=() b_notes=()
+    # Rows a bench cannot measure are NAMEED with the reason, always — the selector-gated
+    # messages alone left an unspecific run claiming "11 queued" over a registry of 12 and
+    # jumping 5 -> 7 in every table, which reads as a numbering bug rather than a decision
+    # (measured 2026-12-31: row 6 Qwen-Image-2.1-Turbo excluded silently).
+    local -a b_excluded=()
     local -a b_quant=() b_ctx=()
     local num name file size _quant_cache _arch gpu_layers _gguf_ctx _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram
     while IFS='|' read -r num name file size _quant_cache _arch gpu_layers _gguf_ctx _ctx _threads _batch _ubatch _parallel _fit _backend _mmap _flash_attn _tps _autotuned _is_default _in_vram _prefill _p2_ctx _p2_batch _p2_ubatch _p2_tps _p2_prefill
@@ -1086,6 +1097,7 @@ function __model_bench() {
         [[ ! -f "$LLAMA_MODEL_DIR/$file" ]] && continue
         if [[ "${_backend:-}" == "comfyui" ]]
         then
+            b_excluded+=("#${num} ${name}: image creator — no llama-server to bench (use 'model autotune ${num}')")
             if (( ${#bench_selectors[@]} > 0 ))
             then
                 local _bench_img_msg="[#${num} ${name} is an image creator —"
@@ -1097,6 +1109,7 @@ function __model_bench() {
         fi
         if [[ "${_backend:-}" == "basalt" || "${file,,}" == *.basalt ]]
         then
+            b_excluded+=("#${num} ${name}: basalt pack — no llama-server to bench (Basalt lane)")
             if (( ${#bench_selectors[@]} > 0 ))
             then
                 local _bench_basalt_msg="[#${num} ${name} is a .basalt pack — the GGUF bench"
@@ -1108,6 +1121,7 @@ function __model_bench() {
         fi
         if [[ "${_backend:-}" == "fermion" || "${file,,}" == *.weights ]]
         then
+            b_excluded+=("#${num} ${name}: fermion weights — no llama-server to bench (Fermion lane)")
             if (( ${#bench_selectors[@]} > 0 ))
             then
                 local _bench_fermion_msg="[#${num} ${name} is a Fermion .weights pack —"
@@ -2082,6 +2096,15 @@ summ = out.get("summary") or {}
 counts = summ.get("counts") or {}
 acc = summ.get("accuracy")
 acc_s = f"{acc:.3f}" if isinstance(acc, (int, float)) else "-"
+# UNSCORED, not 0.000: a row whose every answer failed the CONTRACT was never
+# graded, and printing 0.000 read it as a quality verdict — measured 2026-12-31,
+# Vicuna 7B v1.5 (acc 0.000, invalid 12 of 12) was reported as a bad model when
+# the run had scored nothing.
+_inv = counts.get("invalid")
+_tot = sum(v for v in (counts.get("correct"), counts.get("incorrect"),
+                       counts.get("abstain"), _inv) if isinstance(v, int))
+if isinstance(_inv, int) and _tot and _inv >= _tot:
+    acc_s = "UNSCORED"
 con = load(f"{safe}.contract.json") or {}
 def cfield(workload):
     v = con.get(workload) or {}
@@ -2097,8 +2120,11 @@ for w in perf.get("workloads") or []:
         dec.append(dv)
     if isinstance(tv, (int, float)):
         ttft.append(tv)
-dec_s = f"{sorted(dec)[len(dec) // 2]:.2f}" if dec else "-"
-ttft_s = f"{max(ttft):.0f}" if ttft else "-"
+dec_s = f"{sorted(dec)[len(dec) // 2]:.2f}" if dec else "n/a(no-decode)"
+# A bare "-" hid WHY: every Glimmer row reported no first token while its decode
+# figure was present, which is a streamed-response shape, not a missing sample
+# (measured 2026-12-31, all three Muse-Glimmer rows).
+ttft_s = f"{max(ttft):.0f}" if ttft else ("n/a(no-first-token)" if dec else "-")
 print("\t".join([
     acc_s, str(counts.get("correct", "-")), str(counts.get("incorrect", "-")),
     str(counts.get("abstain", "-")), str(counts.get("invalid", "-")),
@@ -2227,8 +2253,46 @@ PYEOF
         fi
         __tac_info "Models" "${#b_num[@]} selected (${_sel_str})" "$C_Text"
     else
-        __tac_info "Models" "${#b_num[@]} queued" "$C_Text"
+        local _queued_msg="${#b_num[@]} queued — [n/N] is a POSITION; the table's # is the REGISTRY row"
+        __tac_info "Models" "$_queued_msg" "$C_Text"
     fi
+    # The two settings a reader cannot otherwise infer from the numbers (2026-12-31).
+    if __bench_eval_enabled
+    then
+        __tac_info "Capability Eval" "ON (speed AND rating; --no-eval for speed only)" "$C_Text"
+    else
+        __tac_info "Capability Eval" "OFF (speed only)" "$C_Warning"
+    fi
+    # The run's own justification: a figure is citable only from a quiet box.
+    local _gate_ci=0 _gate_heavy
+    # swallow-ok: a failed probe reports the pessimistic reading, which is the safe one to print
+    pgrep -f '[R]unner\.Worker' >/dev/null 2>&1 && _gate_ci=1
+    # The bench ALREADY holds the measure lock by the time this banner prints, so asking
+    # `heavy-job --status` reports OUR OWN hold as `busy` — measured 2026-12-31, the first
+    # version printed "heavy=busy" on a box the launcher had just found free.  The holder
+    # record names who holds it; the run's own pid is not a competing holder.
+    local _gate_holder=""
+    # swallow-ok: an unreadable holder record leaves an empty name, which prints as "unknown"
+    _gate_holder=$(heavy-job --class measure --status 2>/dev/null \
+        | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2) || _gate_holder=""
+    if [[ -n "$_gate_holder" && "$_gate_holder" == "$$" ]]
+    then
+        _gate_heavy="free(claimed by this run)"
+    elif [[ -n "$_gate_holder" ]]
+    then
+        _gate_heavy="held by pid $_gate_holder"
+    else
+        _gate_heavy="free"
+    fi
+    local _gate_lane="up"
+    # swallow-ok: an unreadable unit list leaves "up", the reading that claims least
+    systemctl --user list-units 'llama-*' --no-pager 2>/dev/null | grep -q ' active ' || _gate_lane="stopped"
+    __tac_info "Launch Gate" "heavy=$_gate_heavy ci_workers=$_gate_ci lane_tenants=$_gate_lane" "$C_Text"
+    local _excl
+    for _excl in "${b_excluded[@]}"
+    do
+        __tac_info "Excluded" "$_excl" "$C_Dim"
+    done
     # swallow-ok: a wake signal to a helper that may already have exited
     wake 2>/dev/null || true
     __llm_bench_perf_prep
@@ -2248,7 +2312,7 @@ PYEOF
         fi
         local _prog_total="${#b_num[@]}"
         local _prog_num="$(( i+1 ))"
-        printf "\n\n%s── [%s/%s] %s (%s) ──%s\n" "$C_Highlight" "$_prog_num" "$_prog_total" "${b_name[$i]}" "${b_size[$i]}" "$C_Reset"
+        printf "\n\n%s── [%s/%s] row %s: %s (%s) ──%s\n" "$C_Highlight" "$_prog_num" "$_prog_total" "${b_num[$i]}" "${b_name[$i]}" "${b_size[$i]}" "$C_Reset"
 
         # Full VRAM cleanup BEFORE checking VRAM state
         # The VRAM clear is best-effort; the free-VRAM reading taken immediately after is what the run reports.
