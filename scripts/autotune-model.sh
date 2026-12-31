@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 296
+# Module Version: 297
+#   v297 (2026-12-31): the drift refusal is recorded per BOOT
+#     ($TAC_STATE_DIR/autotune-vram-drift.cache, `<boot_id> <MiB>`), so the rows wrapper can
+#     refuse before it stands the lane down.  Card 4e221942: a known drift refusal stopped
+#     the 24 GB lane and refused afterwards, so a repeat attempt on the same boot cost a
+#     lane cycle for a run that could not measure.  A WSL restart changes boot_id, so the
+#     entry cannot outlive the condition.
 #   v296 (2026-12-30): history-append now records engine-build provenance
 #     (LLAMA_BUILD_ID) beside the samples, per the Bayesian preregistration
 #     readiness criteria; depth stays unrecorded here because the P1
@@ -1966,6 +1972,7 @@ __autotune_drift_guard() {
                          "${_curr_free} vs baseline ${_init_free} MiB)."
                     warn "       WSL2 dxgkrnl GPU VA fragmentation limit reached. Restart WSL ('wsl --shutdown')."
                     _EXIT3_REASON="vram_drift"
+                    _autotune_drift_cache_write "$_vram_drift"
                     _preflight_refuse adapter_degraded 3 \
                         "cumulative post-boot VRAM drift ${_vram_drift} MiB >= ${LLM_AUTOTUNE_MAX_DRIFT_MIB} MiB (quiescent free ${_curr_free} vs baseline ${_init_free} MiB); restart WSL"
                 fi
@@ -1973,6 +1980,24 @@ __autotune_drift_guard() {
         fi
     fi
     return 0
+}
+
+# _autotune_drift_cache_write <mib> — remember THIS BOOT's drift refusal, so a repeat
+# attempt refuses before anything is stood down (card 4e221942: a known drift refusal used
+# to stop the 24 GB lane first and refuse second, costing a lane cycle for a run that could
+# not measure).  Keyed by boot_id, and a WSL restart changes that id, so the entry cannot
+# outlive the condition it records.
+_autotune_drift_cache_write() {
+    local _mib="${1:-}" _boot="" _tmp=""
+    local _state="${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}"
+    local _cache="${AUTOTUNE_DRIFT_CACHE:-$_state/autotune-vram-drift.cache}"
+    [[ "$_mib" =~ ^[0-9]+$ ]] || return 0
+    # swallow-ok: an unreadable boot id leaves nothing recorded, which is the no-refusal answer
+    read -r _boot < /proc/sys/kernel/random/boot_id 2>/dev/null || _boot=""
+    [[ -n "$_boot" ]] || return 0
+    mkdir -p "${_cache%/*}" || return 0
+    _tmp="${_cache}.$$"
+    printf '%s %s\n' "$_boot" "$_mib" > "$_tmp" && mv -f "$_tmp" "$_cache"
 }
 
 # _cuda_guard_or_exit [after-cert] — halt BEFORE the next spawn when the ledger says the

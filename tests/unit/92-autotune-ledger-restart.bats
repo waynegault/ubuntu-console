@@ -143,6 +143,7 @@ run_wrapper() {
         TAC_BENCH_HERMETIC=1 \
         LLM_STATE_DIR="$SANDBOX/.llm" \
         TAC_STATE_DIR="$SANDBOX/tac-state" \
+        AUTOTUNE_DRIFT_CACHE="$SANDBOX/tac-state/autotune-vram-drift.cache" \
         LLM_REGISTRY="$SANDBOX/models.conf" \
         RESTART_CALLS="$CALLS" \
         TAC_RESUME_RESTART_TOOL="$RECORDER" \
@@ -168,6 +169,7 @@ run_scope() {
         TAC_BENCH_HERMETIC=1 \
         LLM_STATE_DIR="$SANDBOX/.llm" \
         TAC_STATE_DIR="$SANDBOX/tac-state" \
+        AUTOTUNE_DRIFT_CACHE="$SANDBOX/tac-state/autotune-vram-drift.cache" \
         LLM_REGISTRY="$reg" \
         RESTART_CALLS="$CALLS" \
         TAC_RESUME_RESTART_TOOL="$RECORDER" \
@@ -543,4 +545,33 @@ EOF
         || { echo "autotune still truncates the ledger unlocked: $body"; return 1; }
     [[ "$body" == *"NOT charged"* ]] \
         || { echo "autotune fallback refusal is not named: $body"; return 1; }
+}
+
+@test "drift: a boot that already refused is refused BEFORE anything is stood down" {
+    # Card 4e221942: the drift guard runs per ROW, after the clean-room has stopped the
+    # 24 GB lane, so a repeat attempt on the same boot cycled the lane for a run that could
+    # not measure.  Catches: a reader placed after the clean-room, and a cache that ignores
+    # the boot id.
+    local cache="$SANDBOX/tac-state/autotune-vram-drift.cache"
+    mkdir -p "${cache%/*}"
+    printf '%s 4096\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$cache"
+    run run_wrapper 3
+    [ "$status" -eq 3 ] || { echo "expected rc 3 (adapter degraded), got $status: $output"; return 1; }
+    [[ "$output" == *"already refused for VRAM drift"* ]] \
+        || { echo "the cached refusal was not named: $output"; return 1; }
+    [[ "$output" == *"4096 MiB"* ]] \
+        || { echo "the cached drift figure was not quoted: $output"; return 1; }
+    [[ "$output" == *"NOT stood down"* ]] \
+        || { echo "the refusal did not promise the lane stayed up: $output"; return 1; }
+}
+
+@test "drift: a cache recorded against ANOTHER boot does not refuse" {
+    # The cache must not outlive the boot it was measured on: a WSL restart is the remedy
+    # the refusal itself names, so a stale entry would block the very action that fixes it.
+    local cache="$SANDBOX/tac-state/autotune-vram-drift.cache"
+    mkdir -p "${cache%/*}"
+    printf '%s 4096\n' "00000000-0000-0000-0000-000000000000" > "$cache"
+    run run_wrapper 3
+    [[ "$output" != *"already refused for VRAM drift"* ]] \
+        || { echo "a cache from another boot refused the run: $output"; return 1; }
 }

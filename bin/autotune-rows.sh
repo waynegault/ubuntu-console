@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 66
+# Module Version: 67
+#   v67 (2026-12-31): refuse BEFORE the clean-room when this boot already recorded a VRAM
+#     drift refusal (card 4e221942).  The guard lives per row, after the lane stop, so a
+#     repeat attempt cycled the 24 GB lane for a run that could not measure; the refusal is
+#     now keyed by boot_id (autotune-model.sh v297 writes it) and cannot outlive the boot.
+#     AUTOTUNE_IGNORE_DRIFT_CACHE=1 overrides; falsifier in suite 92.
 #   v66 (2026-12-29): exclude Fermion (.weights, backend=fermion) rows from
 #     derived scopes and refuse them when named explicitly (mirroring basalt).
 #   v65 (2026-12-28): document trap exit 130 code (§18.3 9.7).
@@ -808,6 +813,37 @@ then
          "beside a CI job is CONTENDED and cannot certify.  Nothing was measured." | _log_tee
     exit 7   # 7 = CI in flight; nothing was measured and nothing stood down
 fi
+# A REFUSAL ALREADY MEASURED ON THIS BOOT COSTS NO LANE CYCLE (card 4e221942).  The drift
+# guard runs per ROW, inside autotune-model.sh, i.e. AFTER this clean-room has stood the
+# 24 GB lane down — so a repeat attempt on a boot whose drift was already refused cycled the
+# lane again for a run that could not measure.  autotune-model records that refusal keyed by
+# boot_id; the reader refuses here, before anything is stood down.  A WSL restart changes the
+# id, so the entry cannot outlive the condition.  AUTOTUNE_IGNORE_DRIFT_CACHE=1 overrides.
+_autotune_cached_drift() {
+    local _state="${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}"
+    local _cache="${AUTOTUNE_DRIFT_CACHE:-$_state/autotune-vram-drift.cache}"
+    local _cached_boot="" _mib="" _boot=""
+    [[ "${AUTOTUNE_IGNORE_DRIFT_CACHE:-0}" == "1" ]] && return 0
+    [[ -r "$_cache" ]] || return 0
+    read -r _cached_boot _mib < "$_cache" || return 0
+    # swallow-ok: an unreadable boot id leaves the cache unverifiable, i.e. no cached refusal
+    read -r _boot < /proc/sys/kernel/random/boot_id 2>/dev/null || return 0
+    [[ -n "$_boot" && "$_cached_boot" == "$_boot" ]] || return 0
+    printf '%s %s\n' "$_cached_boot" "$_mib"
+}
+
+_drift_state="${TAC_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tactical-console}"
+_drift_cache_path="${AUTOTUNE_DRIFT_CACHE:-$_drift_state/autotune-vram-drift.cache}"
+_cached_drift="$(_autotune_cached_drift)"
+if [[ -n "$_cached_drift" ]]; then
+    echo "=== ABORT: this BOOT already refused for VRAM drift (${_cached_drift#* } MiB, card" \
+         "4e221942) — the lane was NOT stood down.  Drift does not recover within a boot:" \
+         "restart WSL ('wsl --shutdown'), or delete" \
+         "$_drift_cache_path" \
+         "to measure anyway." | _log_tee
+    exit 3   # 3 = adapter degraded (the code the drift guard itself uses)
+fi
+
 _cleanroom_rc=0
 _tac_cleanroom_enter "$REPO" "$LANE" "$LOG" || _cleanroom_rc=$?
 # v49: rc 7 = a CI runner has a job IN FLIGHT.  The enter left it running and released what
