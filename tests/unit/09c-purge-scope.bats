@@ -1974,6 +1974,14 @@ SQL
     __oc_purge_memory_flush() { printf '%s\n' "$1" >> "$_flushed"; return 2; }
     __oc_purge_memory_promote_all() { printf '%s\n' "$*" >> "$_prom"; return 0; }
     __oc_purge_ensure_serving() { return 0; }
+    # PINNED, because the promote is gated on a LIVE probe: __oc_purge_owns_cgroup compares
+    # this process's /proc/self/cgroup against the gateway unit's ControlGroup.  On a runner
+    # whose exec sits in that unit's cgroup the probe answers true, phase 2 is SKIPPED by
+    # design and kai never reaches $_prom — the case then reddened on a property of where it
+    # ran, not of the code (measured 2026-12-31, CI run 52978084425, run-bats-bounded: 131
+    # files / 1 failed).  Same pin the D7 cases below already use for the positive shape; the
+    # refusal arm has its own case, so this case keeps a real negative elsewhere in the suite.
+    __oc_purge_owns_cgroup() { return 1; }
     __oc_purge_delete_sessions() { printf '%s' "0 0 1 0 0 0"; }
     __oc_purge_prune_orphans() { printf '%s' "0"; }
     __oc_purge_store_left_count() { printf '%s' "0"; return 0; }
