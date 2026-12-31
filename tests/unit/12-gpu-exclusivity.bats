@@ -1237,6 +1237,11 @@ EOS
     # "_reports_no_device_memory: command not found" — the same defect this block
     # already records for _is_non_gpu_resident.  A helper the copied text CALLS has to
     # travel with it, so the extract is checked for completeness below.
+    # _smi is the subject's ONLY route to nvidia-smi: leaving it out of the extract made
+    # foreign_apps_busy call an undefined function, which returns 127 and reads as
+    # "nvidia-smi-unavailable" — three cases then failed on the wrong reason
+    # (measured 2026-12-31, nightly run 52894193322, and reproduced locally).
+    awk '/^_smi\(\)/,/^}/'                   "$REPO_ROOT/bin/gpu-busy.sh" >> "$TAC_TEST_TMPDIR/fab.sh"
     awk '/^_reports_no_device_memory\(\)/,/^}/' "$REPO_ROOT/bin/gpu-busy.sh" >> "$TAC_TEST_TMPDIR/fab.sh"
     awk '/^foreign_apps_busy\(\)/,/^}/'     "$REPO_ROOT/bin/gpu-busy.sh" >> "$TAC_TEST_TMPDIR/fab.sh"
     grep -q 'foreign_apps_busy' "$TAC_TEST_TMPDIR/fab.sh"
