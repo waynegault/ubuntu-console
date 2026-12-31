@@ -398,3 +398,52 @@ def test_cli_history_append_writes_one_record(tmp_path: Path) -> None:
     records = read_records(str(path))
     assert len(records) == 1
     assert records[0].median == pytest.approx(10.2)
+
+
+def test_cli_history_append_refuses_a_poisoned_figure_by_name(tmp_path: Path) -> None:
+    """Catches the 2026-12-28 sweep losing two rows' history to a traceback.
+
+    The caller captured a spread note into its p2 tps on rows 10 and 17 of that
+    day's run, so `float(args.p2_tps)` raised `ValueError: could not convert string
+    to float: '  note: sample spread 22.05% …'` out of main(), and
+    autotune-history.jsonl recorded nothing for either row — indistinguishable,
+    later, from a row that was never certified.
+
+    Wrong outcome detected: an uncaught traceback (rc != 2, no value recorded) or a
+    refusal that does not name `--p2-tps`, leaving the poisoned argument to be
+    read back out of the log.
+    """
+    path = tmp_path / "history.jsonl"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.autotune",
+            "history-append",
+            "--file",
+            str(path),
+            "--model",
+            "m.gguf",
+            "--ctx",
+            "1024",
+            "--batch",
+            "512",
+            "--ubatch",
+            "128",
+            "--samples",
+            "10.0 10.5 10.2",
+            "--p2-state",
+            "measured",
+            "--p2-tps",
+            "  note: sample spread 22.05% over all 5 samples, 1.48% over the middle 3",
+            "--meas-state",
+            "indicative",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, f"a poisoned figure must be refused, not crash: {result.stderr}"
+    assert "Traceback" not in result.stderr, result.stderr
+    assert "--p2-tps is not a number" in result.stderr, result.stderr
+    assert not path.exists() or read_records(str(path)) == []

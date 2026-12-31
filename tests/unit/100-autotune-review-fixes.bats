@@ -762,6 +762,52 @@ EOF
     [ "$status" -eq 0 ] || { echo "the spread note is not routed through warn (stderr)"; return 1; }
 }
 
+@test "an unreadable sample spread is warned about, not silently left empty (v298)" {
+    # Catches the 2026-12-28 shape at the READER, executing the real lines with a helper that
+    # prints nothing — the measured failure (a python that cannot import).
+    #
+    # The sweep ran
+    #   `read -r _spread_full _spread < <(__autotune_sample_spread "${vals[@]}")`
+    # against two variables it had NOT initialised.  When the helper printed nothing, `read`
+    # still succeeded, both halves stayed empty, no warning was printed and nothing was written
+    # to /tmp/at-spread — so `_p1_certifies_without_p2` refused the row at its `[[ "$_s" =~ ^[0-9]
+    # ]]` guard on grounds it never measured.  Measured on rows 10 and 17: `_meas_drift_pct` was
+    # EMPTY, exactly the case that path exists to admit, and both were stamped INDICATIVE.
+    #
+    # Wrong outcome detected: the reader silently accepts an empty spread (no warning at all).
+    local src="$REPO_ROOT/scripts/autotune-model.sh"
+    local block="$SANDBOX/read-spread.sh"
+    # The block runs from the initialisation to the `fi` that closes the emptiness guard, so the
+    # slice is a complete shell construct rather than a fragment the harness cannot run.
+    awk '/^    _spread_full="" _spread=""$/{f=1} f{print} f&&/^    fi$/{exit}' "$src" > "$block"
+    [ -s "$block" ] || { echo "the spread read block could not be sliced"; return 1; }
+
+    # Harness: the helper prints NOTHING and succeeds — what a broken python looks like here.
+    cat > "$SANDBOX/h-empty.sh" <<'HARNESS'
+warn() { printf '%s\n' "$*" >&2; }
+vals=(10.0 10.5 10.2)
+__autotune_sample_spread() { return 0; }
+HARNESS
+    cat "$block" >> "$SANDBOX/h-empty.sh"
+    run bash "$SANDBOX/h-empty.sh"
+    [ "$status" -eq 0 ] || { echo "the sliced block failed to run: $output"; return 1; }
+    [[ "$output" == *"WARNING: the sample spread could not be computed"* ]] \
+        || { echo "an empty spread printed no warning; output was: $output"; return 1; }
+
+    # The falsifier: a spread the helper DOES report must stay silent.  Without this the case
+    # would pass on a warning printed unconditionally.
+    cat > "$SANDBOX/h-ok.sh" <<'HARNESS'
+warn() { printf '%s\n' "$*" >&2; }
+vals=(10.0 10.5 10.2)
+__autotune_sample_spread() { printf '%s\n' "4.75 3.10"; }
+HARNESS
+    cat "$block" >> "$SANDBOX/h-ok.sh"
+    run bash "$SANDBOX/h-ok.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"could not be computed"* ]] \
+        || { echo "a computed spread was reported as missing; output was: $output"; return 1; }
+}
+
 @test "p2: a clean first position certifies without it, a marginal one does not (v217)" {
     local fn="$SANDBOX/p1only.sh"
     sed -n '/^_p1_certifies_without_p2()/,/^}/p' "$REPO_ROOT/scripts/autotune-model.sh" > "$fn"

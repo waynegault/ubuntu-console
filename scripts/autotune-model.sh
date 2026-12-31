@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 297
+# Module Version: 298
+#   v298 (2026-12-31): an unreadable sample spread is warned about, and no longer silently empty.
+#     `read -r _spread_full _spread < <(__autotune_sample_spread …)` ran against two UNINITIALISED
+#     variables, so a helper that printed nothing (a python that cannot import, a snapshot with no
+#     `.venv`) left both halves empty with no warning and no /tmp/at-spread-$$ written.  Measured on
+#     rows 10 and 17 of the 2026-12-28 sweep: `_meas_drift_pct` was empty — exactly the case
+#     `_p1_certifies_without_p2` exists to admit — and both rows were stamped INDICATIVE at that
+#     function's `[[ "$_s" =~ ^[0-9] ]]` guard, on a spread it never measured.  The halves are now
+#     initialised, and an empty spread prints a warning naming the python to check.  The p1-alone
+#     decision itself is unchanged: an unreadable spread still fails closed.
+#   v297 (2026-12-30): history-append now records engine-build provenance
 #   v297 (2026-12-31): the drift refusal is recorded per BOOT
 #     ($TAC_STATE_DIR/autotune-vram-drift.cache, `<boot_id> <MiB>`), so the rows wrapper can
 #     refuse before it stands the lane down.  Card 4e221942: a known drift refusal stopped
@@ -5780,7 +5790,20 @@ bench_once_multi() {
     tps=$(echo "scale=2; $tps / 1" | bc -l 2>/dev/null || echo "$tps"); [[ -z "$tps" ]] && tps=0
     # Expose how many samples the figure really rests on (v85): the save used to stamp a
     printf '%s\n' "${#vals[@]}" > "/tmp/at-samples-$$"
-    read -r _spread_full _spread < <(__autotune_sample_spread "${vals[@]}")
+    # AN UNREADABLE SPREAD MUST NOT READ AS A CLEAN ONE (v298, measured 2026-12-28).  Both halves
+    # start empty, so when the helper prints nothing (a python that cannot import, a snapshot
+    # without a `.venv`) `read -r a b` succeeds with two EMPTY strings: no warning, no value in
+    # /tmp/at-spread-$$, and `_p1_certifies_without_p2` then refuses the row at its
+    # `[[ "$_s" =~ ^[0-9] ]] || return 1` on grounds it never measured.  Measured on rows 10 and
+    # 17 of the 2026-12-28 sweep: `_meas_drift_pct` was empty — exactly the case that function
+    # exists to admit — and both were stamped INDICATIVE for a spread they never owed.
+    _spread_full="" _spread=""
+    # swallow-ok: the empty-spread warning below is this read's failure report
+    read -r _spread_full _spread < <(__autotune_sample_spread "${vals[@]}") || true
+    if [[ -z "$_spread" || -z "$_spread_full" ]]; then
+        warn "  WARNING: the sample spread could not be computed for ${#vals[@]} sample(s)" \
+             "— the p1-alone path will refuse this row; check the python tools.autotune runs under"
+    fi
     if [[ "$_spread" != "$_spread_full" ]]; then
         # TO STDERR, NOT STDOUT (v225, measured 2026-12-13 21:26).  This function's stdout is
         # CAPTURED by its caller, so an `echo` here did not print a note — it became part of the

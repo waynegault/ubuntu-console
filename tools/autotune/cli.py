@@ -1143,6 +1143,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError:
             print("--samples must be space-separated numbers", file=sys.stderr)
             return 2
+        # A NON-NUMERIC FIGURE IS A REFUSAL, NOT A CRASH (measured 2026-12-28).  On rows 10 and
+        # 17 of that day's sweep the caller captured a spread note instead of a number into its
+        # p2 tps, so `float(args.p2_tps)` raised ValueError out of main() and the whole history
+        # record was lost behind a traceback ("could not convert string to float: '  note: sample
+        # spread 22.05% …'").  Both rows are absent from autotune-history.jsonl for that reason.
+        # Naming the offending argument makes the sweep log say WHICH value was poisoned rather
+        # than leaving a five-frame traceback to be read back out of the log.
+        for _flag, _raw in (
+            ("--p2-tps", args.p2_tps),
+            ("--drift-pct", args.drift_pct),
+            ("--spread-pct", args.spread_pct),
+            ("--thermal-pct", args.thermal_pct),
+            ("--clock-pct-of-max", args.clock_pct_of_max),
+        ):
+            if _raw and _raw.strip():
+                try:
+                    float(_raw)
+                except ValueError:
+                    print(
+                        f"history-append refused: {_flag} is not a number: {_raw.strip()[:120]!r}",
+                        file=sys.stderr,
+                    )
+                    return 2
         second = SecondPosition(
             state=args.p2_state,
             tps=float(args.p2_tps) if args.p2_tps else None,
