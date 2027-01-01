@@ -468,14 +468,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bp2.add_argument("--port", type=int, default=18095)
     p_bp2.add_argument("--depths", default="0,8192")
     p_bp2.add_argument("--reps", type=int, default=3)
+    p_bp2.add_argument("--engine", choices=("basalt", "fermion"), default="basalt")
     p_bp2.add_argument("--out", default="")
 
     p_bc = sub.add_parser(
         "basalt-confirm",
-        help="Depth-confirm Basalt KV candidates from probe JSON files",
+        help="Depth-confirm Basalt/Fermion KV candidates from probe JSON files",
     )
     p_bc.add_argument("--candidate", action="append", required=True, help="KV=probe.json[,samples.csv], repeatable")
     p_bc.add_argument("--ctx", type=int, default=32768)
+    p_bc.add_argument("--engine", choices=("basalt", "fermion"), default="basalt")
     p_bc.add_argument("--out", default="")
 
     p_wr = sub.add_parser("write-result", help="Atomically write a validated per-row autotune result file")
@@ -1033,6 +1035,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"http://127.0.0.1:{args.port}",
                 depths=parse_depths(args.depths),
                 reps=args.reps,
+                engine=args.engine,
             )
         except (BasaltBenchError, ValueError) as exc:
             print(f"[autotune] basalt-probe failed: {exc}", file=sys.stderr)
@@ -1057,6 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 candidates,
                 ctx=args.ctx,
                 telemetry=telemetry,
+                engine=args.engine,
             )
         except Exception as exc:  # noqa: BLE001 - named refusal, never a basalt_record
             print(f"[autotune] basalt-confirm failed: {exc}", file=sys.stderr)

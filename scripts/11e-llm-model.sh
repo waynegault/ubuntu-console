@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 264
+# Module Version: 265
+#   v265 (2027-01-01): wire Fermion (.weights) autotune and eval:
+#     __model_fermion_autotune sweeps KV modes via bin/fermion-lane.sh --autotune
+#     and writes winning kv/tps/verdict to models.conf; __model_fermion_eval
+#     runs held-out outcomes + legal/agentic contract probes against FERMION_PORT
+#     so model list shows real TOK/S, VERDICT, EVAL, CONTRACT, and TUNED=yes.
 #   v264 (2027-01-01): skip __model_stop_basalt_if_active / __model_stop_fermion_if_active
 #     when __BENCH_MODE is set.  Measured 2027-01-01 15:26: GGUF bench row 1 left
 #     ACTIVE_LLM_FILE naming *.basalt, so __model_stop tore down Basalt, printed
@@ -2714,6 +2719,82 @@ PYEOF
     return 0
 }
 
+# __model_fermion_row_kv <file> — extract recorded Fermion KV mode from quant_cache.
+function __model_fermion_row_kv() {
+    local _qc=""
+    # swallow-ok: absent row reads empty and defaults to auto below
+    _qc=$(__llm_registry_field "$1" quant_cache 2>/dev/null || true)
+    local _kv="${_qc#*/}"; _kv="${_kv%%/*}"
+    case "$_kv" in
+        auto|compact|balanced|fp16|fkv5) printf '%s\n' "$_kv" ;;
+        *) printf 'auto\n' ;;
+    esac
+}
+
+# __model_fermion_autotune <num> [kv-list] — sweep Fermion KV modes in one
+# clean-room window through bin/fermion-lane.sh --autotune and save winning
+# kv/tps/prefill/meas_state into models.conf.
+function __model_fermion_autotune() {
+    local _num="$1" _kv_list="${2:-}"
+    local _row=""
+    _row=$(awk -F'|' -v n="$_num" '$1 == n {print; exit}' "$LLM_REGISTRY")
+    [[ -n "$_row" ]] || return 1
+    local _name _file _ctx _backend
+    IFS='|' read -r _ _name _file _ _ _ _ _ _ctx _ _ _ _ _ _backend _ <<< "$_row"
+    __model_is_fermion_row "$_backend" "$_file" || return 1
+    __model_fermion_validate "$_file" || return 1
+    __model_fermion_stop_lane || return 1
+    local _lane="${FERMION_LANE_BIN:-}"
+    if [[ -z "$_lane" ]]
+    then
+        local _src; _src="$(readlink -f "${BASH_SOURCE[0]}")"
+        _lane="${_src%/*}/../bin/fermion-lane.sh"
+    fi
+    local -a _lane_cmd=("$_lane")
+    [[ -x "$_lane" ]] || _lane_cmd=("${BASH:-bash}" "$_lane")
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"; mkdir -p "$_state"
+    local _record="$_state/fermion-autotune-${_num}.json"
+    [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
+    if [[ "${TAC_CTX_SIZE:-}" =~ ^[0-9]+$ ]] && (( TAC_CTX_SIZE > 0 ))
+    then
+        _ctx="$TAC_CTX_SIZE"
+    fi
+    local _fport="${FERMION_PORT:-18096}" # box-literal-ok: lane default
+    __tac_info "Fermion" \
+        "[autotuning #${_num} ${_name}: KV sweep at ctx ${_ctx}, depth 0/8192]" \
+        "$C_Highlight"
+    if [[ -n "$_kv_list" ]]
+    then
+        FERMION_KV_LIST="$_kv_list" "${_lane_cmd[@]}" --autotune \
+            --weights "$LLAMA_MODEL_DIR/$_file" --port "$_fport" \
+            --ctx "$_ctx" --out "$_record" || return 1
+    else
+        "${_lane_cmd[@]}" --autotune \
+            --weights "$LLAMA_MODEL_DIR/$_file" --port "$_fport" \
+            --ctx "$_ctx" --out "$_record" || return 1
+    fi
+    [[ -s "$_record" ]] || return 1
+    local _py="${TAC_PYTHON:-python3}" _vals=""
+    _vals=$("$_py" - "$_record" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+print("|".join(str(r.get(k) if r.get(k) is not None else "") for k in
+      ("serving_kv", "tps", "prefill_tps", "meas_spread_pct",
+       "meas_drift_pct", "meas_state", "status")))
+PYEOF
+    ) || return 1
+    local _kv _tps _prefill _spread _drift _state_v _status
+    IFS='|' read -r _kv _tps _prefill _spread _drift _state_v _status <<< "$_vals"
+    [[ -n "$_kv" && -n "$_tps" ]] || return 1
+    __llm_autotune_profile_save "$_file" fermion "$_ctx" 0 0 1 0 "$_tps" "" \
+        "$_prefill" "" "" "" "" "" "fermion/$_kv/$_kv" "" "" "" "" "" "" "" \
+        "chat" "" "" 3 "$_spread" "$_drift" "$_state_v" || return 1
+    __tac_info "Fermion" \
+        "[#${_num} ${_name}: kv=$_kv ${_tps} tok/s, $_status ($_state_v) — record $_record]" \
+        "$C_Success"
+    return 0
+}
+
 # __model_aggregate_rc <current> <new> — the aggregated exit code: the
 # FIRST failure wins and is never overwritten by a later row's verdict
 # (a later success must not erase it, a later failure must not replace
@@ -2887,10 +2968,14 @@ function __model_basalt_eval_outcomes() {
         [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
         local _served_model="${_serving:-${_file##*/}}"
         _served_model="${_served_model##*/}"
+        local _ep="${_eval_port:-${BASALT_PORT:-18095}}"
+        local _out_mt="${LLM_BENCH_OUTCOMES_MAX_TOKENS:-4096}"
+        [[ "$_out_mt" =~ ^[0-9]+$ ]] && (( _out_mt >= 1 )) || _out_mt=4096
         local -a _eval_cmd=(
             env PYTHONPATH="$_repo" "$_py" "$_tool" --run
-            --base-url "http://127.0.0.1:${BASALT_PORT:-18095}/v1"
+            --base-url "http://127.0.0.1:${_ep}/v1"
             --model "$_served_model" --repeat "$_repeat"
+            --max-tokens "$_out_mt"
             --write "$_outcomes" --json
             --timeout "$_req_timeout"
         )
@@ -2909,7 +2994,7 @@ function __model_basalt_eval_outcomes() {
             # swallow-ok: the outcomes/ copy feeds llm_selection_report.py; the per-run artefact is saved
             cp "$_outcomes" "$_state/outcomes/${_safe}.json" 2>/dev/null || true
             _status="evaluated"
-            _reason="held-out outcome cases against :${BASALT_PORT:-18095}/v1 (tool rc=${_tool_rc})"
+            _reason="held-out outcome cases against :${_ep}/v1 (tool rc=${_tool_rc})"
         else
             _status="failed"
             _reason="outcome cases produced no artefact (rc=${_tool_rc}); see $_log"
@@ -3068,7 +3153,8 @@ function __model_basalt_eval_contract() {
     [[ "$_con_mt" =~ ^[0-9]+$ ]] && (( _con_mt >= 1 )) || _con_mt=4096
     local _req_timeout="${LLM_BENCH_EVAL_REQUEST_TIMEOUT:-300}"
     [[ "$_req_timeout" =~ ^[0-9]+$ ]] || _req_timeout=300
-    local _url="http://127.0.0.1:${BASALT_PORT:-18095}/v1/chat/completions"
+    local _ep="${_eval_port:-${BASALT_PORT:-18095}}"
+    local _url="http://127.0.0.1:${_ep}/v1/chat/completions"
     local _payload_filter='{messages:[{role:"user",content:$p}],max_tokens:$mt,temperature:0}'
     local _con_bad=0 _notes=""
     local -a _con_files=()
@@ -3546,6 +3632,65 @@ function __model_bench_env_restore() {
     fi
 }
 
+# __model_fermion_eval <num> — run held-out outcomes and legal/agentic contract
+# probes against a Fermion .weights row via bin/fermion-lane.sh (FERMION_PORT).
+function __model_fermion_eval() {
+    local _num="${1:-}"
+    [[ "$_num" =~ ^[0-9]+$ ]] || return 1
+    local _row=""
+    _row=$(awk -F'|' -v n="$_num" '$1 == n {print; exit}' "$LLM_REGISTRY")
+    [[ -n "$_row" ]] || return 1
+    local _name _file _ctx _backend
+    IFS='|' read -r _ _name _file _ _ _ _ _ _ctx _ _ _ _ _ _backend _ <<< "$_row"
+    __model_is_fermion_row "$_backend" "$_file" || return 1
+    local _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    local _safe="${_file//[^A-Za-z0-9._-]/_}"
+    local _eval_port="${FERMION_PORT:-18096}" # box-literal-ok: lane default
+    local _status="" _reason="" _serving="" _outcomes="" _contract="" _contract_note=""
+    local _run_dir _rc=0
+    _run_dir="$_state/evals/$(date +%Y%m%d_%H%M%S)-fermion-${_num}"
+    local _prior_active="" _was_serving=0 _started=0
+    [[ -f "$ACTIVE_LLM_FILE" ]] && _prior_active=$(< "$ACTIVE_LLM_FILE")
+    if [[ "$_prior_active" == "$_file" ]] && __model_fermion_health_ok
+    then
+        _was_serving=1
+    fi
+    if ! __model_fermion_host_supported || [[ ! -f "$LLAMA_MODEL_DIR/$_file" ]] \
+        || [[ ! -x "${FERMION_BIN:-$HOME/fermion-venv/bin/fermion}" ]]
+    then
+        __tac_info "Fermion" "[eval #${_num} ${_name}: skipped — host/pack/binary unavailable]" "$C_Warning"
+        return 0
+    fi
+    if (( _was_serving == 0 ))
+    then
+        if __model_use "$_num"
+        then
+            _started=1
+        else
+            __tac_info "Fermion" "[eval #${_num} ${_name}: skipped — lane did not start]" "$C_Warning"
+            return 0
+        fi
+    fi
+    _serving="${FERMION_MODEL_NAME:-neutrino-2}"
+    __model_basalt_eval_axes
+    if (( _started == 1 ))
+    then
+        __model_stop_fermion_if_active >/dev/null
+        if [[ -n "$_prior_active" && "$_prior_active" != "$_file" ]]
+        then
+            local _pnum=""
+            # swallow-ok: prior row missing simply leaves default lane restored
+            _pnum=$(__llm_registry_row_for_file "$_prior_active" 2>/dev/null || true)
+            # swallow-ok: best-effort prior model restore after Fermion eval completes
+            [[ -n "$_pnum" ]] && __model_use "$_pnum" >/dev/null 2>&1 || true
+        fi
+    fi
+    __tac_info "Fermion" \
+        "[eval #${_num} ${_name}: ${_status:-done} (${_reason:-ok})${_contract_note:+; $_contract_note}]" \
+        "$C_Success"
+    return "$_rc"
+}
+
 # __model_eval_rows [MODEL ...] — capability-eval dispatch: GGUF rows via
 # the bench eval-only harness, Basalt rows via __model_basalt_eval, each
 # named row exactly once, exit codes aggregated (first failure wins; a
@@ -3571,6 +3716,17 @@ function __model_eval_rows() {
             awk -F'|' '$15 == "basalt" || $3 ~ /\.basalt$/ {print $1}' \
                 "$LLM_REGISTRY"
         fi)
+        local _frow
+        while IFS= read -r _frow
+        do
+            [[ -n "$_frow" ]] || continue
+            local _feval_rc=0
+            __model_fermion_eval "$_frow" || _feval_rc=$?
+            _rc=$(__model_aggregate_rc "$_rc" "$_feval_rc")
+        done < <(if [[ -f "$LLM_REGISTRY" ]]; then
+            awk -F'|' '$15 == "fermion" || tolower($3) ~ /\.weights$/ {print $1}' \
+                "$LLM_REGISTRY"
+        fi)
     else
         __model_partition_rows "$@"
         if (( ${#_PART_OTHER[@]} > 0 ))
@@ -3582,6 +3738,13 @@ function __model_eval_rows() {
             local _eval_rc=0
             __model_basalt_eval "$_brow" || _eval_rc=$?
             _rc=$(__model_aggregate_rc "$_rc" "$_eval_rc")
+        done
+        local _frow
+        for _frow in "${_PART_FERMION[@]}"
+        do
+            local _feval_rc=0
+            __model_fermion_eval "$_frow" || _feval_rc=$?
+            _rc=$(__model_aggregate_rc "$_rc" "$_feval_rc")
         done
     fi
     __model_bench_env_restore "$_env_eval_set" "$_env_eval_val" \
@@ -10387,25 +10550,27 @@ function model() {
                     _at_final=$(__model_aggregate_rc "$_at_final" "$_at_i_rc")
                 done
             fi
-            # A named Fermion row is refused, never silently noted: rc 2
-            # aggregated (a mixed list still runs its other rows first, and
-            # an earlier failure/stop code still wins).  Printed even after
-            # a GGUF stop (3/4) — the row is not autotunable on any re-run.
-            local _at_frow
-            for _at_frow in "${_PART_FERMION[@]}"
-            do
-                local _f_at_msg="[REFUSING #${_at_frow} — Fermion .weights packs are"
-                _f_at_msg+=" not autotunable: Fermion manages its own kernels, so"
-                _f_at_msg+=" there is no llama.cpp sweep to run; nothing was"
-                _f_at_msg+=" measured or changed and the row stays untuned]"
-                __tac_info "Autotune" "$_f_at_msg" "$C_Error"
-                local _f_next_msg="[next: 'bin/fermion-lane.sh --smoke' proves serving"
-                _f_next_msg+=" (displaces production, restores it after), or"
-                _f_next_msg+=" 'model use ${_at_frow}' serves :${FERMION_PORT:-18096}" # box-literal-ok: lane default
-                _f_next_msg+=" until 'model stop']"
-                __tac_info "Autotune" "$_f_next_msg" "$C_Warning"
-                _at_final=$(__model_aggregate_rc "$_at_final" 2)
-            done
+            if (( _at_final != 3 && _at_final != 4 ))
+            then
+                local _at_frow
+                for _at_frow in "${_PART_FERMION[@]}"
+                do
+                    local _at_f_rc=0
+                    if [[ -n "$_at_ctx" ]]
+                    then
+                        TAC_CTX_SIZE="$_at_ctx" __model_fermion_autotune "$_at_frow" \
+                            || _at_f_rc=$?
+                    else
+                        __model_fermion_autotune "$_at_frow" || _at_f_rc=$?
+                    fi
+                    _at_final=$(__model_aggregate_rc "$_at_final" "$_at_f_rc")
+                done
+            elif (( ${#_PART_FERMION[@]} > 0 ))
+            then
+                local _fermion_msg="[Fermion row(s) ${_PART_FERMION[*]} not run — GGUF stop "
+                _fermion_msg+="(exit ${_at_final}); re-run after the WSL restart]"
+                __tac_info "Autotune" "$_fermion_msg" "$C_Warning"
+            fi
             return "$_at_final"
             ;;
 

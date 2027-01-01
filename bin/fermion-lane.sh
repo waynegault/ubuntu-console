@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
 # fermion-lane.sh — serve a Neutrino/Fermion .weights pack on this box, then put the lane back.
-# Module Version: 4
+# Module Version: 5
+#   v5 (2027-01-01): add --autotune [--out RECORD.json] single-window KV sweep
+#     (FERMION_KV_LIST, default auto/compact/balanced/fp16/fkv5) with SM clock
+#     sampler and tools.autotune basalt-probe/basalt-confirm --engine fermion.
 #   v4 (2026-12-30): --dry-run validates binary/weights/port and prints the
 #     exact serve command + displacement without taking a lock, entering
 #     the window, loading a model, or binding a port; --port/--ctx/--hold/
@@ -141,7 +144,7 @@ _FERMION_CLASS=serve
 _FERMION_CLEAR_STALE=0
 for _arg in "$@"; do
     case "$_arg" in
-        --smoke) _FERMION_CLASS=measure ;;
+        --smoke|--autotune) _FERMION_CLASS=measure ;;
         # --clear-stale and --dry-run take no lock: one clears a verified
         # orphan, the other only reads and prints.
         --clear-stale|--dry-run) _FERMION_CLEAR_STALE=1 ;;
@@ -172,6 +175,8 @@ fi
 
 # ---- arguments ------------------------------------------------------------
 SMOKE=0
+AUTOTUNE=0
+OUT=""
 CLEAR_STALE=0
 DRY_RUN=0
 SERVE=0
@@ -188,6 +193,8 @@ while (( $# ))
 do
     case "$1" in
         --smoke) SMOKE=1; shift ;;
+        --autotune) AUTOTUNE=1; shift ;;
+        --out) OUT="${2:?--out needs a path}"; shift 2 ;;
         --clear-stale) CLEAR_STALE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --serve) SERVE=1; shift ;;
@@ -467,8 +474,8 @@ then
     exit 5   # 5 = another tenant owns the card: not ours to take
 fi
 
-if (( SMOKE == 0 )); then SERVE=1; fi
-if (( SERVE == 1 && SMOKE == 0 )); then export TAC_WINDOW_PURPOSE=serve; fi
+if (( SMOKE == 0 && AUTOTUNE == 0 )); then SERVE=1; fi
+if (( SERVE == 1 && SMOKE == 0 && AUTOTUNE == 0 )); then export TAC_WINDOW_PURPOSE=serve; fi
 exec </dev/null
 
 _win_rc=0
@@ -488,19 +495,82 @@ else
     __fermion_warn "fermion-lane: WARNING — standby-keeper did not start; the card may clamp"
 fi
 
-# __fermion_start — launch fermion serve in its own session for clean group stop.
+# __fermion_start [kv] — launch fermion serve in its own session for clean group stop.
 __fermion_start() {
+    local _kv="${1:-$KV}"
     local -a _cmd=(
         "$FERMION_BIN" serve "$MODEL_NAME"
         --host 127.0.0.1 --port "$PORT"
-        --ctx "$CTX" --kv "$KV"
+        --ctx "$CTX" --kv "$_kv"
     )
     [[ -n "$ALIAS" ]] && _cmd+=(--served-model-name "$ALIAS")
     setsid env FERMION_MODEL_DIR="$MODEL_DIR" "${_cmd[@]}" >"$SERVER_LOG" 2>&1 &
     _FERMION_PGID=$!
 }
 
-__fermion_start
+# __fermion_sample_clocks <csv> — background SM clock sampler for the
+# thermal clamp gate (canonical 7-column clocks.py shape).
+__fermion_sample_clocks() {
+    local _csv="$1"
+    : > "$_csv"
+    (
+        while :; do
+            local _q="clocks.sm,clocks.max.sm,temperature.gpu"
+            _q+=",clocks_throttle_reasons.active,power.draw"
+            _q+=",utilization.memory,utilization.gpu"
+            nvidia-smi --query-gpu="$_q" \
+                --format=csv,noheader,nounits \
+                2>/dev/null | tr -d ' ' >> "$_csv" # swallow-ok: missing nvidia-smi row is skipped
+            sleep 1
+        done
+    ) >/dev/null 2>&1 &
+    printf '%s\n' "$!"
+}
+
+if (( AUTOTUNE == 1 ))
+then
+    _py="${TAC_PYTHON:-$REPO/.venv/bin/python3}"
+    _work="$(mktemp -d)"
+    _confirm_args=()
+    for _kv in ${FERMION_KV_LIST:-auto compact balanced fp16 fkv5}
+    do
+        echo "=== autotune candidate kv=$_kv ctx=$CTX" | tee -a "$LOG"
+        __fermion_start "$_kv"
+        if ! __fermion_wait_loaded 180
+        then
+            __fermion_warn "fermion-lane: kv=$_kv did not load; candidate unmeasured"
+            __fermion_stop
+            continue
+        fi
+        _sampler="$(__fermion_sample_clocks "$_work/$_kv.csv")"
+        if PYTHONPATH="$REPO" "$_py" -m tools.autotune basalt-probe --engine fermion \
+            --port "$PORT" --depths "${FERMION_DEPTHS:-0,8192}" --reps "${FERMION_REPS:-3}" \
+            --out "$_work/$_kv.json" 2>&1 | tee -a "$LOG"
+        then
+            _confirm_args+=(--candidate "$_kv=$_work/$_kv.json,$_work/$_kv.csv")
+        else
+            __fermion_warn "fermion-lane: kv=$_kv probe failed; candidate unmeasured"
+        fi
+        # swallow-ok: sampler may already have exited; its csv is what matters
+        kill "$_sampler" 2>/dev/null || true
+        __fermion_stop
+    done
+    if (( ${#_confirm_args[@]} == 0 ))
+    then
+        __fermion_warn "fermion-lane: no KV candidate measured; nothing recorded"
+        rm -rf "$_work"
+        exit 1
+    fi
+    _rc=0
+    PYTHONPATH="$REPO" "$_py" -m tools.autotune basalt-confirm --engine fermion \
+        "${_confirm_args[@]}" --ctx "$CTX" --out "${OUT:-$LOGDIR/fermion-autotune.json}" \
+        2>&1 | tee -a "$LOG" || _rc=$?
+    rm -rf "$_work"
+    if (( _rc == 0 || _rc == 3 )); then exit 0; fi
+    exit "$_rc"
+fi
+
+__fermion_start "$KV"
 echo "=== server group $_FERMION_PGID" | tee -a "$LOG"
 
 if ! __fermion_wait_loaded 180

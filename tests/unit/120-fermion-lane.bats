@@ -187,10 +187,7 @@ JSON
     [[ "$output" != *"suspend:"* ]]
 }
 
-@test "model autotune refuses a Fermion .weights row with rc 2, mixed rows still run" {
-    # Measured 2026-12-30: `model autotune 15` (Neutrino-2) printed a
-    # bracketed note and exited 0, reading as success though nothing was
-    # measured.  A named Fermion row must refuse explicitly with rc 2.
+@test "model autotune dispatches Fermion rows to __model_fermion_autotune and respects GGUF stop" {
     export HOME="$STUB_DIR/home"; mkdir -p "$HOME"
     source "$REPO_ROOT/scripts/01-constants.sh"
     source "$REPO_ROOT/scripts/11a-llm-registry.sh"
@@ -208,8 +205,6 @@ JSON
     export ACTIVE_LLM_FILE="$STUB_DIR/active_llm"
     export FERMION_PORT=18096
     export CALLS="$STUB_DIR/calls"; : > "$CALLS"
-    # Registry rows in the real scan shape (53 pipe fields, backend at
-    # field 15): #1 GGUF, #15 Neutrino-2 Fermion pack as on the ASUS.
     python3 - "$LLM_REGISTRY" <<'PY'
 import sys
 rows = [
@@ -230,31 +225,27 @@ with open(sys.argv[1], "w") as fh:
         fh.write("|".join(fields) + "\n")
 PY
     __model_autotune_clean_room() { printf 'gguf-autotune %s\n' "$*" >> "$CALLS"; return "${STUB_GGUF_RC:-0}"; }
+    __model_fermion_autotune() { printf 'fermion-autotune %s\n' "$*" >> "$CALLS"; return 0; }
+    __model_fermion_eval() { printf 'fermion-eval %s\n' "$*" >> "$CALLS"; return 0; }
     _tac_retired_reason() { return 1; }
-    # Fermion row alone: explicit refusal, rc 2, clean-room never entered.
+    # Fermion row alone dispatches __model_fermion_autotune.
     run model autotune 15
-    [ "$status" -eq 2 ] || { echo "rc=$status: $output"; return 1; }
-    [[ "$output" == *"REFUSING #15"* ]]
-    [[ "$output" == *"not autotunable"* ]]
-    [[ "$output" == *"manages its own kernels"* ]]
-    [[ "$output" == *"no llama.cpp sweep"* ]]
-    [[ "$output" == *"nothing was measured or changed"* ]]
-    [[ "$output" == *"stays untuned"* ]]
-    [[ "$output" == *"bin/fermion-lane.sh --smoke"* ]]
-    [[ "$output" == *"displaces production, restores it after"* ]]
-    [[ "$output" == *"model use 15"* ]]
-    [[ "$output" == *":18096"* ]]
-    [[ "$output" == *"model stop"* ]]
-    [[ "$output" != *"#15 is a Fermion"* ]]
-    [ ! -s "$CALLS" ]
-    # Mixed list: the GGUF row still runs, the refusal still fails the run.
+    [ "$status" -eq 0 ] || { echo "rc=$status: $output"; return 1; }
+    grep -qx 'fermion-autotune 15' "$CALLS"
+    # Mixed list runs both GGUF and Fermion rows.
+    : > "$CALLS"
     run model autotune 1 15
-    [ "$status" -eq 2 ] || { echo "mixed rc=$status: $output"; return 1; }
+    [ "$status" -eq 0 ] || { echo "mixed rc=$status: $output"; return 1; }
     grep -qx 'gguf-autotune 1' "$CALLS"
-    [[ "$output" == *"REFUSING #15"* ]]
-    # A GGUF stop code is the first failure and wins over the refusal,
-    # which is still printed (the row is not autotunable on any re-run).
+    grep -qx 'fermion-autotune 15' "$CALLS"
+    # A GGUF stop code (3) defers Fermion row until after restart.
+    : > "$CALLS"
     STUB_GGUF_RC=3 run model autotune 1 15
     [ "$status" -eq 3 ] || { echo "stop rc=$status: $output"; return 1; }
-    [[ "$output" == *"REFUSING #15"* ]]
+    ! grep -qx 'fermion-autotune 15' "$CALLS"
+    # model eval 15 dispatches __model_fermion_eval.
+    : > "$CALLS"
+    run model eval 15
+    [ "$status" -eq 0 ] || { echo "eval rc=$status: $output"; return 1; }
+    grep -qx 'fermion-eval 15' "$CALLS"
 }

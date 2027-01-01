@@ -35,10 +35,12 @@ import math
 import random
 import secrets
 import statistics
+import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from tools import llm_client as _llm
 from tools.autotune.depth_confirm import Finalist, confirm_finalists_at_depth
 from tools.autotune.depth_probe import DepthProbeRecord
 from tools.autotune.telemetry import ProbeTelemetry
@@ -146,6 +148,54 @@ def _http_transport(base_url: str, timeout_s: float) -> Transport:
     return transport
 
 
+def _stream_openai_timings(
+    base_url: str,
+    payload: Mapping[str, Any],
+    *,
+    depth: int,
+    timeout_s: float,
+) -> tuple[float, float, int, int]:
+    """Measure (pp_tps, tg_tps, prompt_n, predicted_n) via OpenAI SSE streaming."""
+    stream_payload = dict(payload)
+    stream_payload["stream"] = True
+    stream_payload["stream_options"] = {"include_usage": True}
+    endpoint = base_url.rstrip("/") + "/v1/chat/completions"
+    start = time.perf_counter()
+    first_gen: float | None = None
+    usage: Mapping[str, Any] | None = None
+    try:
+        for chunk in _llm.stream_url(endpoint, stream_payload, timeout=timeout_s):
+            if chunk.usage is not None:
+                usage = chunk.usage
+            if (chunk.content or chunk.reasoning_content) and first_gen is None:
+                first_gen = time.perf_counter()
+            if chunk.done:
+                break
+    except Exception as exc:  # noqa: BLE001 - unmeasured, named
+        raise BasaltBenchError(f"streaming probe failed: {exc}") from None
+    end = time.perf_counter()
+    if first_gen is None:
+        raise BasaltBenchError("streaming probe ended without any generated token")
+    if not isinstance(usage, Mapping):
+        raise BasaltBenchError("streaming probe omitted usage")
+    prompt_n = usage.get("prompt_tokens")
+    predicted_n = usage.get("completion_tokens")
+    if (
+        isinstance(prompt_n, bool)
+        or not isinstance(prompt_n, int)
+        or prompt_n <= 0
+        or isinstance(predicted_n, bool)
+        or not isinstance(predicted_n, int)
+        or predicted_n <= 0
+    ):
+        raise BasaltBenchError(f"invalid usage counts: prompt={prompt_n!r}, completion={predicted_n!r}")
+    if depth > 0 and prompt_n < int(depth * 0.8):
+        raise BasaltBenchError(f"prompt_n {prompt_n} far short of depth {depth}; probe unmeasured")
+    ttft = max(first_gen - start, 1e-4)
+    decode_s = max(end - first_gen, 1e-4)
+    return prompt_n / ttft, predicted_n / decode_s, prompt_n, predicted_n
+
+
 def probe_endpoint(
     base_url: str = "http://127.0.0.1:18095",
     *,
@@ -153,6 +203,7 @@ def probe_endpoint(
     reps: int = 3,
     transport: Transport | None = None,
     timeout_s: float = 120.0,
+    engine: str = "basalt",
 ) -> list[DepthProbeRecord]:
     """pp/tg records per depth from the serving endpoint, reps each."""
     if reps < 1:
@@ -161,25 +212,28 @@ def probe_endpoint(
     # Fresh seed per probe run: filler must not hit a previous
     # candidate's or rep's cached blocks on the same engine.
     seed_base = secrets.token_hex(8)
+    engine_build = BASALT_ENGINE_BUILD if engine == "basalt" else engine
     records: list[DepthProbeRecord] = []
     for depth in depths:
         pp: list[float] = []
         tg: list[float] = []
         prompt_n = predicted_n = 0
         for rep in range(1, reps + 1):
-            body = send(
-                "/v1/chat/completions",
-                {
-                    "messages": [{"role": "user", "content": _filler_prompt(depth, f"{seed_base}-{depth}-{rep}")}],
-                    "max_tokens": PROBE_GEN_TOKENS,
-                    "temperature": 0.0,
-                    "stream": False,
-                },
-            )
-            pp_tps, tg_tps, prompt_n, predicted_n = parse_timings(body, depth=depth)
+            req_payload = {
+                "messages": [{"role": "user", "content": _filler_prompt(depth, f"{seed_base}-{depth}-{rep}")}],
+                "max_tokens": PROBE_GEN_TOKENS,
+                "temperature": 0.0,
+                "stream": False,
+            }
+            if engine == "fermion" and transport is None:
+                pp_tps, tg_tps, prompt_n, predicted_n = _stream_openai_timings(
+                    base_url, req_payload, depth=depth, timeout_s=timeout_s
+                )
+            else:
+                body = send("/v1/chat/completions", req_payload)
+                pp_tps, tg_tps, prompt_n, predicted_n = parse_timings(body, depth=depth)
             print(
-                f"=== basalt-probe depth={depth} rep {rep}/{reps}: "
-                f"pp {pp_tps:.1f} tok/s tg {tg_tps:.1f} tok/s",
+                f"=== {engine}-probe depth={depth} rep {rep}/{reps}: pp {pp_tps:.1f} tok/s tg {tg_tps:.1f} tok/s",
                 flush=True,
             )
             pp.append(pp_tps)
@@ -197,9 +251,9 @@ def probe_endpoint(
                     mean_tps=round(statistics.fmean(values), 2),
                     stddev_tps=round(statistics.pstdev(values), 2) if len(values) > 1 else 0.0,
                     reps=reps,
-                    engine_build=BASALT_ENGINE_BUILD,
+                    engine_build=engine_build,
                     engine_commit=None,
-                    backends="basalt",
+                    backends=engine,
                 )
             )
     return records
@@ -211,6 +265,7 @@ def confirm_basalt_candidates(
     ctx: int,
     telemetry: Mapping[str, ProbeTelemetry] | None = None,
     depths: Sequence[int] = (0, 8192),
+    engine: str = "basalt",
 ) -> dict[str, Any]:
     """Depth-confirm KV candidates; winner + registry-ready summary.
 
@@ -254,7 +309,7 @@ def confirm_basalt_candidates(
             spread = round(r.stddev_tps * 100.0 / r.mean_tps, 2)
     record.update(
         {
-            "engine": "basalt",
+            "engine": engine,
             "ctx": ctx,
             "serving_kv": serving,
             "meas_state": "certified" if record["status"] == "certified" else "indicative",
