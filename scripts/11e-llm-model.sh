@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 263
+# Module Version: 264
+#   v264 (2027-01-01): skip __model_stop_basalt_if_active / __model_stop_fermion_if_active
+#     when __BENCH_MODE is set.  Measured 2027-01-01 15:26: GGUF bench row 1 left
+#     ACTIVE_LLM_FILE naming *.basalt, so __model_stop tore down Basalt, printed
+#     'production lane NOT serving' mid-bench, and returned 0 before __llm_server_stop.
 #   v263 (2027-01-01): `model bench --status` names the live run's owner PID, start, mode
 #     (speed-only / speed+eval / eval-only) and selectors, and exits 3 while a run is live.
 #     The bench now records those beside the lock (`<lock>.run`) and the "already active"
@@ -7913,8 +7917,11 @@ function __model_stop() {
     # Safe on every path: __model_idle_release_stop is idempotent (absent pid
     # record = no-op) and signals only a pid whose cmdline names the monitor.
     __model_idle_release_stop
-    __model_stop_basalt_if_active && return 0
-    __model_stop_fermion_if_active && return 0
+    if [[ -z "${__BENCH_MODE:-}" ]]
+    then
+        __model_stop_basalt_if_active && return 0
+        __model_stop_fermion_if_active && return 0
+    fi
     __llm_server_stop
     # Release the CUDA card mark this lane took (__model_use_claim_cuda_card) so
     # the watchdog may bring the CUDA lane back.  Left in place when a bench or

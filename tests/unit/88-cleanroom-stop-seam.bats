@@ -912,3 +912,65 @@ STUB
     [ "$status" -eq 0 ]
     [ "$output" = $'7\n240\n240\n240' ] || { echo "resolver matrix wrong: $output"; return 1; }
 }
+
+@test "clean-room: stops active llama-basalt-*.service and restores it; skips inactive primary lane" {
+    # Regression (2027-01-01): model bench left llama-basalt-abliterated-chat.service
+    # resident during row 1 while warning 'could not stop' for an inactive primary lane.
+    local slog="$BATS_TEST_TMPDIR/systemctl.log"
+    : > "$slog"
+    run env SYSTEMCTL_LOG="$slog" bash -c '
+        source "$1/bin/_tac-bin-lib.sh"
+        systemctl() {
+            printf "%s\n" "$*" >> "$SYSTEMCTL_LOG"
+            case "$2" in
+                list-units)
+                    printf "llama-basalt-abliterated-chat.service loaded active running Basalt\n"
+                    return 0 ;;
+                is-active)
+                    [[ "${4:-}" == "llama-basalt-abliterated-chat.service" ]] && return 0
+                    return 3 ;;
+                *) return 0 ;;
+            esac
+        }
+        _TAC_CLEANROOM_TENANTS_STOPPED=()
+        _tac_cleanroom_stop_alt_tenants
+        _tac_cleanroom_stop_lane "llama-cuda-qwen4-35b-a3b-chat.service"
+        _TAC_CLEANROOM_ENTERED=1
+        _tac_cleanroom_restore
+    ' _ "$REPO_ROOT"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"could not stop"* ]]
+    grep -qx -- '--user stop llama-basalt-abliterated-chat.service' "$slog"
+    grep -qx -- '--user start llama-basalt-abliterated-chat.service' "$slog"
+    ! grep -qx -- '--user stop llama-cuda-qwen4-35b-a3b-chat.service' "$slog"
+}
+
+@test "model stop: __BENCH_MODE=1 stops llama-server, never hijacks active *.basalt" {
+    # Regression (2027-01-01): at end of GGUF bench row 1, __model_stop saw
+    # ACTIVE_LLM_FILE=*.basalt, tore down Basalt mid-bench, and returned 0
+    # before calling __llm_server_stop.
+    local act="$BATS_TEST_TMPDIR/active_llm"
+    printf 'Qwen4-35B-A3B-Abliterated-NVFP4.basalt\n' > "$act"
+    local defs="$BATS_TEST_TMPDIR/stop.sh"
+    awk '/^function __model_stop\(\) \{/{on=1} on{print} on&&/^\}/{exit}' \
+        "$REPO_ROOT/scripts/11e-llm-model.sh" > "$defs"
+    [ -s "$defs" ]
+    run env ACTIVE_LLM_FILE="$act" __BENCH_MODE=1 LLM_PORT=18081 \
+        LLM_BENCH_LOCK_FILE="$BATS_TEST_TMPDIR/bench.lock" bash -c '
+        touch "$LLM_BENCH_LOCK_FILE"
+        source "$1"
+        __model_idle_release_stop() { :; }
+        __model_stop_basalt_if_active() { echo HIJACKED_BASALT; return 0; }
+        __model_stop_fermion_if_active() { echo HIJACKED_FERMION; return 0; }
+        __llm_server_stop() { echo STOPPED_LLAMA; }
+        __llm_server_gone() { return 0; }
+        _tac_suspend_clear_own() { return 1; }
+        _tac_suspend_held() { return 1; }
+        __tac_info() { :; }
+        __model_stop
+    ' _ "$defs"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STOPPED_LLAMA"* ]]
+    [[ "$output" != *"HIJACKED_BASALT"* ]]
+    [[ "$output" != *"HIJACKED_FERMION"* ]]
+}

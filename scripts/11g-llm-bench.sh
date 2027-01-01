@@ -1,7 +1,15 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 46
+# Module Version: 47
+#   v47 (2027-01-01): three bench reliability fixes from 2027-01-01 15:26 run:
+#     (1) skip duplicate __model_use restore for *.basalt / *.weights when
+#         _tac_cleanroom_restore is already restarting the systemd unit;
+#     (2) print an immediate Bench [row N FAILED: ...] line when a row fails
+#         instead of moving to the next row silently;
+#     (3) check __bench_eval_server_alive between eval phases so a server crash
+#         mid-eval skips remaining phases with 'server died mid-eval' instead
+#         of recording 13 Connection-refused no-response outcomes.
 #   v46 (2027-01-01): propagate singleton rc (3=lock busy, 4=policy); cleanup rm lock+pid together.
 #   v45 (2027-01-01): a bench records WHAT it is beside the lock.  The lock held a bare
 #     PID, so a live speed-only run and a stale marker were indistinguishable on disk; on
@@ -1854,7 +1862,8 @@ function __bench_row_attempt() {
         export __BENCH_EVAL_TSV="${_bench_eval_tsv:-}"
         # Exporting function definitions into the runner shell; a failure leaves the eval stage off.
         declare -fx __bench_eval_row __bench_eval_perf __bench_eval_outcomes \
-            __bench_eval_contract __bench_eval_summary __bench_clock_level \
+            __bench_eval_contract __bench_eval_summary __bench_eval_server_alive \
+            __bench_clock_level \
             2>/dev/null || true  # swallow-ok: best-effort eval function export
         # The eval phases self-bound, but the row runner must outlive all of
         # them: budget = model timeout + perf + outcomes + contract probes.
@@ -2051,12 +2060,32 @@ function __bench_eval_row() {
     fi
 
     __bench_eval_perf "$_i"
-    __bench_eval_outcomes "$_i"
-    __bench_eval_contract "$_i"
+    if __bench_eval_server_alive "$_base"
+    then
+        __bench_eval_outcomes "$_i"
+        if __bench_eval_server_alive "$_base"
+        then
+            __bench_eval_contract "$_i"
+        else
+            _eval_notes="${_eval_notes:+$_eval_notes; }server died mid-eval (contract skipped)"
+        fi
+    else
+        _eval_notes="${_eval_notes:+$_eval_notes; }server died mid-eval (outcomes/contract skipped)"
+    fi
     __bench_eval_summary
 
     (( ${#_eval_notes} > 0 )) && __tac_info "Bench" "[eval #${_num}: ${_eval_notes}]" "$C_Warning"
     return 0
+}
+
+# __bench_eval_server_alive <base-url> — true when the bench endpoint still
+# answers /models between eval phases (prevents grinding through 13+
+# Connection-refused probes after a mid-eval server crash, 2027-01-01 row 2).
+function __bench_eval_server_alive() {
+    local _u="${1:-}"
+    [[ -n "$_u" ]] || return 1
+    # swallow-ok: non-zero curl exit is the server-died signal checked by caller
+    curl -fsS --max-time 5 "$_u/models" >/dev/null 2>&1
 }
 
 # __bench_eval_perf <i> — phase 1: throughput profile through tools/llm_benchmark.py.
@@ -2804,6 +2833,10 @@ PYEOF
         then
             tps="VOID"
         fi
+        if [[ "$tps" == "FAIL" ]]
+        then
+            __tac_info "Bench" "[row ${b_num[$i]} FAILED: ${bench_reason:-rc=${_attempt_rc}}]" "$C_Error"
+        fi
         # Fold this row into the aggregated verdict: its attempt rc when
         # it failed, else 1 for a FAIL/VOID verdict that exited 0 (no
         # rate recorded is a failed row, whatever the runner returned).
@@ -2950,7 +2983,13 @@ PYEOF
     # Release our bench suspend hold before restoring the prior model (now outside __BENCH_MODE).
     __bench_suspend_release_own
 
-    if [[ -n "$_bench_prev_file" ]]
+    local _bench_restore_via_cleanroom=0 _cr_stopped=" ${_TAC_CLEANROOM_TENANTS_STOPPED[*]-} "
+    if [[ "${_bench_prev_file,,}" == *.basalt && "$_cr_stopped" == *" llama-basalt-"* ]] \
+        || [[ "${_bench_prev_file,,}" == *.weights && "$_cr_stopped" == *" llama-fermion-"* ]]
+    then
+        _bench_restore_via_cleanroom=1
+    fi
+    if [[ -n "$_bench_prev_file" ]] && (( _bench_restore_via_cleanroom == 0 ))
     then
         # Resolve the row number NOW, from the captured file name (__model_use still takes
         # a number; the identity that survives the wait is the file).

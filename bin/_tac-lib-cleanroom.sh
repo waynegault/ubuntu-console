@@ -6,7 +6,13 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 14
+# Module Version: 15
+#   v15 (2027-01-01): stand down active llama-basalt-*.service and
+#     llama-fermion-*.service units in _tac_cleanroom_stop_alt_tenants and
+#     record them in _TAC_CLEANROOM_TENANTS_STOPPED for restore; skip stopping
+#     an inactive/absent primary lane in _tac_cleanroom_stop_lane instead of
+#     warning 'could not stop'.  Measured 2027-01-01 15:26: model bench left
+#     llama-basalt-abliterated-chat.service (31 GiB) resident during row 1.
 #   v14 (2026-12-28): document non-0/1 cleanroom refusal return codes 5 and 7 (§18.3 9.7).
 #   v13 (2026-12-27): remove 2 orphan swallow-ok prefixes above non-swallow statements.
 #   v12 (2026-12-26): an invalid TAC_CLEANROOM_RESTORE_HEALTH_TIMEOUT_S
@@ -255,12 +261,38 @@ _tac_cleanroom_foreign_tenant() {
     return 0
 }
 
+# _tac_cleanroom_stop_alt_tenants — stop active Basalt/Fermion serving units
+# not listed in LLM_AUTOTUNE_CENSUS and record them for _tac_cleanroom_restore.
+_tac_cleanroom_stop_alt_tenants() {
+    local _alt_units="" _alt_u
+    local -a _alt_q=(
+        systemctl --user list-units --type=service "--state=active,activating"
+        --no-legend --no-pager 'llama-basalt-*.service' 'llama-fermion-*.service'
+    )
+    # swallow-ok: absent systemd user manager or no alt units yields empty list
+    _alt_units="$("${_alt_q[@]}" 2>/dev/null | awk '{print $1}')"
+    for _alt_u in $_alt_units; do
+        [[ -n "$_alt_u" ]] || continue
+        [[ " ${LLAMA_LANE_KEEP_UNITS:-} " == *" $_alt_u "* ]] && continue
+        [[ " ${_TAC_CLEANROOM_TENANTS_STOPPED[*]-} " == *" $_alt_u "* ]] && continue
+        # swallow-ok: a failed stop is reported explicitly by the else branch below
+        if systemctl --user stop "$_alt_u" >/dev/null 2>&1; then
+            _TAC_CLEANROOM_TENANTS_STOPPED+=("$_alt_u")
+            _tac_cleanroom_msg "clean-room: stopped tenant $_alt_u"
+        else
+            _tac_cleanroom_msg "clean-room: could NOT stop $_alt_u - readings will be CONTENDED"
+        fi
+    done
+}
+
 # _tac_cleanroom_stop_lane <lane_unit> — stop the primary lane and record it for restore.
 # Recording non-census lanes ensures discrete-card profiles (empty census) and AUTOTUNE_CLEAN_ROOM=0
 # still restore the primary lane on exit.
 _tac_cleanroom_stop_lane() {
     local _lane="${1:-}"
     [[ -n "$_lane" ]] || return 0
+    # swallow-ok: inactive or absent primary lane has nothing to stop or restore
+    systemctl --user is-active --quiet "$_lane" 2>/dev/null || return 0
     # swallow-ok: failure to stop the lane is warned explicitly below
     if systemctl --user stop "$_lane" >/dev/null 2>&1; then
         if [[ " ${_TAC_CLEANROOM_TENANTS_STOPPED[*]-} " != *" $_lane "* ]]; then
@@ -376,6 +408,7 @@ _tac_cleanroom_enter() {
                 fi
             fi
         done
+        _tac_cleanroom_stop_alt_tenants
         # Codes, not words (v38): the file-state column is OFFSET from `first` and
         # 7 = CI in flight, propagated exactly as the census-only path above returns it
         [[ "${TAC_WINDOW_PURPOSE:-measure}" == serve ]] \

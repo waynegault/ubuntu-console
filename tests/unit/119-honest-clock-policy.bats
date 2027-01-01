@@ -653,3 +653,34 @@ _run_cleanup() {
     [ "$status" -eq 0 ]
     [[ "$output" != *"[1]"* ]]
 }
+
+@test "bench eval: server death after perf skips outcomes/contract instead of recording 13 no-response" {
+    # Regression (2027-01-01 row 2): llama-server died mid-eval, and eval then
+    # ran 13 outcome cases + 6 contract probes against Connection refused.
+    local defs="$BATS_TEST_TMPDIR/eval_row.sh"
+    { _fn11g __bench_eval_row; _fn11g __bench_eval_server_alive; } > "$defs"
+    [ -s "$defs" ]
+    run env REPO_ROOT="$REPO_ROOT" TMP="$BATS_TEST_TMPDIR" bash -c '
+        source "$1"
+        b_num=(2); b_name=(Glimmer); b_file=(Glimmer.gguf)
+        LLM_PORT=18081 LLM_STATE_DIR="$TMP/state" TACTICAL_REPO_ROOT="$REPO_ROOT"
+        bench_run_id=test bench_log_dir="$TMP" _bench_eval_tsv="$TMP/eval.tsv"
+        C_Warning=""
+        __bench_eval_enabled() { return 0; }
+        __bench_eval_python() { printf "%s\n" "$REPO_ROOT/.venv/bin/python3"; }
+        __tac_info() { printf "%s %s\n" "$1" "$2"; }
+        curl() { printf "{\"data\":[{\"id\":\"Glimmer.gguf\"}]}\n"; }
+        __bench_eval_perf() { echo RAN_PERF; }
+        __bench_eval_server_alive() { return 1; }
+        __bench_eval_outcomes() { echo SHOULD_NOT_RUN_OUTCOMES; }
+        __bench_eval_contract() { echo SHOULD_NOT_RUN_CONTRACT; }
+        __bench_eval_summary() { echo RAN_SUMMARY; }
+        __bench_eval_row 0
+    ' _ "$defs"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"RAN_PERF"* ]]
+    [[ "$output" == *"server died mid-eval (outcomes/contract skipped)"* ]]
+    [[ "$output" == *"RAN_SUMMARY"* ]]
+    [[ "$output" != *"SHOULD_NOT_RUN_OUTCOMES"* ]]
+    [[ "$output" != *"SHOULD_NOT_RUN_CONTRACT"* ]]
+}
