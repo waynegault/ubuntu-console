@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 262
+# Module Version: 263
+#   v263 (2027-01-01): `model bench --status` names the live run's owner PID, start, mode
+#     (speed-only / speed+eval / eval-only) and selectors, and exits 3 while a run is live.
+#     The bench now records those beside the lock (`<lock>.run`) and the "already active"
+#     refusal prints them too, so a holder is identified before anyone reaches for a
+#     signal — on 2026-12-31 the lock held a bare PID, a live speed-only run and a stale
+#     marker were indistinguishable, and the run was killed.  --check and --status share
+#     __bench_lock_is_live so they cannot disagree about the same lock.
 #   v262 (2027-01-01): `model bench --compare` joins two bench TSVs and names the moves.
 #     Read-only (no lock, no card): joins on NAME AND SIZE because two quant builds share a
 #     name, orders its arguments by mtime so a delta cannot invert, and prints GONE for a
@@ -3334,6 +3341,163 @@ __bench_latest_tsv() {
         -printf '%T@ %p\n' 2>/dev/null) || _listing="" # swallow-ok: nothing saved yet; caller names it
     [[ -n "$_listing" ]] || return 0
     printf '%s\n' "$_listing" | sort -rn | sed -n "${_n}p" | cut -d' ' -f2-
+}
+
+# __model_bench_check <lock-file> — the `--check` answer: is a bench live, and whose.
+# Split from __model_bench_query on 2027-01-01 to keep both functions under the
+# 100-line ratchet (§18.3 10.4).  Live-or-not is __bench_lock_is_live, the SAME
+# predicate the launch refusal uses, so the two can never disagree.
+function __model_bench_check() {
+    local _bench_lock="${1:-${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}}"
+    local _bench_owner=""
+    # Live-or-not comes from __bench_lock_is_live (11g), the same predicate
+    # the launch refusal uses.  A local copy of the flock probe let the
+    # two answer differently about the same lock.
+    if __bench_lock_is_live "$_bench_lock"
+    then
+        # `$(<file)`'s fast path needs the substitution to be EXACTLY
+        # `< file`.  A trailing redirection turns it into a null command
+        # that substitutes EMPTY and exits 0, so `$(<file 2>/dev/null)
+        # || fallback` both lost the value and never ran the fallback:
+        # measured 2026-12-11, `/tmp/llm-bench.lock` named 304907 while
+        # `model bench --check` printed "lock held by PID unknown".  Read
+        # the first line and KEEP it even without a trailing newline
+        # (read returns 1 at EOF after assigning).
+        _bench_owner=""
+        # swallow-ok: an unreadable body leaves the value empty, rendered as 'unknown' below
+        IFS= read -r _bench_owner < "$_bench_lock" 2>/dev/null
+        _bench_owner="${_bench_owner//[[:space:]]/}"
+        __tac_info "Bench" "[RUNNING — lock held by PID ${_bench_owner:-unknown}]" "$C_Warning"
+        __model_bench_env_restore "$_bench_env_eval_set" \
+        "$_bench_env_eval_val" "$_bench_env_only_set" \
+        "$_bench_env_only_val"
+        return 0
+    elif [[ -f "$_bench_lock" ]]
+    then
+        __tac_info "Bench" "[STALE — lock file exists but no active holder]" "$C_Warning"
+        __tac_info "Bench" "[Run 'model bench' to auto-clean and start]" "$C_Dim"
+        __model_bench_env_restore "$_bench_env_eval_set" \
+        "$_bench_env_eval_val" "$_bench_env_only_set" \
+        "$_bench_env_only_val"
+        return 0
+    fi
+    __tac_info "Bench" "[IDLE — no bench running]" "$C_Success"
+    __model_bench_env_restore "$_bench_env_eval_set" \
+        "$_bench_env_eval_val" "$_bench_env_only_set" \
+        "$_bench_env_only_val"
+    return 0
+}
+
+# __model_bench_query <subcommand> [args...] — the read-only bench subcommands
+# (--compare, --check, --status) that answer without measuring.  Lifted out of the
+# `bench)` arm on 2027-01-01: adding --status pushed that arm past the 100-line
+# ratchet (§18.3 10.4), and these three share one property — no lock, no GPU, no run.
+# Returns the arm's own code: 3 from --status means a bench is live.
+function __model_bench_query() {
+    case "${1:-}" in
+        --compare|compare)
+            # Read-only: two TSVs and a band, no GPU and no lock.  Defaults to
+            # "the previous run vs the newest", the comparison a reader makes by
+            # hand after every bench.
+            shift
+            local _new_tsv="" _old_tsv="" _band=25
+            local _cmp_args=("$@") _i
+            for _i in "${!_cmp_args[@]}"
+            do
+                case "${_cmp_args[$_i]}" in
+                    --band=*) _band="${_cmp_args[$_i]#*=}" ;;
+                    *) if [[ -z "$_new_tsv" ]]; then _new_tsv="${_cmp_args[$_i]}"
+                       elif [[ -z "$_old_tsv" ]]; then _old_tsv="${_cmp_args[$_i]}"; fi ;;
+                esac
+            done
+            # ONE argument names the OLDER file: naming the baseline is the common
+            # intent, and "compare X" reading as "X vs X" would print an empty diff.
+            if [[ -n "$_new_tsv" && -z "$_old_tsv" ]]
+            then
+                _old_tsv="$_new_tsv"
+                _new_tsv="$(__bench_latest_tsv 1)"
+            elif [[ -z "$_new_tsv" ]]
+            then
+                _new_tsv="$(__bench_latest_tsv 1)"
+                _old_tsv="$(__bench_latest_tsv 2)"
+            fi
+            if [[ -z "$_new_tsv" || -z "$_old_tsv" ]]
+            then
+                __tac_info "Compare" "[need two bench TSVs: only one run is saved, or none]" \
+                    "$C_Error"
+                __model_bench_env_restore "$_bench_env_eval_set" \
+                    "$_bench_env_eval_val" "$_bench_env_only_set" "$_bench_env_only_val"
+                return 1
+            fi
+            # ORDER BY MTIME, not by which slot was filled: the caller may name either
+            # file, and a delta with the wrong sign reads as a regression that is really
+            # an improvement.  Measured in this subcommand's first run.
+            if [[ "$_new_tsv" -ot "$_old_tsv" ]]
+            then
+                local _cmp_swap="$_new_tsv"
+                _new_tsv="$_old_tsv"
+                _old_tsv="$_cmp_swap"
+            fi
+            __tac_info "Compare" \
+                "baseline $(_bench_short_path "$_old_tsv") -> $(_bench_short_path "$_new_tsv")" \
+                "$C_Text"
+            local _cmp_rc=0
+            __bench_compare_rows "$_old_tsv" "$_new_tsv" "$_band" || _cmp_rc=$?
+            __model_bench_env_restore "$_bench_env_eval_set" \
+                "$_bench_env_eval_val" "$_bench_env_only_set" "$_bench_env_only_val"
+            return "$_cmp_rc"
+            ;;
+        --check|check)
+            __model_bench_check "${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
+            ;;
+        --status|status)
+            # WHO is running, DOING WHAT — the question --check cannot answer.
+            # 2026-12-31: /tmp/llm-bench.lock held a bare PID, so a live
+            # speed-only run and a stale marker looked identical on disk and a
+            # second launch's "already active" was the only signal.  It was
+            # killed.  This reports mode and selectors as well as the owner, and
+            # exits 3 while a run is live so a script can branch on it.
+            local _st_lock="${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
+            local _st_pid=""
+            if __bench_lock_is_live "$_st_lock"
+            then
+                # swallow-ok: an unreadable body leaves the PID empty, shown as 'unknown'
+                IFS= read -r _st_pid < "$_st_lock" 2>/dev/null
+                _st_pid="${_st_pid//[[:space:]]/}"
+                __tac_info "Bench" "[RUNNING — lock held by PID ${_st_pid:-unknown}]" \
+                    "$C_Warning"
+                if ! __bench_run_record_report "${_st_lock}.run"
+                then
+                    __tac_info "Bench" \
+                        "[No run record — mode unknown (older holder, or one killed mid-write)]" \
+                        "$C_Dim"
+                fi
+                __tac_info "Bench" \
+                    "[A second launch is REFUSED, not raced; stop it by its PID: kill ${_st_pid:-<pid>}]" \
+                    "$C_Dim"
+                __model_bench_env_restore "$_bench_env_eval_set" \
+                    "$_bench_env_eval_val" "$_bench_env_only_set" \
+                    "$_bench_env_only_val"
+                return 3  # 3 = a bench is live; a caller can branch on it
+            fi
+            if [[ -f "$_st_lock" ]]
+            then
+                __tac_info "Bench" \
+                    "[STALE — lock file exists but no active holder; the next bench reclaims it]" \
+                    "$C_Warning"
+                __model_bench_env_restore "$_bench_env_eval_set" \
+                    "$_bench_env_eval_val" "$_bench_env_only_set" \
+                    "$_bench_env_only_val"
+                return 0
+            fi
+            __tac_info "Bench" "[IDLE — no bench running]" "$C_Success"
+            __model_bench_env_restore "$_bench_env_eval_set" \
+                "$_bench_env_eval_val" "$_bench_env_only_set" \
+                "$_bench_env_only_val"
+            return 0
+            ;;
+        *) return 1 ;;
+        esac
 }
 
 # snapshots the bench's four env vars — value AND whether each was set at all — into the
@@ -9986,6 +10150,7 @@ function model() {
                 --help|-h|help)
                     echo "Usage: model bench [--eval|--no-eval|--eval-only] [MODEL ...]"
                     echo "       model bench --compare [NEW.tsv [OLD.tsv]] [--band=N]"
+                    echo "       model bench --status   (who is running, doing what; rc 3 while live)"
                     echo ""
                     echo "Selectors (OR semantics):"
                     echo "  - Number: exact model row match (e.g. 6 15)"
@@ -10016,109 +10181,13 @@ function model() {
                         "$_bench_env_only_val"
                     return 0
                     ;;
-                --compare|compare)
-                    # Read-only: two TSVs and a band, no GPU and no lock.  Defaults to
-                    # "the previous run vs the newest", the comparison a reader makes by
-                    # hand after every bench.
-                    shift
-                    local _new_tsv="" _old_tsv="" _band=25
-                    local _cmp_args=("$@") _i
-                    for _i in "${!_cmp_args[@]}"
-                    do
-                        case "${_cmp_args[$_i]}" in
-                            --band=*) _band="${_cmp_args[$_i]#*=}" ;;
-                            *) if [[ -z "$_new_tsv" ]]; then _new_tsv="${_cmp_args[$_i]}"
-                               elif [[ -z "$_old_tsv" ]]; then _old_tsv="${_cmp_args[$_i]}"; fi ;;
-                        esac
-                    done
-                    # ONE argument names the OLDER file: naming the baseline is the common
-                    # intent, and "compare X" reading as "X vs X" would print an empty diff.
-                    if [[ -n "$_new_tsv" && -z "$_old_tsv" ]]
-                    then
-                        _old_tsv="$_new_tsv"
-                        _new_tsv="$(__bench_latest_tsv 1)"
-                    elif [[ -z "$_new_tsv" ]]
-                    then
-                        _new_tsv="$(__bench_latest_tsv 1)"
-                        _old_tsv="$(__bench_latest_tsv 2)"
-                    fi
-                    if [[ -z "$_new_tsv" || -z "$_old_tsv" ]]
-                    then
-                        __tac_info "Compare" "[need two bench TSVs: only one run is saved, or none]" \
-                            "$C_Error"
-                        __model_bench_env_restore "$_bench_env_eval_set" \
-                            "$_bench_env_eval_val" "$_bench_env_only_set" "$_bench_env_only_val"
-                        return 1
-                    fi
-                    # ORDER BY MTIME, not by which slot was filled: the caller may name either
-                    # file, and a delta with the wrong sign reads as a regression that is really
-                    # an improvement.  Measured in this subcommand's first run.
-                    if [[ "$_new_tsv" -ot "$_old_tsv" ]]
-                    then
-                        local _cmp_swap="$_new_tsv"
-                        _new_tsv="$_old_tsv"
-                        _old_tsv="$_cmp_swap"
-                    fi
-                    __tac_info "Compare" \
-                        "baseline $(_bench_short_path "$_old_tsv") -> $(_bench_short_path "$_new_tsv")" \
-                        "$C_Text"
-                    local _cmp_rc=0
-                    __bench_compare_rows "$_old_tsv" "$_new_tsv" "$_band" || _cmp_rc=$?
-                    __model_bench_env_restore "$_bench_env_eval_set" \
-                        "$_bench_env_eval_val" "$_bench_env_only_set" "$_bench_env_only_val"
-                    return "$_cmp_rc"
+                --compare|compare|--check|check|--status|status)
+                    __model_bench_query "$@"
+                    _bench_arm_rc=$?
+                    __model_bench_env_restore "$_bench_env_eval_set" "$_bench_env_eval_val" \
+                        "$_bench_env_only_set" "$_bench_env_only_val"
+                    return "$_bench_arm_rc"
                     ;;
-                --check|check)
-                    local _bench_lock="${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
-                    local _bench_mutex="${_bench_lock}.mutex"
-                    local _bench_owner="" _bench_live=0
-                    if [[ -e "$_bench_mutex" ]] && command -v flock >/dev/null 2>&1
-                    then
-                        # swallow-ok: non-blocking flock failure means the bench mutex is actively held
-                        if ! flock -n "$_bench_mutex" -c true >/dev/null 2>&1
-                        then
-                            _bench_live=1
-                        fi
-                    elif [[ -f "$_bench_lock" ]] && command -v lsof >/dev/null 2>&1 \
-                        && lsof "$_bench_lock" >/dev/null 2>&1
-                    then
-                        _bench_live=1
-                    fi
-                    if (( _bench_live == 1 ))
-                    then
-                        # `$(<file)`'s fast path needs the substitution to be EXACTLY
-                        # `< file`.  A trailing redirection turns it into a null command
-                        # that substitutes EMPTY and exits 0, so `$(<file 2>/dev/null)
-                        # || fallback` both lost the value and never ran the fallback:
-                        # measured 2026-12-11, `/tmp/llm-bench.lock` named 304907 while
-                        # `model bench --check` printed "lock held by PID unknown".  Read
-                        # the first line and KEEP it even without a trailing newline
-                        # (read returns 1 at EOF after assigning).
-                        _bench_owner=""
-                        # swallow-ok: an unreadable body leaves the value empty, rendered as 'unknown' below
-                        IFS= read -r _bench_owner < "$_bench_lock" 2>/dev/null
-                        _bench_owner="${_bench_owner//[[:space:]]/}"
-                        __tac_info "Bench" "[RUNNING — lock held by PID ${_bench_owner:-unknown}]" "$C_Warning"
-                        __model_bench_env_restore "$_bench_env_eval_set" \
-                        "$_bench_env_eval_val" "$_bench_env_only_set" \
-                        "$_bench_env_only_val"
-                        return 0
-                    elif [[ -f "$_bench_lock" ]]
-                    then
-                        __tac_info "Bench" "[STALE — lock file exists but no active holder]" "$C_Warning"
-                        __tac_info "Bench" "[Run 'model bench' to auto-clean and start]" "$C_Dim"
-                        __model_bench_env_restore "$_bench_env_eval_set" \
-                        "$_bench_env_eval_val" "$_bench_env_only_set" \
-                        "$_bench_env_only_val"
-                        return 0
-                    fi
-                    __tac_info "Bench" "[IDLE — no bench running]" "$C_Success"
-                    __model_bench_env_restore "$_bench_env_eval_set" \
-                        "$_bench_env_eval_val" "$_bench_env_only_set" \
-                        "$_bench_env_only_val"
-                    return 0
-                    ;;
-                *) ;;
             esac
             __model_partition_rows "$@"
             if (( ${#_PART_BASALT[@]} > 0 ))

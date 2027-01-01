@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 44
+# Module Version: 45
+#   v45 (2027-01-01): a bench records WHAT it is beside the lock.  The lock held a bare
+#     PID, so a live speed-only run and a stale marker were indistinguishable on disk; on
+#     2026-12-31 a live bench was killed on exactly that ambiguity.  __model_bench now
+#     writes `<lock>.run` (pid, started, mode, rows) after acquiring the lock, prints it on
+#     the "already active" refusal, and removes it with the lock; `model bench --status`
+#     reads it.  __bench_lock_is_live is the one liveness predicate, shared by --check,
+#     --status and the refusal.
 #   v44 (2026-12-31): the bench says what it is and what it skipped.  Rows print as
 #     `[4/11] row 7: name` (position AND registry id, which had drifted apart and read as a
 #     numbering bug); the banner names Capability Eval ON/OFF and a Launch Gate line with
@@ -682,6 +689,109 @@ function __bench_eval_enabled() {
     esac
 }
 
+# __bench_lock_is_live <lock-file> — return 0 when a bench actually holds the lock, 1 when
+# a leftover marker is not held.  ONE implementation, because `model bench --check`,
+# `model bench --status` and the launch refusal must never disagree about whether a run is
+# live: a reader that says "idle" beside a holder that says "busy" is how a live bench got
+# killed on 2026-12-31.
+function __bench_lock_is_live() {
+    local _lock="$1" _mutex="${1}.mutex"
+    if [[ -e "$_mutex" ]] && command -v flock >/dev/null 2>&1
+    then
+        # swallow-ok: a REFUSED non-blocking flock is the positive signal; it writes nothing
+        if ! flock -n "$_mutex" -c true >/dev/null 2>&1
+        then
+            return 0
+        fi
+        return 1
+    fi
+    if [[ -f "$_lock" ]] && command -v lsof >/dev/null 2>&1 \
+        && lsof "$_lock" >/dev/null 2>&1
+    then
+        return 0
+    fi
+    return 1
+}
+
+# __bench_write_run_record <path> <mode> [selector ...] — record WHAT is running beside the
+# lock.  The lock file carries a PID and nothing else, so a live speed-only run and a stale
+# marker were indistinguishable on disk; on 2026-12-31 that ambiguity cost a live bench a
+# SIGKILL.  Best-effort by design: a cosmetic /tmp note must never stop a measurement, so a
+# failure returns 1 and the caller logs it rather than refusing to bench.
+function __bench_write_run_record() {
+    local _path="$1" _mode="${2:-unknown}" _wr_rows="all rows" _tmp="${1}.tmp.$$"
+    local -a _sel=("${@:3}")
+    if (( ${#_sel[@]} > 0 ))
+    then
+        _wr_rows="${_sel[*]}"
+    fi
+    local _rec
+    _rec="$(printf 'pid=%s\nstarted=%s\nmode=%s\nrows=%s' \
+        "$$" "$(date +%s)" "$_mode" "$_wr_rows")"
+    # swallow-ok: an unwritable /tmp record is reported by the caller, never fatal
+    if ! printf '%s\n' "$_rec" > "$_tmp" 2>/dev/null; then
+        rm -f "$_tmp"
+        return 1
+    fi
+    # No redirection here on purpose: a missing atomic helper falls through to mv below,
+    # and mv's failure is the one the caller reports.
+    if declare -F __llm_atomic_replace_file >/dev/null
+    then
+        __llm_atomic_replace_file "$_tmp" "$_path" && return 0
+        rm -f "$_tmp"
+        return 1
+    fi
+    if ! mv -f "$_tmp" "$_path"
+    then
+        rm -f "$_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# __bench_run_record_field <path> <key> — print one field (pid, started, mode, rows) of a
+# run record.  Returns 1 when the record or the key is absent, so a caller can say "not
+# recorded" instead of inventing a mode for a holder it cannot describe.
+function __bench_run_record_field() {
+    local _path="$1" _want="$2" _line=""
+    [[ -r "$_path" ]] || return 1
+    while IFS= read -r _line
+    do
+        if [[ "$_line" == "${_want}="* ]]
+        then
+            printf '%s\n' "${_line#*=}"
+            return 0
+        fi
+    done < "$_path"
+    return 1
+}
+
+# __bench_run_record_report <path> — print a run record as the operator-facing lines that
+# `model bench --status` and the "already active" refusal both show: owner PID, age and
+# start, mode, rows.  Silence with rc 1 when there is no record: the caller then states
+# only what it can prove (that the lock is held) and claims nothing more.
+function __bench_run_record_report() {
+    local _path="$1" _pid="" _started="" _mode="" _rep_rows="" _age=""
+    _pid=$(__bench_run_record_field "$_path" pid) || _pid=""
+    (( ${#_pid} > 0 )) || return 1
+    _started=$(__bench_run_record_field "$_path" started) || _started=""
+    _mode=$(__bench_run_record_field "$_path" mode) || _mode=""
+    _rep_rows=$(__bench_run_record_field "$_path" rows) || _rep_rows=""
+    if [[ "$_started" =~ ^[0-9]+$ ]]
+    then
+        local _elapsed=$(( $(date +%s) - _started ))
+        (( _elapsed < 0 )) && _elapsed=0
+        _age="$(printf '%dm%02ds' $(( _elapsed / 60 )) $(( _elapsed % 60 )))"
+        _started="$(date -d "@${_started}" '+%H:%M %Z')"
+    else
+        _started=""
+    fi
+    __tac_info "Bench" "owner PID ${_pid}${_started:+ started ${_started}}${_age:+ ${_age} ago}" \
+        "$C_Text"
+    __tac_info "Bench" "mode ${_mode:-unknown} · rows ${_rep_rows:-unknown}" "$C_Text"
+    return 0
+}
+
 # __bench_eval_python — the .venv interpreter the eval tools run under (AGENTS §2).
 function __bench_eval_python() {
     if [[ -n "${TAC_PYTHON:-}" && -x "${TAC_PYTHON}" ]]
@@ -695,6 +805,102 @@ function __bench_eval_python() {
         return 0
     fi
     printf 'python3\n'
+}
+
+# __bench_acquire_singleton <lock-file> <pid-file> <lock-fd-name> <heavy-fd-name> — the bench's
+# singleton guard: flock the never-unlinked mutex, write the PID marker and the run
+# record, and leave the acquired fd in the caller's named local.  Lifted out of
+# __model_bench on 2027-01-01 (the run record pushed that function past the 100-line
+# ratchet, §18.3 10.4); the guard is a self-contained step and reads better as one.
+# Returns 1 when another bench holds the lock — after printing who holds it.
+function __bench_acquire_singleton() {
+    local bench_lock_file="$1" bench_pid_file="$2"
+    local -n _bsg_fd="$3"
+    local -n _bsg_heavy_fd="$4"
+    local -a bench_selectors=("${@:5}")
+    local bench_mutex="${bench_lock_file}.mutex"
+    local bench_lock_wait_seconds="${LLM_BENCH_LOCK_WAIT_SECONDS:-5}"
+    local _bench_eval_only=0
+    case "${LLM_BENCH_EVAL_ONLY:-0}" in
+        1|true|yes|on) _bench_eval_only=1 ;;
+        *) : ;;
+    esac
+    # ---------------------------------------------------------------------------
+    # Singleton guard: PID file + flock with stale-process detection.
+    # Prevents duplicate bench runs and cleans up after killed processes.
+    # ---------------------------------------------------------------------------
+    # The MUTEX is a separate, never-unlinked file: flock's guarantee is attached
+    # to the inode, so removing the file on release lets a waiter keep the old
+    # inode while a third process locks a fresh one — two benches at once.  The
+    # $bench_lock_file stays what every existing probe reads: a PID MARKER that
+    # exists only while the mutex is held.
+
+    # Clean up any orphaned locks, keepers, and processes from prior runs
+    # before attempting to acquire the bench lock.
+    __tac_cleanup_stale_locks
+
+    # Box-wide heavy-job serialisation: class measure, serve-then-main,
+    # the same locks and order as bin/heavy-job --class measure.
+    _bsg_heavy_fd=""
+    local _bench_acquired_heavy=0 _bench_heavy_rc=0
+    __bench_heavy_lock_acquire _bsg_heavy_fd "${bench_selectors[@]}" || _bench_heavy_rc=$?
+    if (( _bench_heavy_rc != 0 ))
+    then
+        return "$_bench_heavy_rc"
+    fi
+
+    # THE FD GOES TO THE CALLER (2027-01-01).  The lock lives as long as the open fd, so
+    # a helper-local fd would drop the flock the moment this function returned — measured:
+    # the first run left the mutex unlocked and the second run's flock succeeded instead
+    # of refusing.  _bsg_fd is a nameref, so the exec below opens the CALLER's variable.
+    _bsg_fd=""
+    if command -v flock >/dev/null 2>&1
+    then
+        if ! exec {_bsg_fd}>"$bench_mutex"
+        then
+            __tac_info "Bench" "[Unable to open lock file: $bench_mutex]" "$C_Error"
+            __bench_heavy_lock_release
+            return 1
+        fi
+        if ! flock -w "$bench_lock_wait_seconds" "$_bsg_fd"
+        then
+            __tac_info "Bench" "[Another bench run is already active (lock: $bench_lock_file)]" "$C_Error"
+            # Name the holder, not just the lock path: the operator's next decision is
+            # whether to wait or to kill, and killing a benchmark of unknown mode is how
+            # a live speed-only run was destroyed on 2026-12-31.
+            if ! __bench_run_record_report "${bench_lock_file}.run"
+            then
+                __tac_info "Bench" "[No run record — an older holder, or one killed mid-write]" "$C_Dim"
+            fi
+            exec {_bsg_fd}>&-
+            __bench_heavy_lock_release
+            return 1
+        fi
+        # Write our PID to the lock (cooperative PID tracking)
+        echo "$$" > "$bench_lock_file"
+    fi
+
+    # Write PID file for stale detection
+    echo "$$" > "$bench_pid_file"
+
+    # Record WHAT this run is (mode + selectors), not just its PID, so `model bench
+    # --status` can answer "whose run, doing what" before anyone reaches for a signal.
+    local _bench_run_mode="speed-only"
+    if (( _bench_eval_only == 1 ))
+    then
+        _bench_run_mode="eval-only"
+    elif __bench_eval_enabled
+    then
+        _bench_run_mode="speed+eval"
+    fi
+    if ! __bench_write_run_record "${bench_lock_file}.run" "$_bench_run_mode" \
+        "${bench_selectors[@]}"
+    then
+        __tac_info "Bench" \
+            "[Run record not written: ${bench_lock_file}.run — --status will show PID only]" \
+            "$C_Warning"
+    fi
+    return 0
 }
 
 # __model_bench — bench the selected registry rows one at a time, restoring traps after each.
@@ -832,60 +1038,21 @@ function __model_bench() {
         fi
     fi
 
-    # ---------------------------------------------------------------------------
-    # Singleton guard: PID file + flock with stale-process detection.
-    # Prevents duplicate bench runs and cleans up after killed processes.
-    # ---------------------------------------------------------------------------
-    local bench_pid_file="${LLM_BENCH_PID_FILE:-/tmp/llm-bench.pid}"
     local bench_lock_file="${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
-    # The MUTEX is a separate, never-unlinked file: flock's guarantee is attached
-    # to the inode, so removing the file on release lets a waiter keep the old
-    # inode while a third process locks a fresh one — two benches at once.  The
-    # $bench_lock_file stays what every existing probe reads: a PID MARKER that
-    # exists only while the mutex is held.
-    local bench_mutex="${bench_lock_file}.mutex"
-    local bench_lock_wait_seconds="${LLM_BENCH_LOCK_WAIT_SECONDS:-5}"
+    local bench_pid_file="${LLM_BENCH_PID_FILE:-/tmp/llm-bench.pid}"
     # The timer suspended for the duration of a bench.  Overridable so a test CAN point it
     # at a name that cannot exist: this bench used to stop and start the REAL user service,
     # and a test run (measured 2026-09-18 14:17:53, journalctl -u llama-watchdog.timer) that
-    # starts the scheduler mid-run can disturb a foreign GPU owner's run.
+    # starts the scheduler mid-run can disturb a foreign GPU owner's run.  Declared HERE,
+    # not in the guard helper: __bench_watchdog_hold, __bench_cleanup and the tail restore
+    # all read it, and a helper-local copy left them with an empty unit name (measured
+    # 2027-01-01, `systemctl --user stop` with no argument).
     local bench_watchdog_timer="${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}"
-
-    # Clean up any orphaned locks, keepers, and processes from prior runs
-    # before attempting to acquire the bench lock.
-    __tac_cleanup_stale_locks
-
-    # Box-wide heavy-job serialisation: class measure, serve-then-main,
-    # the same locks and order as bin/heavy-job --class measure.
-    local _bench_heavy_fd="" _bench_acquired_heavy=0 _bench_heavy_rc=0
-    __bench_heavy_lock_acquire _bench_heavy_fd "${bench_selectors[@]}" || _bench_heavy_rc=$?
-    if (( _bench_heavy_rc != 0 ))
-    then
-        return "$_bench_heavy_rc"
-    fi
-
     local bench_lock_fd=""
-    if command -v flock >/dev/null 2>&1
-    then
-        if ! exec {bench_lock_fd}>"$bench_mutex"
-        then
-            __tac_info "Bench" "[Unable to open lock file: $bench_mutex]" "$C_Error"
-            __bench_heavy_lock_release
-            return 1
-        fi
-        if ! flock -w "$bench_lock_wait_seconds" "$bench_lock_fd"
-        then
-            __tac_info "Bench" "[Another bench run is already active (lock: $bench_lock_file)]" "$C_Error"
-            exec {bench_lock_fd}>&-
-            __bench_heavy_lock_release
-            return 1
-        fi
-        # Write our PID to the lock (cooperative PID tracking)
-        echo "$$" > "$bench_lock_file"
-    fi
+    local _bench_heavy_fd=""
+    __bench_acquire_singleton "$bench_lock_file" "$bench_pid_file" bench_lock_fd \
+        _bench_heavy_fd "${bench_selectors[@]}" || return 1
 
-    # Write PID file for stale detection
-    echo "$$" > "$bench_pid_file"
 
     # ---------------------------------------------------------------------------
     # Cleanup trap: kill orphan processes and remove guard files on exit.
@@ -1038,7 +1205,7 @@ function __model_bench() {
             # swallow-ok: closing the bench lock fd; closing it twice is harmless
             { exec {bench_lock_fd}>&-; } 2>/dev/null || true
         fi
-        rm -f "$bench_lock_file"
+        rm -f "$bench_lock_file" "${bench_lock_file}.run"
         __bench_heavy_lock_release
         # The capability-eval hand-off to the row runner is per-attempt state;
         # do not leave it exported for whatever runs in this shell next.  The
@@ -2818,7 +2985,7 @@ PYEOF
         # swallow-ok: releasing the bench lock; releasing it twice is harmless
         flock -u "$bench_lock_fd" 2>/dev/null || true
         exec {bench_lock_fd}>&-
-        rm -f "$bench_lock_file" "$bench_pid_file"
+        rm -f "$bench_lock_file" "${bench_lock_file}.run" "$bench_pid_file"
     fi
     __bench_heavy_lock_release
     __bench_restore_traps

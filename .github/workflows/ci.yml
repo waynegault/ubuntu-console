@@ -618,6 +618,8 @@ jobs:
                tests/unit/118-mem-guard.bats \
                tests/unit/119-honest-clock-policy.bats \
                tests/unit/120-fermion-lane.bats \
+               tests/unit/121-bench-compare.bats \
+               tests/unit/122-bench-status.bats \
             2>&1 | tee "$RUNNER_TEMP/unit-tests.tap"
 
       - name: Upload the unit suite's output
