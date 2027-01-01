@@ -160,3 +160,28 @@ def test_filler_unique_per_rep_and_cache_hit_unmeasured():
             },
             depth=8192,
         )
+
+
+def test_probe_endpoint_warmup_discarded():
+    calls = []
+
+    def send(path, payload):
+        calls.append(payload["max_tokens"])
+        cold = len(calls) == 1
+        words = len(payload["messages"][0]["content"].split())
+        return {
+            "timings": {
+                "cache_n": 0,
+                "prompt_n": words + 8,
+                "prompt_per_second": 1200.0 if cold else 2800.0,
+                "predicted_n": payload["max_tokens"],
+                "predicted_ms": 1300.0,
+                "predicted_per_second": 60.0 if cold else 130.0,
+            }
+        }
+
+    records = probe_endpoint(depths=(0,), reps=3, transport=send, warmup=True)
+    assert calls == [16, 256, 256, 256]
+    by_test = {r.test: r for r in records}
+    assert by_test["pp"].mean_tps == 2800.0 and by_test["pp"].stddev_tps == 0.0
+    assert by_test["tg"].mean_tps == 130.0 and by_test["tg"].stddev_tps == 0.0

@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 266
+# Module Version: 267
+#   v267 (2027-01-01): default FERMION_PORT to 18096 across __model_fermion_*
+#     helpers so interactive shells that have not re-sourced host-profile never
+#     pass an empty --port to bin/fermion-lane.sh --clear-stale.
 #   v266 (2027-01-01): bare `model bench` now also auto-autotunes untuned or
 #     indicative Basalt/Fermion rows (and evals any missing eval artefacts when
 #     eval is on), and explicit `model bench <fermion-row>` dispatches
@@ -1890,7 +1893,8 @@ function __model_fermion_lane_pid() {
 
 # __model_fermion_health_ok — true when FERMION_PORT /health answers HTTP 200.
 function __model_fermion_health_ok() {
-    local _code="" _furl="http://127.0.0.1:${FERMION_PORT}/health"
+    local _fport="${FERMION_PORT:-18096}" # box-literal-ok: lane default
+    local _code="" _furl="http://127.0.0.1:${_fport}/health"
     # swallow-ok: unreachable health endpoint during startup is the not-ready answer
     _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$_furl" 2>/dev/null || true)
     [[ "$_code" == "200" ]]
@@ -1921,7 +1925,8 @@ function __model_fermion_stop_lane() {
     fi
     if [[ -x "$_lane" ]]
     then
-        "$_lane" --clear-stale --port "${FERMION_PORT}" >/dev/null || return 1
+        local _fport="${FERMION_PORT:-18096}" # box-literal-ok: lane default
+        "$_lane" --clear-stale --port "$_fport" >/dev/null || return 1
     fi
     return 0
 }
@@ -1947,7 +1952,7 @@ function __model_use_fermion() {
     __model_fermion_validate "$file" || return 1
     local _ctx="${ctx:-32768}"
     [[ "$_ctx" =~ ^[0-9]+$ ]] && (( _ctx > 0 )) || _ctx=32768
-    local _port="${FERMION_PORT}"
+    local _port="${FERMION_PORT:-18096}" # box-literal-ok: lane default
     local _active_now=""
     [[ -f "$ACTIVE_LLM_FILE" ]] && _active_now=$(< "$ACTIVE_LLM_FILE")
     if [[ "$_active_now" == "$file" && -n "$(__model_fermion_lane_pid)" ]] \
@@ -2039,7 +2044,7 @@ function __model_status_fermion() {
     then
         IFS='|' read -r _f_num _f_name _f_file _f_size _f_rest <<< "$_f_entry"
     fi
-    local _f_online=0 _f_port="${FERMION_PORT}"
+    local _f_online=0 _f_port="${FERMION_PORT:-18096}" # box-literal-ok: lane default
     __model_fermion_health_ok && _f_online=1
     if [[ "$output_mode" == "json" ]]
     then
@@ -8592,7 +8597,8 @@ function __model_info() {
         __tac_info "pack_sha256" "${pack_sha256:-not recorded — model scan --hash-basalt records it}" "$C_Text"
     elif __model_is_fermion_row "$backend" "$file"
     then
-        __tac_info "engine" "fermion (bin/fermion-lane.sh, port ${FERMION_PORT})" "$C_Text"
+        local _info_fport="${FERMION_PORT:-18096}" # box-literal-ok: lane default
+        __tac_info "engine" "fermion (bin/fermion-lane.sh, port ${_info_fport})" "$C_Text"
     elif [[ "$_info_engine" == "comfyui" ]]
     then
         __tac_info "engine" \

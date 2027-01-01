@@ -49,7 +49,7 @@ from tools.autotune.telemetry import ProbeTelemetry
 #: one the engine itself flags experimental (k8v5).
 BASALT_KV_CANDIDATES: tuple[str, ...] = ("int8", "fp16", "nvfp4", "k8v4")
 BASALT_ENGINE_BUILD = "basalt-0.8.0"
-PROBE_GEN_TOKENS = 128
+PROBE_GEN_TOKENS = 256
 PROBE_PROMPT_TOKENS = 512
 
 Transport = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
@@ -97,7 +97,7 @@ _FILLER_WORDS = (
 def _filler_prompt(depth: int, seed: str) -> str:
     words = depth + PROBE_PROMPT_TOKENS
     rng = random.Random(seed)
-    return " ".join(rng.choices(_FILLER_WORDS, k=words)) + "\nReply with one short sentence."
+    return " ".join(rng.choices(_FILLER_WORDS, k=words)) + "\nExplain the key concepts in detail."
 
 
 def parse_timings(body: Mapping[str, Any], *, depth: int) -> tuple[float, float, int, int]:
@@ -204,6 +204,7 @@ def probe_endpoint(
     transport: Transport | None = None,
     timeout_s: float = 120.0,
     engine: str = "basalt",
+    warmup: bool | None = None,
 ) -> list[DepthProbeRecord]:
     """pp/tg records per depth from the serving endpoint, reps each."""
     if reps < 1:
@@ -213,6 +214,18 @@ def probe_endpoint(
     # candidate's or rep's cached blocks on the same engine.
     seed_base = secrets.token_hex(8)
     engine_build = BASALT_ENGINE_BUILD if engine == "basalt" else engine
+    do_warmup = (transport is None) if warmup is None else warmup
+    if do_warmup:
+        warm_payload = {
+            "messages": [{"role": "user", "content": _filler_prompt(0, f"{seed_base}-warmup")}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "stream": False,
+        }
+        if engine == "fermion" and transport is None:
+            _stream_openai_timings(base_url, warm_payload, depth=0, timeout_s=timeout_s)
+        else:
+            send("/v1/chat/completions", warm_payload)
     records: list[DepthProbeRecord] = []
     for depth in depths:
         pp: list[float] = []

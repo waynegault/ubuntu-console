@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # --- Module: 11a-llm-registry ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 40
+# Module Version: 41
+#   v41 (2027-01-01): default FERMION_PORT to 18096 in __llm_fermion_lane_loaded
+#     so shells without FERMION_PORT exported never probe http://127.0.0.1:/health.
 #   v40 (2026-12-29): __llm_loaded_file recognizes an active Fermion (.weights)
 #     lane via __llm_fermion_lane_loaded on FERMION_PORT (18096).
 #   v39 (2026-12-29): sync_state is a no-op when normalised output is
@@ -614,7 +616,8 @@ function __llm_fermion_lane_loaded() {
     local _active=""
     _active=$(< "$ACTIVE_LLM_FILE")
     [[ "${_active,,}" == *.weights ]] || return 1
-    local _code="" _furl="http://127.0.0.1:${FERMION_PORT}/health"
+    local _fport="${FERMION_PORT:-18096}" # box-literal-ok: lane default
+    local _code="" _furl="http://127.0.0.1:${_fport}/health"
     # swallow-ok: unreachable FERMION_PORT within a second means not serving
     _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "$_furl" 2>/dev/null || true)
     [[ "$_code" == "200" ]]

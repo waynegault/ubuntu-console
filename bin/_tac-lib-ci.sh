@@ -6,7 +6,10 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 28
+# Module Version: 29
+#   v29 (2027-01-01): _tac_ci_gh falls back to _TAC_CLEANROOM_REPO/REPO when
+#     invoked outside a git worktree (e.g. from ~), so `gh run list`/`cancel`
+#     can name and cancel remote runs instead of always falling back to local.
 #   v28 (2026-12-29): _tac_ci_wait_idle names the busy runner/run id at wait
 #     entry and on 60s heartbeats so the operator can see what is blocking.
 #   v27 (2026-12-28): every gh call the gate makes is BOUNDED (_tac_ci_gh,
@@ -482,7 +485,25 @@ _tac_ci_gh() {
     shift
     local _t="${TAC_CI_GH_TIMEOUT_S:-30}"
     [[ "$_t" =~ ^[0-9]+$ ]] && (( _t > 0 )) || _t=30
-    if command -v timeout >/dev/null 2>&1
+    local _cwd=""
+    # swallow-ok: outside a git worktree (e.g. invoked from ~) we fall back to repo root
+    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1
+    then
+        local _cand="${_TAC_CLEANROOM_REPO:-${REPO:-${TAC_REPO_ROOT:-}}}"
+        [[ -n "$_cand" && -d "$_cand/.git" ]] && _cwd="$_cand"
+    fi
+    if [[ -n "$_cwd" ]]
+    then
+        (
+            cd "$_cwd" || exit 1
+            if command -v timeout >/dev/null 2>&1
+            then
+                timeout -k 5 "$_t" "$_gh" "$@"
+            else
+                "$_gh" "$@"
+            fi
+        )
+    elif command -v timeout >/dev/null 2>&1
     then
         timeout -k 5 "$_t" "$_gh" "$@"
     else
