@@ -249,3 +249,64 @@ PY
     [ "$status" -eq 0 ] || { echo "eval rc=$status: $output"; return 1; }
     grep -qx 'fermion-eval 15' "$CALLS"
 }
+
+@test "model bench auto-autotunes untuned Fermion and indicative Basalt rows and evals missing evals" {
+    export HOME="$STUB_DIR/home"; mkdir -p "$HOME"
+    source "$REPO_ROOT/scripts/01-constants.sh"
+    source "$REPO_ROOT/scripts/11a-llm-registry.sh"
+    source "$REPO_ROOT/scripts/03-design-tokens.sh"
+    source "$REPO_ROOT/scripts/05-ui-engine.sh"
+    source "$REPO_ROOT/scripts/_startup-env.sh"
+    source "$REPO_ROOT/scripts/prompt-sets.sh"
+    source "$REPO_ROOT/scripts/11c-llm-server.sh"
+    source "$REPO_ROOT/scripts/11d-llm-gpu.sh"
+    source "$REPO_ROOT/scripts/11b-llm-autotune.sh"
+    source "$REPO_ROOT/scripts/11e-llm-model.sh"
+    export LLM_REGISTRY="$STUB_DIR/models.conf"
+    export LLAMA_MODEL_DIR="$STUB_DIR/active"; mkdir -p "$LLAMA_MODEL_DIR"
+    export LLM_STATE_DIR="$STUB_DIR/state"; mkdir -p "$LLM_STATE_DIR/evals/latest"
+    export ACTIVE_LLM_FILE="$STUB_DIR/active_llm"
+    export CALLS="$STUB_DIR/calls"; : > "$CALLS"
+    # Row 14: indicative Basalt (already has eval artefact -> re-autotune only).
+    # Row 15: untuned Fermion (no eval artefact -> autotune + eval).
+    touch "$LLM_STATE_DIR/evals/latest/pack.basalt.outcomes.json"
+    printf '%s\n' "$LLM_REGISTRY_HEADER" > "$LLM_REGISTRY"
+    python3 - "$LLM_REGISTRY" <<'PY'
+import sys
+rows = [
+    (14, "Qwen4-Basalt", "pack.basalt", "32.0G", "basalt/k8v4/k8v4", "basalt",
+     "32768", "32768", "basalt", "yes", "indicative"),
+    (15, "Neutrino-2", "Neutrino-2/neutrino-2-server.weights", "4.5G",
+     "fermion/auto/auto", "neutrino2", "131072", "32768", "fermion", "no", ""),
+]
+with open(sys.argv[1], "a") as fh:
+    for num, name, f, size, quant, arch, gguf_ctx, ctx, backend, tuned, ms in rows:
+        fields = [""] * 53
+        fields[0] = str(num); fields[1] = name; fields[2] = f
+        fields[3] = size; fields[4] = quant; fields[5] = arch
+        fields[6] = "999"; fields[7] = gguf_ctx; fields[8] = ctx
+        fields[12] = "1"; fields[14] = backend; fields[15] = "auto"
+        fields[16] = "on"; fields[17] = "0"; fields[18] = tuned
+        fields[19] = "no"; fields[20] = "no"; fields[44] = ms
+        fh.write("|".join(fields) + "\n")
+PY
+    __model_bench() { printf 'gguf-bench %s\n' "$*" >> "$CALLS"; return 0; }
+    __model_basalt_autotune() { printf 'basalt-autotune %s kv=%s\n' "$1" "${2:-}" >> "$CALLS"; return 0; }
+    __model_basalt_eval() { printf 'basalt-eval %s\n' "$1" >> "$CALLS"; return 0; }
+    __model_fermion_autotune() { printf 'fermion-autotune %s kv=%s\n' "$1" "${2:-}" >> "$CALLS"; return 0; }
+    __model_fermion_eval() { printf 'fermion-eval %s\n' "$1" >> "$CALLS"; return 0; }
+    # Bare `model bench`: runs GGUF, re-autotunes indicative Basalt #14 (skips eval),
+    # autotunes + evals untuned Fermion #15.
+    run model bench
+    [ "$status" -eq 0 ] || { echo "bare bench rc=$status: $output"; return 1; }
+    grep -qx 'gguf-bench ' "$CALLS"
+    grep -qx 'basalt-autotune 14 kv=k8v4' "$CALLS"
+    ! grep -qx 'basalt-eval 14' "$CALLS"
+    grep -qx 'fermion-autotune 15 kv=' "$CALLS"
+    grep -qx 'fermion-eval 15' "$CALLS"
+    # Explicit `model bench 15`: dispatches __model_fermion_autotune 15.
+    : > "$CALLS"
+    run model bench 15
+    [ "$status" -eq 0 ] || { echo "bench 15 rc=$status: $output"; return 1; }
+    grep -qx 'fermion-autotune 15 kv=auto' "$CALLS"
+}

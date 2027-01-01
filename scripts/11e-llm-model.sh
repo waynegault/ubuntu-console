@@ -1,7 +1,11 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 265
+# Module Version: 266
+#   v266 (2027-01-01): bare `model bench` now also auto-autotunes untuned or
+#     indicative Basalt/Fermion rows (and evals any missing eval artefacts when
+#     eval is on), and explicit `model bench <fermion-row>` dispatches
+#     __model_fermion_autotune (mirroring Basalt).
 #   v265 (2027-01-01): wire Fermion (.weights) autotune and eval:
 #     __model_fermion_autotune sweeps KV modes via bin/fermion-lane.sh --autotune
 #     and writes winning kv/tps/verdict to models.conf; __model_fermion_eval
@@ -3688,6 +3692,58 @@ function __model_fermion_eval() {
     __tac_info "Fermion" \
         "[eval #${_num} ${_name}: ${_status:-done} (${_reason:-ok})${_contract_note:+; $_contract_note}]" \
         "$C_Success"
+    return "$_rc"
+}
+
+# __model_bench_untuned_alt_rows — run autotune for untuned/indicative Basalt
+# and Fermion rows (and eval for any missing eval artefacts) at the end of a
+# bare `model bench` so non-GGUF rows are not silently left untuned/indicative.
+function __model_bench_untuned_alt_rows() {
+    [[ -n "${LLM_REGISTRY:-}" && -f "$LLM_REGISTRY" ]] || return 0
+    local _rc=0 _state="${LLM_STATE_DIR:-$HOME/.llm}"
+    local _num _file _be _tuned _ms _alt_rc _safe _kv
+    while IFS='|' read -r _num _file _be _tuned _ms
+    do
+        [[ -n "$_num" && -n "$_file" ]] || continue
+        _safe="${_file//[^A-Za-z0-9._-]/_}"
+        if [[ "$_be" == "basalt" || "${_file,,}" == *.basalt ]]
+        then
+            if [[ "$_tuned" != "yes" || "$_ms" == "indicative" ]]
+            then
+                _alt_rc=0
+                _kv=""
+                [[ "$_tuned" == "yes" ]] && _kv="$(__model_basalt_row_kv "$_file")"
+                __model_basalt_autotune "$_num" "$_kv" || _alt_rc=$?
+                _rc=$(__model_aggregate_rc "$_rc" "$_alt_rc")
+            fi
+            if [[ "${LLM_BENCH_EVAL:-1}" != "0" ]] \
+                && [[ ! -f "$_state/evals/latest/${_safe}.outcomes.json" ]]
+            then
+                _alt_rc=0
+                __model_basalt_eval "$_num" || _alt_rc=$?
+                _rc=$(__model_aggregate_rc "$_rc" "$_alt_rc")
+            fi
+        elif [[ "$_be" == "fermion" || "${_file,,}" == *.weights ]]
+        then
+            if [[ "$_tuned" != "yes" || "$_ms" == "indicative" ]]
+            then
+                _alt_rc=0
+                _kv=""
+                [[ "$_tuned" == "yes" ]] && _kv="$(__model_fermion_row_kv "$_file")"
+                __model_fermion_autotune "$_num" "$_kv" || _alt_rc=$?
+                _rc=$(__model_aggregate_rc "$_rc" "$_alt_rc")
+            fi
+            if [[ "${LLM_BENCH_EVAL:-1}" != "0" ]] \
+                && [[ ! -f "$_state/evals/latest/${_safe}.outcomes.json" ]]
+            then
+                _alt_rc=0
+                __model_fermion_eval "$_num" || _alt_rc=$?
+                _rc=$(__model_aggregate_rc "$_rc" "$_alt_rc")
+            fi
+        fi
+    done < <(awk -F'|' '$1 ~ /^[0-9]+$/ && ($15 == "basalt" || $15 == "fermion" \
+        || tolower($3) ~ /\.(basalt|weights)$/) {print $1 "|" $3 "|" $15 "|" $19 "|" $45}' \
+        "$LLM_REGISTRY")
     return "$_rc"
 }
 
@@ -10360,7 +10416,7 @@ function model() {
                     ;;
             esac
             __model_partition_rows "$@"
-            if (( ${#_PART_BASALT[@]} > 0 ))
+            if (( ${#_PART_BASALT[@]} > 0 || ${#_PART_FERMION[@]} > 0 ))
             then
                 if [[ "${LLM_BENCH_EVAL_ONLY:-}" == "1" ]]
                 then
@@ -10373,7 +10429,7 @@ function model() {
                         "$_bench_env_only_val"
                     return "$_bench_arm_rc"
                 fi
-                local _bench_rc=0 _brow _bfile _b_rc=0
+                local _bench_rc=0 _brow _bfile _b_rc=0 _frow _ffile _f_rc=0
                 if (( ${#_PART_OTHER[@]} > 0 ))
                 then
                     __model_bench "${_PART_OTHER[@]}" || _bench_rc=$?
@@ -10386,13 +10442,21 @@ function model() {
                         || _b_rc=$?
                     _bench_rc=$(__model_aggregate_rc "$_bench_rc" "$_b_rc")
                 done
+                for _frow in "${_PART_FERMION[@]}"
+                do
+                    _ffile=$(awk -F'|' -v n="$_frow" '$1 == n {print $3; exit}' "$LLM_REGISTRY")
+                    _f_rc=0
+                    __model_fermion_autotune "$_frow" "$(__model_fermion_row_kv "$_ffile")" \
+                        || _f_rc=$?
+                    _bench_rc=$(__model_aggregate_rc "$_bench_rc" "$_f_rc")
+                done
             __model_bench_env_restore "$_bench_env_eval_set" "$_bench_env_eval_val" \
                 "$_bench_env_only_set" "$_bench_env_only_val"
                 return "$_bench_rc"
             fi
             if [[ "${LLM_BENCH_EVAL_ONLY:-}" == "1" ]] && (( $# == 0 ))
             then
-                # No selectors = every row, Basalt packs included.
+                # No selectors = every row, Basalt/Fermion packs included.
                 __model_eval_rows
                 _bench_arm_rc=$?
             __model_bench_env_restore "$_bench_env_eval_set" "$_bench_env_eval_val" \
@@ -10401,6 +10465,12 @@ function model() {
             fi
             __model_bench "$@"
             _bench_arm_rc=$?
+            if (( $# == 0 && _bench_arm_rc != 3 && _bench_arm_rc != 4 && _bench_arm_rc != 7 ))
+            then
+                local _alt_bench_rc=0
+                __model_bench_untuned_alt_rows || _alt_bench_rc=$?
+                _bench_arm_rc=$(__model_aggregate_rc "$_bench_arm_rc" "$_alt_bench_rc")
+            fi
             __model_bench_env_restore "$_bench_env_eval_set" "$_bench_env_eval_val" \
                 "$_bench_env_only_set" "$_bench_env_only_val"
             return "$_bench_arm_rc"
