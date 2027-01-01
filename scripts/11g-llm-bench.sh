@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 45
+# Module Version: 46
+#   v46 (2027-01-01): propagate singleton rc (3=lock busy, 4=policy); cleanup rm lock+pid together.
 #   v45 (2027-01-01): a bench records WHAT it is beside the lock.  The lock held a bare
 #     PID, so a live speed-only run and a stale marker were indistinguishable on disk; on
 #     2026-12-31 a live bench was killed on exactly that ambiguity.  __model_bench now
@@ -1050,8 +1051,10 @@ function __model_bench() {
     local bench_watchdog_timer="${LLM_BENCH_WATCHDOG_TIMER:-llama-watchdog.timer}"
     local bench_lock_fd=""
     local _bench_heavy_fd=""
+    local _bench_singleton_rc=0
     __bench_acquire_singleton "$bench_lock_file" "$bench_pid_file" bench_lock_fd \
-        _bench_heavy_fd "${bench_selectors[@]}" || return 1
+        _bench_heavy_fd "${bench_selectors[@]}" || _bench_singleton_rc=$?
+    if (( _bench_singleton_rc != 0 )); then return "$_bench_singleton_rc"; fi
 
 
     # ---------------------------------------------------------------------------
@@ -1197,7 +1200,6 @@ function __model_bench() {
             _bench_watchdog_was_active=0
         fi
         # Remove guard files (unconditionally — these are /tmp files, safe to rm)
-        rm -f "$bench_pid_file"
         if [[ -n "$bench_lock_fd" ]]
         then
             # swallow-ok: releasing the bench lock; releasing it twice is harmless
@@ -1205,7 +1207,7 @@ function __model_bench() {
             # swallow-ok: closing the bench lock fd; closing it twice is harmless
             { exec {bench_lock_fd}>&-; } 2>/dev/null || true
         fi
-        rm -f "$bench_lock_file" "${bench_lock_file}.run"
+        rm -f "$bench_lock_file" "$bench_pid_file" "${bench_lock_file}.run"
         __bench_heavy_lock_release
         # The capability-eval hand-off to the row runner is per-attempt state;
         # do not leave it exported for whatever runs in this shell next.  The
