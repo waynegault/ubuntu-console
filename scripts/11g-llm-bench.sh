@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 47
+# Module Version: 48
+#   v48 (2027-01-01): raise LLM_BENCH_OUTCOMES_MAX_TOKENS default 1024 -> 4096
+#     (matching LLM_BENCH_CONTRACT_MAX_TOKENS in v36).  Measured 2027-01-01
+#     17:21 bench: Muse-Glimmer Q6_K_P and Q8_K_P scored 11/13 correct, 0
+#     incorrect, 2 invalid — both invalid cases were reasoning-truncated at
+#     1024 tokens (finish_reason=length) before printing ANSWER.
 #   v47 (2027-01-01): three bench reliability fixes from 2027-01-01 15:26 run:
 #     (1) skip duplicate __model_use restore for *.basalt / *.weights when
 #         _tac_cleanroom_restore is already restarting the systemd unit;
@@ -2142,8 +2147,8 @@ function __bench_eval_outcomes() {
     [[ "$_out_repeat" =~ ^[0-9]+$ ]] && (( _out_repeat >= 1 )) || _out_repeat=1
     local _out_timeout="${LLM_BENCH_EVAL_OUTCOMES_TIMEOUT:-$(( 2400 * _out_repeat ))}"
     [[ "$_out_timeout" =~ ^[0-9]+$ ]] || _out_timeout=$(( 2400 * _out_repeat ))
-    local _out_max_tokens="${LLM_BENCH_OUTCOMES_MAX_TOKENS:-1024}"
-    [[ "$_out_max_tokens" =~ ^[0-9]+$ ]] && (( _out_max_tokens >= 1 )) || _out_max_tokens=1024
+    local _out_max_tokens="${LLM_BENCH_OUTCOMES_MAX_TOKENS:-4096}"
+    [[ "$_out_max_tokens" =~ ^[0-9]+$ ]] && (( _out_max_tokens >= 1 )) || _out_max_tokens=4096
     local _out_rc=0
     __bench_run_with_timeout "$_out_timeout" \
         env PYTHONPATH="$TACTICAL_REPO_ROOT" "$_py" \

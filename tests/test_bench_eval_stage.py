@@ -546,6 +546,43 @@ printf 'NOTES=[%s]\\n' "$_eval_notes"
             assert f"outcomes failed (rc={fake_rc}); latest/ not updated" in res.stdout
 
 
+def test_bench_eval_outcomes_defaults_to_4096_max_tokens(tmp_path: Path) -> None:
+    """__bench_eval_outcomes defaults to 4096 tokens so reasoning models are not truncated."""
+    bench_src = REPO_ROOT / "scripts" / "11g-llm-bench.sh"
+    run_dir = tmp_path / "run"
+    eval_root = tmp_path / "evals"
+    state_dir = tmp_path / "state"
+    (eval_root / "latest").mkdir(parents=True)
+    (state_dir / "outcomes").mkdir(parents=True)
+    run_dir.mkdir(parents=True)
+    argv_log = tmp_path / "argv.log"
+    script = f"""
+eval "$(awk '/^function __bench_eval_outcomes\\(\\)/,/^}}/{{print}}' '{bench_src}')"
+TACTICAL_REPO_ROOT='{REPO_ROOT}'
+LLM_STATE_DIR='{state_dir}'
+_eval_root='{eval_root}'
+_run_dir='{run_dir}'
+_safe='model.gguf'
+_base='http://127.0.0.1:18081'
+_served='model.gguf'
+_req_timeout=30
+_py='python3'
+_log='{tmp_path / "bench.log"}'
+_eval_notes=''
+unset LLM_BENCH_OUTCOMES_MAX_TOKENS
+__bench_run_with_timeout() {{
+    shift
+    printf '%s\\n' "$*" > '{argv_log}'
+    printf '{{"summary": {{"accuracy": 1.0}}}}\\n' > "$_run_dir/$_safe.outcomes.json"
+    return 0
+}}
+__bench_eval_outcomes 0
+"""
+    res = _run(script)
+    assert res.returncode == 0, res.stderr
+    assert "--max-tokens 4096" in argv_log.read_text(encoding="utf-8")
+
+
 def test_bench_eval_contract_uses_configurable_max_tokens(tmp_path: Path) -> None:
     """__bench_eval_contract sends max_tokens 4096 by default and honours LLM_BENCH_CONTRACT_MAX_TOKENS.
 

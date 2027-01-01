@@ -30,6 +30,14 @@ class _StreamingHandler(SilentHTTPHandler):
                 {"choices": [{"delta": {"content": "answer"}}]},
                 {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 17, "completion_tokens": 4}},
             )
+        elif prompt == "reasoning-only":
+            events = (
+                {"choices": [{"delta": {"reasoning_content": "thinking step 1"}}]},
+                {"choices": [{"delta": {"reasoning_content": " thinking step 2"}}]},
+                {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 17, "completion_tokens": 256}},
+            )
+        elif prompt == "empty-stream":
+            events = ({"choices": [{"delta": {}}], "usage": {"prompt_tokens": 17, "completion_tokens": 1}},)
         elif prompt == "missing-usage":
             events = ({"choices": [{"delta": {"content": "answer"}}]},)
         else:
@@ -207,6 +215,7 @@ def test_stream_failures_are_not_converted_to_success(streaming_server):
     for prompt, message in (
         ("server-error", "inference server returned an error"),
         ("missing-usage", "omitted usage"),
+        ("empty-stream", "without any generated token"),
     ):
         workload = {
             "id": "failure",
@@ -218,6 +227,24 @@ def test_stream_failures_are_not_converted_to_success(streaming_server):
         with pytest.raises(llm_benchmark.BenchmarkError, match=message) as exc_info:
             llm_benchmark._request_stream(endpoint, workload, 2, None)
         assert prompt not in str(exc_info.value)
+
+
+def test_reasoning_only_stream_measures_ttft_and_decode(streaming_server):
+    """A reasoning model emitting only reasoning_content within max_tokens still yields TTFT and decode."""
+    endpoint = llm_benchmark._local_endpoint(streaming_server)
+    workload = {
+        "id": "reasoning-only",
+        "prompt": "reasoning-only",
+        "system": "",
+        "max_tokens": 256,
+        "temperature": 0.0,
+    }
+    sample = llm_benchmark._request_stream(endpoint, workload, 2, None)
+    assert sample["status"] == "ok"
+    assert sample["completion_tokens"] == 256
+    assert sample["ttft_ms"] > 0
+    assert sample["decode_tokens_per_second"] is not None
+    assert sample["decode_tokens_per_second"] > 0
 
 
 def test_runner_never_overwrites_artifact_without_force(tmp_path, capsys):

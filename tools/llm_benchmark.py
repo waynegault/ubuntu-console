@@ -432,8 +432,8 @@ def _request_stream(
         raise BenchmarkError(f"local inference request failed: {exc}") from exc
     end = time.perf_counter()
 
-    if first_token is None:
-        raise BenchmarkError("stream ended without a content token")
+    if first_token is None and first_generated is None:
+        raise BenchmarkError("stream ended without any generated token")
     if usage is None:
         raise BenchmarkError("stream omitted usage; completion token count is required")
     prompt_tokens = usage.get("prompt_tokens")
@@ -449,8 +449,15 @@ def _request_stream(
         raise BenchmarkError("server usage must contain non-negative prompt_tokens and positive completion_tokens")
 
     elapsed = end - start
-    ttft = first_token - start
-    decode_seconds = end - (first_generated if first_generated is not None else first_token)
+    # Reasoning models may spend the entire max_tokens perf window in
+    # reasoning_content with zero content tokens (e.g. Muse-Glimmer at 256
+    # tokens); fall back to first_generated so TTFT and decode still measure
+    # real generation instead of failing every workload with 0/3 samples.
+    ttft_anchor = first_token if first_token is not None else first_generated
+    assert ttft_anchor is not None
+    ttft = ttft_anchor - start
+    decode_anchor = first_generated if first_generated is not None else ttft_anchor
+    decode_seconds = end - decode_anchor
     return {
         "status": "ok",
         "prompt_tokens": prompt_tokens,
