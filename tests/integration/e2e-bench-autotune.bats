@@ -152,7 +152,13 @@ _s() { source "$REPO_ROOT/env.sh"; }
 
 @test "[B1] Bench: __model_bench has singleton guard and cleanup" {
     local src; src=$(declare -f __model_bench 2>/dev/null)
-    [[ "$src" == *"__tac_cleanup_stale_locks"* ]]
+    # The singleton guard was lifted into __bench_acquire_singleton on
+    # 2027-01-01 (100-line ratchet); pin the seam, not the old inline shape:
+    # __model_bench must call the helper, and the helper must clean stale
+    # locks before acquiring.
+    [[ "$src" == *"__bench_acquire_singleton"* ]]
+    local helper; helper=$(declare -f __bench_acquire_singleton 2>/dev/null)
+    [[ "$helper" == *"__tac_cleanup_stale_locks"* ]]
     [[ "$src" == *"bench_lock_fd"* ]]
     [[ "$src" == *"__bench_cleanup"* ]]
     [[ "$src" == *"__bench_restore_traps"* ]]
