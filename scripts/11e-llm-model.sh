@@ -1,7 +1,12 @@
 # shellcheck shell=bash
 # --- Module: 11e-llm-model ---
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 261
+# Module Version: 262
+#   v262 (2027-01-01): `model bench --compare` joins two bench TSVs and names the moves.
+#     Read-only (no lock, no card): joins on NAME AND SIZE because two quant builds share a
+#     name, orders its arguments by mtime so a delta cannot invert, and prints GONE for a
+#     row the newer run dropped.  Rows beyond the band (--band, default 25) are flagged and
+#     the summary names the regression.  Falsifiers in tests/unit/121-bench-compare.bats.
 #   v261 (2026-12-30): `model autotune N` on a Fermion .weights row is an
 #     explicit REFUSING (rc 2 aggregated, first failure still wins in mixed
 #     lists) instead of a bracketed note with rc 0 that read as success
@@ -3249,6 +3254,93 @@ function __model_basalt_eval() {
 # whether each was set at all, into the caller's named locals (namerefs).
 # The bench dispatcher exports these for one run; without the snapshot a
 # one-shot --eval-only leaked into every later bench in the shell (P1 fix 6).
+
+# __bench_compare_rows <older.tsv> <newer.tsv> [band%]
+# Print a per-model tps delta between two bench TSVs, flagging moves beyond the band.
+#
+# Why this exists (2026-12-31): the bench writes a fresh TSV per run and nothing joins them,
+# so a real regression is invisible unless a human diffs two files by hand.
+#
+# The join key is NAME **and SIZE**, not name: two builds of one model share a name (the two
+# Muse-Glimmer rows differ only by quant, 24.6G vs 32.9G), and joining on name alone matched
+# one row's baseline against the other's figure — measured in this function's first run,
+# where a 12.60 tps Q8 row was reported as +61% against the Q6 row's 20.30.
+__bench_compare_rows() {
+    local _older="$1" _newer="$2" _band="${3:-25}"
+    [[ "$_band" =~ ^[0-9]+$ ]] && (( _band > 0 )) || _band=25
+    if [[ ! -r "$_older" ]]
+    then
+        __tac_info "Compare" "[cannot read $(_bench_short_path "$_older")]" "$C_Error"
+        return 1
+    fi
+    if [[ ! -r "$_newer" ]]
+    then
+        __tac_info "Compare" "[cannot read $(_bench_short_path "$_newer")]" "$C_Error"
+        return 1
+    fi
+    awk -F'\t' -v band="$_band" -v C_R="$C_Reset" -v C_E="$C_Error" -v C_D="$C_Dim" '
+        # tps is written "<num> tps"; the number is the first token of column 4.
+        function num(s,   a) { split(s, a, /[ \t]+/); return (a[1] ~ /^[0-9]+\.[0-9]*$/) ? a[1] + 0 : "" }
+        # key joins on NAME AND SIZE: two quant builds share a name (Glimmer 24.6G vs 32.9G).
+        function key(name, size) { return name "\t" size }
+        NR == FNR {
+            if (FNR == 1) next
+            v = num($4); k = key($2, $3)
+            if (v != "") { old[k] = v; old_order[++n_old] = k } else { gone[k] = 1; old_order[++n_old] = k }
+            next
+        }
+        FNR == 1 { next }
+        {
+            k = key($2, $3); v = num($4); seen[k] = 1
+            label = $2 " (" $3 ")"
+            if (v == "") next
+            if (!(k in old)) { printf "NEW    %-52s %8s -> %8.2f\n", substr(label,1,52), "-", v; n_new++; next }
+            o = old[k]; d = v - o
+            pct = (o > 0) ? (d * 100.0 / o) : 0
+            mag = (pct < 0 ? -pct : pct)
+            mark = (mag >= band) ? "MOVED " : "      "
+            dir = (d > 0 ? "up" : (d < 0 ? "down" : "flat"))
+            printf "%s %-52s %8.2f -> %8.2f  %+5.1f%%  %s\n", mark, substr(label,1,52), o, v, pct, dir
+            if (mag >= band) { if (d < 0) n_down++; else n_up++ }
+            matched++
+        }
+        END {
+            for (i = 1; i <= n_old; i++) {
+                k = old_order[i]
+                if (!(k in seen)) printf "GONE   %-52s %8.2f ->   absent\n", substr(k,1,52), old[k] + 0
+            }
+            printf "\n%d compared, %d beyond the %d%% band: %d down, %d up, %d new\n", \
+                matched + 0, n_down + n_up, band, n_down, n_up, n_new + 0
+            if (n_down > 0) printf "REGRESSION: %d model(s) dropped by %d%% or more\n", n_down, band
+        }
+    ' "$_older" "$_newer"
+    # The summary is the report; a caller reads it rather than the awk status.
+    return 0
+}
+
+# _bench_short_path <path> — the basename, so a long state dir does not wrap a line.
+_bench_short_path() { printf '%s' "${1##*/}"; }
+
+# __bench_latest_tsv [n] — the n-th newest bench TSV under LLM_STATE_DIR (1 = newest).
+__bench_latest_tsv() {
+    local _n="${1:-1}"
+    [[ "$_n" =~ ^[0-9]+$ ]] && (( _n >= 1 )) || _n=1
+    # A first run has no TSV to find, and the caller reports that as "none found" rather than
+    # failing here; the find's own stderr is therefore the expected-shape case, not an error.
+    # A comment may not sit inside a `\` continuation, so the swallow and its marker share
+    # ONE line; the listing is split so that line stays inside 120 characters.
+    local _listing=""
+    _listing=$(find "${LLM_STATE_DIR:-$HOME/.llm}" -maxdepth 1 -name 'bench_*.tsv' -type f \
+        -printf '%T@ %p\n' 2>/dev/null) || _listing="" # swallow-ok: nothing saved yet; caller names it
+    [[ -n "$_listing" ]] || return 0
+    printf '%s\n' "$_listing" | sort -rn | sed -n "${_n}p" | cut -d' ' -f2-
+}
+
+# snapshots the bench's four env vars — value AND whether each was set at all — into the
+# caller's named locals (namerefs).  The operator's env is restored on every exit path.
+# My compare block was inserted directly above this function and orphaned its comment
+# (caught by §18.3 9.5 on 2027-01-01), so the comment is restated here rather than
+# assumed present above.
 function __model_bench_env_save() {
     local -n _save_eval_set="$1" _save_eval_val="$2"
     local -n _save_only_set="$3" _save_only_val="$4"
@@ -9893,6 +9985,7 @@ function model() {
             case "${1:-}" in
                 --help|-h|help)
                     echo "Usage: model bench [--eval|--no-eval|--eval-only] [MODEL ...]"
+                    echo "       model bench --compare [NEW.tsv [OLD.tsv]] [--band=N]"
                     echo ""
                     echo "Selectors (OR semantics):"
                     echo "  - Number: exact model row match (e.g. 6 15)"
@@ -9904,6 +9997,8 @@ function model() {
                     echo "  model bench qwen phi"
                     echo "  model bench --eval-only 6    (rate capability only: no autotune, no burn)"
                     echo "  model bench --no-eval        (speed-only; eval is ON by default)"
+                    echo "  model bench --compare        (newest vs previous TSV; flags moves >25%)"
+                    echo "  model bench --compare old.tsv --band=15   (that baseline vs the newest)"
                     echo ""
                     echo "Environment knobs:"
                     echo "  LLM_BENCH_EVAL               0 disables the capability-eval stage (default: on)"
@@ -9920,6 +10015,58 @@ function model() {
                         "$_bench_env_eval_val" "$_bench_env_only_set" \
                         "$_bench_env_only_val"
                     return 0
+                    ;;
+                --compare|compare)
+                    # Read-only: two TSVs and a band, no GPU and no lock.  Defaults to
+                    # "the previous run vs the newest", the comparison a reader makes by
+                    # hand after every bench.
+                    shift
+                    local _new_tsv="" _old_tsv="" _band=25
+                    local _cmp_args=("$@") _i
+                    for _i in "${!_cmp_args[@]}"
+                    do
+                        case "${_cmp_args[$_i]}" in
+                            --band=*) _band="${_cmp_args[$_i]#*=}" ;;
+                            *) if [[ -z "$_new_tsv" ]]; then _new_tsv="${_cmp_args[$_i]}"
+                               elif [[ -z "$_old_tsv" ]]; then _old_tsv="${_cmp_args[$_i]}"; fi ;;
+                        esac
+                    done
+                    # ONE argument names the OLDER file: naming the baseline is the common
+                    # intent, and "compare X" reading as "X vs X" would print an empty diff.
+                    if [[ -n "$_new_tsv" && -z "$_old_tsv" ]]
+                    then
+                        _old_tsv="$_new_tsv"
+                        _new_tsv="$(__bench_latest_tsv 1)"
+                    elif [[ -z "$_new_tsv" ]]
+                    then
+                        _new_tsv="$(__bench_latest_tsv 1)"
+                        _old_tsv="$(__bench_latest_tsv 2)"
+                    fi
+                    if [[ -z "$_new_tsv" || -z "$_old_tsv" ]]
+                    then
+                        __tac_info "Compare" "[need two bench TSVs: only one run is saved, or none]" \
+                            "$C_Error"
+                        __model_bench_env_restore "$_bench_env_eval_set" \
+                            "$_bench_env_eval_val" "$_bench_env_only_set" "$_bench_env_only_val"
+                        return 1
+                    fi
+                    # ORDER BY MTIME, not by which slot was filled: the caller may name either
+                    # file, and a delta with the wrong sign reads as a regression that is really
+                    # an improvement.  Measured in this subcommand's first run.
+                    if [[ "$_new_tsv" -ot "$_old_tsv" ]]
+                    then
+                        local _cmp_swap="$_new_tsv"
+                        _new_tsv="$_old_tsv"
+                        _old_tsv="$_cmp_swap"
+                    fi
+                    __tac_info "Compare" \
+                        "baseline $(_bench_short_path "$_old_tsv") -> $(_bench_short_path "$_new_tsv")" \
+                        "$C_Text"
+                    local _cmp_rc=0
+                    __bench_compare_rows "$_old_tsv" "$_new_tsv" "$_band" || _cmp_rc=$?
+                    __model_bench_env_restore "$_bench_env_eval_set" \
+                        "$_bench_env_eval_val" "$_bench_env_only_set" "$_bench_env_only_val"
+                    return "$_cmp_rc"
                     ;;
                 --check|check)
                     local _bench_lock="${LLM_BENCH_LOCK_FILE:-/tmp/llm-bench.lock}"
