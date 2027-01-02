@@ -1,6 +1,8 @@
 """Tests for the opt-in local LLM performance benchmark."""
 
 import json
+import subprocess
+import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -618,3 +620,148 @@ def test_default_concurrency_follows_the_active_box_profile(monkeypatch):
     # documented fallback to 1, not an exception escaping into the CLI.
     monkeypatch.setenv("LLM_HOST_PROFILE", "no-such-box")
     assert llm_benchmark._default_concurrency() == 1
+
+
+def _run_args(**overrides: str) -> list[str]:
+    """A complete `run` invocation, so a case can vary one argument and still parse."""
+    args = {
+        "--endpoint": "http://127.0.0.1:1",
+        "--workloads": "w.jsonl",
+        "--output": "o.json",
+        "--model-id": "m",
+        "--model-file": "m.gguf",
+        "--quantization": "Q4_K_M",
+        "--runtime-version": "v",
+        "--runtime-build": "b",
+        "--context-size": "4096",
+    }
+    args.update(overrides)
+    flat: list[str] = ["run"]
+    for key, value in args.items():
+        flat.extend([key, value])
+    return flat
+
+
+def test_cli_refuses_a_count_it_cannot_measure_with():
+    """A zero or negative count is rejected at the parser, before any request is made.
+
+    The failure this catches: `--context-size 0` or `--repetitions 0` reaching the
+    manifest, where it means no context or no samples — a run that "succeeds" having
+    measured nothing, or divides by zero. Criterion: these counts are positive integers
+    and the GPU index is non-negative, refused by argparse with its own status 2.
+    """
+    for flag in ("--context-size", "--max-tokens", "--repetitions", "--concurrency"):
+        for value in ("0", "-3"):
+            with pytest.raises(SystemExit) as exc_info:
+                llm_benchmark._build_parser().parse_args(_run_args(**{flag: value}))
+            assert exc_info.value.code == 2, f"{flag} {value} was not refused"
+    with pytest.raises(SystemExit) as exc_info:
+        llm_benchmark._build_parser().parse_args(_run_args(**{"--gpu-index": "-1"}))
+    assert exc_info.value.code == 2, "--gpu-index -1 was not refused"
+
+    # Text that is not a number at all is refused by the same validators, not by a
+    # downstream int() deep inside the run.
+    for flag in ("--context-size", "--gpu-index"):
+        with pytest.raises(SystemExit) as exc_info:
+            llm_benchmark._build_parser().parse_args(_run_args(**{flag: "not-a-number"}))
+        assert exc_info.value.code == 2, f"{flag} accepted a non-integer"
+
+    # The boundaries that must still be accepted: 1 is positive and index 0 is valid.
+    parsed = llm_benchmark._build_parser().parse_args(
+        _run_args(**{"--context-size": "1", "--gpu-index": "0", "--repetitions": "1"})
+    )
+    assert parsed.context_size == 1
+    assert parsed.gpu_index == 0
+
+
+def test_cli_refusals_are_errors_with_a_message_not_a_traceback(tmp_path, capsys):
+    """Values the parser cannot decide are refused in main() as exit 2 with a reason.
+
+    The failure this catches: a non-finite timeout or regression band propagating into a
+    run or a comparison, where NaN silently defeats every `<` test — a NaN threshold
+    never fires, so a regression of any size would read as passing.
+    """
+    cases = [
+        ({"--repetitions": "1"}, "repetitions must be at least"),
+        ({"--warmups": "-1"}, "warmups must be non-negative"),
+        ({"--timeout": "0"}, "timeout must be a finite number greater than zero"),
+        ({"--timeout": "nan"}, "timeout must be a finite number greater than zero"),
+        ({"--timeout": "inf"}, "timeout must be a finite number greater than zero"),
+    ]
+    for overrides, message in cases:
+        result = llm_benchmark.main(_run_args(**overrides))
+        assert result == 2, f"{overrides}: refused with {result}, not 2"
+        assert message in capsys.readouterr().err, f"{overrides}: the reason was not stated"
+
+    baseline = _write_artifact(tmp_path / "baseline.json", median=100)
+    current = _write_artifact(tmp_path / "current.json", median=80)
+    for band in ("-1", "nan"):
+        result = llm_benchmark.main(["compare", str(baseline), str(current), "--max-regression-pct", band])
+        assert result == 2, f"band {band}: refused with {result}, not 2"
+        assert "max regression percentage must be finite and non-negative" in capsys.readouterr().err, (
+            f"band {band}: the reason was not stated"
+        )
+
+
+def test_cli_exit_codes_separate_pass_regression_and_incompatible(tmp_path, capsys):
+    """0 = no regression, 1 = a measured regression, 2 = the runs cannot be compared.
+
+    The failure this catches: an incompatible pair sharing code 1 with a real regression,
+    so a caller cannot tell "this model got slower" from "this comparison was never
+    valid" — and a gate treats both as the same finding.
+    """
+    baseline = _write_artifact(tmp_path / "same.json", median=100)
+    regressed = _write_artifact(tmp_path / "slower.json", median=80)
+    incompatible = _write_artifact(tmp_path / "other-ctx.json", median=100, context=8192)
+
+    def run_compare(other: Path) -> tuple[int, dict[str, object]]:
+        code = llm_benchmark.main(["compare", str(baseline), str(other)])
+        return code, json.loads(capsys.readouterr().out)
+
+    code, report = run_compare(baseline)
+    assert code == 0, f"an identical pair exited {code}"
+    assert report["passed"] is True
+
+    code, report = run_compare(regressed)
+    assert code == 1, f"a 20% regression exited {code}"
+    assert report["passed"] is False
+
+    code, report = run_compare(incompatible)
+    assert code == 2, f"an incompatible pair exited {code}, colliding with a regression"
+    assert report["compatible"] is False
+
+
+def test_module_entry_point_runs_as_a_program(tmp_path):
+    """`python -m tools.llm_benchmark` must work, with the same exit codes as main().
+
+    The failure this catches: a broken `__main__` guard — the module imports fine and
+    every in-process test passes, while the actual command a caller types does nothing
+    or exits 0 regardless. Only a subprocess can see that, so this runs the real entry
+    point and compares its status with the documented contract.
+    """
+    baseline = _write_artifact(tmp_path / "baseline.json", median=100)
+    regressed = _write_artifact(tmp_path / "slower.json", median=80)
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "tools.llm_benchmark", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+
+    helped = run("--help")
+    assert helped.returncode == 0, f"--help exited {helped.returncode}: {helped.stderr}"
+    assert "run" in helped.stdout and "compare" in helped.stdout
+
+    passed = run("compare", str(baseline), str(baseline))
+    assert passed.returncode == 0, f"an identical pair exited {passed.returncode}"
+    assert json.loads(passed.stdout)["passed"] is True
+
+    failed = run("compare", str(baseline), str(regressed))
+    assert failed.returncode == 1, f"a 20% regression exited {failed.returncode} from the CLI"
+
+    broken = run("compare", str(baseline), str(tmp_path / "absent.json"))
+    assert broken.returncode == 2, f"an unreadable artifact exited {broken.returncode}"
+    assert "llm-benchmark: error:" in broken.stderr

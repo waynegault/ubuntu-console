@@ -65,6 +65,18 @@ concurrency:
   # tests/unit/96-ci-box-matrix.bats.
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
+  # WHAT THIS DOES AND DOES NOT BUY ON MAIN (measured 2027-01-02).  A main push shares
+  # this group with every earlier main push, so a second push QUEUES its own jobs but
+  # still CANCELS the first push's in-flight ones: run 53221068708 (push, 55a21d3d) had
+  # its unit step killed at 00:19:36 with `##[error]The operation was canceled.` while
+  # healthy — six minutes in, right after `ok 31`, far under the 90-minute cap — because
+  # the next push landed at 00:19:25, eleven seconds earlier.  So "a main push sits in
+  # its own group" describes QUEUED jobs only; a push whose jobs are already RUNNING is
+  # still superseded by the next main push.  That is the intended trade (Wayne's
+  # 2026-12-21 ruling: cancelling cost four BATS verdicts in one evening), so the habit it
+  # implies is OPERATING, not workflow: do not push a second commit while the previous
+  # push's CI is mid-run, or read its verdict as NOT-RUN rather than as a result.  This is
+  # not a wedge — a cancelled step's log ends at a healthy case with no stall before it.
 
 # REPO IMPORT RESOLUTION FOR SPAWNED PYTHON.  `pytest.ini` puts `. scripts tools
 # nas/butler/scripts` on sys.path for the TEST process, but a subprocess it starts inherits
