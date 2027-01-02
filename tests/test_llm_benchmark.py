@@ -1,6 +1,7 @@
 """Tests for the opt-in local LLM performance benchmark."""
 
 import json
+import platform
 import subprocess
 import sys
 import time
@@ -765,3 +766,199 @@ def test_module_entry_point_runs_as_a_program(tmp_path):
     broken = run("compare", str(baseline), str(tmp_path / "absent.json"))
     assert broken.returncode == 2, f"an unreadable artifact exited {broken.returncode}"
     assert "llm-benchmark: error:" in broken.stderr
+
+
+def _fake_nvidia_smi(tmp_path: Path, body: str) -> Path:
+    """Write an `nvidia-smi` that runs `body`, and return the dir to prepend to PATH.
+
+    A real executable rather than a patched subprocess.run: the probes' contract is with
+    the PROCESS (exit status, empty stdout, an absent binary), and only a real child
+    exercises FileNotFoundError and CalledProcessError as the probe will meet them.
+    """
+    binary = tmp_path / "nvidia-smi"
+    binary.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    binary.chmod(0o755)
+    return tmp_path
+
+
+def test_gpu_metadata_asks_for_name_and_driver_and_degrades_to_none(tmp_path, monkeypatch):
+    """A host without a working nvidia-smi must yield (None, None), never raise.
+
+    The failure this catches: a bench that dies on a box with no NVIDIA tooling, or one
+    that records a driver as the GPU's name because the query string drifted. The argv is
+    asserted too — a typo in --query-gpu returns empty output on a real box, so the probe
+    would silently record None while looking like it ran.
+    """
+    record = tmp_path / "argv"
+    monkeypatch.setenv("PROBE_ARGV", str(record))
+    bindir = _fake_nvidia_smi(
+        tmp_path,
+        'printf "%s\\n" "$@" > "$PROBE_ARGV"\nprintf "%s\\n" "NVIDIA RTX 3050 Ti Laptop GPU, 550.54"',
+    )
+    monkeypatch.setenv("PATH", str(bindir))
+    assert llm_benchmark._gpu_metadata(3) == ("NVIDIA RTX 3050 Ti Laptop GPU", "550.54")
+    assert record.read_text(encoding="utf-8").splitlines() == [
+        "--id",
+        "3",
+        "--query-gpu=name,driver_version",
+        "--format=csv,noheader",
+    ]
+
+    # An absent binary, a failing one, and output the probe cannot split are all a None,
+    # not an exception: the manifest records "unknown", which is honest.
+    monkeypatch.setenv("PATH", str(tmp_path / "no-such-bin"))
+    assert llm_benchmark._gpu_metadata(0) == (None, None)
+
+    for body, expected in (
+        ("exit 1", (None, None)),
+        ("exit 0", (None, None)),
+        ('printf "%s\\n" "a-name-without-a-comma"', (None, None)),
+        ('printf "%s\\n" ", 550.54"', (None, "550.54")),
+        ('printf "%s\\n" "  Padded Card  ,  550.54  "', ("Padded Card", "550.54")),
+    ):
+        bindir = _fake_nvidia_smi(tmp_path, body)
+        monkeypatch.setenv("PATH", str(bindir))
+        assert llm_benchmark._gpu_metadata(0) == expected, f"body {body!r}"
+
+
+def test_gpu_memory_sample_rejects_what_it_cannot_read_as_two_numbers(tmp_path, monkeypatch):
+    """The device sample is two integers or nothing — never a guessed figure.
+
+    The failure this catches: a parse that accepts "1234 MiB" or a three-field line and
+    records memory or utilisation it did not read, so a resource series carries plausible
+    numbers from the wrong column.
+    """
+    for body, expected in (
+        ('printf "%s\\n" "1234, 56"', (1234, 56)),
+        ('printf "%s\\n" "0, 0"', (0, 0)),
+        ("exit 1", (None, None)),
+        ("exit 0", (None, None)),
+        ('printf "%s\\n" "1234 MiB, 56 %"', (None, None)),
+        ('printf "%s\\n" "1234, 56, 78"', (None, None)),
+        ('printf "%s\\n" "1234"', (None, None)),
+    ):
+        bindir = _fake_nvidia_smi(tmp_path, body)
+        monkeypatch.setenv("PATH", str(bindir))
+        assert llm_benchmark._read_gpu_sample(0) == expected, f"body {body!r}"
+
+    monkeypatch.setenv("PATH", str(tmp_path / "no-such-bin"))
+    assert llm_benchmark._read_gpu_sample(0) == (None, None)
+
+
+def test_system_probes_report_bytes_and_a_consistent_idle_share():
+    """/proc readings are converted to BYTES and idle never exceeds total.
+
+    The failure this catches: a memory figure left in kB, a 1024x error that would make
+    every resource metric in an artifact nonsense while still looking plausible, and an
+    idle counter summed from the wrong columns so busy time exceeds elapsed time.
+    """
+    used, total = llm_benchmark._read_system_memory()
+    assert total is not None and total > 0, "no MemTotal was parsed"
+    # A kB figure for this fleet's RAM is ~1e8; bytes is ~1e11. The threshold is the
+    # conversion, not the box's size, so it holds on both boxes.
+    assert total > 1_000_000_000, f"MemTotal looks unconverted: {total}"
+    assert used is not None and 0 <= used <= total, f"used/total inconsistent: {used}/{total}"
+
+    first = llm_benchmark._read_cpu_counters()
+    assert first is not None, "no /proc/stat totals were parsed"
+    total_ticks, idle_ticks = first
+    assert total_ticks > 0, "no CPU ticks were parsed"
+    assert 0 <= idle_ticks <= total_ticks, f"idle {idle_ticks} outside total {total_ticks}"
+    # Successive samples only move forward; a backwards reading means the column
+    # arithmetic mixes counters (e.g. subtracting a per-cpu line).
+    second = llm_benchmark._read_cpu_counters()
+    assert second is not None, "/proc/stat stopped parsing between reads"
+    assert second[0] >= total_ticks and second[1] >= idle_ticks, f"counters went backwards: {first} -> {second}"
+
+
+class _StubPath:
+    """A Path stand-in for one probe: returns fixed text, or raises what /proc would."""
+
+    def __init__(self, text: str | None = None, error: OSError | None = None) -> None:
+        self._text = text
+        self._error = error
+
+    def read_text(self, encoding: str | None = None) -> str:
+        if self._error is not None:
+            raise self._error
+        assert self._text is not None
+        return self._text
+
+
+def test_system_readers_degrade_to_none_instead_of_raising(tmp_path, monkeypatch):
+    """An unreadable or malformed /proc entry is a None, never an exception or a guess.
+
+    The failure this catches: a bench dying on a host whose /proc it cannot read, and —
+    worse — a reader that pairs a missing MemAvailable with a zero, reporting the whole
+    machine as used. The module-local `Path` is the seam, so nothing else is shadowed.
+    """
+    # MemAvailable absent: the documented half-answer is (None, total), not (0, total).
+    monkeypatch.setattr(
+        llm_benchmark,
+        "Path",
+        lambda _arg: _StubPath(text="MemTotal:       1000 kB\n"),
+    )
+    assert llm_benchmark._read_system_memory() == (None, 1000 * 1024)
+
+    for stub, expected in (
+        (_StubPath(error=OSError("no /proc")), (None, None)),
+        (_StubPath(text="MemTotal: not-a-number kB\n"), (None, None)),
+        (_StubPath(text=""), (None, None)),
+    ):
+        monkeypatch.setattr(llm_benchmark, "Path", lambda _arg, _s=stub: _s)
+        assert llm_benchmark._read_system_memory() == expected
+
+    for stub in (
+        _StubPath(error=OSError("no /proc")),
+        # Five numeric fields behind a non-`cpu` label: the label is the ONLY thing that
+        # can refuse this line. A shorter one (e.g. "intr 1 2 3") also returns None, but
+        # via IndexError, which would let a removed label check pass unnoticed.
+        _StubPath(text="intr 1 2 3 4 5\n"),
+        _StubPath(text=""),
+        _StubPath(text="cpu  not-numbers\n"),
+    ):
+        monkeypatch.setattr(llm_benchmark, "Path", lambda _arg, _s=stub: _s)
+        assert llm_benchmark._read_cpu_counters() is None
+
+
+def test_cpu_model_reads_cpuinfo_and_falls_back_only_when_it_cannot(monkeypatch):
+    """The CPU model comes from /proc/cpuinfo on whichever box this is, never None.
+
+    The failure this catches: the probe returning None on the box that serves. aarch64
+    /proc/cpuinfo has no `model name` line and platform.processor() is empty under WSL,
+    so cpu_model — a COMPATIBILITY field — discriminated nothing here until 2027-01-02.
+    The oracle is /proc/cpuinfo itself, branched by what it actually contains, so this
+    case means the same thing on the x86 box and this one.
+    """
+    text = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+    model_lines = [line for line in text.splitlines() if line.lower().startswith("model name")]
+    part_lines = [line for line in text.splitlines() if line.strip().lower().startswith("cpu part")]
+
+    reported = llm_benchmark._cpu_model()
+    assert reported is not None and reported.strip(), "no CPU model was reported"
+    if model_lines:
+        assert reported == model_lines[0].split(":", 1)[1].strip(), f"x86 model name not read: {reported!r}"
+    else:
+        assert part_lines, "neither a model name nor an ARM part in /proc/cpuinfo"
+        assert part_lines[0].split(":", 1)[1].strip() in reported, f"ARM part not read: {reported!r}"
+
+    # Unreadable, readable-but-unlabelled, and empty: each falls back to a coarse but
+    # TRUE answer rather than None, so the field still separates the two boxes.
+    coarse = platform.processor() or platform.machine() or None
+    assert coarse, "this box cannot describe itself even coarsely"
+    for stub in (
+        _StubPath(error=OSError("no /proc")),
+        _StubPath(text="processor\t: 0\nBogoMIPS\t: 2000.00\n"),
+        _StubPath(text=""),
+    ):
+        monkeypatch.setattr(llm_benchmark, "Path", lambda _arg, _s=stub: _s)
+        assert llm_benchmark._cpu_model() == coarse
+
+    # The OTHER box's shape, pinned from here because this suite cannot run on an Intel
+    # machine: an x86 cpuinfo must yield its model name exactly, not the ARM branch.
+    monkeypatch.setattr(
+        llm_benchmark,
+        "Path",
+        lambda _arg: _StubPath(text="processor\t: 0\nmodel name\t: Intel(R) Core(TM) i9-12900HK\nCPU part\t: 0xd85\n"),
+    )
+    assert llm_benchmark._cpu_model() == "Intel(R) Core(TM) i9-12900HK"

@@ -158,13 +158,32 @@ def _file_sha256(path: Path) -> str:
 
 
 def _cpu_model() -> str | None:
+    """The CPU as this OS describes it: `model name` on x86, the ARM part on aarch64.
+
+    aarch64 /proc/cpuinfo carries no `model name` line and `platform.processor()` is empty
+    under WSL, so this returned None on the box that serves (measured 2027-01-02 on
+    asus-n1n-rtx-spark) — and cpu_model is one of COMPATIBILITY_FIELDS, so a field that
+    decides comparability discriminated nothing there.  The ARM codes are reported raw:
+    CPU implementer and CPU part are what the kernel states, and naming the vendor from
+    them would be an interpretation this probe has no business making.
+    """
     try:
+        implementer = ""
+        part = ""
         for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
-            if line.lower().startswith("model name"):
-                return line.split(":", 1)[1].strip()
+            key, _, value = line.partition(":")
+            key = key.strip().lower()
+            if key == "model name":
+                return value.strip() or None
+            if key == "cpu implementer" and not implementer:
+                implementer = value.strip()
+            elif key == "cpu part" and not part:
+                part = value.strip()
     except OSError:
-        return platform.processor() or None
-    return platform.processor() or None
+        return platform.processor() or platform.machine() or None
+    if part:
+        return f"CPU implementer {implementer} part {part}" if implementer else f"CPU part {part}"
+    return platform.processor() or platform.machine() or None
 
 
 def _gpu_metadata(gpu_index: int) -> tuple[str | None, str | None]:
