@@ -1,7 +1,18 @@
 # shellcheck shell=bash
 # ─── Module: 11g-llm-bench ────────────────────────────────────────────────────────
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 48
+# Module Version: 49
+#   v49 (2027-01-02): a SHORT row proves its clock instead of reading "unjudged".
+#     Measured 2027-01-02 00:49-06:47 bench on XPS15-9520 (RTX 3050 Ti, 4 GB): rows 1 and 5
+#     published 103.3 and 17.6 tps carrying "clock unjudged (n=0 loaded sample(s) < 10)" and
+#     "(n=9)" — speed numbers with NO clamp verdict, which is the unlabelled number the clock
+#     check exists to prevent.  The cause is this box's shape, not a fault in the sampler: it
+#     runs at 1 Hz and `utilization.gpu` is a one-second average, so a 7-13 s burn that decodes
+#     at 100 tps yields 0-9 samples at util>=50.  `__bench_clock_level_unambiguous` now decides
+#     from the max-clock column when the loaded window is too thin: if EVERY readable sample
+#     sits on the same side of the floor the verdict is decidable, and a window that straddles
+#     the floor stays unjudged.  No samples are manufactured — it reads the ones the row made.
+#     A short row below the floor now VOIDs rather than publishing an unjudged speed.
 #   v48 (2027-01-01): raise LLM_BENCH_OUTCOMES_MAX_TOKENS default 1024 -> 4096
 #     (matching LLM_BENCH_CONTRACT_MAX_TOKENS in v36).  Measured 2027-01-01
 #     17:21 bench: Muse-Glimmer Q6_K_P and Q8_K_P scored 11/13 correct, 0
@@ -1585,6 +1596,37 @@ function __bench_clock_level() {
     printf '%s\n' "${_pct[$((${#_pct[@]} / 2))]}"
 }
 
+# __bench_clock_level_unambiguous <log> <floor_pct> — the level a SHORT row can still prove.  A
+# row that produced too few loaded samples gets no verdict from __bench_clock_level, and on a
+# 4 GB laptop card that is the normal shape: the sampler runs at 1 Hz and nvidia-smi's
+# utilization is a one-second average, so a 7-13 s burn that decodes at 100 tps yields 0-9
+# samples at util>=50 (measured 2027-01-02 on XPS15-9520: rows 1 and 5 read "clock unjudged
+# (n=0)" and "(n=9)" while publishing 103.3 and 17.6 tps — numbers no clamp verdict covered).
+#
+# The verdict this row needs is only "is the window at or above the floor", and that is decidable
+# from the max-clock column without the utilization bar: if EVERY readable sample sits on the same
+# side of the floor, no clamp can be hiding.  A window that straddles the floor proves nothing and
+# still returns empty.  This adds no samples — it reads the ones the row actually produced.
+function __bench_clock_level_unambiguous() {
+    local _log="$1" _floor="$2"
+    local -a _all=()
+    [[ -f "$_log" ]] || return 0
+    mapfile -t _all < <(awk -F', *' '$2 + 0 > 0 { printf "%d\n", ($1 * 100) / $2 }' "$_log" | sort -n)
+    (( ${#_all[@]} >= 3 )) || return 0
+    local _lo="${_all[0]}" _hi="${_all[$((${#_all[@]} - 1))]}"
+    if (( _lo >= _floor ))
+    then
+        printf '%s\n' "${_all[$((${#_all[@]} / 2))]}"
+        return 0
+    fi
+    if (( _hi < _floor ))
+    then
+        printf '%s\n' "${_all[$((${#_all[@]} / 2))]}"
+        return 0
+    fi
+    return 0
+}
+
 # __bench_clock_stats <log> — loaded-window clock evidence, one line:
 # pct|median_sm|median_max|thermal_share_pct|temp_plateau_c|loaded_n.
 # Thermal/temp fields are empty when the log predates columns 4-5 (an
@@ -1756,8 +1798,25 @@ function __bench_clock_note() {
         then
             _n=$(awk -F', *' '$3 + 0 >= 50 && $2 + 0 > 0 { n++ } END { print n + 0 }' "$_log")
         fi
-        __BENCH_CLK_NOTE="clock unjudged (n=${_n} loaded sample(s) < ${_min})"
-        return 0
+        # A SHORT ROW CAN STILL PROVE ITS CLOCK (2027-01-02).  Too few loaded samples used to
+        # mean "unjudged", and on this 4 GB card that is the ordinary fast-row shape: the sampler
+        # is 1 Hz and utilization is a one-second average, so a 7-13 s burn yields 0-9 samples at
+        # util>=50.  Measured on XPS15-9520: rows 1 and 5 published 103.3 and 17.6 tps with
+        # "clock unjudged (n=0)" and "(n=9)" — speed numbers no clamp verdict covered.  When every
+        # readable sample sits on the SAME side of the floor the verdict is decidable without the
+        # utilization bar, so take it; a window straddling the floor still says nothing.
+        _pct=$(__bench_clock_level_unambiguous "$_log" "$_floor")
+        if [[ ! "$_pct" =~ ^[0-9]+$ ]]
+        then
+            __BENCH_CLK_NOTE="clock unjudged (n=${_n} loaded sample(s) < ${_min})"
+            return 0
+        fi
+        if (( _pct >= _floor ))
+        then
+            return 0
+        fi
+        # Below the floor on the short window: fall through to the same thermal/standby analysis
+        # every other clamped row gets, rather than discarding the evidence as unjudged.
     fi
     if (( _pct >= _floor ))
     then
@@ -1832,7 +1891,21 @@ function __bench_clock_note() {
     else
         __tac_info "Bench" "[no clock control here: this driver refuses --lock AND --reset]" \
             "$C_Warning"
-        __tac_info "Bench" "[the clamp is the host's power state - it lifts on the Windows side]" "$C_Warning"
+        # NAME THE CAUSE THE SAMPLES SHOW (2027-01-02).  This line used to say the clamp was the
+        # host's power state unconditionally, and on XPS15-9520 that read the evidence backwards:
+        # rows 2-4, 7-9 carried SW thermal 0x20 in 53-98% of loaded samples at a 76-77 C plateau,
+        # and the run's own retry proved it (the re-burn at the same 735/2100 MHz made the
+        # thermal bit appear).  Telling the operator to wake Windows while the card is throttling
+        # itself sends them after the wrong cause and invites the very re-runs that heat it more.
+        if [[ "$_share" =~ ^[0-9]+$ ]] && (( _share > 0 ))
+        then
+            __tac_info "Bench" "[the card is throttling itself: SW thermal 0x20 in ${_share}% of" \
+                "loaded samples at a ${_plateau:-?}C plateau - a re-run heats it further, so fix" \
+                "cooling or accept the thermal-limited figure]" "$C_Warning"
+        else
+            __tac_info "Bench" "[the clamp is the host's power state - it lifts on the Windows side]" \
+                "$C_Warning"
+        fi
     fi
     __BENCH_CLK_NOTE="VOID: card clamped at ${_pct}% of max clock (${_why});"
     __BENCH_CLK_NOTE+=" perf VOID, quality verdict stands separately"

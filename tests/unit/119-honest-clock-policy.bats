@@ -49,8 +49,9 @@ _fn11g() {
 _clock_note() {
     local _defs="$BATS_TEST_TMPDIR/clock-defs.sh" _f
     : > "$_defs"
-    for _f in __bench_clock_level __bench_clock_stats __bench_clock_intermittent_boost \
-        __bench_standby_evidence __bench_verdicts __bench_clock_note; do
+    for _f in __bench_clock_level __bench_clock_level_unambiguous __bench_clock_stats \
+        __bench_clock_intermittent_boost __bench_standby_evidence __bench_verdicts \
+        __bench_clock_note; do
         _fn11g "$_f" >> "$_defs"
     done
     run env LLM_BENCH_STANDBY_EVIDENCE="$1" CLK_LOG="$CLK_LOG" bash -c '
@@ -683,4 +684,54 @@ _run_cleanup() {
     [[ "$output" == *"RAN_SUMMARY"* ]]
     [[ "$output" != *"SHOULD_NOT_RUN_OUTCOMES"* ]]
     [[ "$output" != *"SHOULD_NOT_RUN_CONTRACT"* ]]
+}
+
+@test "a short row on the 4 GB card proves its clock instead of reading unjudged" {
+    # Measured 2027-01-02 on XPS15-9520: rows 1 and 5 published 103.3 and 17.6 tps with
+    # "clock unjudged (n=0)" and "(n=9)".  The sampler is 1 Hz and `utilization.gpu` is a
+    # one-second average, so a 7-13 s burn yields too few samples at util>=50 for the loaded
+    # window — and the tps went out with NO clamp verdict attached, which is exactly the
+    # unlabelled speed the verdict exists to prevent.
+    #
+    # Wrong outcome detected: a row whose every readable sample sits at or above the floor is
+    # still reported unjudged (i.e. the fix silently stops working), or worse, is reported as
+    # clamped when it is not.
+    : > "$CLK_LOG"
+    local _i
+    for (( _i = 0; _i < 6; _i++ )); do
+        printf '1900, 2100, 0, 58.0, 0x0\n' >> "$CLK_LOG"   # util 0: 1 Hz sampler missed the load
+    done
+    _clock_note absent
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NOTE="* ]]
+    [[ "$output" != *"unjudged"* ]] || { echo "a short row at 90% clock still reads unjudged: $output"; return 1; }
+    [[ "$output" != *"VOID"* ]] || { echo "an unclamped short row was voided: $output"; return 1; }
+}
+
+@test "a short row below the floor is VOID, not an unjudged speed" {
+    # The other half: when every readable sample is under the floor, the row must NOT publish a
+    # speed with no verdict.  No loaded samples means no thermal share, so the label is the
+    # honest VOID (unexplained clamp) rather than thermal-limited.
+    #
+    # Wrong outcome detected: a clamped short row keeps its tps and reads "clock unjudged".
+    : > "$CLK_LOG"
+    local _i
+    for (( _i = 0; _i < 6; _i++ )); do
+        printf '735, 2100, 0, 70.0, 0x0\n' >> "$CLK_LOG"
+    done
+    _clock_note absent
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"VOID: card clamped at 35%"* ]] || { echo "a fully clamped short row was not VOID: $output"; return 1; }
+}
+
+@test "a short row straddling the floor stays unjudged" {
+    # A window that moves from 30% to 90% proves nothing either way: it is a load ramp, and the
+    # old refusal to judge it stands.
+    : > "$CLK_LOG"
+    local _i
+    for (( _i = 0; _i < 3; _i++ )); do printf '600, 2100, 0, 60.0, 0x0\n' >> "$CLK_LOG"; done
+    for (( _i = 0; _i < 3; _i++ )); do printf '1900, 2100, 0, 60.0, 0x0\n' >> "$CLK_LOG"; done
+    _clock_note absent
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"clock unjudged"* ]] || { echo "a straddling window was judged: $output"; return 1; }
 }
