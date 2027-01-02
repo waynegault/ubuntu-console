@@ -844,6 +844,15 @@ def test_gpu_memory_sample_rejects_what_it_cannot_read_as_two_numbers(tmp_path, 
     monkeypatch.setenv("PATH", str(tmp_path / "no-such-bin"))
     assert llm_benchmark._read_gpu_sample(0) == (None, None)
 
+    # A field that is all digits but too long for int() — Python refuses past 4300 digits
+    # (CVE-2020-10735 hardening), so `isdigit()` alone does not make the conversion safe.
+    # Catches a probe that trusts isdigit() and then raises out of the sampler, killing
+    # the request it was measuring.
+    long_field = "9" * 5000
+    bindir = _fake_nvidia_smi(tmp_path, f'printf "%s\\\\n" "{long_field}, 56"')
+    monkeypatch.setenv("PATH", str(bindir))
+    assert llm_benchmark._read_gpu_sample(0) == (None, None)
+
 
 def test_system_probes_report_bytes_and_a_consistent_idle_share():
     """/proc readings are converted to BYTES and idle never exceeds total.
