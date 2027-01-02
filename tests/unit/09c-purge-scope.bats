@@ -969,7 +969,7 @@ EOF
     # tool shell and a systemd unit do, so sourcing the module must NOT declare a lane there.
     # What this case would catch: the declaration keyed on "interactive" alone, which would let
     # `bash -i -c 'oc purge'` in an agent's tool shell reset its own driver.
-    run bash -c "source '$REPO_ROOT/scripts/09c-oc-core.sh'; printf 'DECL=[%s]\\n' \"\${OC_PURGE_SELF_AGENT+set}\""
+    run env -u OC_PURGE_SELF_AGENT bash -c "source '$REPO_ROOT/scripts/09c-oc-core.sh'; printf 'DECL=[%s]\\n' \"\${OC_PURGE_SELF_AGENT+set}\""
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"DECL=[]"* ]]

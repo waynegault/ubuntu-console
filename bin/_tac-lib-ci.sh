@@ -6,7 +6,12 @@
 # Sourced by bin/_tac-bin-lib.sh; sets no shell options of its own.
 #
 # AI INSTRUCTION: On ANY change to this file, increment the Module Version below.
-# Module Version: 29
+# Module Version: 30
+#   v30 (2027-01-02): _tac_ci_relaunch_stopped_dirs skips directories whose
+#     Runner.Listener is already alive (e.g. restarted by its systemd unit), and
+#     relaunches genuinely unit-less runners with SIGINT/SIGQUIT reset to SIG_DFL
+#     and OC_PURGE_SELF_AGENT unset so backgrounding (&) never poisons CI child
+#     shells with SIG_IGN on SIGINT or inherited operator shell env.
 #   v29 (2027-01-01): _tac_ci_gh falls back to _TAC_CLEANROOM_REPO/REPO when
 #     invoked outside a git worktree (e.g. from ~), so `gh run list`/`cancel`
 #     can name and cancel remote runs instead of always falling back to local.
@@ -807,11 +812,35 @@ _tac_ci_cancel_local() {
 # _tac_ci_relaunch_stopped_dirs — bring back unit-less runners the local
 # cancel stopped. Called from clean-room restore; clears the record.
 _tac_ci_relaunch_stopped_dirs() {
-    local _rdir
+    local _rdir _py=""
+    _py="${TAC_PYTHON:-}"
+    # swallow-ok: fall back to setsid when python3 is absent from PATH
+    [[ -n "$_py" && -x "$_py" ]] || _py="$(command -v python3 2>/dev/null || true)"
     for _rdir in "${_TAC_CI_RUNNER_DIRS_STOPPED[@]:-}"; do
         [[ -n "$_rdir" ]] || continue
+        # swallow-ok: pgrep rc 1 means no listener is running yet for this dir
+        if pgrep -f "^${_rdir}/bin/Runner\\.Listener" >/dev/null 2>&1; then
+            _tac_cleanroom_msg "clean-room: runner already active for $_rdir — skipping duplicate relaunch"
+            continue
+        fi
         if [[ -x "$_rdir/run.sh" ]]; then
-            ( setsid "$_rdir/run.sh" >/dev/null 2>&1 </dev/null & )
+            if [[ -n "$_py" ]]; then
+                env -u OC_PURGE_SELF_AGENT "$_py" -c '
+import os, signal, subprocess, sys
+def _reset():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+with open(os.devnull, "r+b") as dn:
+    subprocess.Popen(
+        [sys.argv[1]],
+        stdin=dn, stdout=dn, stderr=dn,
+        start_new_session=True,
+        preexec_fn=_reset,
+    )
+' "$_rdir/run.sh"
+            else
+                ( env -u OC_PURGE_SELF_AGENT setsid "$_rdir/run.sh" >/dev/null 2>&1 </dev/null & )
+            fi
             _tac_cleanroom_msg "clean-room: relaunched unit-less runner $_rdir"
         else
             _tac_cleanroom_warn \

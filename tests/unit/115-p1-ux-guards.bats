@@ -426,13 +426,13 @@ PY
     __model_autotune_help() { printf 'autotune-help\n' >> "$CALLS"; }
     __model_autotune_clean_room() { printf 'clean-room %s\n' "$*" >> "$CALLS"; return 0; }
     _tac_retired_reason() { return 1; }
-    trap 'echo trapped' INT
+    trap 'echo trapped' TERM
     model autotune --help > "$TMP/out" 2>&1
     grep -qx "autotune-help" "$CALLS"
-    [[ "$(trap -p INT)" == *"echo trapped"* ]]
+    [[ "$(trap -p TERM)" == *"echo trapped"* ]]
     model autotune qwen > "$TMP/out" 2>&1
     grep -qx "clean-room qwen" "$CALLS"
-    [[ -z "$(trap -p INT)" ]]
+    [[ -z "$(trap -p TERM)" ]]
 }
 
 @test "fix5: cl does not count thumbnail/trash steps whose rm refused" {

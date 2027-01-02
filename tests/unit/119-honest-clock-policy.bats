@@ -442,8 +442,8 @@ _run_cleanup() {
             trap "__bench_cleanup; declare -p LLAMA_GPU_LAYERS TAC_CTX_SIZE; \
                 [[ -v __BENCH_MODE ]] && echo BENCH_MODE-SET || echo BENCH_MODE-unset; \
                 [[ -v LLM_AUTOTUNE_SKIP_LOCK ]] && echo SKIP_LOCK-SET || echo SKIP_LOCK-unset; \
-                exit 130" INT
-            kill -INT $$
+                exit 130" TERM
+            kill -TERM $$
         ' _ "$defs"
 }
 
