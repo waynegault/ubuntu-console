@@ -971,3 +971,98 @@ def test_cpu_model_reads_cpuinfo_and_falls_back_only_when_it_cannot(monkeypatch)
         lambda _arg: _StubPath(text="processor\t: 0\nmodel name\t: Intel(R) Core(TM) i9-12900HK\nCPU part\t: 0xd85\n"),
     )
     assert llm_benchmark._cpu_model() == "Intel(R) Core(TM) i9-12900HK"
+
+
+def test_percentile_is_exact_at_the_boundaries():
+    """The p90 and median figures must be right at the ends, not only mid-range.
+
+    The failure this catches: an interpolation that mishandles a single sample or a
+    position that lands ON an index. Both feed `p90` in every summary — the figure a
+    comparison reads — so an off-by-one there moves a verdict without any error.
+    Expected values are hand arithmetic, not read off the function:
+    - one sample -> that sample (no interpolation is possible);
+    - [1,2,3] at 0.5 -> position (3-1)*0.5 = 1.0, exactly ordered[1] = 2;
+    - [1,2,3] at 0.9 -> position 1.8, weight 0.8 -> 2*0.2 + 3*0.8 = 2.8.
+    """
+    assert llm_benchmark._percentile([5.0], 0.9) == 5.0
+    assert llm_benchmark._percentile([1.0, 2.0, 3.0], 0.5) == 2.0
+    assert llm_benchmark._percentile([1.0, 2.0, 3.0], 0.0) == 1.0
+    assert llm_benchmark._percentile([1.0, 2.0, 3.0], 1.0) == 3.0
+    assert llm_benchmark._percentile([1.0, 2.0, 3.0], 0.9) == pytest.approx(2.8)
+
+
+def test_endpoint_does_not_double_the_completions_path():
+    """A caller may pass the full completions URL; it must not gain a second suffix.
+
+    The failure this catches: `http://127.0.0.1:8080/v1/chat/completions` becoming
+    `.../v1/chat/completions/v1/chat/completions`, which 404s — and the bench then
+    reports a failed run rather than a misconfigured one, or measures nothing.
+    """
+    for given in (
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://127.0.0.1:8080/v1/chat/completions/",
+    ):
+        assert llm_benchmark._local_endpoint(given) == "http://127.0.0.1:8080/v1/chat/completions"
+
+
+def test_runner_refuses_an_output_that_would_replace_an_input(tmp_path, capsys):
+    """`--output` pointing at the model or the workload file is refused, and nothing is lost.
+
+    The failure this catches: a mistyped --output overwriting the GGUF or the workload
+    list. That is unrecoverable data loss in a command whose whole purpose is to write a
+    file, so the guard matters more than its rarity. The model file is read back, because
+    "returned an error" and "did not destroy the model" are different claims.
+    """
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"do-not-touch")
+    workload = tmp_path / "w.jsonl"
+    workload.write_text('{"id":"one","prompt":"hi"}\n', encoding="utf-8")
+
+    for target, flag in ((model, "--model-file"), (workload, "--workloads")):
+        result = llm_benchmark.main(
+            _run_args(**{"--model-file": str(model), "--workloads": str(workload), "--output": str(target)})
+        )
+        assert result == 2, f"--output == {flag} exited {result}"
+        assert "must not replace the model or workload input" in capsys.readouterr().err
+        assert model.read_bytes() == b"do-not-touch", f"{flag}: the model file was written"
+        assert workload.read_text(encoding="utf-8") == '{"id":"one","prompt":"hi"}\n'
+
+
+def test_an_unreadable_model_is_named_not_crashed(tmp_path):
+    """A model path that cannot be read is a BenchmarkError naming the file.
+
+    The failure this catches: a raw OSError escaping to the caller (a traceback instead of
+    a refusal), and — worse — an empty or wrong sha256 reaching the manifest, where it is
+    a COMPATIBILITY field and would let two different models compare as the same.
+    """
+    directory = tmp_path / "a-directory"
+    directory.mkdir()
+    with pytest.raises(llm_benchmark.BenchmarkError, match="cannot read model file") as exc_info:
+        llm_benchmark._file_sha256(directory)
+    assert "a-directory" in str(exc_info.value), "the refusal did not name the path"
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        ('{"id":"one","prompt":"hi","extra":1}', "unknown field"),
+        ('["not","an","object"]', "must be an object"),
+        ('{"id":"","prompt":"hi"}', "id must be a non-empty string"),
+        ('{"id":"one","prompt":"  "}', "prompt must be a non-empty string"),
+        ('{"id":"one","prompt":"hi","system":5}', "system must be a string"),
+        ('{"id":"one","prompt":"hi","max_tokens":true}', "max_tokens must be a positive integer"),
+        ('{"id":"one","prompt":"hi","temperature":null}', "temperature must be"),
+    ],
+)
+def test_workload_loader_refuses_each_malformed_row(tmp_path, row, message):
+    """Every malformed workload row is refused BY NAME, never silently defaulted.
+
+    The failure this catches: a typo'd field (say `max_token`) being ignored so the run
+    uses the default, or a blank prompt measuring an empty request — both produce a
+    number that looks real and describes something else.
+    """
+    path = tmp_path / "workloads.jsonl"
+    path.write_text(row + "\n", encoding="utf-8")
+    with pytest.raises(llm_benchmark.BenchmarkError, match=message) as exc_info:
+        llm_benchmark._load_workloads(path, 32)
+    assert ":1:" in str(exc_info.value), f"the row was not identified: {exc_info.value}"
