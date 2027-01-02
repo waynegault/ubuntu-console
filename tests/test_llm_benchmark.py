@@ -520,3 +520,101 @@ def test_decode_rate_counts_reasoning_time_not_just_content_burst(streaming_serv
     assert sample["completion_tokens"] == 4
     assert sample["ttft_ms"] > 150
     assert sample["decode_tokens_per_second"] < 100
+
+
+def test_artifact_loader_refuses_what_it_cannot_compare(tmp_path):
+    """Every refusal in _load_artifact is a named BenchmarkError, never a silent accept.
+
+    The failure this catches: a malformed or wrong-schema artifact being loaded as if it
+    were valid, so a comparison reports "no regressions" from data it could not read.
+    Each case is a distinct guard in the loader; all five must refuse and name the file.
+    """
+    good = json.loads(_write_artifact(tmp_path / "good.json", median=100).read_text(encoding="utf-8"))
+
+    def write(name: str, payload: object) -> Path:
+        path = tmp_path / name
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    not_json = tmp_path / "broken.json"
+    not_json.write_text("{not json", encoding="utf-8")
+
+    wrong_schema = dict(good, schema_version=llm_benchmark.SCHEMA_VERSION + 1)
+    no_manifest = {key: value for key, value in good.items() if key != "manifest"}
+    manifest_not_a_list = json.loads(json.dumps(good))
+    manifest_not_a_list["manifest"]["workloads"] = "not-a-list"
+
+    cases = {
+        "unreadable": (not_json, "cannot load benchmark artifact"),
+        "wrong schema": (write("schema.json", wrong_schema), "unsupported or invalid benchmark artifact schema"),
+        "no manifest": (write("nomanifest.json", no_manifest), "must contain manifest and workloads"),
+        "manifest workloads not a list": (
+            write("nolist.json", manifest_not_a_list),
+            "manifest must contain workload definitions",
+        ),
+    }
+    for label, (path, message) in cases.items():
+        with pytest.raises(llm_benchmark.BenchmarkError, match=message) as exc_info:
+            llm_benchmark._load_artifact(path)
+        assert path.name in str(exc_info.value), f"{label}: the refusal did not name the file"
+
+    # A well-formed artifact is still accepted: the guards above must not refuse everything.
+    assert llm_benchmark._load_artifact(tmp_path / "good.json")["manifest"]["context_size"] == 4096
+
+
+def test_comparison_refuses_a_median_it_cannot_compare(tmp_path):
+    """A zero or non-numeric median is a broken measurement, not a 0% or -100% move.
+
+    The failure this catches: a guard that silently skips the row, so a corrupt artifact
+    compares as "passed" — or one that divides by zero. Criterion: the compare contract
+    appends {"error": "invalid metric median"} to regressions and fails the run.
+    """
+    baseline = _write_artifact(tmp_path / "baseline.json", median=100)
+    for label, median in (("zero", 0.0), ("negative", -5.0)):
+        current = _write_artifact(tmp_path / f"{label}.json", median=median)
+        report = llm_benchmark.compare_artifacts(baseline, current, 10)
+        assert report["passed"] is False, f"{label}: an invalid median compared as passed"
+        assert any(row.get("error") == "invalid metric median" for row in report["regressions"]), (
+            f"{label}: the invalid median was not named: {report['regressions']}"
+        )
+
+    # A bool is an int in Python and must not slip through as a rate of 1.
+    boolean = json.loads(_write_artifact(tmp_path / "bool.json", median=100).read_text(encoding="utf-8"))
+    boolean["workloads"][0]["summary"]["decode_tokens_per_second"]["median"] = True
+    bool_path = tmp_path / "bool.json"
+    bool_path.write_text(json.dumps(boolean), encoding="utf-8")
+    report = llm_benchmark.compare_artifacts(baseline, bool_path, 10)
+    assert report["passed"] is False, "a bool median compared as passed"
+    assert any(row.get("error") == "invalid metric median" for row in report["regressions"]), (
+        f"a bool median was not named: {report['regressions']}"
+    )
+
+
+def test_default_concurrency_follows_the_active_box_profile(monkeypatch):
+    """The default must come from the box's own parallel_slots, not a hardcoded 1.
+
+    The failure this catches: a default of 1 on a box whose profile serves 4 slots, so a
+    benchmark silently measures serial throughput on a box that never serves serially.
+    Both fleet profiles are asserted, so a fix that hardcodes either box's number fails.
+    """
+    from tools.box import get_hardware_profile
+
+    monkeypatch.delenv("TAC_HOST_PROFILE_ID", raising=False)
+    monkeypatch.delenv("TAC_HOST_PROFILE", raising=False)
+    monkeypatch.setenv("LLM_HOST_PROFILE", "asus-n1n-rtx-spark")
+    assert llm_benchmark._default_concurrency() == get_hardware_profile("asus-n1n-rtx-spark").serving.parallel_slots
+    assert llm_benchmark._default_concurrency() == 4
+
+    monkeypatch.setenv("LLM_HOST_PROFILE", "intel-xe-cuda")
+    assert llm_benchmark._default_concurrency() == get_hardware_profile("intel-xe-cuda").serving.parallel_slots
+    assert llm_benchmark._default_concurrency() == 1
+
+    # No profile selected: fall back to 1 rather than guessing a box.
+    for name in ("LLM_HOST_PROFILE", "TAC_HOST_PROFILE_ID", "TAC_HOST_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    assert llm_benchmark._default_concurrency() == 1
+
+    # An unknown profile id must not crash the benchmark: the resolver's refusal is a
+    # documented fallback to 1, not an exception escaping into the CLI.
+    monkeypatch.setenv("LLM_HOST_PROFILE", "no-such-box")
+    assert llm_benchmark._default_concurrency() == 1
